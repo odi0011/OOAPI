@@ -204,13 +204,24 @@ def send_register_code(email: str) -> None:
 
     now_ts = int(time.time())
     with db.db() as conn:
+        dup_email = conn.execute("SELECT id FROM users WHERE email = ? LIMIT 1", (addr,)).fetchone()
+        if dup_email:
+            raise ValueError("该邮箱已被注册")
         recent = conn.execute(
             "SELECT expires_at FROM email_codes WHERE email = ? AND purpose = 'register' ORDER BY id DESC LIMIT 1",
             (addr,),
         ).fetchone()
         if recent and int(recent["expires_at"]) - 540 > now_ts:
             raise ValueError("发送过于频繁，请 60 秒后再试")
-        code = f"{secrets.randbelow(1000000):06d}"
+    code = f"{secrets.randbelow(1000000):06d}"
+    send_smtp_email(
+        smtp_cfg,
+        addr,
+        "ODAI 注册验证码",
+        f"您的注册验证码为：{code}\n\n验证码 10 分钟内有效，如非本人操作请忽略。",
+    )
+    with db.db() as conn:
+        conn.execute("DELETE FROM email_codes WHERE expires_at < ?", (now_ts,))
         conn.execute(
             """
             INSERT INTO email_codes (email, code, purpose, expires_at, used, created_at)
@@ -218,12 +229,6 @@ def send_register_code(email: str) -> None:
             """,
             (addr, code, now_ts + 600, db.now_str()),
         )
-    send_smtp_email(
-        smtp_cfg,
-        addr,
-        "ODAI 注册验证码",
-        f"您的注册验证码为：{code}\n\n验证码 10 分钟内有效，如非本人操作请忽略。",
-    )
 
 
 def test_smtp(to_email: str, smtp_override: dict[str, Any] | None = None) -> None:
