@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, chat, db, login, providers, scheduler, service
+from . import auth, chat, db, gateway_api, gateway_db, gateway_router, login, pricing, providers, scheduler, service
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,6 +35,7 @@ STATIC_DIR = BASE_DIR / "static"
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    gateway_db.ensure_tables()
     auth.ensure_env_superadmin()
     scheduler.start_scheduler()
     try:
@@ -1138,6 +1139,194 @@ if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
+# ---------------------------------------------------------------------------
+# 统一 AI 网关管理接口（账户分组、用户 API Key、模型 OD币定价同步/覆盖、用量日志）
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/groups")
+def api_list_groups(
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    return {"groups": gateway_db.list_groups(is_superadmin=True)}
+
+
+@app.post("/api/groups")
+def api_create_group(
+    body: dict[str, Any] = Body(...),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    try:
+        group = gateway_db.create_group(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"group": group}
+
+
+@app.patch("/api/groups/{group_id}")
+def api_update_group(
+    group_id: int,
+    body: dict[str, Any] = Body(...),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    try:
+        group = gateway_db.update_group(group_id, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if not group:
+        raise HTTPException(status_code=404, detail="分组不存在")
+    return {"group": group}
+
+
+@app.delete("/api/groups/{group_id}")
+def api_delete_group(
+    group_id: int,
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    if not gateway_db.delete_group(group_id):
+        raise HTTPException(status_code=404, detail="分组不存在")
+    return {"ok": True}
+
+
+@app.get("/api/pricing")
+def api_list_pricing(
+    search: str = Query(default=""),
+    overrides_only: bool = Query(default=False),
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    gw = db.load_settings().get("gateway") or {}
+    data = gateway_db.list_model_prices(search=search, overrides_only=overrides_only, limit=limit, offset=offset)
+    data["last_price_sync_at"] = gw.get("last_price_sync_at") or ""
+    data["last_price_sync_count"] = gw.get("last_price_sync_count") or 0
+    data["price_sync_source"] = gw.get("price_sync_source") or "litellm"
+    return data
+
+
+@app.post("/api/pricing/sync")
+def api_sync_pricing(
+    body: dict[str, Any] = Body(default={}),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    try:
+        return pricing.sync_official_prices(body.get("source"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+
+@app.put("/api/pricing/{model_id:path}")
+def api_upsert_price_override(
+    model_id: str,
+    body: dict[str, Any] = Body(...),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    try:
+        item = gateway_db.upsert_model_price_override(model_id, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"item": item}
+
+
+@app.delete("/api/pricing/{model_id:path}")
+def api_delete_price(
+    model_id: str,
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    if not gateway_db.delete_model_price(model_id):
+        raise HTTPException(status_code=404, detail="模型定价不存在")
+    return {"ok": True}
+
+
+@app.get("/api/gateway/logs")
+def api_gateway_logs(
+    group_id: int | None = Query(default=None),
+    key_id: int | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    return {
+        "logs": gateway_db.list_usage_logs(group_id=group_id, key_id=key_id, limit=limit),
+        "health": gateway_router.health_tracker.snapshot(),
+    }
+
+
+@app.get("/api/my/groups")
+def api_my_groups(
+    user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
+) -> dict[str, Any]:
+    gw = db.load_settings().get("gateway") or {}
+    is_admin = user["role"] == "superadmin"
+    return {
+        "groups": gateway_db.list_groups(user_id=user["id"], is_superadmin=is_admin),
+        "gateway": {
+            "enabled": bool(gw.get("enabled", True)),
+            "api_prefix": gw.get("api_prefix") or "/v1",
+            "public_base_url": gw.get("public_base_url") or "",
+            "currency_name": gw.get("currency_name") or "OD币",
+        },
+    }
+
+
+@app.get("/api/my/keys")
+def api_my_keys(
+    user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
+) -> dict[str, Any]:
+    return {"keys": gateway_db.list_gateway_keys(user_id=user["id"])}
+
+
+@app.post("/api/my/keys")
+def api_create_my_key(
+    body: dict[str, Any] = Body(...),
+    user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
+) -> dict[str, Any]:
+    try:
+        key_item, raw_key = gateway_db.create_gateway_key(
+            user["id"], body, is_superadmin=(user["role"] == "superadmin")
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"key": key_item, "raw_key": raw_key}
+
+
+@app.patch("/api/my/keys/{key_id}")
+def api_update_my_key(
+    key_id: int,
+    body: dict[str, Any] = Body(...),
+    user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
+) -> dict[str, Any]:
+    uid = None if user["role"] == "superadmin" else user["id"]
+    try:
+        key_item = gateway_db.update_gateway_key(key_id, body, user_id=uid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if not key_item:
+        raise HTTPException(status_code=404, detail="API Key 不存在或无权修改")
+    return {"key": key_item}
+
+
+@app.delete("/api/my/keys/{key_id}")
+def api_delete_my_key(
+    key_id: int,
+    user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
+) -> dict[str, Any]:
+    uid = None if user["role"] == "superadmin" else user["id"]
+    if not gateway_db.delete_gateway_key(key_id, user_id=uid):
+        raise HTTPException(status_code=404, detail="API Key 不存在或无权删除")
+    return {"ok": True}
+
+
+@app.get("/api/my/usage")
+def api_my_usage(
+    key_id: int | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
+) -> dict[str, Any]:
+    return {"logs": gateway_db.list_usage_logs(user_id=user["id"], key_id=key_id, limit=limit)}
+
+
 @app.get("/")
 def index() -> FileResponse:
     built = STATIC_DIR / "app" / "index.html"
@@ -1145,3 +1334,11 @@ def index() -> FileResponse:
         built if built.is_file() else STATIC_DIR / "index.html",
         headers={"Cache-Control": "no-cache"},
     )
+
+
+@app.api_route("/{full_path:path}", methods=["GET", "POST"])
+async def dynamic_gateway_catchall(request: Request, full_path: str) -> Response:
+    res = await gateway_api.dispatch_gateway_request(request, full_path)
+    if res is not None:
+        return res
+    raise HTTPException(status_code=404, detail="Not Found")

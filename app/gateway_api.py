@@ -28,7 +28,7 @@ def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
 
 
 def _account_proxy(secret: dict[str, Any], settings: dict[str, Any]) -> str | None:
-    proxies = db.proxy_candidates(settings, secret["app"], secret.get("profile"))
+    proxies = db.resolve_proxies(settings, secret["app"], secret.get("profile"))
     return proxies[0] if proxies else None
 
 
