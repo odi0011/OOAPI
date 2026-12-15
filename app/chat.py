@@ -196,6 +196,8 @@ def probe_relay_key_meta(
     headers.update(extra_headers or {})
     if app in db.NEWAPI_FAMILY_APPS:
         paths = ("/api/usage/token/", "/api/status", "/api/pricing")
+    elif app == "voapi":
+        paths = ("/api/user/info",)
     else:
         paths = ("/v1/sub2api/billing", "/v1/usage")
     merged: dict[str, Any] = {

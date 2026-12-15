@@ -323,7 +323,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
         </Flex>
       }>
       <Form layout="vertical" form={form}
-        initialValues={{ name: account?.name, base_url: account?.profile?.base_url || '' }}
+        initialValues={{ name: account?.name, base_url: account?.profile?.base_url || startingApp?.default_base_url || '' }}
         onFinish={submit} scrollToFirstError={{ focus: true }} onValuesChange={() => setError('')}
         disabled={busy} preserve={false} requiredMark={false} autoComplete="off">
         {session ? waiting ? <>
@@ -340,7 +340,10 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
         </> : <Alert type="error" message={session.message || '登录失败'} showIcon /> : <>
           {account ? <Form.Item label="应用"><AppLabel app={app} /></Form.Item> : manual || relay ? (
             <Form.Item>
-              <Select value={appId} aria-label="选择应用" options={appOptions(apps)} virtual={false} onChange={chooseApp} />
+              <Select value={appId} aria-label="选择应用" options={appOptions(apps)} showSearch
+                filterOption={(input, option) => String(option?.value || '').toLowerCase().includes(input.toLowerCase())
+                  || apps.find((x) => x.id === option?.value)?.name.toLowerCase().includes(input.toLowerCase())}
+                virtual={false} onChange={chooseApp} />
             </Form.Item>
           ) :
             <Row gutter={[8, 8]} role="group" aria-label="选择应用" className="app-picker">
@@ -357,7 +360,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
                 </Col>
               ))}
             </Row>}
-          {relay && !account && !manual && <Form.Item label="添加方式">
+          {relay && app.id !== 'voapi' && !account && !manual && <Form.Item label="添加方式">
             <Segmented block aria-label="中转站添加方式" value={mode} onChange={switchMode}
               options={[{ value: 'relay-key', label: '仅 API Key' }, { value: 'relay-password', label: '账号密码登录' }]} />
           </Form.Item>}

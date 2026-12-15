@@ -1551,9 +1551,11 @@ def _refresh_sub2api(base: str, credential: dict[str, Any]) -> None:
 
 def _fetch_relay_keys(app: str, base_url: str, credential: dict[str, Any]) -> list[dict[str, Any]]:
     """Read all pages before replacing bindings. An upstream error is not an empty list."""
+    if app == "voapi":
+        raise LoginError("VoAPI v2 暂不支持自动同步 Key，请直接绑定 API Key")
     sub = app == "sub2api"
-    label = "Sub2API" if sub else "New API"
-    headers = providers._sub2api_headers(credential) if sub else providers._newapi_headers(credential)
+    label = "Sub2API" if sub else providers._relay_variant_spec(app)["label"]
+    headers = providers._sub2api_headers(credential) if sub else providers._newapi_headers(credential, app)
     headers["User-Agent"] = RELAY_UA
     refreshed = False
 

@@ -4693,7 +4693,8 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
             bal = _zcode_extract_balance(_zcode_get("/api/v1/zcode-plan/billing/balance", credential))
             return {"total_reward_credits": bal} if bal is not None else {}
         if app == "dumate":
-            return {"total_reward_credits": _dumate_test(credential, profile)["details"].get("total_reward_credits")}
+            val = _dumate_test(credential, profile)["details"].get("total_reward_credits")
+            return {"total_reward_credits": val} if val is not None else {}
         if app == "meoo":
             bal, _ = _meoo_balance(credential)
             return {"total_reward_credits": bal} if bal is not None else {}
