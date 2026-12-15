@@ -693,7 +693,15 @@ def _latest_run(conn: sqlite3.Connection, account_id: int, kind: str) -> dict[st
 
 
 def _token_hint(credential: dict[str, Any]) -> str:
-    token = credential.get("api_key") or credential.get("accessToken") or credential.get("token") or credential.get("access_token") or ""
+    token = (
+        credential.get("api_key")
+        or credential.get("accessToken")
+        or credential.get("token")
+        or credential.get("access_token")
+        or credential.get("access_key_id")
+        or credential.get("cookie")
+        or ""
+    )
     if isinstance(token, str) and token:
         tail = token[-4:] if len(token) > 4 else ""
         return "尾号 ••••" + tail

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import contextvars
 import hashlib
+import hmac
 import ipaddress
 import json
 import math
@@ -35,6 +36,7 @@ APP_ORDER = (
     "trae",
     "trae_global",
     "minimax_code",
+    "codearts",
     "newapi",
     "sub2api",
 )
@@ -127,6 +129,17 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴 OAuth 凭据 JSON（含 refresh_token / access_token）",
         "device_id": False,
         "login_mode": "qr",
+    },
+    "codearts": {
+        "id": "codearts",
+        "short": "CodeArts",
+        "name": "华为云码道（CodeArts）",
+        "region": "CN",
+        "badge": "华",
+        "icon": "/static/icons/codearts.png",
+        "credential_placeholder": "粘贴 CodeArts 凭据 JSON（含 AK/SK/STS 与可选 oauth_context）或 AK|SK|STS",
+        "device_id": False,
+        "login_mode": "manual",
     },
     "newapi": {
         "id": "newapi",
@@ -506,6 +519,8 @@ def parse_credential(
         )
     if app == "minimax_code":
         return _parse_minimax_code(text, advanced)
+    if app == "codearts":
+        return _parse_codearts(text, advanced)
     if app == "newapi":
         return _parse_newapi(text, advanced)
     if app == "sub2api":
@@ -3238,6 +3253,396 @@ def _minimax_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dic
 
 
 # ---------------------------------------------------------------------------
+# 华为云码道（CodeArts）
+# ---------------------------------------------------------------------------
+
+_CODEARTS_API_BASE = "https://snap-access.cn-north-4.myhuaweicloud.com"
+_CODEARTS_STS_URL = "https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens"
+_CODEARTS_CLIENT_ID = "vscode-codebot"
+_CODEARTS_SIGN_ALG = "SDK-HMAC-SHA256"
+_CODEARTS_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def _parse_codearts(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw_obj: dict[str, Any] = {}
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            raise ValueError("CodeArts 凭据 JSON 格式错误") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("CodeArts 凭据应为 JSON 对象")
+        raw_obj = parsed
+    elif "|" in text:
+        parts = [p.strip() for p in text.strip().split("|")]
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            raise ValueError("简写格式需为 AK|SK 或 AK|SK|STS")
+        raw_obj = {
+            "access_key_id": parts[0],
+            "secret_access_key": parts[1],
+            "security_token": parts[2] if len(parts) >= 3 else "",
+        }
+    else:
+        raise ValueError("请粘贴 CodeArts 凭据 JSON 或 AK|SK|STS")
+
+    oauth = raw_obj.get("oauth_context") if isinstance(raw_obj.get("oauth_context"), dict) else {}
+    pkce = oauth.get("pkce_pair") if isinstance(oauth.get("pkce_pair"), dict) else {}
+    dpop = oauth.get("dpop_key_pair") if isinstance(oauth.get("dpop_key_pair"), dict) else {}
+    jwk = dpop.get("private_key_jwk") if isinstance(dpop.get("private_key_jwk"), dict) else {}
+    if not jwk and isinstance(raw_obj.get("dpop_jwk"), dict):
+        jwk = raw_obj["dpop_jwk"]
+
+    ak = _clean_str(raw_obj.get("access_key_id") or raw_obj.get("accessKeyId") or raw_obj.get("ak")) or ""
+    sk = _clean_str(raw_obj.get("secret_access_key") or raw_obj.get("secretAccessKey") or raw_obj.get("sk")) or ""
+    sts = _clean_str(raw_obj.get("security_token") or raw_obj.get("securityToken") or raw_obj.get("sts")) or ""
+    if not ak or not sk:
+        raise ValueError("CodeArts 凭据缺少 access_key_id 或 secret_access_key")
+
+    refresh_token = _clean_str(raw_obj.get("refresh_token") or raw_obj.get("refreshToken")) or ""
+    code_verifier = _clean_str(raw_obj.get("code_verifier") or pkce.get("code_verifier")) or ""
+    client_id = _clean_str(raw_obj.get("client_id") or oauth.get("client_id")) or _CODEARTS_CLIENT_ID
+    domain_id = _clean_str(raw_obj.get("domain_id") or raw_obj.get("domainId")) or ""
+    exp_str, exp_ts = normalize_expiry(raw_obj.get("expires_at") or raw_obj.get("expiresAt"))
+
+    credential: dict[str, Any] = {
+        "access_key_id": ak,
+        "secret_access_key": sk,
+        "security_token": sts,
+        "domain_id": domain_id,
+        "expires_at": int(exp_ts) if exp_ts else 0,
+        "refresh_token": refresh_token,
+        "code_verifier": code_verifier,
+        "client_id": client_id,
+        "dpop_jwk": jwk if isinstance(jwk, dict) and jwk.get("d") else {},
+    }
+    if advanced:
+        credential["headers"] = dict(advanced)
+
+    profile: dict[str, Any] = {"uid": ak[:12]}
+    if domain_id:
+        profile["domain_id"] = domain_id
+    if exp_str:
+        profile["expires_at"] = exp_str
+    return credential, profile
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    pad = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def _codearts_dpop_proof(jwk: dict[str, Any], method: str, url: str) -> str:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    scalar = int.from_bytes(_b64url_decode(str(jwk.get("d") or "")), "big")
+    key = ec.derive_private_key(scalar, ec.SECP256R1())
+    nums = key.public_key().public_numbers()
+    header = {
+        "alg": "ES256",
+        "typ": "dpop+jwt",
+        "jwk": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": _b64url(nums.x.to_bytes(32, "big")),
+            "y": _b64url(nums.y.to_bytes(32, "big")),
+        },
+    }
+    payload = {
+        "htm": method.upper(),
+        "htu": url,
+        "iat": int(time.time()),
+        "jti": secrets.token_hex(32),
+    }
+    signing_input = (
+        f"{_b64url(json.dumps(header, separators=(',', ':'), ensure_ascii=False).encode('utf-8'))}."
+        f"{_b64url(json.dumps(payload, separators=(',', ':'), ensure_ascii=False).encode('utf-8'))}"
+    )
+    der = key.sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    r_val, s_val = decode_dss_signature(der)
+    raw_sig = r_val.to_bytes(32, "big") + s_val.to_bytes(32, "big")
+    return f"{signing_input}.{_b64url(raw_sig)}"
+
+
+def _codearts_ensure_fresh(
+    credential: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    exp = float(credential.get("expires_at") or 0)
+    if exp > 10**12:
+        exp /= 1000.0
+    if exp <= 0 or exp - 300 > time.time():
+        return credential, None, None
+    refresh_token = str(credential.get("refresh_token") or "").strip()
+    code_verifier = str(credential.get("code_verifier") or "").strip()
+    jwk = credential.get("dpop_jwk") if isinstance(credential.get("dpop_jwk"), dict) else {}
+    if not (refresh_token and code_verifier and jwk.get("d")):
+        return credential, None, None
+
+    proof = _codearts_dpop_proof(jwk, "POST", _CODEARTS_STS_URL)
+    form = {
+        "client_id": str(credential.get("client_id") or _CODEARTS_CLIENT_ID),
+        "code_verifier": code_verifier,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+    }
+    code, body, raw_text = _http(
+        "POST",
+        _CODEARTS_STS_URL,
+        {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "DPoP": proof,
+        },
+        content=urlencode(form).encode("utf-8"),
+    )
+    if code < 200 or code >= 300 or not isinstance(body, dict):
+        lower = (json.dumps(body, ensure_ascii=False) if isinstance(body, dict) else raw_text).lower()
+        terminal = any(k in lower for k in ("sts5.1806", "refresh token has been used", "invalid_grant", "expiredrefreshtoken"))
+        raise ProviderError(
+            f"CodeArts 刷新凭据失败（HTTP {code}）",
+            result="AUTH_EXPIRED",
+            details={"http": code, "terminal": terminal},
+        )
+    cred_obj = body.get("credential") if isinstance(body.get("credential"), dict) else body
+    new_ak = _clean_str(cred_obj.get("access_key_id") or cred_obj.get("access")) or credential["access_key_id"]
+    new_sk = _clean_str(cred_obj.get("secret_access_key") or cred_obj.get("secret")) or credential["secret_access_key"]
+    new_sts = _clean_str(cred_obj.get("security_token") or cred_obj.get("securitytoken")) or credential.get("security_token", "")
+    new_rt = _clean_str(body.get("refresh_token") or cred_obj.get("refresh_token")) or refresh_token
+    exp_str, exp_ts = normalize_expiry(cred_obj.get("expires_at") or body.get("expires_at"))
+    if not exp_ts and body.get("expires_in"):
+        exp_ts = time.time() + int(body["expires_in"])
+        exp_str = _format_ts(exp_ts)
+    cred_patch = {
+        "access_key_id": new_ak,
+        "secret_access_key": new_sk,
+        "security_token": new_sts,
+        "refresh_token": new_rt,
+        "expires_at": int(exp_ts) if exp_ts else int(exp),
+    }
+    prof_patch = {"expires_at": exp_str} if exp_str else None
+    merged = {**credential, **cred_patch}
+    return merged, cred_patch, prof_patch
+
+
+def _codearts_sign_headers(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body_bytes: bytes,
+    credential: dict[str, Any],
+) -> dict[str, str]:
+    ak = str(credential.get("access_key_id") or "").strip()
+    sk = str(credential.get("secret_access_key") or "").strip()
+    if not ak or not sk:
+        raise ProviderError("CodeArts 凭据缺少 AK/SK", result="AUTH_EXPIRED")
+
+    items: list[tuple[str, str]] = []
+
+    def put(name: str, value: str) -> None:
+        low = name.lower()
+        for idx, (existing, _) in enumerate(items):
+            if existing.lower() == low:
+                items[idx] = (existing, value)
+                return
+        items.append((name, value))
+
+    for k, v in headers.items():
+        put(k, v)
+    if credential.get("security_token"):
+        put("X-Security-Token", str(credential["security_token"]))
+    if credential.get("domain_id"):
+        put("X-Domain-Id", str(credential["domain_id"]))
+    if not any(k.lower() == "x-sdk-date" for k, _ in items):
+        put("X-Sdk-Date", datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"))
+
+    parsed = urlsplit(url)
+    sdk_date = next(v for k, v in items if k.lower() == "x-sdk-date")
+    canonical = sorted(((k.lower(), v.strip()) for k, v in items), key=lambda x: x[0])
+    canonical_headers = "".join(f"{k}:{v}\n" for k, v in canonical)
+    signed_headers = ";".join(k for k, _ in canonical)
+
+    payload_hash = (
+        hashlib.sha256(body_bytes).hexdigest()
+        if method.upper() in ("PUT", "PATCH", "POST")
+        else _CODEARTS_EMPTY_SHA256
+    )
+    path = parsed.path or "/"
+    segments = [quote(seg, safe="-_.~") for seg in path.split("/")]
+    canonical_uri = "/".join(segments)
+    if not canonical_uri.endswith("/"):
+        canonical_uri += "/"
+    query_pairs = []
+    if parsed.query:
+        for part in parsed.query.split("&"):
+            if not part:
+                continue
+            if "=" in part:
+                qk, qv = part.split("=", 1)
+            else:
+                qk, qv = part, ""
+            query_pairs.append((quote(qk, safe="-_.~"), quote(qv, safe="-_.~")))
+    query_pairs.sort()
+    canonical_query = "&".join(f"{qk}={qv}" for qk, qv in query_pairs)
+
+    canonical_req = "\n".join(
+        [method.upper(), canonical_uri, canonical_query, canonical_headers, signed_headers, payload_hash]
+    )
+    string_to_sign = "\n".join(
+        [_CODEARTS_SIGN_ALG, sdk_date, hashlib.sha256(canonical_req.encode("utf-8")).hexdigest()]
+    )
+    sig = hmac.new(sk.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    put("Authorization", f"{_CODEARTS_SIGN_ALG} Access={ak}, SignedHeaders={signed_headers}, Signature={sig}")
+    return {k: v for k, v in items}
+
+
+def _codearts_request(
+    credential: dict[str, Any],
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    url = f"{_CODEARTS_API_BASE}{path}"
+    body_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8") if payload is not None else b""
+    base_headers: dict[str, str] = {"Accept": "application/json", **(credential.get("headers") or {})}
+    if payload is not None:
+        base_headers["Content-Type"] = "application/json"
+    if extra_headers:
+        base_headers.update(extra_headers)
+    signed = _codearts_sign_headers(method, url, base_headers, body_bytes, credential)
+    code, body, _text = _http(method, url, signed, content=body_bytes if payload is not None else None)
+    if code in (401, 403):
+        raise ProviderError(f"CodeArts 鉴权失败（HTTP {code}），请更新 AK/SK/STS", result="AUTH_EXPIRED", details={"http": code})
+    if code == 429:
+        raise ProviderError("CodeArts 请求过于频繁，请稍后重试", result="RATE_LIMITED", details={"http": 429, "retryable": True})
+    if code < 200 or code >= 300 or not isinstance(body, dict):
+        raise ProviderError(f"CodeArts 接口异常（HTTP {code}）", result="ERROR", details={"http": code})
+    return body
+
+
+def _codearts_deliveries(credential: dict[str, Any]) -> list[dict[str, Any]]:
+    data = _codearts_request(
+        credential,
+        "GET",
+        "/v1/ops/delivery?channel=DESKTOP",
+        extra_headers={"x-snap-traceid": str(uuid.uuid4())},
+    )
+    items = data.get("items")
+    if not isinstance(items, list):
+        raise ProviderError("CodeArts 福利接口未返回 items 字段", result="ERROR")
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cid = item.get("campaignId")
+        out.append(
+            {
+                "id": cid,
+                "key": str(cid) if cid is not None else "",
+                "type": str(item.get("type") or ""),
+                "title": str(item.get("title") or ""),
+                "claimable": item.get("claimable") is True,
+                "status": str(item.get("status") or ""),
+                "benefit_id": _clean_str(
+                    item.get("userBenefitId")
+                    or item.get("user_benefit_id")
+                    or item.get("benefitId")
+                    or item.get("benefit_id")
+                ),
+                "amount": item.get("benefitAmount") or 0,
+                "unit": str(item.get("benefitUnit") or ""),
+            }
+        )
+    return out
+
+
+def _codearts_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    cred, cred_patch, prof_patch = _codearts_ensure_fresh(credential)
+    items = _codearts_deliveries(cred)
+    daily = [c for c in items if c["type"] == "USER_LOGIN" and c["unit"] == "CREDIT" and c["key"]]
+    claimable = [c for c in daily if c["claimable"] or c["status"] == "CLAIMED"]
+    confirmed_amount = sum(int(c["amount"] or 0) for c in daily if not c["claimable"] and c["status"] in ("CONFIRMED", "CONSUMED"))
+    state = f"今日可领 {len(claimable)} 项" if claimable else "今日已签"
+    details = {"daily_count": len(daily), "claimable_count": len(claimable), "total_reward_credits": confirmed_amount}
+    out = _outcome("success", "OK", f"连接正常 · {state}", details)
+    if cred_patch:
+        out["_credential_patch"] = cred_patch
+    if prof_patch:
+        out["_profile_patch"] = prof_patch
+    return out
+
+
+def _codearts_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    cred, cred_patch, prof_patch = _codearts_ensure_fresh(credential)
+    items = _codearts_deliveries(cred)
+    daily = [c for c in items if c["type"] == "USER_LOGIN" and c["unit"] == "CREDIT" and c["key"]]
+    if not daily:
+        out = _outcome("already", "ALREADY_CHECKED_IN", "当前无每日登录积分活动", {"daily_count": 0})
+    else:
+        pending = [c for c in daily if c["claimable"] or c["status"] == "CLAIMED"]
+        if not pending:
+            confirmed = sum(int(c["amount"] or 0) for c in daily if c["status"] in ("CONFIRMED", "CONSUMED"))
+            out = _outcome(
+                "already",
+                "ALREADY_CHECKED_IN",
+                f"今日已签到（已确认 {confirmed} 积分）" if confirmed else "今日已签到",
+                {"total_reward_credits": confirmed},
+            )
+        else:
+            claimed_amount = 0
+            for camp in pending:
+                benefit_id = camp.get("benefit_id")
+                if camp["claimable"]:
+                    claim_resp = _codearts_request(
+                        cred,
+                        "POST",
+                        "/v1/ops/claim",
+                        {"campaignId": camp["id"], "idempotentKey": str(uuid.uuid4()), "channel": "DESKTOP"},
+                    )
+                    benefit_id = _clean_str(
+                        claim_resp.get("userBenefitId")
+                        or claim_resp.get("user_benefit_id")
+                        or claim_resp.get("benefitId")
+                        or claim_resp.get("benefit_id")
+                        or claim_resp.get("id")
+                    )
+                if not benefit_id:
+                    raise ProviderError("CodeArts 领取响应缺少 userBenefitId，无法确认到账", result="ERROR")
+                _codearts_request(cred, "POST", "/v1/ops/confirm", {"userBenefitId": benefit_id})
+                claimed_amount += int(camp["amount"] or 0)
+            # 回读确认到账（绝不把 claim 成功等同于到账）
+            after = _codearts_deliveries(cred)
+            after_map = {c["key"]: c for c in after if c["key"]}
+            unconfirmed = [
+                c["key"]
+                for c in pending
+                if (after_map.get(c["key"]) or {}).get("status") not in ("CONFIRMED", "CONSUMED")
+            ]
+            if unconfirmed:
+                raise ProviderError(
+                    f"CodeArts 回读校验未确认到账（{', '.join(unconfirmed)}）",
+                    result="ERROR",
+                    details={"unconfirmed": unconfirmed},
+                )
+            out = _outcome(
+                "success",
+                "CLAIMED",
+                f"签到成功并回读确认 +{claimed_amount} 积分",
+                {"reward_credits": claimed_amount, "total_reward_credits": claimed_amount},
+            )
+    if cred_patch:
+        out["_credential_patch"] = cred_patch
+    if prof_patch:
+        out["_profile_patch"] = prof_patch
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 调度入口
 # ---------------------------------------------------------------------------
 
@@ -3268,6 +3673,16 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
                 )
             summary = _minimax_summarize(_minimax_call("status", token, credential))
             return {"total_reward_credits": summary.get("total_reward_credits")}
+        if app == "codearts":
+            res = _codearts_test(credential, profile)
+            if res.get("_credential_patch"):
+                from . import db as _db
+                _db.update_account(
+                    account["id"],
+                    credential={**credential, **res["_credential_patch"]},
+                    profile={**profile, **(res.get("_profile_patch") or {})},
+                )
+            return {"total_reward_credits": res["details"].get("total_reward_credits")}
         if app in ("newapi", "sub2api"):
             if not relay_has_session(app, credential):
                 return {}
@@ -3328,6 +3743,8 @@ def run_provider(
                 return _trae_test(credential, profile)
             if app == "minimax_code":
                 return _minimax_test(credential, profile)
+            if app == "codearts":
+                return _codearts_test(credential, profile)
             if app == "newapi":
                 return _newapi_test(credential, profile)
             if app == "sub2api":
@@ -3345,6 +3762,8 @@ def run_provider(
                 return _trae_checkin(credential, profile)
             if app == "minimax_code":
                 return _minimax_checkin(credential, profile)
+            if app == "codearts":
+                return _codearts_checkin(credential, profile)
             if app == "newapi":
                 return _newapi_checkin(credential, profile)
             if app == "sub2api":

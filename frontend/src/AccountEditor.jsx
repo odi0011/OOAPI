@@ -117,7 +117,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
   const [appId, setAppId] = useState(startingApp?.id);
   const [mode, setMode] = useState(() => account
     ? (startingApp?.login_mode === 'relay' ? 'relay-key' : 'manual')
-    : (startingApp?.login_mode === 'relay' ? 'relay-key' : 'login'));
+    : (startingApp?.login_mode === 'relay' ? 'relay-key' : startingApp?.login_mode === 'manual' ? 'manual' : 'login'));
   const [busy, setBusy] = useState(false);
   const [session, setSession] = useState(null);
   const [error, setError] = useState('');
@@ -128,7 +128,8 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
   const { sm } = Grid.useBreakpoint();
   const app = apps.find((item) => item.id === appId) || startingApp;
   const relay = app?.login_mode === 'relay';
-  const manual = mode === 'manual';
+  const manualOnly = app?.login_mode === 'manual';
+  const manual = mode === 'manual' || manualOnly;
   const relayKey = relay && mode === 'relay-key';
   const finished = useRef(false);
   const carried = useRef(null);
@@ -140,7 +141,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
     const next = apps.find((item) => item.id === id);
     form.resetFields();
     setAppId(id);
-    setMode(next?.login_mode === 'relay' ? 'relay-key' : 'login');
+    setMode(next?.login_mode === 'relay' ? 'relay-key' : next?.login_mode === 'manual' ? 'manual' : 'login');
     setSession(null);
     setError('');
   }
@@ -305,7 +306,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
   const primary = account ? '保存' : manual ? '添加账户' : relayKey ? '验证并添加' : relay ? '登录并导入' :
     session?.status === 'error' ? '重试' : session ? '导入' : '一键登录';
   const waiting = session?.status === 'pending';
-  const manualToggle = !account && (!relay || mode !== 'relay-password');
+  const manualToggle = !account && !manualOnly && (!relay || mode !== 'relay-password');
   return (
     <Modal open centered className="panel-modal" title={session ? <AppLabel app={app} /> : account ? '编辑账户' : '添加账户'}
       width={session ? 420 : 620} onCancel={cancel} closable={!busy} maskClosable={!busy}
