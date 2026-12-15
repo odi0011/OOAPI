@@ -1,0 +1,135 @@
+"""轻量内置调度器：按北京时间检查定时测试/签到触发点。"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from datetime import datetime, timedelta
+from typing import Any
+
+from . import db, service
+from .db import TZ
+
+log = logging.getLogger("signin_panel.scheduler")
+
+_stop_event = threading.Event()
+_thread: threading.Thread | None = None
+_last_cleanup = 0.0
+_loop_lock = threading.Lock()
+
+
+def due(rule: dict[str, Any], now: datetime) -> bool:
+    if not rule["enabled"] or now.isoweekday() not in rule["weekdays"]:
+        return False
+    if rule["mode"] == "daily":
+        return now.strftime("%H:%M") in rule["times"]
+    hour, minute = map(int, rule["start"].split(":"))
+    elapsed = (now.hour - hour) * 60 + now.minute - minute
+    return elapsed >= 0 and elapsed % rule["interval"] == 0
+
+
+def _next_slot(rule: dict[str, Any], now: datetime) -> dict[str, Any] | None:
+    if not rule["enabled"]:
+        return None
+    for offset in range(8):
+        day = (now + timedelta(days=offset)).date()
+        if day.isoweekday() not in rule["weekdays"]:
+            continue
+        times = rule["times"]
+        if rule["mode"] == "interval":
+            h, m = map(int, rule["start"].split(":"))
+            earliest = now.hour * 60 + now.minute + 1 if not offset else 0
+            earliest = max(earliest, h * 60 + m)
+            minute = earliest + (h * 60 + m - earliest) % rule["interval"]
+            if minute >= 1440:
+                continue
+            times = [f"{minute // 60:02d}:{minute % 60:02d}"]
+        for slot in times:
+            hour, minute = map(int, slot.split(":"))
+            candidate = datetime(day.year, day.month, day.day, hour, minute, tzinfo=TZ)
+            if candidate > now:
+                if offset == 0:
+                    label = "今天"
+                elif offset == 1:
+                    label = "明天"
+                else:
+                    label = candidate.strftime("%m-%d")
+                return {
+                    "display": f"{label} {slot}",
+                    "datetime": candidate.strftime("%Y-%m-%d %H:%M"),
+                    "slot": slot,
+                }
+    return None
+
+
+def next_run_info(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    if settings is None:
+        settings = db.load_settings()
+    now = db.now_cn()
+    return {
+        "now": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "next_checkin": _next_slot(db.effective_rule(settings, {}, "checkin"), now),
+        "next_test": _next_slot(db.effective_rule(settings, {}, "test"), now),
+    }
+
+
+def tick() -> None:
+    global _last_cleanup
+    settings = db.load_settings()
+    now = db.now_cn()
+    day = now.strftime("%Y-%m-%d")
+    slot = now.strftime("%H:%M")
+    accounts = db.scheduling_accounts()
+    for kind in ("checkin", "test"):
+        pending: list[int] = []
+        for account in accounts:
+            if kind == "checkin" and not account.get("checkin_supported", True):
+                continue
+            rule = db.effective_rule(settings, account, kind)
+            if not due(rule, now):
+                continue
+            aid = account["id"]
+            if kind == "checkin" and rule.get("skip_checked") and (db.get_account(aid) or {}).get("checked_today"):
+                continue
+            if db.claim_schedule_mark(aid, kind, day, slot):
+                pending.append(aid)
+        if pending:
+            log.info("定时触发 %s（%s），账户: %s", kind, slot, pending)
+            service.run_accounts_async(pending, kind, trigger="schedule")
+
+    if time.time() - _last_cleanup > 6 * 3600:
+        try:
+            db.cleanup_marks(7)
+        except Exception as exc:
+            log.warning("清理调度标记失败: %s", exc)
+        _last_cleanup = time.time()
+
+
+def _loop() -> None:
+    log.info("内置调度器已启动")
+    while not _stop_event.wait(8.0):
+        try:
+            with _loop_lock:
+                tick()
+        except Exception as exc:
+            log.error("调度循环异常: %s", exc)
+
+
+def start_scheduler() -> None:
+    global _thread
+    if _thread is not None and _thread.is_alive():
+        return
+    _stop_event.clear()
+    _thread = threading.Thread(target=_loop, name="signin-scheduler", daemon=True)
+    _thread.start()
+
+
+def stop_scheduler() -> None:
+    _stop_event.set()
+    if _thread is not None:
+        _thread.join(timeout=3.0)
+
+
+def scheduler_alive() -> bool:
+    return _thread is not None and _thread.is_alive()

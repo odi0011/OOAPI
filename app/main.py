@@ -1,0 +1,938 @@
+"""FastAPI 入口：账户管理、手动执行、设置与静态前端。"""
+
+from __future__ import annotations
+
+import json as json_lib
+import logging
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import chat, db, login, providers, scheduler, service
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+# 避免 httpx 将含 state / PKCE verifier 的授权 URL 写入日志
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+STATIC_DIR = BASE_DIR / "static"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    scheduler.start_scheduler()
+    try:
+        yield
+    finally:
+        scheduler.stop_scheduler()
+
+
+app = FastAPI(title="签到面板", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+class AccountCreate(BaseModel):
+    app: str
+    name: str = Field(min_length=1, max_length=60)
+    credential: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    device_id: str | None = None
+    extra_headers: dict[str, str] | None = None
+
+
+class AccountPatch(BaseModel):
+    name: str | None = Field(default=None, max_length=60)
+    credential: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    device_id: str | None = None
+    extra_headers: dict[str, str] | None = None
+    enabled_checkin: bool | None = None
+    enabled_test: bool | None = None
+    rules: dict[str, Any] | None = None
+
+
+class RelayBindBody(BaseModel):
+    key_ids: list[str] | None = None
+    active_key_id: str | None = None
+
+
+class RunAllBody(BaseModel):
+    kind: str
+
+
+class LoginStart(BaseModel):
+    app: str
+
+
+class TraeCallbackBody(BaseModel):
+    callback_url: str = Field(min_length=1, max_length=8192)
+
+
+class RelayLoginBody(BaseModel):
+    app: str
+    base_url: str = Field(min_length=1, max_length=500)
+    username: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=1, max_length=500)
+
+
+class ModelSelectBody(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+
+
+class ChatBody(BaseModel):
+    model: str | None = None
+    prompt: str = Field(default="", max_length=4000)
+    messages: list[dict[str, Any]] | None = None
+    mode: Literal["regular", "compact"] = "regular"
+
+
+def _apps_meta() -> list[dict[str, Any]]:
+    return [providers.APPS[app_id] for app_id in providers.APP_ORDER]
+
+
+def _overview() -> dict[str, Any]:
+    accounts = db.list_accounts()
+    settings = db.load_settings()
+    today = db.today_str()
+    failed_today = 0
+    for account in accounts:
+        profile = account.get("profile") or {}
+        account["proxy_route"] = "代理" if db.resolve_proxies(settings, account["app"], profile) else "直连"
+        account["next_tasks"] = {
+            kind: scheduler._next_slot(db.effective_rule(settings, account, kind), db.now_cn())
+            for kind in ("test", "checkin")
+        }
+        runs_today = [
+            run
+            for run in (account.get("latest_test"), account.get("latest_checkin"))
+            if run and str(run.get("created_at", "")).startswith(today)
+        ]
+        if not runs_today:
+            continue
+        latest = max(runs_today, key=lambda r: r["id"])
+        if latest.get("status") == "failed":
+            failed_today += 1
+    sched = scheduler.next_run_info(settings)
+    return {
+        "apps": _apps_meta(),
+        "accounts": accounts,
+        "settings": settings,
+        "scheduler": {**sched, "alive": scheduler.scheduler_alive()},
+        "today": today,
+        "summary": {
+            "total_accounts": len(accounts),
+            "today_checked": sum(1 for a in accounts if a.get("checked_today")),
+            "attention_today": failed_today,
+        },
+    }
+
+
+@app.get("/api/overview")
+def api_overview() -> dict[str, Any]:
+    return _overview()
+
+
+@app.get("/api/accounts/{account_id}")
+def api_account_detail(account_id: int) -> dict[str, Any]:
+    account = db.get_account(account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    runs = db.list_runs(account_id, 60)
+    chats = db.list_chats(account_id, 30)
+    return {"account": account, "runs": runs, "chats": chats}
+
+
+_balance_cache: dict[int, tuple[float, dict[str, Any]]] = {}
+_balance_lock = threading.Lock()
+
+
+@app.get("/api/accounts/{account_id}/balance")
+def api_balance(account_id: int, refresh: bool = False) -> dict[str, Any]:
+    account = db.get_account_secret(account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    with _balance_lock:
+        cached = _balance_cache.get(account_id)
+        if not refresh and cached and time.monotonic() - cached[0] < 300:
+            return cached[1]
+    proxies = db.resolve_proxies(db.load_settings(), account["app"], account["profile"])
+    values: dict[str, Any] = {}
+    if account["app"] in ("newapi", "sub2api") and account["credential"].get("api_key"):
+        try:
+            values = chat.probe_account_key(account_id).get("values") or {}
+        except chat.ChatError:
+            values = {}
+        except Exception:
+            logging.getLogger("signin_panel.balance").exception("probe relay key balance failed")
+            values = {}
+    if not values:
+        try:
+            values = providers.read_balance(account, proxies[0] if proxies else None)
+        except providers.ProviderError:
+            values = {}
+    result = {"values": values, "updated_at": db.now_str()}
+    if account["app"] in ("newapi", "sub2api"):
+        result["key_multiplier"] = (db.get_account(account_id) or {}).get("key_multiplier")
+    if any(v is not None for v in values.values()):
+        with _balance_lock:
+            _balance_cache[account_id] = (time.monotonic(), result)
+    return result
+
+
+@app.get("/api/accounts/{account_id}/models")
+def api_account_models(account_id: int, refresh: bool = Query(default=False)) -> dict[str, Any]:
+    account = db.get_account(account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    try:
+        models = chat.fetch_models_for_account(account_id, force=refresh)
+    except chat.ChatError as exc:
+        raise HTTPException(status_code=400, detail=exc.message) from None
+    profile = account.get("profile") or {}
+    selected = profile.get("selected_model") or (models[0]["id"] if models else "")
+    if models and not any(item.get("id") == selected for item in models):
+        selected = models[0]["id"]
+    if account["app"] in ("newapi", "sub2api"):
+        if account.get("key_multiplier") is None:
+            try:
+                chat.probe_account_key(account_id)
+            except Exception:
+                pass
+        account = db.get_account(account_id) or account
+    return {"models": models, "selected": selected, "key_multiplier": account.get("key_multiplier")}
+
+
+@app.post("/api/accounts/{account_id}/model")
+def api_account_select_model(account_id: int, body: ModelSelectBody) -> dict[str, Any]:
+    existing = db.get_account_secret(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    profile = dict(existing.get("profile") or {})
+    profile["selected_model"] = body.model.strip()
+    db.update_account(account_id, profile=profile)
+    return {"account": db.get_account(account_id)}
+
+
+def _chat_sse(account_id: int, body: ChatBody):
+    secret = db.get_account_secret(account_id)
+    if secret is None:
+        yield "data: " + json_lib.dumps({"type": "error", "message": "账户不存在"}, ensure_ascii=False) + "\n\n"
+        return
+    app_id = secret["app"]
+    compact = body.mode == "compact"
+    if compact and app_id not in ("newapi", "sub2api"):
+        yield 'data: {"type":"error","message":"该应用不支持 Compact 探测"}\n\n'
+        return
+    profile = secret.get("profile") or {}
+    prompt = (body.prompt or "").strip()
+    messages = body.messages
+    if messages:
+        cleaned = []
+        for item in messages:
+            if isinstance(item, dict) and str(item.get("role") or "") in ("system", "user", "assistant"):
+                cleaned.append({"role": str(item["role"]), "content": str(item.get("content") or "")})
+        messages = cleaned or None
+    if not messages:
+        if not prompt:
+            prompt = str((db.load_settings().get("chat_prompt") or "")).strip() or "你好，请用一句话介绍你自己"
+        messages = [{"role": "user", "content": prompt}]
+    elif not prompt:
+        for item in reversed(messages):
+            if item.get("role") == "user":
+                prompt = str(item.get("content") or "")
+                break
+    model = (body.model or "").strip() or str(profile.get("selected_model") or "")
+    try:
+        if not model:
+            models = chat.fetch_models_for_account(account_id)
+            if not models:
+                raise chat.ChatError("该账户没有可用模型")
+            model = models[0]["id"]
+        if compact:
+            endpoint = "/v1/responses/compact"
+        elif app_id in ("newapi", "sub2api"):
+            endpoint = "/v1/chat/completions"
+        elif app_id in ("qoder", "qoder_global"):
+            endpoint = "/algo/api/v2/service/pro/sse/agent_chat_generation"
+        elif app_id in ("trae", "trae_global"):
+            endpoint = "/api/ide/v1/llm_raw_chat"
+        else:
+            endpoint = "/v2/chat/completions"
+        yield "data: " + json_lib.dumps(
+            {"type": "start", "model": model, "prompt": prompt, "endpoint": endpoint, "mode": body.mode}, ensure_ascii=False
+        ) + "\n\n"
+        response_text = ""
+        usage: dict[str, Any] = {}
+        started = time.monotonic()
+        try:
+            events = (chat.compact_probe(account_id, model, prompt) if compact else
+                      chat.chat_stream_for_account_messages(account_id, model, messages))
+            for event in events:
+                if event.get("type") == "usage":
+                    usage = event
+                    continue
+                if event.get("type") == "delta":
+                    response_text += str(event.get("text") or "")
+                yield "data: " + json_lib.dumps(event, ensure_ascii=False) + "\n\n"
+            response_text = response_text.strip()
+            if not response_text:
+                raise chat.ChatError("模型未返回内容")
+            duration_ms = int((time.monotonic() - started) * 1000)
+            tokens = int(usage.get("tokens") or 0)
+            if not tokens and not compact:
+                tokens = max(1, int((len(prompt) + len(response_text)) / 4))
+            credits = usage.get("credits")
+            if isinstance(credits, bool) or not isinstance(credits, (int, float)):
+                credits = None
+            chat_row = db.insert_chat(
+                account_id, model, prompt, response_text, "success", "", duration_ms, tokens, credits
+            )
+            details = {
+                "model": model,
+                "mode": body.mode,
+                "endpoint": endpoint,
+                "prompt": prompt,
+                "response": response_text,
+                "description": prompt[:200],
+                "chat_id": chat_row["id"],
+                "metrics": {
+                    "tokens": tokens,
+                    "requests": 1,
+                    "latency_ms": duration_ms,
+                    **({"credits": credits} if credits is not None else {}),
+                },
+            }
+            run = db.insert_run(
+                account_id, "chat", "manual", "success", "OK", response_text, details, duration_ms
+            )
+            if profile.get("selected_model") != model:
+                profile["selected_model"] = model
+                db.update_account(account_id, profile=profile)
+            yield "data: " + json_lib.dumps(
+                {"type": "done", "chat": chat_row, "run": run}, ensure_ascii=False
+            ) + "\n\n"
+        except chat.ChatError as exc:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            chat_row = db.insert_chat(
+                account_id, model, prompt, response_text, "failed", exc.message, duration_ms, 0, None
+            )
+            run = db.insert_run(
+                account_id,
+                "chat",
+                "manual",
+                "failed",
+                "ERROR",
+                exc.message,
+                {"model": model, "mode": body.mode, "endpoint": endpoint, "prompt": prompt,
+                 "description": prompt[:200], "error": exc.message},
+                duration_ms,
+            )
+            yield "data: " + json_lib.dumps(
+                {"type": "error", "message": exc.message, "chat": chat_row, "run": run}, ensure_ascii=False
+            ) + "\n\n"
+        except Exception as exc:
+            logging.getLogger("signin_panel.chat").exception("chat failed")
+            message = f"模型测试失败（{type(exc).__name__}）"
+            duration_ms = int((time.monotonic() - started) * 1000)
+            db.insert_chat(account_id, model, prompt, response_text, "failed", message, duration_ms, 0, None)
+            yield "data: " + json_lib.dumps({"type": "error", "message": message}, ensure_ascii=False) + "\n\n"
+    except chat.ChatError as exc:
+        yield "data: " + json_lib.dumps({"type": "error", "message": exc.message}, ensure_ascii=False) + "\n\n"
+
+
+@app.post("/api/accounts/{account_id}/chat/stream")
+def api_account_chat_stream(account_id: int, body: ChatBody):
+    if db.get_account(account_id) is None:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    return StreamingResponse(
+        _chat_sse(account_id, body),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@app.post("/api/accounts")
+def api_create_account(body: AccountCreate) -> dict[str, Any]:
+    app_id = body.app.strip()
+    if app_id not in providers.APPS:
+        raise HTTPException(status_code=400, detail="不支持的应用")
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="账户名称不能为空")
+    if len(name) > 60:
+        raise HTTPException(status_code=400, detail="账户名称最多 60 个字符")
+    relay = app_id in ("newapi", "sub2api")
+    raw_key = (body.api_key or "").strip()
+    key_only = relay and bool(raw_key)
+    if key_only:
+        try:
+            validated = chat.validate_relay_key(app_id, body.base_url or "", raw_key, body.extra_headers)
+        except chat.ChatError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from None
+        credential = validated["credential"]
+        profile = validated["profile"]
+    else:
+        if not body.credential or not body.credential.strip():
+            raise HTTPException(status_code=400, detail="请填写 API Key 或凭据")
+        try:
+            credential, profile = providers.parse_credential(
+                app_id,
+                body.credential,
+                device_id=body.device_id,
+                extra_headers=body.extra_headers,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+    try:
+        account_id = db.create_account(app_id, name, credential, profile)
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=400, detail="该应用下已存在同名账户") from None
+    if key_only:
+        db.update_account(account_id, enabled_checkin=False)
+        chat.invalidate_models(account_id)
+    return {"account": db.get_account(account_id)}
+
+
+@app.patch("/api/accounts/{account_id}")
+def api_update_account(account_id: int, body: AccountPatch) -> dict[str, Any]:
+    existing = db.get_account_secret(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    name = None
+    if body.name is not None:
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="账户名称不能为空")
+        if len(name) > 60:
+            raise HTTPException(status_code=400, detail="账户名称最多 60 个字符")
+    credential = None
+    profile = None
+    old_credential = existing.get("credential") or {}
+    old_profile = existing.get("profile") or {}
+    app_id = existing["app"]
+    if body.credential is not None and body.credential.strip():
+        try:
+            credential, profile = providers.parse_credential(
+                app_id,
+                body.credential,
+                device_id=body.device_id,
+                extra_headers=body.extra_headers,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        # 更新凭据时保留未重新填写的设备号、版本和自定义请求头
+        old_headers = old_credential.get("headers") or {}
+        new_headers = credential.get("headers") or {}
+        if old_headers:
+            credential["headers"] = {**old_headers, **new_headers}
+        if app_id == "trae":
+            if not credential.get("device_id") and old_credential.get("device_id"):
+                credential["device_id"] = old_credential["device_id"]
+            if not credential.get("app_version") and old_credential.get("app_version"):
+                credential["app_version"] = old_credential["app_version"]
+            device = credential.get("device_id")
+            if device:
+                tail = device[-4:] if len(device) >= 4 else device
+                profile["device_hint"] = "••••" + tail
+                profile["device_configured"] = True
+        if app_id == "qoder" and not body.credential.lstrip().startswith("{"):
+            old_base = old_credential.get("base_url")
+            if old_base and old_base != "https://openapi.qoder.com.cn":
+                credential["base_url"] = old_base
+                profile["base_url"] = old_base
+    elif app_id in ("newapi", "sub2api"):
+        raw_key = (body.api_key or "").strip()
+        candidate_base: str | None = None
+        if body.base_url is not None and body.base_url.strip():
+            try:
+                candidate_base = providers._parse_relay_base({"base_url": body.base_url.strip()})
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+        old_base = str(old_credential.get("base_url") or old_profile.get("base_url") or "").rstrip("/")
+        base_changed = candidate_base is not None and candidate_base != old_base
+        if raw_key or base_changed:
+            base = candidate_base or old_base
+            key = raw_key or str(old_credential.get("api_key") or "").strip()
+            if not base:
+                raise HTTPException(status_code=400, detail="请填写站点地址")
+            if not key:
+                raise HTTPException(status_code=400, detail="修改站点地址时需要填写 API Key")
+            try:
+                validated = chat.validate_relay_key(
+                    app_id, base, key, None if base_changed else old_credential.get("headers")
+                )
+            except chat.ChatError as exc:
+                raise HTTPException(status_code=400, detail=exc.message) from None
+            new_credential = validated["credential"]
+            new_profile = validated["profile"]
+            if base_changed:
+                credential = new_credential
+                profile = new_profile
+            else:
+                # Keep the existing web session and key bindings when updating/replacing a key.
+                for field in ("cookie", "token", "access_token", "refresh_token", "user_id", "email",
+                              "relay_keys", "bound_key_ids", "active_key_id"):
+                    if field in old_credential:
+                        new_credential[field] = old_credential[field]
+                if raw_key:
+                    relay_keys = new_credential.get("relay_keys")
+                    if isinstance(relay_keys, list):
+                        match = next((item for item in relay_keys if isinstance(item, dict)
+                                      and item.get("key") == key), None)
+                        if match is None:
+                            match = {
+                                "id": f"manual-{secrets.token_hex(3)}",
+                                "name": "手动 Key",
+                                "key": key,
+                                "group": "",
+                                "multiplier": new_credential.get("key_multiplier"),
+                            }
+                            relay_keys.append(match)
+                        else:
+                            match["multiplier"] = new_credential.get("key_multiplier")
+                        match_id = str(match.get("id"))
+                        new_credential["active_key_id"] = match_id
+                        bound = [str(item) for item in (old_credential.get("bound_key_ids") or [])
+                                 if str(item) in {str(k.get("id")) for k in relay_keys if isinstance(k, dict)}]
+                        if match_id not in bound:
+                            bound.append(match_id)
+                        new_credential["bound_key_ids"] = bound
+                    new_credential["api_key"] = key
+                    new_credential["key_multiplier"] = validated["credential"].get("key_multiplier")
+                credential = new_credential
+                profile = {**old_profile, **new_profile}
+    try:
+        rules = db.normalize_account_rules(body.rules) if body.rules is not None else None
+        checkin_supported = providers.relay_has_session(
+            app_id, credential if credential is not None else old_credential
+        )
+        enabled_checkin = body.enabled_checkin
+        enabled_test = body.enabled_test
+        if rules is not None:
+            if not checkin_supported:
+                rules.pop("checkin", None)
+            if "checkin" in rules:
+                enabled_checkin = bool(rules["checkin"].get("enabled", True))
+            if "test" in rules:
+                enabled_test = bool(rules["test"].get("enabled", True))
+        if not checkin_supported:
+            enabled_checkin = False
+        db.update_account(
+            account_id,
+            name=name,
+            credential=credential,
+            profile=profile,
+            rules=rules,
+            enabled_checkin=enabled_checkin,
+            enabled_test=enabled_test,
+        )
+        if credential is not None:
+            chat.invalidate_models(account_id)
+            with _balance_lock:
+                _balance_cache.pop(account_id, None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=400, detail="该应用下已存在同名账户") from None
+    return {"account": db.get_account(account_id)}
+
+
+@app.post("/api/accounts/{account_id}/relay-keys")
+def api_relay_keys(account_id: int, body: RelayBindBody) -> dict[str, Any]:
+    existing = db.get_account_secret(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    if existing["app"] not in ("newapi", "sub2api"):
+        raise HTTPException(status_code=400, detail="仅中转站账户支持绑定 API Key")
+    credential = dict(existing["credential"])
+    relay_keys = credential.get("relay_keys")
+    if not isinstance(relay_keys, list) or not relay_keys:
+        raise HTTPException(status_code=400, detail="该账户没有可绑定的 Key，请重新登录中转站或手动添加 Key")
+    available = [str(item.get("id")) for item in relay_keys if isinstance(item, dict) and item.get("key")]
+    if not available:
+        raise HTTPException(status_code=400, detail="该账户没有可绑定的 Key")
+    bound = [str(item) for item in (credential.get("bound_key_ids") or []) if str(item) in available]
+    if body.key_ids is not None:
+        chosen: list[str] = []
+        for item in body.key_ids:
+            kid = str(item)
+            if kid in available and kid not in chosen:
+                chosen.append(kid)
+        bound = chosen or [available[0]]
+    if not bound:
+        bound = [available[0]]
+    active = str(body.active_key_id) if body.active_key_id is not None else str(credential.get("active_key_id") or "")
+    if active not in bound:
+        active = bound[0]
+    active_entry = next(item for item in relay_keys if isinstance(item, dict) and str(item.get("id")) == active)
+    credential["bound_key_ids"] = bound
+    credential["active_key_id"] = active
+    credential["api_key"] = active_entry.get("key")
+    credential["key_multiplier"] = active_entry.get("multiplier")
+    db.update_account(account_id, credential=credential)
+    chat.invalidate_models(account_id)
+    with _balance_lock:
+        _balance_cache.pop(account_id, None)
+    return {"account": db.get_account(account_id)}
+
+
+@app.delete("/api/accounts/{account_id}")
+def api_delete_account(account_id: int) -> dict[str, Any]:
+    if not db.delete_account(account_id):
+        raise HTTPException(status_code=404, detail="账户不存在")
+    chat.invalidate_models(account_id)
+    with _balance_lock:
+        _balance_cache.pop(account_id, None)
+    return {"ok": True}
+
+
+@app.post("/api/accounts/{account_id}/run/{kind}")
+def api_run_account(account_id: int, kind: str) -> dict[str, Any]:
+    if kind not in ("test", "checkin"):
+        raise HTTPException(status_code=400, detail="任务类型只能是 test 或 checkin")
+    if db.get_account(account_id) is None:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    run = service.run_account_job(account_id, kind, trigger="manual")
+    if run is None:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    return {"run": run}
+
+
+@app.post("/api/accounts/{account_id}/run/{kind}/stream")
+def api_run_account_stream(account_id: int, kind: str) -> StreamingResponse:
+    if kind not in ("test", "checkin"):
+        raise HTTPException(status_code=400, detail="任务类型只能是 test 或 checkin")
+    if db.get_account(account_id) is None:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    return StreamingResponse(
+        service.stream_account_job(account_id, kind, trigger="manual"),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@app.post("/api/accounts/{account_id}/reset-risk")
+def api_reset_risk(account_id: int) -> dict[str, Any]:
+    existing = db.get_account_secret(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="账户不存在")
+    app = existing["app"]
+    credential = dict(existing.get("credential") or {})
+    profile = dict(existing.get("profile") or {})
+    if app in ("trae", "trae_global"):
+        device_id = "".join(
+            str(secrets.randbelow(9) + 1 if index == 0 else secrets.randbelow(10))
+            for index in range(16)
+        )
+        credential["device_id"] = device_id
+        profile["device_hint"] = "••••" + device_id[-4:]
+        profile["device_configured"] = True
+        db.update_account(account_id, credential=credential, profile=profile)
+    db.clear_cooldown(account_id)
+    return {"account": db.get_account(account_id), "message": "已重置设备并解除风控冷却"}
+
+
+@app.post("/api/actions/run-all")
+def api_run_all(body: RunAllBody) -> dict[str, Any]:
+    if body.kind not in ("test", "checkin"):
+        raise HTTPException(status_code=400, detail="任务类型只能是 test 或 checkin")
+    ids = db.all_account_ids()
+    if body.kind == "checkin":
+        checkable: list[int] = []
+        for aid in ids:
+            secret = db.get_account_secret(aid)
+            if secret and providers.relay_has_session(secret["app"], secret["credential"]):
+                checkable.append(aid)
+        ids = checkable
+    started = service.run_accounts_async(ids, body.kind, trigger="manual")
+    return {"started": started}
+
+
+@app.post("/api/login/start")
+def api_login_start(body: LoginStart) -> dict[str, Any]:
+    app_id = body.app.strip()
+    if app_id not in providers.APPS:
+        raise HTTPException(status_code=400, detail="不支持的应用")
+    if providers.APPS[app_id].get("login_mode") == "relay":
+        raise HTTPException(status_code=400, detail="中转站请使用 API Key 添加或账号密码登录")
+    try:
+        return {"login": login.start_login(app_id)}
+    except login.LoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+
+
+@app.post("/api/login/relay")
+def api_login_relay(body: RelayLoginBody) -> dict[str, Any]:
+    try:
+        return {
+            "login": login.relay_login(
+                body.app.strip(), body.base_url, body.username, body.password
+            )
+        }
+    except login.LoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+
+
+@app.get("/api/login/{login_id}")
+def api_login_poll(login_id: str) -> dict[str, Any]:
+    try:
+        return {"login": login.poll_login(login_id)}
+    except login.LoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+
+
+@app.post("/api/login/{login_id}/callback")
+def api_login_callback(login_id: str, body: TraeCallbackBody) -> dict[str, Any]:
+    try:
+        return {"login": login.submit_trae_callback(login_id, body.callback_url)}
+    except login.LoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+
+
+@app.post("/api/login/{login_id}/cancel")
+def api_login_cancel(login_id: str) -> dict[str, Any]:
+    login.cancel_login(login_id)
+    return {"ok": True}
+
+
+@app.get("/api/login/{login_id}/qr.svg")
+def api_login_qr(login_id: str) -> Response:
+    try:
+        svg = login.qr_svg(login_id)
+    except login.LoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+    return Response(
+        content=svg,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/runs")
+def api_runs(
+    account_id: int | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    return {"runs": db.list_runs(account_id, limit)}
+
+
+@app.get("/api/settings")
+def api_get_settings() -> dict[str, Any]:
+    settings = db.load_settings()
+    return {"settings": settings, "scheduler": scheduler.next_run_info(settings)}
+
+
+@app.put("/api/settings")
+def api_put_settings(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        settings = db.save_settings(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"settings": settings, "scheduler": scheduler.next_run_info(settings)}
+
+
+def _status_daily(days: int = 60) -> dict[str, Any]:
+    runs = db.status_runs(days)
+    accounts = db.list_accounts()
+    meta_by_id = {int(a["id"]): a for a in accounts}
+    grouped: dict[int, dict[str, dict[str, Any]]] = {}
+    for run in runs:
+        aid = int(run.get("account_id") or 0)
+        if aid not in meta_by_id:
+            continue
+        day = str(run.get("created_at") or "")[:10]
+        if not day:
+            continue
+        bucket = grouped.setdefault(aid, {}).setdefault(
+            day,
+            {
+                "runs": 0,
+                "ok": 0,
+                "failed": 0,
+                "info": 0,
+                "duration_ms": 0,
+                "tokens": 0,
+                "credits": 0.0,
+                "has_credits": False,
+                "events": [],
+            },
+        )
+        status = run.get("status") or ""
+        bucket["runs"] += 1
+        if status in ("success", "already"):
+            bucket["ok"] += 1
+        elif status == "failed":
+            bucket["failed"] += 1
+        else:
+            bucket["info"] += 1
+        duration = int(run.get("duration_ms") or 0)
+        bucket["duration_ms"] += duration
+        details = run.get("details") if isinstance(run.get("details"), dict) else {}
+        metrics = details.get("metrics") if isinstance(details.get("metrics"), dict) else {}
+        tokens = metrics.get("tokens")
+        if tokens is None:
+            tokens = details.get("tokens_used") or 0
+        try:
+            tokens = int(tokens or 0)
+        except (TypeError, ValueError):
+            tokens = 0
+        bucket["tokens"] += tokens
+        credits = metrics.get("credits")
+        if credits is None:
+            for key in ("credits", "credit", "quota_awarded", "today_credit", "reward_credits"):
+                value = details.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    credits = value
+                    break
+        if isinstance(credits, (int, float)) and not isinstance(credits, bool):
+            bucket["credits"] += float(credits)
+            bucket["has_credits"] = True
+        bucket["events"].append(
+            {
+                "id": run.get("id"),
+                "time": run.get("created_at"),
+                "kind": run.get("kind"),
+                "trigger": run.get("trigger"),
+                "status": status,
+                "message": run.get("message"),
+                "duration_ms": duration,
+                "tokens": tokens,
+                "credits": credits if isinstance(credits, (int, float)) and not isinstance(credits, bool) else None,
+                "description": details.get("description") or details.get("model") or "",
+            }
+        )
+    output: dict[str, dict[str, Any]] = {}
+    for aid, day_map in grouped.items():
+        key = str(aid)
+        output[key] = {}
+        for day, bucket in day_map.items():
+            failed = bucket["failed"]
+            ok = bucket["ok"]
+            info = bucket["info"]
+            if failed and ok == 0:
+                status = "outage"
+            elif failed or info:
+                status = "degraded"
+            else:
+                status = "operational"
+            events = bucket["events"][-8:]
+            recovery = "无需恢复"
+            if failed:
+                recovered = False
+                events_all = bucket["events"]
+                for index, event in enumerate(events_all):
+                    if event["status"] != "failed":
+                        continue
+                    for later in events_all[index + 1 :]:
+                        if later["kind"] == event["kind"] and later["status"] in ("success", "already"):
+                            recovered = True
+                            break
+                    if recovered:
+                        break
+                recovery = "已恢复" if recovered else "未恢复"
+            last_event = bucket["events"][-1]
+            output[key][day] = {
+                "status": status,
+                "runs": bucket["runs"],
+                "ok": ok,
+                "failed": failed,
+                "info": info,
+                "duration_ms": bucket["duration_ms"],
+                "tokens": bucket["tokens"],
+                "credits": round(bucket["credits"], 2) if bucket["has_credits"] else None,
+                "recovery": recovery,
+                "description": last_event.get("description") or last_event.get("message") or "",
+                "message": last_event.get("message") or "",
+                "last_time": last_event.get("time") or "",
+                "events": events,
+            }
+    today = db.now_cn().date()
+    dates = [
+        (today - timedelta(days=days - 1 - index)).strftime("%Y-%m-%d")
+        for index in range(days)
+    ]
+    account_rows = []
+    for account in accounts:
+        app = providers.APPS.get(account["app"]) or {}
+        aid = int(account["id"])
+        account_rows.append(
+            {
+                "id": aid,
+                "name": account["name"],
+                "app": account["app"],
+                "app_short": app.get("short") or account["app"],
+                "app_name": app.get("name") or account["app"],
+                "icon": app.get("icon") or "",
+                "region": app.get("region") or "",
+                "daily": output.get(str(aid), {}),
+            }
+        )
+    return {"days": days, "dates": dates, "accounts": account_rows}
+
+
+def _status_entry(run: dict[str, Any]) -> dict[str, Any]:
+    details = run["details"]
+    metrics = details.get("metrics") or {}
+    return {
+        "id": run["id"], "kind": run["kind"], "trigger": run["trigger"], "status": run["status"],
+        "time": run["created_at"], "message": run["message"][:300],
+        "response": str(details.get("response") or "")[:400], "duration_ms": run["duration_ms"],
+        "tokens": metrics.get("tokens"), "credits": metrics.get("credits", details.get("credit")),
+        "model": details.get("model"), "description": details.get("description"), "recovery": details.get("recovery"),
+    }
+
+
+@app.get("/api/status")
+def api_status(days: int | None = Query(default=None, ge=1, le=120)) -> dict[str, Any]:
+    if days is not None:
+        return _status_daily(days)
+    recent = db.recent_runs(db.all_account_ids())
+    return {"scope": "chat", "limit": 60, "accounts": [
+        {"id": aid, "runs": [_status_entry(run) for run in runs]} for aid, runs in recent.items()
+    ]}
+
+
+@app.get("/favicon.ico")
+def favicon() -> Response:
+    icon = STATIC_DIR / "icons" / "odai-logo.png"
+    if icon.is_file():
+        return FileResponse(icon, media_type="image/png")
+    return Response(status_code=204)
+
+
+if STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+def index() -> FileResponse:
+    built = STATIC_DIR / "app" / "index.html"
+    return FileResponse(
+        built if built.is_file() else STATIC_DIR / "index.html",
+        headers={"Cache-Control": "no-cache"},
+    )

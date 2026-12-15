@@ -1,0 +1,135 @@
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Avatar, Button, Flex, Input, Popover, Skeleton, Tag, Tooltip, Typography } from 'antd';
+import { EllipsisOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
+import { api } from './api';
+import { modelIcon } from './modelIcons';
+
+export function useModels(accounts) {
+  const [catalogs, setCatalogs] = useState({});
+  const requests = useRef(new Map());
+  const balances = useRef(new Map());
+  const loadBalance = useCallback(async (id, force = false) => {
+    if (balances.current.has(id)) return;
+    const controller = new AbortController();
+    balances.current.set(id, controller);
+    try {
+      const balance = await api(`/api/accounts/${id}/balance${force ? '?refresh=true' : ''}`, { signal: controller.signal });
+      if (!controller.signal.aborted) {
+        const patch = {};
+        if (Object.values(balance.values || {}).some((n) => n != null)) patch.balance = balance;
+        if (balance.key_multiplier != null) patch.key_multiplier = balance.key_multiplier;
+        if (Object.keys(patch).length) setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
+      }
+    } catch { /* The most recent run still provides account figures when the balance service is unavailable. */ }
+    finally { if (balances.current.get(id) === controller) balances.current.delete(id); }
+  }, []);
+  const load = useCallback(async (id, force = false) => {
+    if (requests.current.has(id)) {
+      if (!force) return;
+      requests.current.get(id).abort();
+    }
+    const controller = new AbortController();
+    requests.current.set(id, controller);
+    const update = (changes) => setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], ...changes } }));
+    update({ loading: true, error: '' });
+    loadBalance(id, force);
+    try {
+      const result = await api(`/api/accounts/${id}/models${force ? '?refresh=true' : ''}`, { signal: controller.signal });
+      if (!controller.signal.aborted) update({ ...result, loading: false });
+    } catch (err) {
+      if (!controller.signal.aborted) update({ loading: false, error: err.message });
+    } finally {
+      if (requests.current.get(id) === controller) requests.current.delete(id);
+    }
+  }, [loadBalance]);
+  const ids = accounts.map(({ id }) => id).join(',');
+  useEffect(() => {
+    if (!ids) return;
+    let fetched = 0;
+    const fetchAll = () => {
+      if (document.hidden) return;
+      if (Date.now() - fetched < 300000) return;
+      fetched = Date.now();
+      ids.split(',').forEach((id) => load(Number(id)));
+    };
+    fetchAll();
+    const timer = setInterval(fetchAll, 300000);
+    document.addEventListener('visibilitychange', fetchAll);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', fetchAll);
+      requests.current.forEach((r) => r.abort());
+      requests.current.clear();
+      balances.current.forEach((r) => r.abort());
+      balances.current.clear();
+    };
+  }, [ids, load]);
+  const remember = (id, selected) => setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], selected } }));
+  return { catalogs, load, loadBalance, remember };
+}
+
+export function ModelIcon({ app, model, icons, size = 16 }) {
+  return <Avatar size={size} shape="square" alt="" className="model-icon" src={modelIcon(app, model, icons)} />;
+}
+
+function ModelTag({ app, model, icons }) {
+  return <Tag className="model-tag" title={`${model.name || model.id} · ${model.id}`}>
+    <ModelIcon {...{ app, model, icons }} />
+    <span className="model-name">{model.name || model.id}</span>
+    {app.login_mode !== 'relay' && model.multiplier != null && <span className="model-factor">{model.multiplier}×</span>}
+  </Tag>;
+}
+
+export function ModelList({ app, icons, catalog, onReload, onTest }) {
+  const [q, setQ] = useState('');
+  const models = catalog?.models || [];
+  const filtered = models.filter((m) => `${m.name} ${m.id}`.toLowerCase().includes(q.trim().toLowerCase()));
+  return <Flex vertical gap={12} className="model-list" role="region" aria-label={`${app.short} 模型列表`}>
+    <Flex gap={8}>
+      <Input allowClear aria-label="搜索模型" placeholder={`搜索模型（${models.length}）`} value={q}
+        prefix={<SearchOutlined aria-hidden />} onChange={(e) => setQ(e.target.value)} />
+      <Button aria-label="刷新模型" loading={catalog?.loading} icon={<ReloadOutlined aria-hidden />} onClick={onReload} />
+    </Flex>
+    {catalog?.error && <Typography.Text type="danger">{catalog.error}</Typography.Text>}
+    <Flex wrap gap={8} className="model-cloud">
+      {filtered.map((model) => <Button type="text" size="small" key={model.id} onClick={() => onTest(model.id)}>
+        <ModelTag {...{ app, icons, model }} />
+      </Button>)}
+      {!filtered.length && !catalog?.loading && !catalog?.error && <Typography.Text type="secondary">暂无匹配模型</Typography.Text>}
+    </Flex>
+  </Flex>;
+}
+
+export function ModelRow(props) {
+  const [open, setOpen] = useState(false);
+  const [overflow, setOverflow] = useState(false);
+  const track = useRef(null);
+  const { catalog, app, icons, onReload } = props;
+  const models = catalog?.models || [];
+  useLayoutEffect(() => {
+    const el = track.current;
+    if (!el) { setOverflow(false); return; }
+    const check = () => setOverflow(el.scrollWidth > el.clientWidth + 1);
+    check();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(check);
+    observer?.observe(el);
+    window.addEventListener('resize', check);
+    document.fonts?.ready?.then(check).catch(() => {});
+    return () => { observer?.disconnect(); window.removeEventListener('resize', check); };
+  }, [models.length, icons, app?.id]);
+  if (!models.length) return <Flex className="model-line" align="center">
+    {!catalog || catalog.loading ? <Skeleton.Button active size="small" block /> :
+      <Tooltip title={catalog.error}><Button type="text" size="small" onClick={onReload}
+        icon={<ReloadOutlined aria-hidden />}>重新获取模型</Button></Tooltip>}
+  </Flex>;
+  return <Popover trigger="click" open={open} onOpenChange={setOpen} placement="bottom" autoAdjustOverflow={{ shiftX: true }}
+    destroyOnHidden content={<ModelList {...props} onTest={(id) => { setOpen(false); props.onTest(id); }} />}>
+    <Button type="text" className={`model-line${overflow ? ' has-overflow' : ''}`} block aria-expanded={open}>
+      <span className="sr-only">查看全部 {models.length} 个模型：</span>
+      <span className="model-track" ref={track}>
+        {models.map((model) => <ModelTag key={model.id} {...{ model, app, icons }} />)}
+      </span>
+      {overflow && <span className="model-more" aria-hidden="true"><EllipsisOutlined /></span>}
+    </Button>
+  </Popover>;
+}

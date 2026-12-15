@@ -1,0 +1,1704 @@
+"""各平台真实模型目录与对话调用（流式）。
+
+支持：
+- WorkBuddy / CodeBuddy CN / 国际版（/v2/chat/completions）
+- Qoder CN / Global（COSY 签名 + agent_chat_generation）
+- Trae CN / Global（llm_raw_chat）
+- New API / Sub2API（自动获取 API Key 后走 OpenAI 兼容接口）
+"""
+
+from __future__ import annotations
+
+import base64
+import contextvars
+import hashlib
+import json
+import re
+import secrets
+import threading
+import time
+import uuid
+from pathlib import Path
+from contextlib import contextmanager
+from typing import Any, Iterator
+from urllib.parse import quote, urlsplit
+
+import httpx
+from cryptography.hazmat.primitives import hashes, padding as sym_padding, serialization
+from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from . import db, providers
+
+APP_DIR = Path(__file__).resolve().parent
+QODER_BASEPROMPT = APP_DIR / "qoder_baseprompt.json"
+TRAE_CATALOG_CN = APP_DIR / "trae_catalog_cn.json"
+TRAE_CATALOG_INTL = APP_DIR / "trae_catalog_intl.json"
+
+_models_lock = threading.Lock()
+_models_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+MODELS_TTL = 600
+_job_transport = contextvars.ContextVar("odai_model_job_transport", default=None)
+
+
+@contextmanager
+def job_transport(proxy: str | None, timeout: float):
+    token = _job_transport.set((proxy, timeout))
+    try:
+        yield
+    finally:
+        _job_transport.reset(token)
+
+
+class ChatError(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def _clean(value: Any) -> str:
+    if value is None or isinstance(value, (dict, list, bool)):
+        return ""
+    return str(value).strip()
+
+
+def _proxy_for(app: str, profile: dict[str, Any] | None = None) -> str | None:
+    try:
+        proxies = db.resolve_proxies(db.load_settings(), app, profile)
+    except Exception:
+        return db.LOCAL_PROXY if db.is_international(app, profile) else None
+    return proxies[0] if proxies else None
+
+
+def _multiplier(item: dict[str, Any]) -> float | None:
+    for key in ("price_factor", "priceFactor", "consumption_rate", "rate_multiplier", "multiplier", "billing_multiplier",
+                "credit_multiplier", "group_ratio", "groupRatio", "ratio", "credits"):
+        value = _clean(item.get(key))
+        if key == "credits" and not re.search(r"[×x]", value, re.I):
+            continue
+        match = re.fullmatch(r"[x×]?\s*(\d+(?:\.\d+)?)\s*(?:[x×倍]|credits?)?", value, re.I)
+        if match and len(match[1]) <= 16:
+            return float(match[1])
+    return None
+
+
+def _key_multiplier(item: dict[str, Any]) -> float | None:
+    group = item.get("group")
+    value = _multiplier(item)
+    return _multiplier(group) if value is None and isinstance(group, dict) else value
+
+
+def _parse_factor(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"[x×]?\s*(\d+(?:\.\d+)?)\s*(?:[x×倍]|credits?)?", value.strip(), re.I)
+    if not match or len(match.group(1)) > 16:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def _number_value(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and re.fullmatch(r"-?\d+(?:\.\d+)?", value.strip()):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _scan_key_meta(payload: Any) -> dict[str, Any]:
+    """Read key-level multiplier and balance from a relay response, ignoring secret strings."""
+    result: dict[str, Any] = {
+        "values": {}, "multiplier": None, "group": None, "quota_per_unit": None, "ratios": {},
+    }
+    seen: set[int] = set()
+
+    def visit(node: Any, depth: int = 0) -> None:
+        if not isinstance(node, dict) or depth > 3 or id(node) in seen:
+            return
+        seen.add(id(node))
+        for key in ("rate_multiplier", "rateMultiplier", "key_multiplier", "keyMultiplier", "multiplier", "price_factor", "priceFactor"):
+            if key in node and result["multiplier"] is None:
+                val = _parse_factor(node.get(key))
+                if val is not None:
+                    result["multiplier"] = val
+        group = node.get("group")
+        if isinstance(group, str) and group.strip() and result["group"] is None:
+            result["group"] = group.strip()
+        elif isinstance(group, dict):
+            if result["group"] is None and group.get("name"):
+                result["group"] = str(group["name"])
+            if result["multiplier"] is None:
+                for key in ("rate_multiplier", "rateMultiplier", "multiplier", "price_factor", "priceFactor", "ratio"):
+                    val = _parse_factor(group.get(key))
+                    if val is not None:
+                        result["multiplier"] = val
+                        break
+        for ratio_key in ("group_ratio", "groupRatio", "group_ratios"):
+            mapping = node.get(ratio_key)
+            if isinstance(mapping, dict):
+                for name, raw_val in mapping.items():
+                    val = None
+                    if isinstance(raw_val, dict):
+                        for k in ("ratio", "rate_multiplier", "price_factor", "multiplier"):
+                            val = _parse_factor(raw_val.get(k))
+                            if val is not None:
+                                break
+                    else:
+                        val = _parse_factor(raw_val)
+                    if val is not None:
+                        result["ratios"][str(name)] = val
+        for key in ("quota_per_unit", "quotaPerUnit"):
+            val = _number_value(node.get(key))
+            if val is not None and val > 0 and result["quota_per_unit"] is None:
+                result["quota_per_unit"] = val
+        for key in ("balance", "remaining"):
+            val = _number_value(node.get(key))
+            if val is not None:
+                result["values"].setdefault("balance", val)
+        if "credits" in node:
+            val = _number_value(node.get("credits"))
+            if val is not None:
+                result["values"].setdefault("balance", val)
+        for key in ("quota", "total_available"):
+            val = _number_value(node.get(key))
+            if val is not None:
+                result["values"].setdefault("quota", val)
+        for key in ("data", "result", "token", "key_info", "keyInfo", "user", "account", "token_info"):
+            child = node.get(key)
+            if isinstance(child, dict):
+                visit(child, depth + 1)
+
+    visit(payload)
+    if result["multiplier"] is None and result["group"] and result["group"] in result["ratios"]:
+        result["multiplier"] = result["ratios"][result["group"]]
+    return result
+
+
+def probe_relay_key_meta(
+    app: str, base_url: str, key: str, extra_headers: dict[str, Any] | None = None, proxy: str | None = None
+) -> dict[str, Any]:
+    """Best-effort lookup of the key multiplier and available balance using an API key."""
+    headers = {
+        "Accept": "application/json",
+        "Authorization": "Bearer " + key,
+        "User-Agent": "ODAI/1.0",
+    }
+    headers.update(extra_headers or {})
+    if app == "newapi":
+        paths = ("/api/usage/token/", "/api/status", "/api/pricing")
+    else:
+        paths = ("/api/v1/auth/me", "/api/v1/api-keys/current", "/v1/dashboard/billing/subscription")
+    merged: dict[str, Any] = {
+        "values": {}, "multiplier": None, "group": None, "quota_per_unit": None, "ratios": {},
+    }
+    with _client(4.0, proxy) as client:
+        for path in paths:
+            try:
+                resp = client.get(base_url + path, headers=headers)
+            except httpx.HTTPError:
+                continue
+            if resp.status_code != 200:
+                continue
+            try:
+                payload = resp.json()
+            except ValueError:
+                continue
+            part = _scan_key_meta(payload)
+            merged["ratios"].update(part["ratios"])
+            if merged["multiplier"] is None:
+                merged["multiplier"] = part["multiplier"]
+            if not merged["group"]:
+                merged["group"] = part["group"]
+            if merged["quota_per_unit"] is None:
+                merged["quota_per_unit"] = part["quota_per_unit"]
+            for k, v in part["values"].items():
+                merged["values"].setdefault(k, v)
+            if merged["multiplier"] is not None and merged["values"]:
+                break
+    if merged["multiplier"] is None and merged["group"] and merged["group"] in merged["ratios"]:
+        merged["multiplier"] = merged["ratios"][merged["group"]]
+    if merged["values"].get("quota") is not None and merged["quota_per_unit"]:
+        merged["values"]["quota_per_unit"] = merged["quota_per_unit"]
+    return {"values": merged["values"], "key_multiplier": merged["multiplier"]}
+
+
+def _relay_model_rows(body: Any) -> list[dict[str, Any]]:
+    rows = body.get("data") if isinstance(body, dict) else body
+    if not isinstance(rows, list):
+        return []
+    models: list[dict[str, Any]] = []
+    for item in rows:
+        if isinstance(item, str):
+            if item.strip():
+                models.append({"id": item.strip(), "name": item.strip()})
+        elif isinstance(item, dict):
+            mid = _clean(item.get("id") or item.get("name"))
+            if mid:
+                models.append({
+                    "id": mid,
+                    "name": _clean(item.get("display_name")) or _clean(item.get("name")) or mid,
+                    "context_length": item.get("context_length") or item.get("context_window"),
+                })
+    return models
+
+
+def validate_relay_key(
+    app: str, base_url: str, api_key: str, extra_headers: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    if app not in ("newapi", "sub2api"):
+        raise ChatError("仅中转站支持 API Key 添加")
+    key = _clean(api_key)
+    if key.lower().startswith("bearer "):
+        key = key[7:].strip()
+    if not key or any(ch.isspace() for ch in key):
+        raise ChatError("请填写有效的 API Key")
+    try:
+        base = providers._parse_relay_base({"base_url": base_url})
+    except ValueError as exc:
+        raise ChatError(str(exc)) from None
+    credential: dict[str, Any] = {
+        "base_url": base,
+        "api_key": key,
+        "headers": dict(extra_headers or {}),
+    }
+    profile: dict[str, Any] = {"base_url": base, "site": urlsplit(base).hostname or ""}
+    proxy = _proxy_for(app, profile)
+    headers = _relay_headers(credential)
+    headers["Authorization"] = "Bearer " + key
+    try:
+        with _client(20.0, proxy) as client:
+            resp = client.get(base + "/v1/models", headers=headers)
+    except httpx.HTTPError as exc:
+        raise ChatError(f"连接站点失败（{type(exc).__name__}）") from None
+    if resp.status_code in (401, 403):
+        raise ChatError(f"API Key 无效或已被拒绝（HTTP {resp.status_code}）")
+    if resp.status_code == 404:
+        raise ChatError("站点未提供 /v1/models 接口，请检查站点地址")
+    if resp.status_code >= 400:
+        raise ChatError(f"连接站点失败（HTTP {resp.status_code}）：{resp.text[:160]}")
+    try:
+        body = resp.json()
+    except ValueError:
+        raise ChatError("模型列表返回不是 JSON") from None
+    models = _relay_model_rows(body)
+    if not models:
+        raise ChatError("模型列表为空，未获取到可用模型")
+    meta = probe_relay_key_meta(app, base, key, credential["headers"], proxy)
+    if meta["key_multiplier"] is None:
+        factors = [_multiplier(item) for item in (body.get("data") if isinstance(body, dict) else body) or []
+                   if isinstance(item, dict)]
+        found = [f for f in factors if f is not None]
+        if found and len(found) == len(models) and len(set(found)) == 1:
+            meta["key_multiplier"] = found[0]
+    if meta["key_multiplier"] is not None:
+        credential["key_multiplier"] = meta["key_multiplier"]
+    return {"credential": credential, "profile": profile, "models_count": len(models), "meta": meta}
+
+
+def probe_account_key(account_id: int) -> dict[str, Any]:
+    secret = db.get_account_secret(account_id)
+    if not secret or secret["app"] not in ("newapi", "sub2api"):
+        return {"values": {}, "key_multiplier": None}
+    credential = secret["credential"]
+    key = _clean(credential.get("api_key"))
+    if not key:
+        return {"values": {}, "key_multiplier": None}
+    base = str(credential.get("base_url") or "").rstrip("/")
+    if not base:
+        return {"values": {}, "key_multiplier": None}
+    proxy = _proxy_for(secret["app"], secret["profile"])
+    meta = probe_relay_key_meta(secret["app"], base, key, credential.get("headers"), proxy)
+    if meta["key_multiplier"] is not None and credential.get("key_multiplier") != meta["key_multiplier"]:
+        credential["key_multiplier"] = meta["key_multiplier"]
+        active_id = str(credential.get("active_key_id") or "")
+        for item in credential.get("relay_keys") or []:
+            if isinstance(item, dict) and str(item.get("id")) == active_id:
+                item["multiplier"] = meta["key_multiplier"]
+        db.update_account(account_id, credential=credential)
+    return meta
+
+
+def _client(timeout: float = 60.0, proxy: str | None = None) -> httpx.Client:
+    transport = _job_transport.get()
+    if transport is not None:
+        proxy, timeout = transport
+    kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(timeout, connect=min(10.0, timeout)),
+        "follow_redirects": False,
+        "trust_env": False,
+    }
+    if proxy:
+        kwargs["proxy"] = proxy
+    return httpx.Client(**kwargs)
+
+
+def _origin_for(app: str, credential: dict[str, Any]) -> str:
+    if app == "workbuddy":
+        return "https://www.codebuddy.cn"
+    if app == "workbuddy_ai":
+        return "https://www.workbuddy.ai"
+    if app == "codebuddy_ai":
+        return "https://www.codebuddy.ai"
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# WorkBuddy / CodeBuddy
+# ---------------------------------------------------------------------------
+
+
+def _wb_chat_base(app: str, credential: dict[str, Any]) -> str:
+    if app == "workbuddy":
+        return "https://copilot.tencent.com"
+    if app == "workbuddy_ai":
+        return "https://www.workbuddy.ai"
+    if app == "codebuddy_ai":
+        return "https://www.codebuddy.ai"
+    return str(credential.get("endpoint") or "").rstrip("/")
+
+
+def _wb_billing_base(app: str, credential: dict[str, Any]) -> str:
+    if app == "workbuddy":
+        return "https://www.codebuddy.cn"
+    return _wb_chat_base(app, credential)
+
+
+def _wb_chat_headers(
+    app: str, credential: dict[str, Any], *, accept: str = "application/json"
+) -> dict[str, str]:
+    global_region = app != "workbuddy"
+    origin = _wb_billing_base(app, credential)
+    host = urlsplit(origin).hostname or ""
+    token = str(credential.get("accessToken") or "")
+    if global_region:
+        conversation_id = str(uuid.uuid4())
+        request_id = uuid.uuid4().hex
+        message_id = uuid.uuid4().hex
+        trace_id = uuid.uuid4().hex
+        span_id = uuid.uuid4().hex[:16]
+        headers = {
+            "Accept": accept,
+            "Accept-Language": "en-US",
+            "Content-Type": "application/json",
+            "User-Agent": "WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0",
+            "X-IDE-Type": "WorkBuddy",
+            "X-IDE-Name": "WorkBuddy",
+            "X-IDE-Version": "5.8.4",
+            "X-Product": "SaaS",
+            "X-Agent-Intent": "craft",
+            "X-Agent-Purpose": "conversation",
+            "X-Agent-Type": "main",
+            "X-Private-Data": "true",
+            "X-Conversation-ID": conversation_id,
+            "X-Conversation-Request-ID": request_id,
+            "X-Root-Request-ID": request_id,
+            "X-Conversation-Message-ID": message_id,
+            "X-Request-ID": message_id,
+            "X-Trace-ID": trace_id,
+            "traceparent": f"00-{trace_id}-{span_id}-01",
+            "b3": f"{trace_id}-{span_id}-1",
+            "X-B3-TraceId": trace_id,
+            "X-B3-SpanId": span_id,
+            "X-B3-Sampled": "1",
+            "X-Requested-With": "XMLHttpRequest",
+            "X-CodeBuddy-Request": "1",
+            "Origin": origin,
+            "Referer": origin + "/",
+            "X-Domain": _clean(credential.get("domain")) or host,
+            "Authorization": f"Bearer {token}",
+        }
+    else:
+        headers = {
+            "Accept": accept,
+            "Accept-Language": "zh-CN",
+            "X-CodeBuddy-Request": "1",
+            "X-Agent-Purpose": "conversation",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": origin,
+            "Referer": origin + "/",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "X-Product": "SaaS",
+        }
+    uid = _clean(credential.get("uid"))
+    if uid:
+        headers["X-User-Id"] = uid
+    enterprise = _clean(credential.get("enterpriseId"))
+    if enterprise:
+        headers["X-Enterprise-Id"] = enterprise
+        headers["X-Tenant-Id"] = enterprise
+    domain = _clean(credential.get("domain"))
+    if domain and not global_region:
+        headers["X-Domain"] = domain
+    headers.update(credential.get("headers") or {})
+    return headers
+
+
+def _wb_models(
+    app: str, credential: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any]
+) -> list[dict[str, Any]]:
+    global_region = app != "workbuddy"
+    base = _wb_chat_base(app, credential)
+    path = "/v3/config" if global_region else "/console/enterprises/personal/models"
+    billing = _wb_billing_base(app, credential)
+    headers = {
+        "Authorization": "Bearer " + str(credential.get("accessToken") or ""),
+        "Accept": "application/json",
+        "Origin": billing,
+        "Referer": billing + "/",
+        "User-Agent": (
+            "WorkBuddyAI/5.5.2" if global_region else "CLI/2.63.2 CodeBuddy/2.63.2"
+        ),
+    }
+    if global_region:
+        headers["X-Requested-With"] = "XMLHttpRequest"
+        headers["X-Product"] = "SaaS"
+    proxies = db.resolve_proxies(settings, app, profile)
+    for attempt in range(2 if global_region else 1):
+        proxy = proxies[attempt % len(proxies)] if proxies else None
+        try:
+            with _client(30, proxy) as client:
+                resp = client.get(base + path, headers=headers)
+            if not global_region or resp.status_code not in (502, 503, 504) or attempt:
+                break
+        except httpx.HTTPError as exc:
+            if not global_region or attempt:
+                raise ChatError(f"获取模型清单失败（{type(exc).__name__}）") from None
+        time.sleep(0.35)
+    if resp.status_code == 401:
+        raise ChatError("登录态已失效（HTTP 401），请重新登录")
+    if resp.status_code >= 400:
+        raise ChatError(f"获取模型清单失败（HTTP {resp.status_code}）：{resp.text[:200]}")
+    try:
+        body = resp.json()
+    except ValueError:
+        raise ChatError("模型清单返回不是 JSON") from None
+    if not isinstance(body, dict):
+        raise ChatError("模型清单格式异常")
+    if body.get("code") not in (None, 0, "0", 200, "200"):
+        raise ChatError(str(body.get("msg") or body.get("message") or "获取模型清单失败"))
+    data = body.get("data") if isinstance(body.get("data"), dict) else body
+    raw_models = data.get("models") if isinstance(data.get("models"), list) else []
+    agents = data.get("agents") if isinstance(data.get("agents"), list) else []
+    cli_ids: list[str] | None = None
+    for agent in agents:
+        if isinstance(agent, dict) and agent.get("name") == "cli" and isinstance(agent.get("models"), list):
+            cli_ids = [str(x) for x in agent["models"] if isinstance(x, str)]
+            break
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        mid = _clean(item.get("id"))
+        if not mid or item.get("disabled") is True:
+            continue
+        by_id[mid] = {
+            "id": mid,
+            "name": _clean(item.get("name")) or mid,
+            "multiplier": _multiplier(item),
+            "context_length": item.get("maxInputTokens") or item.get("contextWindow", {}).get("defaultLength")
+            if isinstance(item.get("contextWindow"), dict)
+            else item.get("maxInputTokens"),
+        }
+    if cli_ids:
+        models = [by_id[mid] for mid in cli_ids if mid in by_id]
+    else:
+        models = list(by_id.values())
+    if not models:
+        raise ChatError("模型清单为空")
+    return models
+
+
+def _wb_chat_stream(
+    app: str,
+    credential: dict[str, Any],
+    profile: dict[str, Any],
+    settings: dict[str, Any],
+    model: str,
+    messages: list[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    global_region = app != "workbuddy"
+    normalized: list[dict[str, Any]] = []
+    for message in messages:
+        role = str(message.get("role") or "user")
+        if role == "developer":
+            role = "system"
+        normalized.append({"role": role, "content": message.get("content") or ""})
+    if global_region and (not normalized or normalized[0].get("role") != "system"):
+        normalized.insert(0, {"role": "system", "content": "You are a helpful assistant."})
+    payload = {
+        "model": model,
+        "messages": normalized,
+        "stream": True,
+        "max_tokens": 512,
+    }
+    headers = _wb_chat_headers(app, credential, accept="text/event-stream")
+    if not global_region:
+        headers["User-Agent"] = "WorkBuddy/5.5.6 WorkBuddy/5.5.6"
+    url = _wb_chat_base(app, credential) + "/v2/chat/completions"
+    proxy = _proxy_for(app, profile)
+    yield from _stream_openai_sse(url, headers, payload, proxy)
+
+
+def _stream_openai_sse(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    proxy: str | None,
+    *,
+    on_reasoning: bool = False,
+) -> Iterator[dict[str, Any]]:
+    usage: dict[str, Any] = {}
+    reasoning_sent = ""
+    with _client(120, proxy) as client:
+        try:
+            with client.stream("POST", url, headers=headers, json=payload) as resp:
+                if resp.status_code >= 400:
+                    raw = resp.read().decode("utf-8", "replace")
+                    if resp.status_code == 401:
+                        raise ChatError("登录态已失效（HTTP 401），请重新登录")
+                    if resp.status_code == 429:
+                        raise ChatError(f"请求被限流（HTTP 429）：{raw[:160]}")
+                    raise ChatError(f"上游返回 HTTP {resp.status_code}：{raw[:240]}")
+                if resp.is_success:
+                    yield {"type": "connected"}
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    text = line.strip()
+                    if text.startswith(":"):
+                        continue
+                    if text.startswith("data:"):
+                        text = text[5:].strip()
+                    if not text:
+                        continue
+                    if text == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(text)
+                    except ValueError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("error"):
+                        err = chunk.get("error")
+                        msg = err.get("message") if isinstance(err, dict) else str(err)
+                        raise ChatError(f"上游错误：{msg}")
+                    if isinstance(chunk.get("usage"), dict):
+                        usage = chunk["usage"]
+                    for choice in chunk.get("choices") or []:
+                        if not isinstance(choice, dict):
+                            continue
+                        delta = choice.get("delta") or {}
+                        if not isinstance(delta, dict):
+                            continue
+                        if on_reasoning:
+                            frag = delta.get("reasoning_content") or delta.get("reasoning")
+                            if isinstance(frag, str) and frag:
+                                if frag.startswith(reasoning_sent) and len(frag) >= len(reasoning_sent):
+                                    piece = frag[len(reasoning_sent):]
+                                    reasoning_sent = frag
+                                elif reasoning_sent.startswith(frag):
+                                    piece = ""
+                                else:
+                                    piece = frag
+                                    reasoning_sent += frag
+                                if piece:
+                                    yield {"type": "reasoning", "text": piece}
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            yield {"type": "delta", "text": content}
+        except httpx.HTTPError as exc:
+            raise ChatError(f"对话请求失败（{type(exc).__name__}）") from None
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    total = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+    credits = usage.get("credits") or usage.get("credit")
+    yield {
+        "type": "usage",
+        "tokens": total,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "credits": credits,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Qoder COSY
+# ---------------------------------------------------------------------------
+
+QODER_CUSTOM_ALPHABET = "_doRTgHZBKcGVjlvpC,@aFSx#DPuNJme&i*MzLOEn)sUrthbf%Y^w.(kIQyXqWA!"
+QODER_STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+QODER_SERVER_PUB_PEM = """-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDA8iMH5c02LilrsERw9t6Pv5Nc
+4k6Pz1EaDicBMpdpxKduSZu5OANqUq8er4GM95omAGIOPOh+Nx0spthYA2BqGz+l
+6HRkPJ7S236FZz73In/KVuLnwI8JJ2CbuJap8kvheCCZpmAWpb/cPx/3Vr/J6I17
+XcW+ML9FoCI6AOvOzwIDAQAB
+-----END PUBLIC KEY-----"""
+
+
+def _qoder_encode(plain: bytes) -> str:
+    std = base64.b64encode(plain).decode("ascii")
+    n = len(std)
+    a = n // 3
+    rearranged = std[n - a :] + std[a : n - a] + std[:a]
+    out = []
+    for ch in rearranged:
+        if ch == "=":
+            out.append("$")
+        else:
+            idx = QODER_STD_ALPHABET.find(ch)
+            out.append(QODER_CUSTOM_ALPHABET[idx] if idx >= 0 else ch)
+    return "".join(out)
+
+
+def _qoder_sorted_compact(obj: dict[str, Any]) -> bytes:
+    parts = []
+    for key in sorted(obj):
+        value = obj[key]
+        if value is None:
+            encoded = '""'
+        else:
+            encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        parts.append(json.dumps(key, ensure_ascii=False) + ":" + encoded)
+    return ("{" + ",".join(parts) + "}").encode("utf-8")
+
+
+def _qoder_derive_id(uid: str, salt: str) -> str:
+    return hashlib.md5(f"{salt}:{uid}".encode("utf-8")).hexdigest()
+
+
+class QoderCosy:
+    def __init__(
+        self,
+        uid: str,
+        nickname: str,
+        access_token: str,
+        refresh_token: str,
+        user_type: str = "personal_professional_trial",
+    ) -> None:
+        self.uid = uid
+        self.machine_id = _qoder_derive_id(uid, "machine")
+        raw = hashlib.sha512(f"machinetoken:{uid}".encode("utf-8")).digest()
+        self.machine_token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")[:43]
+        self.machine_type = _qoder_derive_id(uid, "machinetype")[:18]
+        temp_key = uuid.uuid4().hex[:16].encode("ascii")
+        pub = serialization.load_pem_public_key(QODER_SERVER_PUB_PEM.encode("ascii"))
+        wrapped = pub.encrypt(temp_key, asym_padding.PKCS1v15())
+        self.cosy_key = base64.b64encode(wrapped).decode("ascii")
+        identity = {
+            "name": nickname or "",
+            "aid": uid,
+            "uid": uid,
+            "yx_uid": "",
+            "organization_id": "",
+            "organization_name": "",
+            "user_type": user_type,
+            "security_oauth_token": access_token,
+            "refresh_token": refresh_token or "",
+        }
+        plain = _qoder_sorted_compact(identity)
+        padder = sym_padding.PKCS7(128).padder()
+        padded = padder.update(plain) + padder.finalize()
+        cipher = Cipher(algorithms.AES(temp_key), modes.CBC(temp_key)).encryptor()
+        encrypted = cipher.update(padded) + cipher.finalize()
+        self.info = base64.b64encode(encrypted).decode("ascii")
+
+    def headers(
+        self,
+        body: str,
+        raw_path: str,
+        model_key: str | None = None,
+        *,
+        sse: bool = False,
+    ) -> dict[str, str]:
+        payload_obj = {
+            "cosyVersion": "1.1.64",
+            "ideVersion": "",
+            "info": self.info,
+            "requestId": str(uuid.uuid4()),
+            "version": "v1",
+        }
+        payload_b64 = base64.b64encode(_qoder_sorted_compact(payload_obj)).decode("ascii")
+        date = str(int(time.time()))
+        path = raw_path[5:] if raw_path.startswith("/algo") else raw_path
+        sig = hashlib.md5(
+            "\n".join([payload_b64, self.cosy_key, date, body, path]).encode("utf-8")
+        ).hexdigest()
+        headers = {
+            "cosy-data-policy": "AGREE",
+            "content-type": "application/json",
+            "cosy-machinetype": self.machine_type,
+            "cosy-clienttype": "5",
+            "cosy-date": date,
+            "cosy-user": self.uid,
+            "cosy-key": self.cosy_key,
+            "accept": "text/event-stream" if sse else "application/json",
+            "cosy-clientip": "169.254.198.161",
+            "authorization": f"Bearer COSY.{payload_b64}.{sig}",
+            "accept-encoding": "identity",
+            "cosy-version": "1.1.64",
+            "cosy-machineid": self.machine_id,
+            "cosy-machinetoken": self.machine_token,
+            "login-version": "v2",
+            "user-agent": "Go-http-client/2.0",
+        }
+        if sse:
+            headers["cache-control"] = "no-cache"
+        if model_key:
+            headers["x-model-key"] = model_key
+            headers["x-model-source"] = "system"
+        return headers
+
+
+def _qoder_is_global(credential: dict[str, Any], profile: dict[str, Any]) -> bool:
+    if profile.get("region") == "global":
+        return True
+    host = (urlsplit(str(credential.get("base_url") or "")).hostname or "").lower()
+    return host.endswith("qoder.sh")
+
+
+def _qoder_gateway_hosts(global_region: bool) -> list[str]:
+    if global_region:
+        return ["https://api1.qoder.sh", "https://api2.qoder.sh", "https://api3.qoder.sh"]
+    return ["https://gateway.qoder.com.cn"]
+
+
+def _qoder_cosy(
+    app: str, credential: dict[str, Any], profile: dict[str, Any]
+) -> QoderCosy:
+    uid = providers._qoder_uid(credential, profile)
+    nickname = _clean(profile.get("nickname")) or _clean(profile.get("username")) or uid
+    token = str(credential.get("token") or "")
+    refresh = str(credential.get("refresh_token") or "")
+    return QoderCosy(uid, nickname, token, refresh)
+
+
+def _qoder_models(
+    app: str, credential: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any]
+) -> list[dict[str, Any]]:
+    global_region = _qoder_is_global(credential, profile)
+    cosy = _qoder_cosy(app, credential, profile)
+    body = _qoder_encode(b"{}")
+    headers = cosy.headers(body, "/algo/api/v2/model/list", None, sse=False)
+    proxy = _proxy_for(app, profile)
+    last_error = ""
+    for host in _qoder_gateway_hosts(global_region):
+        url = host + "/algo/api/v2/model/list?Encode=1"
+        try:
+            with _client(30, proxy) as client:
+                resp = client.request("GET", url, headers=headers, content=body)
+        except httpx.HTTPError as exc:
+            last_error = f"{type(exc).__name__}"
+            continue
+        if resp.status_code >= 400:
+            last_error = f"HTTP {resp.status_code}：{resp.text[:200]}"
+            if resp.status_code in (401, 402, 403, 429):
+                break
+            continue
+        try:
+            payload = resp.json()
+        except ValueError:
+            last_error = "模型清单不是 JSON"
+            continue
+        rows = payload.get("chat") if isinstance(payload, dict) else None
+        models = []
+        if isinstance(rows, list):
+            for entry in rows:
+                if not isinstance(entry, dict):
+                    continue
+                key = _clean(entry.get("key"))
+                if not key:
+                    continue
+                models.append(
+                    {
+                        "id": key,
+                        "name": _clean(entry.get("display_name")) or key,
+                        "multiplier": _multiplier(entry),
+                        "is_reasoning": bool(entry.get("is_reasoning")),
+                        "context_length": entry.get("max_input_tokens") or entry.get("context_length"),
+                    }
+                )
+        if models:
+            return models
+        last_error = "模型清单为空"
+    raise ChatError(f"获取 Qoder 模型清单失败：{last_error or '未知错误'}")
+
+
+def _qoder_build_chat_body(
+    model_key: str,
+    meta: dict[str, Any],
+    messages: list[dict[str, Any]],
+) -> dict[str, Any]:
+    template = json.loads(QODER_BASEPROMPT.read_text(encoding="utf-8"))
+    norm: list[dict[str, Any]] = []
+    system_text: str | None = None
+    for message in messages:
+        role = str(message.get("role") or "user")
+        if role == "developer":
+            role = "system"
+        content = message.get("content")
+        if isinstance(content, list):
+            text = "\n".join(
+                str(part.get("text") or "") for part in content if isinstance(part, dict)
+            )
+        else:
+            text = str(content or "")
+        if role == "system":
+            if system_text is None and text:
+                system_text = text
+            continue
+        if role not in ("user", "assistant"):
+            role = "user"
+        norm.append({"role": role, "content": text})
+    prompt = ""
+    for message in reversed(norm):
+        if message["role"] == "user" and message["content"]:
+            prompt = message["content"]
+            break
+    temple_messages = template.get("messages") or []
+    template_system = temple_messages[0] if temple_messages and isinstance(temple_messages[0], dict) else None
+    if system_text is not None:
+        final_messages = [{"role": "system", "content": system_text}, *norm]
+    else:
+        final_messages = [*(template_system and [template_system] or []), *norm]
+    request_id = str(uuid.uuid4())
+    display_name = _clean(meta.get("display_name")) or _clean(meta.get("name")) or model_key
+    model_config = {
+        "key": model_key,
+        "display_name": display_name,
+        "model": "",
+        "format": "openai",
+        "is_vl": bool(meta.get("is_vl")),
+        "is_reasoning": bool(meta.get("is_reasoning")),
+        "api_key": "",
+        "url": "",
+        "source": "system",
+        "max_input_tokens": int(meta.get("max_input_tokens") or 180000),
+    }
+    template["request_id"] = request_id
+    template["chat_record_id"] = request_id
+    template["request_set_id"] = str(uuid.uuid4())
+    template["session_id"] = str(uuid.uuid4())
+    template["stream"] = True
+    template["agent_id"] = "agent_common"
+    template["aliyun_user_type"] = "personal_professional_trial"
+    template["model_config"] = model_config
+    template["messages"] = final_messages
+    template["tools"] = []
+    context = template.setdefault("chat_context", {})
+    if isinstance(context.get("text"), dict):
+        context["text"]["text"] = prompt
+    extra = context.setdefault("extra", {})
+    if isinstance(extra.get("originalContent"), dict):
+        extra["originalContent"]["text"] = prompt
+    extra["modelConfig"] = model_config
+    params = template.setdefault("parameters", {})
+    params["max_tokens"] = 512
+    business = template.setdefault("business", {})
+    business["id"] = str(uuid.uuid4())
+    business["begin_at"] = int(time.time() * 1000)
+    business["name"] = prompt[:30] if prompt else "chat"
+    business.setdefault("product", "cli")
+    business.setdefault("type", "agent")
+    business.setdefault("stage", "start")
+    return template
+
+
+def _qoder_chat_stream(
+    app: str,
+    credential: dict[str, Any],
+    profile: dict[str, Any],
+    settings: dict[str, Any],
+    model: str,
+    messages: list[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    global_region = _qoder_is_global(credential, profile)
+    cosy = _qoder_cosy(app, credential, profile)
+    meta = {
+        "key": model,
+        "display_name": model,
+        "is_vl": False,
+        "is_reasoning": False,
+        "max_input_tokens": 180000,
+    }
+    try:
+        for item in _qoder_models(app, credential, profile, settings):
+            if item.get("id") == model:
+                meta = {
+                    "key": model,
+                    "display_name": item.get("name") or model,
+                    "is_vl": False,
+                    "is_reasoning": bool(item.get("is_reasoning")),
+                    "max_input_tokens": int(item.get("context_length") or 180000),
+                }
+                break
+    except ChatError:
+        pass
+    body_obj = _qoder_build_chat_body(model, meta, messages)
+    raw_json = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":"))
+    encoded = _qoder_encode(raw_json.encode("utf-8"))
+    raw_path = "/algo/api/v2/service/pro/sse/agent_chat_generation"
+    headers = cosy.headers(encoded, raw_path, model, sse=True)
+    proxy = _proxy_for(app, profile)
+    usage: dict[str, Any] = {}
+    sent_reasoning = ""
+    last_error = ""
+    for host in _qoder_gateway_hosts(global_region):
+        url = host + "/algo/api/v2/service/pro/sse/agent_chat_generation?Encode=1"
+        try:
+            with _client(180, proxy) as client:
+                with client.stream("POST", url, headers=headers, content=encoded) as resp:
+                    if resp.status_code >= 400:
+                        raw = resp.read().decode("utf-8", "replace")
+                        if resp.status_code == 401:
+                            raise ChatError("Qoder 登录态已失效（HTTP 401），请重新登录")
+                        raise ChatError(
+                            f"Qoder 上游返回 HTTP {resp.status_code}：{raw[:240]}"
+                        )
+                    if resp.is_success:
+                        yield {"type": "connected"}
+                    for line in resp.iter_lines():
+                        if not line:
+                            continue
+                        text = line.strip()
+                        if text.startswith("event:"):
+                            if text[6:].strip().startswith("error"):
+                                raise ChatError("Qoder 上游返回错误事件")
+                            continue
+                        if not text or text.startswith(":"):
+                            continue
+                        if text.startswith("data:"):
+                            text = text[5:].strip()
+                            while text.startswith("data:"):
+                                text = text[5:].strip()
+                        if not text:
+                            continue
+                        try:
+                            outer = json.loads(text)
+                        except ValueError:
+                            continue
+                        if not isinstance(outer, dict):
+                            continue
+                        if "statusCodeValue" in outer and outer.get("statusCodeValue") not in (200, "200", None):
+                            detail = outer.get("body")
+                            detail_text = str(detail)
+                            if '"code":"112"' in detail_text or '"code":112' in detail_text or "pricingUrl" in detail_text:
+                                raise ChatError(
+                                    "当前 Qoder 账号没有可用模型权益/订阅（上游 code 112），请确认账号套餐状态后重试"
+                                )
+                            raise ChatError(
+                                f"Qoder 上游错误（{outer.get('statusCodeValue')}）：{detail_text[:200]}"
+                            )
+                        inner_raw = outer.get("body")
+                        if inner_raw is None:
+                            if outer.get("success") is False:
+                                raise ChatError(
+                                    f"Qoder 上游错误：{outer.get('message') or outer.get('msg') or text[:160]}"
+                                )
+                            continue
+                        if inner_raw == "[DONE]":
+                            break
+                        try:
+                            inner = json.loads(inner_raw) if isinstance(inner_raw, str) else inner_raw
+                        except ValueError:
+                            continue
+                        if not isinstance(inner, dict):
+                            continue
+                        if inner.get("error"):
+                            err = inner.get("error")
+                            msg = err.get("message") if isinstance(err, dict) else str(err)
+                            raise ChatError(f"Qoder 错误：{msg}")
+                        if isinstance(inner.get("usage"), dict):
+                            usage = inner["usage"]
+                        for choice in inner.get("choices") or []:
+                            if not isinstance(choice, dict):
+                                continue
+                            delta = choice.get("delta") or {}
+                            if not isinstance(delta, dict):
+                                continue
+                            frag = delta.get("reasoning_content")
+                            if isinstance(frag, str) and frag:
+                                if frag.startswith(sent_reasoning) and len(frag) >= len(sent_reasoning):
+                                    piece = frag[len(sent_reasoning):]
+                                    sent_reasoning = frag
+                                elif sent_reasoning.startswith(frag):
+                                    piece = ""
+                                else:
+                                    piece = frag
+                                    sent_reasoning += frag
+                                if piece:
+                                    yield {"type": "reasoning", "text": piece}
+                            content = delta.get("content")
+                            if isinstance(content, str) and content:
+                                yield {"type": "delta", "text": content}
+            break
+        except httpx.HTTPError as exc:
+            last_error = f"{type(exc).__name__}"
+            continue
+        except ChatError as exc:
+            if "登录态" in exc.message or "HTTP 4" in exc.message:
+                raise
+            last_error = exc.message
+            continue
+    else:
+        raise ChatError(f"Qoder 对话请求失败：{last_error or '连接失败'}")
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    total = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+    credits = usage.get("credits") or usage.get("credit") or usage.get("original_credits")
+    yield {
+        "type": "usage",
+        "tokens": total,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "credits": credits,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Trae
+# ---------------------------------------------------------------------------
+
+
+def _trae_is_global(credential: dict[str, Any], profile: dict[str, Any]) -> bool:
+    if profile.get("region") == "global":
+        return True
+    return "trae.ai" in str(credential.get("endpoint") or "")
+
+
+def _trae_uid(credential: dict[str, Any], profile: dict[str, Any]) -> str:
+    uid = _clean(profile.get("uid")) or _clean(credential.get("uid"))
+    if uid:
+        return uid
+    payload = providers._decode_jwt_payload(str(credential.get("token") or "")) or {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    return _clean(payload.get("sub")) or _clean(data.get("user_id")) or "anonymous"
+
+
+def _trae_derive_id(uid: str, salt: str) -> str:
+    return hashlib.md5(f"{salt}:{uid or 'anonymous'}".encode("utf-8")).hexdigest()
+
+
+def _trae_device_id(uid: str) -> str:
+    raw = str(uid or "").strip()
+    if raw.isdigit():
+        return raw
+    digest = int(hashlib.sha256(f"trae-device:{raw or 'anonymous'}".encode()).hexdigest()[:16], 16)
+    return str(10**18 + digest % (9 * 10**18))
+
+
+def _trae_headers(
+    app: str, credential: dict[str, Any], profile: dict[str, Any], *, chat: bool = False
+) -> dict[str, str]:
+    token = str(credential.get("token") or "")
+    uid = _trae_uid(credential, profile)
+    global_region = _trae_is_global(credential, profile)
+    machine_id = hashlib.sha256(f"trae-machine:{uid}".encode()).hexdigest()
+    device_id = _trae_device_id(uid)
+    headers = {
+        "X-App-Id": "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8",
+        "x-plugin-channel": "icube-ai",
+        "x-ide-token": token,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-Device-Cpu": "Intel",
+        "X-Device-Id": device_id,
+        "X-Machine-Id": machine_id,
+        "X-Device-Brand": quote("ASUS TUF Gaming A15", safe=""),
+        "X-Device-Type": "windows",
+        "X-Os-Version": quote("Windows 10 Pro", safe=""),
+        "X-Request-Id": str(uuid.uuid4()),
+    }
+    if global_region:
+        headers.update(
+            {
+                "Authorization": "Bearer " + token,
+                "x-ide-version-code": "20260924",
+                "x-ide-version": "3.6.2",
+                "x-app-version": "3.6.2",
+                "x-app-version-code": "20260924",
+                "User-Agent": "TraeClient/TTNet",
+                "store-country-code": "us",
+            }
+        )
+    else:
+        headers.update(
+            {
+                "x-ide-version-code": "20260212",
+                "Authorization": "Cloud-IDE-JWT " + token,
+                "User-Agent": "Trae CN/3.4.3",
+            }
+        )
+    credential_device = _clean(credential.get("device_id"))
+    if credential_device:
+        headers["X-Device-Id"] = credential_device
+    credential_machine = _clean(credential.get("machine_id"))
+    if credential_machine:
+        headers["X-Machine-Id"] = credential_machine
+    if chat:
+        headers["Accept"] = "text/event-stream"
+        headers["Cache-Control"] = "no-cache"
+    headers.update(credential.get("headers") or {})
+    return headers
+
+
+def _trae_hosts(global_region: bool) -> list[str]:
+    if global_region:
+        return [
+            "https://core-normal.traeapi.us",
+            "https://core-normal.trae.ai",
+            "https://coresg-normal.trae.ai",
+        ]
+    return ["https://trae-api-cn.mchost.guru"]
+
+
+def _trae_catalog_models(global_region: bool) -> list[dict[str, Any]]:
+    path = TRAE_CATALOG_INTL if global_region else TRAE_CATALOG_CN
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    models = []
+    for item in data.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        name = _clean(item.get("name"))
+        if not name or item.get("status") is False:
+            continue
+        models.append(
+            {
+                "id": name,
+                "name": _clean(item.get("display_name")) or name,
+                "multiplier": _multiplier(item),
+                "context_length": (
+                    item.get("context_window_size", {}).get("max")
+                    if isinstance(item.get("context_window_size"), dict)
+                    else None
+                ),
+            }
+        )
+    return models
+
+
+def _trae_models(
+    app: str, credential: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any]
+) -> list[dict[str, Any]]:
+    global_region = _trae_is_global(credential, profile)
+    proxy = _proxy_for(app, profile)
+    if not global_region:
+        headers = _trae_headers(app, credential, profile)
+        for host in _trae_hosts(False):
+            try:
+                with _client(30, proxy) as client:
+                    resp = client.post(
+                        host + "/api/ide/v1/model_list", headers=headers, json={"type": "chat"}
+                    )
+            except httpx.HTTPError:
+                continue
+            if resp.status_code >= 400:
+                continue
+            try:
+                payload = resp.json()
+            except ValueError:
+                continue
+            rows = []
+            if isinstance(payload, dict):
+                rows = payload.get("model_configs") or payload.get("models") or []
+            elif isinstance(payload, list):
+                rows = payload
+            models = []
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                name = _clean(item.get("name") or item.get("model_name") or item.get("config_name"))
+                if not name:
+                    continue
+                models.append(
+                    {
+                        "id": name,
+                        "name": _clean(item.get("display_name")) or _clean(item.get("label")) or name,
+                        "multiplier": _multiplier(item),
+                        "context_length": item.get("context_window")
+                        or item.get("context_window_size", {}).get("default")
+                        if isinstance(item.get("context_window_size"), dict)
+                        else item.get("context_window"),
+                    }
+                )
+            if models:
+                return models
+    models = _trae_catalog_models(global_region)
+    if not models:
+        raise ChatError("无法获取 Trae 模型清单")
+    return models
+
+
+def _trae_chat_stream(
+    app: str,
+    credential: dict[str, Any],
+    profile: dict[str, Any],
+    settings: dict[str, Any],
+    model: str,
+    messages: list[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    global_region = _trae_is_global(credential, profile)
+    normalized = []
+    for message in messages:
+        role = str(message.get("role") or "user")
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant"):
+            role = "user"
+        content = message.get("content")
+        if isinstance(content, list):
+            parts = [
+                {"type": "text", "text": str(part.get("text") or "")}
+                for part in content
+                if isinstance(part, dict)
+            ]
+        else:
+            parts = [{"type": "text", "text": str(content or "")}]
+        normalized.append({"role": role, "content": parts or [{"type": "text", "text": ""}]})
+    payload = {
+        "model_name": model,
+        "messages": normalized,
+        "stream": True,
+        "max_tokens": 512,
+    }
+    headers = _trae_headers(app, credential, profile, chat=True)
+    proxy = _proxy_for(app, profile)
+    usage = 0
+    credits = None
+    last_error = ""
+    for host in _trae_hosts(global_region):
+        url = host + "/api/ide/v1/llm_raw_chat"
+        try:
+            with _client(180, proxy) as client:
+                with client.stream("POST", url, headers=headers, json=payload) as resp:
+                    if resp.status_code >= 400:
+                        raw = resp.read().decode("utf-8", "replace")
+                        if resp.status_code == 401:
+                            raise ChatError("Trae 登录态已失效（HTTP 401），请重新登录")
+                        raise ChatError(f"Trae 上游返回 HTTP {resp.status_code}：{raw[:240]}")
+                    if resp.is_success:
+                        yield {"type": "connected"}
+                    event = None
+                    data_lines: list[str] = []
+                    for raw_line in resp.iter_lines():
+                        if raw_line is None:
+                            continue
+                        line = raw_line.strip()
+                        if not line:
+                            if data_lines:
+                                yield from _trae_dispatch(event, "\n".join(data_lines))
+                                usage_box = state_trae_usage.get("last_usage")
+                                if usage_box:
+                                    usage = usage_box.get("tokens", usage)
+                                    credits = usage_box.get("credits", credits)
+                                event = None
+                                data_lines = []
+                            continue
+                        if line.startswith(":"):
+                            continue
+                        field, _, value = line.partition(":")
+                        if value.startswith(" "):
+                            value = value[1:]
+                        if field == "event":
+                            event = value.strip()
+                        elif field == "data":
+                            data_lines.append(value)
+                    if data_lines:
+                        yield from _trae_dispatch(event, "\n".join(data_lines))
+                        usage_box = state_trae_usage.get("last_usage")
+                        if usage_box:
+                            usage = usage_box.get("tokens", usage)
+                            credits = usage_box.get("credits", credits)
+            break
+        except httpx.HTTPError as exc:
+            last_error = f"{type(exc).__name__}"
+            continue
+        except ChatError as exc:
+            if "登录态" in exc.message:
+                raise
+            last_error = exc.message
+            continue
+    else:
+        raise ChatError(f"Trae 对话请求失败：{last_error or '连接失败'}")
+    yield {"type": "usage", "tokens": int(usage or 0), "credits": credits}
+
+
+state_trae_usage: dict[str, Any] = {"last_usage": None}
+
+
+def _trae_dispatch(event: str | None, raw: str) -> Iterator[dict[str, Any]]:
+    text = raw.strip()
+    if text == "[DONE]":
+        return
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        payload = raw
+    if event == "error":
+        raise ChatError(f"Trae 上游错误：{str(payload)[:240]}")
+    if event == "output" and isinstance(payload, dict):
+        response = payload.get("response")
+        if isinstance(response, str) and response:
+            yield {"type": "delta", "text": response}
+        reasoning = payload.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            yield {"type": "reasoning", "text": reasoning}
+    elif event == "token_usage" and isinstance(payload, dict):
+        prompt = int(payload.get("prompt_tokens") or 0)
+        completion = int(payload.get("completion_tokens") or 0)
+        total = int(payload.get("total_tokens") or (prompt + completion))
+        credit = payload.get("credit") or payload.get("credits") or payload.get("extra_credits")
+        state_trae_usage["last_usage"] = {"tokens": total, "credits": credit}
+
+
+# ---------------------------------------------------------------------------
+# New API / Sub2API（OpenAI 兼容）
+# ---------------------------------------------------------------------------
+
+
+def _relay_headers(credential: dict[str, Any]) -> dict[str, str]:
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "ODAI/1.0",
+    }
+    headers.update(credential.get("headers") or {})
+    return headers
+
+
+def _ensure_newapi_key(
+    credential: dict[str, Any], account_id: int | None = None
+) -> tuple[str, dict[str, Any]]:
+    if _clean(credential.get("api_key")):
+        return str(credential["api_key"]), credential
+    base = str(credential.get("base_url") or "").rstrip("/")
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "ODAI/1.0",
+    }
+    cookie = _clean(credential.get("cookie"))
+    if cookie:
+        headers["Cookie"] = cookie
+    token = _clean(credential.get("token"))
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    user_id = _clean(credential.get("user_id"))
+    if user_id:
+        headers["New-Api-User"] = user_id
+    headers.update(credential.get("headers") or {})
+    proxy = _proxy_for("newapi", credential)
+    try:
+        with _client(20, proxy) as client:
+            resp = client.get(base + "/api/token/?p=0&size=100", headers=headers)
+            if resp.status_code >= 400:
+                raise ChatError(f"读取 New API 令牌列表失败（HTTP {resp.status_code}）")
+            body = resp.json()
+            payload = body.get("data") if isinstance(body, dict) else None
+            items = []
+            if isinstance(payload, dict):
+                items = payload.get("items") or payload.get("data") or []
+            elif isinstance(payload, list):
+                items = payload
+            if body.get("success") is False:
+                raise ChatError(str(body.get("message") or "读取令牌列表失败"))
+            token_id = None
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("status") == 1 and item.get("id") is not None:
+                    token_id = item["id"]
+                    break
+            if token_id is None:
+                raise ChatError("New API 站点没有可用的 API 令牌，请先在站点创建一个令牌")
+            key_resp = client.post(base + f"/api/token/{token_id}/key", headers=headers, json={})
+            if key_resp.status_code >= 400:
+                raise ChatError(f"读取 New API 令牌密钥失败（HTTP {key_resp.status_code}）")
+            key_body = key_resp.json()
+            data = key_body.get("data") if isinstance(key_body, dict) else {}
+            key = _clean(data.get("key")) if isinstance(data, dict) else ""
+            if not key:
+                raise ChatError("New API 未返回令牌密钥")
+            if not key.startswith("sk-"):
+                key = "sk-" + key
+            multiple = _key_multiplier(item)
+            if multiple is None and isinstance(item.get("group"), str) and item["group"]:
+                try:
+                    groups = client.get(base + "/api/user/self/groups", headers=headers).json().get("data")
+                    group = groups.get(item["group"]) if isinstance(groups, dict) else None
+                    if isinstance(group, dict):
+                        multiple = _key_multiplier(group)
+                except (httpx.HTTPError, ValueError, AttributeError):
+                    pass
+            credential = {**credential, "api_key": key, "key_multiplier": multiple}
+            if account_id is not None:
+                sec = db.get_account_secret(account_id)
+                if sec is not None:
+                    db.update_account(account_id, credential=credential)
+            return key, credential
+    except httpx.HTTPError as exc:
+        raise ChatError(f"读取 New API 令牌失败（{type(exc).__name__}）") from None
+    except ValueError:
+        raise ChatError("New API 响应不是 JSON") from None
+
+
+def _ensure_sub2api_key(
+    credential: dict[str, Any], account_id: int | None = None
+) -> tuple[str, dict[str, Any]]:
+    if _clean(credential.get("api_key")):
+        return str(credential["api_key"]), credential
+    base = str(credential.get("base_url") or "").rstrip("/")
+    token = _clean(credential.get("access_token"))
+    if not token:
+        raise ChatError("缺少 Sub2API 登录令牌")
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "ODAI/1.0",
+        "Authorization": "Bearer " + token,
+    }
+    headers.update(credential.get("headers") or {})
+    proxy = _proxy_for("sub2api", credential)
+    try:
+        with _client(20, proxy) as client:
+            resp = client.get(base + "/api/v1/api-keys?page=1&page_size=100", headers=headers)
+            if resp.status_code == 401:
+                raise ChatError("Sub2API 登录态已失效（HTTP 401），请重新登录")
+            if resp.status_code >= 400:
+                raise ChatError(f"读取 Sub2API API Key 失败（HTTP {resp.status_code}）")
+            body = resp.json()
+            data = body.get("data") if isinstance(body, dict) else {}
+            items = data.get("items") if isinstance(data, dict) else []
+            key = ""
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("status") or "active") == "active" and _clean(item.get("key")):
+                    key = _clean(item.get("key"))
+                    break
+            if not key:
+                raise ChatError("Sub2API 站点没有可用的 API Key，请先在站点创建一个 Key")
+            credential = {**credential, "api_key": key, "key_multiplier": _key_multiplier(item)}
+            if account_id is not None:
+                sec = db.get_account_secret(account_id)
+                if sec is not None:
+                    db.update_account(account_id, credential=credential)
+            return key, credential
+    except httpx.HTTPError as exc:
+        raise ChatError(f"读取 Sub2API API Key 失败（{type(exc).__name__}）") from None
+    except ValueError:
+        raise ChatError("Sub2API 响应不是 JSON") from None
+
+
+def _relay_models(
+    app: str, credential: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any]
+) -> list[dict[str, Any]]:
+    return _relay_models_for_account(app, credential, profile, settings, None)
+
+
+def _relay_models_for_account(
+    app: str,
+    credential: dict[str, Any],
+    profile: dict[str, Any],
+    settings: dict[str, Any],
+    account_id: int | None,
+) -> list[dict[str, Any]]:
+    if app == "newapi":
+        key, _ = _ensure_newapi_key(credential, account_id)
+    else:
+        key, _ = _ensure_sub2api_key(credential, account_id)
+    base = str(credential.get("base_url") or "").rstrip("/")
+    proxy = _proxy_for(app, profile)
+    headers = {
+        "Accept": "application/json",
+        "Authorization": "Bearer " + key,
+        "User-Agent": "ODAI/1.0",
+    }
+    try:
+        with _client(30, proxy) as client:
+            resp = client.get(base + "/v1/models", headers=headers)
+    except httpx.HTTPError as exc:
+        raise ChatError(f"获取模型清单失败（{type(exc).__name__}）") from None
+    if resp.status_code == 401:
+        raise ChatError("API Key 被拒绝（HTTP 401），请重新登录或检查站点 API Key")
+    if resp.status_code >= 400:
+        raise ChatError(f"获取模型清单失败（HTTP {resp.status_code}）：{resp.text[:200]}")
+    try:
+        body = resp.json()
+    except ValueError:
+        raise ChatError("模型清单返回不是 JSON") from None
+    rows = body.get("data") if isinstance(body, dict) else body
+    models = []
+    for item in rows or []:
+        if isinstance(item, str):
+            models.append({"id": item, "name": item})
+        elif isinstance(item, dict):
+            mid = _clean(item.get("id") or item.get("name"))
+            if mid:
+                models.append(
+                    {
+                        "id": mid,
+                        "name": _clean(item.get("display_name")) or mid,
+                        "context_length": item.get("context_length")
+                        or item.get("context_window"),
+                    }
+                )
+    if not models:
+        raise ChatError("模型清单为空")
+    if account_id is not None and _clean(credential.get("api_key")) and credential.get("key_multiplier") is None:
+        try:
+            probe_account_key(account_id)
+        except Exception:
+            pass
+    return models
+
+
+def _relay_auth(app: str, credential: dict[str, Any], account_id: int | None) -> tuple[str, dict[str, str]]:
+    get_key = _ensure_newapi_key if app == "newapi" else _ensure_sub2api_key
+    key, _ = get_key(credential, account_id)
+    base = str(credential.get("base_url") or "").rstrip("/")
+    headers = _relay_headers(credential)
+    headers["Authorization"] = "Bearer " + key
+    return base, headers
+
+
+def compact_probe(account_id: int, model: str, prompt: str) -> Iterator[dict[str, Any]]:
+    """Validate a relay's Responses compact endpoint without exposing its opaque output."""
+    account = db.get_account_secret(account_id)
+    if not account or account["app"] not in ("newapi", "sub2api"):
+        raise ChatError("该应用不支持 Compact 探测")
+    app = account["app"]
+    base, headers = _relay_auth(app, account["credential"], account_id)
+    payload = {"model": model, "input": [{"role": "user", "content": prompt}]}
+    try:
+        with _client(60, _proxy_for(app, account.get("profile"))) as client:
+            resp = client.post(base + "/v1/responses/compact", headers=headers, json=payload)
+        if resp.status_code in (404, 405, 501):
+            raise ChatError(f"中转站不支持 Compact 接口（HTTP {resp.status_code}）")
+        if not resp.is_success:
+            raise ChatError(f"Compact 探测失败（HTTP {resp.status_code}）")
+        data = resp.json()
+    except httpx.HTTPError as exc:
+        raise ChatError(f"Compact 请求失败（{type(exc).__name__}）") from None
+    except ValueError:
+        raise ChatError("Compact 接口未返回 JSON") from None
+    if not isinstance(data, dict) or data.get("error") or data.get("object") != "response.compaction":
+        raise ChatError("未收到有效的 Compact 响应")
+    output = data.get("output")
+    if not isinstance(output, list) or not any(
+        isinstance(item, dict) and item.get("type") == "compaction" and item.get("encrypted_content")
+        for item in output
+    ):
+        raise ChatError("Compact 响应缺少压缩结果")
+    yield {"type": "delta", "text": "Compact 接口验证通过"}
+    usage = data.get("usage") or {}
+    if isinstance(usage, dict):
+        yield {"type": "usage", "tokens": usage.get("total_tokens") or 0}
+
+
+def _relay_chat_stream(
+    app: str,
+    credential: dict[str, Any],
+    profile: dict[str, Any],
+    settings: dict[str, Any],
+    model: str,
+    messages: list[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    base, headers = _relay_auth(app, credential, profile.get("_account_id"))
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": str(m.get("role") or "user"), "content": m.get("content") or ""}
+            for m in messages
+        ],
+        "stream": True,
+        "max_tokens": 512,
+    }
+    headers["Accept"] = "text/event-stream"
+    yield from _stream_openai_sse(
+        base + "/v1/chat/completions", headers, payload, _proxy_for(app, profile), on_reasoning=True
+    )
+
+
+# ---------------------------------------------------------------------------
+# Public APIs
+# ---------------------------------------------------------------------------
+
+
+def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[dict[str, Any]]:
+    now = time.time()
+    with _models_lock:
+        cached = _models_cache.get(account_id)
+        if cached and not force and now - cached[0] < MODELS_TTL:
+            return cached[1]
+    secret = db.get_account_secret(account_id)
+    if secret is None:
+        raise ChatError("账户不存在")
+    app = secret["app"]
+    credential = secret["credential"]
+    profile = {**(secret.get("profile") or {}), "_account_id": account_id}
+    settings = db.load_settings()
+    if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
+        models = _wb_models(app, credential, profile, settings)
+    elif app in ("qoder", "qoder_global"):
+        models = _qoder_models(app, credential, profile, settings)
+    elif app in ("trae", "trae_global"):
+        models = _trae_models(app, credential, profile, settings)
+    elif app in ("newapi", "sub2api"):
+        models = _relay_models_for_account(app, credential, profile, settings, account_id)
+    else:
+        raise ChatError("该应用暂不支持模型对话")
+    with _models_lock:
+        _models_cache[account_id] = (time.time(), models)
+    return models
+
+
+def chat_stream_for_account_messages(
+    account_id: int, model: str, messages: list[dict[str, Any]]
+) -> Iterator[dict[str, Any]]:
+    secret = db.get_account_secret(account_id)
+    if secret is None:
+        raise ChatError("账户不存在")
+    app = secret["app"]
+    credential = secret["credential"]
+    profile = {**(secret.get("profile") or {}), "_account_id": account_id}
+    settings = db.load_settings()
+    if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
+        yield from _wb_chat_stream(app, credential, profile, settings, model, messages)
+    elif app in ("qoder", "qoder_global"):
+        yield from _qoder_chat_stream(app, credential, profile, settings, model, messages)
+    elif app in ("trae", "trae_global"):
+        yield from _trae_chat_stream(app, credential, profile, settings, model, messages)
+    elif app in ("newapi", "sub2api"):
+        yield from _relay_chat_stream(app, credential, profile, settings, model, messages)
+    else:
+        raise ChatError("该应用暂不支持模型对话")
+
+
+def chat_stream_for_account(
+    account_id: int, model: str, prompt: str
+) -> Iterator[dict[str, Any]]:
+    yield from chat_stream_for_account_messages(
+        account_id, model, [{"role": "user", "content": prompt}]
+    )
+
+
+def invalidate_models(account_id: int) -> None:
+    with _models_lock:
+        _models_cache.pop(account_id, None)

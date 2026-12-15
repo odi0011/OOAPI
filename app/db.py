@@ -1,0 +1,925 @@
+"""SQLite 存储层：账户、运行记录、设置与调度去重标记。"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import json
+import os
+import re
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Iterator
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.environ.get("SIGNIN_PANEL_DATA_DIR", BASE_DIR / "data"))
+DB_PATH = DATA_DIR / "panel.db"
+
+DEFAULT_RISK: dict[str, Any] = {
+    "enabled": True,
+    "max_retries": 2,
+    "retry_base_sec": 2.0,
+    "retry_max_sec": 20.0,
+    "jitter_sec": 0.8,
+    "min_interval_sec": 1.0,
+    "cooldown_sec": 120,
+    "timeout_sec": 20.0,
+}
+
+INTERNATIONAL_APPS = {"workbuddy_ai", "codebuddy_ai", "qoder_global", "trae_global"}
+LOCAL_PROXY = "http://127.0.0.1:10809"
+RULE_DEFAULTS = {"mode": "daily", "start": "00:00", "interval": 60, "weekdays": list(range(1, 8))}
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "timezone": "Asia/Shanghai",
+    "checkin_enabled": True,
+    "checkin_times": ["00:05", "08:05", "12:05", "19:05"],
+    "test_enabled": True,
+    "test_times": ["09:00", "21:00"],
+    "test_rule": {**RULE_DEFAULTS, "test_type": "status"},
+    "checkin_rule": {**RULE_DEFAULTS, "skip_checked": False},
+    "model_icons": {},
+    "test_description": "",
+    "test_descriptions": {},
+    "chat_prompt": "你好，请用一句话介绍你自己",
+    "auto_test_after_add": True,
+    "default_proxy": "",
+    "international_proxy": LOCAL_PROXY,
+    "app_proxies": {},
+    "direct_apps": [],
+    "risk": dict(DEFAULT_RISK),
+    "app_risk": {},
+}
+
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+PROXY_RE = re.compile(r"^(https?|socks5h?)://[^\s/]+", re.IGNORECASE)
+RISK_NUMERIC_FIELDS: dict[str, tuple[float, float, bool]] = {
+    "max_retries": (0, 10, True),
+    "retry_base_sec": (0, 60, False),
+    "retry_max_sec": (0, 300, False),
+    "jitter_sec": (0, 10, False),
+    "min_interval_sec": (0, 120, False),
+    "cooldown_sec": (0, 3600, False),
+    "timeout_sec": (5, 120, False),
+}
+
+
+def now_cn() -> datetime:
+    return datetime.now(TZ)
+
+
+def now_str() -> str:
+    return now_cn().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def today_str() -> str:
+    return now_cn().strftime("%Y-%m-%d")
+
+
+def normalize_times(values: list[str]) -> list[str]:
+    """校验并规范化 HH:MM 列表：去重、排序。"""
+    out: set[str] = set()
+    for raw in values:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if not TIME_RE.match(text):
+            raise ValueError("时间格式应为 HH:MM（00:00–23:59）")
+        out.add(text)
+    if len(out) > 24:
+        raise ValueError("触发时间最多设置 24 个")
+    return sorted(out)
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def _risk_number(key: str, value: Any) -> int | float:
+    low, high, is_int = RISK_NUMERIC_FIELDS[key]
+    if isinstance(value, bool):
+        raise ValueError(f"风控参数 {key} 必须是数字")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"风控参数 {key} 必须是数字") from None
+    if number != number or number in (float("inf"), float("-inf")):
+        raise ValueError(f"风控参数 {key} 必须是有限数字")
+    if number < low or number > high:
+        raise ValueError(f"风控参数 {key} 应在 {low:g}–{high:g} 之间")
+    return int(round(number)) if is_int else round(number, 2)
+
+
+def _normalize_risk(raw: Any, *, partial: bool = False) -> dict[str, Any]:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("风控配置必须是对象")
+    out: dict[str, Any] = {} if partial else dict(DEFAULT_RISK)
+    if raw.get("enabled") is not None:
+        out["enabled"] = bool(raw["enabled"])
+    for key in RISK_NUMERIC_FIELDS:
+        if key in raw and raw[key] not in (None, ""):
+            out[key] = _risk_number(key, raw[key])
+    return out
+
+
+def normalize_proxy_text(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    parts = [part.strip() for part in re.split(r"[\n,]+", text) if part.strip()]
+    if len(parts) > 20:
+        raise ValueError("代理地址最多 20 个")
+    seen: list[str] = []
+    for part in parts:
+        if not PROXY_RE.match(part) or any(ch.isspace() for ch in part) or not urlsplit(part).hostname:
+            raise ValueError("代理地址格式无效")
+        _ = urlsplit(part).port
+        if part not in seen:
+            seen.append(part)
+    return "\n".join(seen)
+
+
+def normalize_rule(kind: str, raw: dict[str, Any], *, account: bool = False) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("任务规则必须是对象")
+    mode = raw.get("mode", "daily")
+    interval = raw.get("interval", 60)
+    start = raw.get("start", "00:00")
+    weekdays = raw.get("weekdays", list(range(1, 8)))
+    if mode not in ("daily", "interval") or not isinstance(start, str) or not TIME_RE.fullmatch(start):
+        raise ValueError("请选择有效的执行规则和起始时间")
+    if type(interval) is not int or not 1 <= interval <= 1440:
+        raise ValueError("间隔应为 1 至 1440 分钟的整数")
+    if not isinstance(weekdays, list) or not weekdays or any(type(d) is not int or not 1 <= d <= 7 for d in weekdays):
+        raise ValueError("请至少选择一个执行日")
+    result = {"mode": mode, "interval": interval, "start": start, "weekdays": sorted(set(weekdays))}
+    if kind == "checkin":
+        result["skip_checked"] = bool(raw.get("skip_checked"))
+    else:
+        test_type = raw.get("test_type", "status")
+        if test_type not in ("status", "model"):
+            raise ValueError("无效的测试类型")
+        result["test_type"] = test_type
+    if account:
+        result["enabled"] = bool(raw.get("enabled", True))
+        if not isinstance(raw.get("times"), list):
+            raise ValueError("请设置执行时间")
+        result["times"] = normalize_times(raw["times"])
+        if result["enabled"] and mode == "daily" and not result["times"]:
+            raise ValueError("请添加执行时间")
+        if kind == "test":
+            for name, length in (("prompt", 1000), ("model", 200), ("description", 200)):
+                result[name] = str(raw.get(name) or "").strip()[:length]
+        result["risk"] = _normalize_risk(raw.get("risk"), partial=True)
+    return result
+
+
+def normalize_account_rules(raw: dict[str, Any]) -> dict[str, Any]:
+    return {kind: normalize_rule(kind, raw[kind], account=True) for kind in ("checkin", "test")
+            if raw.get(kind) is not None}
+
+
+def effective_rule(settings: dict[str, Any], account: dict[str, Any], kind: str) -> dict[str, Any]:
+    override = (account.get("rules") or {}).get(kind)
+    if override is not None:
+        return override
+    return {**settings[f"{kind}_rule"], "enabled": settings[f"{kind}_enabled"] and account.get(f"enabled_{kind}", True),
+            "times": settings[f"{kind}_times"]}
+
+
+def normalize_icons(icons: Any) -> dict[str, str]:
+    if not isinstance(icons, dict) or len(icons) > 500:
+        raise ValueError("模型图标设置无效")
+    out = {}
+    for key, value in icons.items():
+        if not value:
+            continue
+        if not isinstance(value, str) or len(key) > 256:
+            raise ValueError("模型图标设置无效")
+        if value.startswith("data:image/png;base64,"):
+            if len(value) > 90000 or not base64.b64decode(value[22:], validate=True).startswith(b'\x89PNG\r\n\x1a\n'):
+                raise ValueError("请使用小于 64 KB 的 PNG 图标")
+        elif value != 'app' and (not re.fullmatch(r"[a-z0-9-]{1,40}", value) or
+                                 not (BASE_DIR / 'static' / 'icons' / 'models' / f'{value}.svg').is_file()):
+            raise ValueError("未知的模型图标")
+        out[key] = value
+    if sum(map(len, out.values())) > 2_000_000:
+        raise ValueError("自定义图标总大小过大")
+    return out
+
+
+def normalize_settings(
+    raw: dict[str, Any] | None = None, *, base: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    merged = copy.deepcopy(DEFAULT_SETTINGS)
+    if base:
+        merged = _deep_merge(merged, base)
+    if raw:
+        if not isinstance(raw, dict):
+            raise ValueError("设置格式无效")
+        merged = _deep_merge(merged, raw)
+
+    out = copy.deepcopy(DEFAULT_SETTINGS)
+    out["checkin_enabled"] = bool(merged.get("checkin_enabled", True))
+    out["test_enabled"] = bool(merged.get("test_enabled", True))
+    out["checkin_times"] = normalize_times(list(merged.get("checkin_times") or []))
+    out["test_times"] = normalize_times(list(merged.get("test_times") or []))
+    for kind in ("test", "checkin"):
+        out[f"{kind}_rule"] = normalize_rule(kind, merged[f"{kind}_rule"])
+        if out[f"{kind}_enabled"] and out[f"{kind}_rule"]["mode"] == "daily" and not out[f"{kind}_times"]:
+            raise ValueError("请添加执行时间")
+    out["model_icons"] = normalize_icons(merged["model_icons"])
+    out["test_description"] = str(merged.get("test_description") or "").strip()[:200]
+    out["chat_prompt"] = str(merged.get("chat_prompt") or "你好，请用一句话介绍你自己").strip()[:1000]
+    out["auto_test_after_add"] = bool(merged.get("auto_test_after_add", True))
+
+    descriptions: dict[str, str] = {}
+    raw_desc = merged.get("test_descriptions")
+    if isinstance(raw_desc, dict):
+        for key, value in raw_desc.items():
+            app_key = str(key).strip()[:64]
+            text = str(value or "").strip()[:200]
+            if app_key and text:
+                descriptions[app_key] = text
+    out["test_descriptions"] = descriptions
+
+    out["default_proxy"] = normalize_proxy_text(merged.get("default_proxy"))
+    out["international_proxy"] = normalize_proxy_text(merged.get("international_proxy")) or LOCAL_PROXY
+    direct = merged.get("direct_apps") or []
+    if not isinstance(direct, list) or not all(isinstance(key, str) for key in direct):
+        raise ValueError("直连应用列表无效")
+    out["direct_apps"] = sorted(set(direct) - INTERNATIONAL_APPS)
+    proxies: dict[str, str] = {}
+    raw_proxies = merged.get("app_proxies")
+    if isinstance(raw_proxies, dict):
+        for key, value in raw_proxies.items():
+            app_key = str(key).strip()[:64]
+            if not app_key:
+                continue
+            normalized = normalize_proxy_text(value)
+            if normalized:
+                proxies[app_key] = normalized
+    out["app_proxies"] = proxies
+    out["risk"] = _normalize_risk(merged.get("risk"))
+    app_risk: dict[str, dict[str, Any]] = {}
+    raw_app_risk = merged.get("app_risk")
+    if isinstance(raw_app_risk, dict):
+        for key, value in raw_app_risk.items():
+            app_key = str(key).strip()[:64]
+            if not app_key:
+                continue
+            normalized = _normalize_risk(value, partial=True)
+            if normalized:
+                app_risk[app_key] = normalized
+    out["app_risk"] = app_risk
+    out["timezone"] = "Asia/Shanghai"
+    return out
+
+
+def load_settings(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    def _load(c: sqlite3.Connection) -> dict[str, Any]:
+        row = c.execute("SELECT value FROM settings WHERE key = 'schedule'").fetchone()
+        stored: dict[str, Any] = {}
+        if row:
+            try:
+                loaded = json.loads(row["value"])
+                if isinstance(loaded, dict):
+                    stored = loaded
+                    # Previous versions pre-filled the local proxy on three international presets.
+                    if "international_proxy" not in stored:
+                        for key in INTERNATIONAL_APPS:
+                            if (stored.get("app_proxies") or {}).get(key) == LOCAL_PROXY:
+                                stored["app_proxies"].pop(key)
+            except (ValueError, TypeError):
+                stored = {}
+        try:
+            return normalize_settings(stored)
+        except ValueError:
+            # 手改数据库或旧版本脏数据：只保留安全的调度字段，其余回落默认值
+            safe = {
+                key: stored.get(key)
+                for key in ("checkin_enabled", "checkin_times", "test_enabled", "test_times")
+                if key in stored
+            }
+            try:
+                return normalize_settings(safe)
+            except ValueError:
+                return copy.deepcopy(DEFAULT_SETTINGS)
+
+    if conn is not None:
+        return _load(conn)
+    with db() as c:
+        return _load(c)
+
+
+def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    current = load_settings()
+    normalized = normalize_settings(settings, base=current)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('schedule', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (json.dumps(normalized, ensure_ascii=False),),
+        )
+    return normalized
+
+
+def resolve_risk(settings: dict[str, Any] | None, app: str) -> dict[str, Any]:
+    settings = settings or load_settings()
+    risk = dict(DEFAULT_RISK)
+    risk.update(settings.get("risk") or {})
+    override = (settings.get("app_risk") or {}).get(app)
+    if isinstance(override, dict):
+        risk.update(override)
+    return risk
+
+
+def is_international(app: str, profile: dict[str, Any] | None = None) -> bool:
+    if app in INTERNATIONAL_APPS:
+        return True
+    profile = profile or {}
+    if profile.get("region") in ("global", "international", "国际"):
+        return True
+    for field in ("endpoint", "base_url"):
+        try:
+            host = (urlsplit(str(profile.get(field) or "")).hostname or "").rstrip(".")
+        except ValueError:
+            continue
+        if any(host == domain or host.endswith("." + domain)
+               for domain in ("trae.ai", "qoder.sh", "qoder.com", "workbuddy.ai", "codebuddy.ai")):
+            return True
+    return False
+
+
+def resolve_proxies(settings: dict[str, Any] | None, app: str, profile: dict[str, Any] | None = None) -> list[str]:
+    settings = settings or load_settings()
+    international = is_international(app, profile)
+    if not international and app in (settings.get("direct_apps") or []):
+        return []
+    default = (settings.get("international_proxy") or LOCAL_PROXY) if international else settings.get("default_proxy", "")
+    raw = (settings.get("app_proxies") or {}).get(app) or default
+    return [part.strip() for part in str(raw).splitlines() if part.strip()]
+
+
+@contextmanager
+def db() -> Iterator[sqlite3.Connection]:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(DATA_DIR, 0o700)
+    except OSError:
+        pass
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 15000")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(DATA_DIR, 0o700)
+    except OSError:
+        pass
+    with db() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app TEXT NOT NULL,
+                name TEXT NOT NULL,
+                credential TEXT NOT NULL,
+                profile TEXT NOT NULL DEFAULT '{}',
+                enabled_checkin INTEGER NOT NULL DEFAULT 1,
+                enabled_test INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(app, name)
+            );
+
+            CREATE TABLE IF NOT EXISTS runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                trigger TEXT NOT NULL,
+                status TEXT NOT NULL,
+                result TEXT NOT NULL,
+                message TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '{}',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_runs_account_kind
+                ON runs(account_id, kind, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_runs_account_recent ON runs(account_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS schedule_marks (
+                account_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                day TEXT NOT NULL,
+                slot TEXT NOT NULL,
+                PRIMARY KEY(account_id, kind, day, slot)
+            );
+
+            CREATE TABLE IF NOT EXISTS cooldowns (
+                account_id INTEGER PRIMARY KEY,
+                until_ts REAL NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS chats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL,
+                model TEXT NOT NULL DEFAULT '',
+                prompt TEXT NOT NULL DEFAULT '',
+                response TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'success',
+                error TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                credits REAL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chats_account
+                ON chats(account_id, id DESC);
+            """
+        )
+        if "rules" not in {row["name"] for row in conn.execute("PRAGMA table_info(accounts)")}:
+            conn.execute("ALTER TABLE accounts ADD COLUMN rules TEXT NOT NULL DEFAULT '{}'")
+    try:
+        os.chmod(DB_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def _json_loads(text: str | None, fallback: Any) -> Any:
+    if not text:
+        return fallback
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError):
+        return fallback
+    return value if isinstance(value, type(fallback)) else fallback
+
+
+def row_to_run(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "account_id": row["account_id"],
+        "kind": row["kind"],
+        "trigger": row["trigger"],
+        "status": row["status"],
+        "result": row["result"],
+        "message": row["message"],
+        "details": _json_loads(row["details"], {}),
+        "duration_ms": row["duration_ms"],
+        "created_at": row["created_at"],
+    }
+
+
+def _latest_run(conn: sqlite3.Connection, account_id: int, kind: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM runs WHERE account_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+        (account_id, kind),
+    ).fetchone()
+    return row_to_run(row) if row else None
+
+
+def _token_hint(credential: dict[str, Any]) -> str:
+    token = credential.get("api_key") or credential.get("accessToken") or credential.get("token") or credential.get("access_token") or ""
+    if isinstance(token, str) and token:
+        tail = token[-4:] if len(token) > 4 else ""
+        return "尾号 ••••" + tail
+    return "已保存"
+
+
+def relay_has_session(app: str, credential: dict[str, Any]) -> bool:
+    if app == "newapi":
+        return bool(credential.get("cookie") or credential.get("token"))
+    if app == "sub2api":
+        return bool(credential.get("access_token"))
+    return True
+
+
+def _public_relay_keys(credential: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_keys = credential.get("relay_keys")
+    if not isinstance(raw_keys, list):
+        return []
+    bound_ids = {str(item) for item in (credential.get("bound_key_ids") or [])}
+    active_id = str(credential.get("active_key_id") or "")
+    out: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_keys):
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "")
+        if not key:
+            continue
+        kid = str(item.get("id") or index)
+        tail = key[-4:] if len(key) > 4 else ""
+        out.append(
+            {
+                "id": kid,
+                "name": str(item.get("name") or item.get("group") or f"Key {index + 1}")[:60],
+                "hint": "尾号 ••••" + tail if tail else "已保存",
+                "group": item.get("group") if isinstance(item.get("group"), str) else "",
+                "multiplier": item.get("multiplier"),
+                "bound": kid in bound_ids,
+                "active": kid == active_id,
+            }
+        )
+    return out
+
+
+def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        credential = json.loads(row["credential"])
+    except (ValueError, TypeError):
+        credential = {}
+    if not isinstance(credential, dict):
+        credential = {}
+    profile = _json_loads(row["profile"], {})
+    account = {
+        "id": row["id"],
+        "app": row["app"],
+        "name": row["name"],
+        "profile": profile,
+        "credential_hint": _token_hint(credential),
+        "rules": _json_loads(row["rules"], {}),
+        "key_multiplier": credential.get("key_multiplier"),
+        "checkin_supported": relay_has_session(row["app"], credential),
+        "keys": _public_relay_keys(credential),
+        "enabled_checkin": bool(row["enabled_checkin"]),
+        "enabled_test": bool(row["enabled_test"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "latest_test": _latest_run(conn, row["id"], "test"),
+        "latest_checkin": _latest_run(conn, row["id"], "checkin"),
+    }
+    latest = account["latest_checkin"]
+    account["checked_today"] = bool(
+        latest
+        and str(latest.get("created_at", "")).startswith(today_str())
+        and latest.get("status") in ("success", "already")
+    )
+    try:
+        cd = conn.execute(
+            "SELECT until_ts, reason FROM cooldowns WHERE account_id = ?", (row["id"],)
+        ).fetchone()
+    except sqlite3.Error:
+        cd = None
+    if cd and float(cd["until_ts"]) > time.time():
+        account["cooldown_until"] = float(cd["until_ts"])
+        account["cooldown_reason"] = cd["reason"]
+    else:
+        account["cooldown_until"] = None
+        account["cooldown_reason"] = ""
+    try:
+        chat_row = conn.execute(
+            "SELECT * FROM chats WHERE account_id = ? ORDER BY id DESC LIMIT 1", (row["id"],)
+        ).fetchone()
+    except sqlite3.Error:
+        chat_row = None
+    account["latest_chat"] = row_to_chat(chat_row) if chat_row else None
+    return account
+
+
+def list_accounts() -> list[dict[str, Any]]:
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
+        return [row_to_account(conn, row) for row in rows]
+
+
+def get_account(account_id: int) -> dict[str, Any] | None:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if not row:
+            return None
+        return row_to_account(conn, row)
+
+
+def get_account_secret(account_id: int) -> dict[str, Any] | None:
+    """内部使用：包含凭据，禁止直接返回给 API。"""
+    with db() as conn:
+        row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if not row:
+            return None
+        credential = _json_loads(row["credential"], {})
+        profile = _json_loads(row["profile"], {})
+        return {
+            "id": row["id"],
+            "app": row["app"],
+            "name": row["name"],
+            "credential": credential,
+            "profile": profile,
+            "rules": _json_loads(row["rules"], {}),
+            "enabled_checkin": bool(row["enabled_checkin"]),
+            "enabled_test": bool(row["enabled_test"]),
+        }
+
+
+def create_account(
+    app: str, name: str, credential: dict[str, Any], profile: dict[str, Any]
+) -> int:
+    ts = now_str()
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO accounts(app, name, credential, profile, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (
+                app,
+                name,
+                json.dumps(credential, ensure_ascii=False),
+                json.dumps(profile, ensure_ascii=False),
+                ts,
+                ts,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def update_account(
+    account_id: int,
+    *,
+    name: str | None = None,
+    credential: dict[str, Any] | None = None,
+    profile: dict[str, Any] | None = None,
+    enabled_checkin: bool | None = None,
+    enabled_test: bool | None = None,
+    rules: dict[str, Any] | None = None,
+) -> None:
+    fields: list[str] = []
+    values: list[Any] = []
+    if rules is not None:
+        fields.append("rules = ?")
+        values.append(json.dumps(rules, ensure_ascii=False))
+    if name is not None:
+        fields.append("name = ?")
+        values.append(name)
+    if credential is not None:
+        fields.append("credential = ?")
+        values.append(json.dumps(credential, ensure_ascii=False))
+    if profile is not None:
+        fields.append("profile = ?")
+        values.append(json.dumps(profile, ensure_ascii=False))
+    if enabled_checkin is not None:
+        fields.append("enabled_checkin = ?")
+        values.append(1 if enabled_checkin else 0)
+    if enabled_test is not None:
+        fields.append("enabled_test = ?")
+        values.append(1 if enabled_test else 0)
+    if not fields:
+        return
+    fields.append("updated_at = ?")
+    values.append(now_str())
+    values.append(account_id)
+    with db() as conn:
+        conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", values)
+
+
+def delete_account(account_id: int) -> bool:
+    with db() as conn:
+        cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+        return cur.rowcount > 0
+
+
+def insert_run(
+    account_id: int,
+    kind: str,
+    trigger: str,
+    status: str,
+    result: str,
+    message: str,
+    details: dict[str, Any],
+    duration_ms: int,
+) -> dict[str, Any]:
+    created_at = now_str()
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO runs(account_id, kind, trigger, status, result, message, details, "
+            "duration_ms, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                account_id,
+                kind,
+                trigger,
+                status,
+                result,
+                message,
+                json.dumps(details or {}, ensure_ascii=False),
+                max(0, int(duration_ms)),
+                created_at,
+            ),
+        )
+        row = conn.execute("SELECT * FROM runs WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return row_to_run(row)
+
+
+def list_runs(account_id: int | None = None, limit: int = 30) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), 200))
+    with db() as conn:
+        if account_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE account_id = ? ORDER BY id DESC LIMIT ?",
+                (account_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [row_to_run(row) for row in rows]
+
+
+def account_ids_for_kind(kind: str) -> list[int]:
+    column = "enabled_checkin" if kind == "checkin" else "enabled_test"
+    with db() as conn:
+        rows = conn.execute(
+            f"SELECT id FROM accounts WHERE {column} = 1 ORDER BY id ASC"
+        ).fetchall()
+        return [int(row["id"]) for row in rows]
+
+
+def scheduling_accounts() -> list[dict[str, Any]]:
+    with db() as conn:
+        rows = conn.execute("SELECT id, app, credential, enabled_test, enabled_checkin, rules FROM accounts ORDER BY id")
+        out = []
+        for row in rows:
+            item = dict(row)
+            credential = _json_loads(item.pop("credential"), {})
+            out.append({
+                **item,
+                "rules": _json_loads(item["rules"], {}),
+                "checkin_supported": relay_has_session(item["app"], credential),
+            })
+        return out
+
+
+def recent_runs(account_ids: list[int], limit: int = 60) -> dict[int, list[dict[str, Any]]]:
+    """Recent dialogue-test results only; check-in and status checks are excluded."""
+    with db() as conn:
+        return {aid: [row_to_run(row) for row in conn.execute(
+            "SELECT * FROM runs WHERE account_id = ? AND kind = 'chat' ORDER BY id DESC LIMIT ?",
+            (aid, limit),
+        )][::-1] for aid in account_ids}
+
+
+def all_account_ids() -> list[int]:
+    with db() as conn:
+        rows = conn.execute("SELECT id FROM accounts ORDER BY id ASC").fetchall()
+        return [int(row["id"]) for row in rows]
+
+
+def claim_schedule_mark(account_id: int, kind: str, day: str, slot: str) -> bool:
+    """原子占位：同一账户同一任务同一分钟只触发一次（服务重启也不会重复）。"""
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO schedule_marks(account_id, kind, day, slot) VALUES(?, ?, ?, ?)",
+            (account_id, kind, day, slot),
+        )
+        return cur.rowcount > 0
+
+
+def cleanup_marks(keep_days: int = 7) -> None:
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM schedule_marks WHERE day < date('now', ?)",
+            (f"-{int(keep_days)} days",),
+        )
+
+
+def set_cooldown(account_id: int, until_ts: float, reason: str) -> None:
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO cooldowns(account_id, until_ts, reason, updated_at) "
+            "VALUES(?, ?, ?, ?) ON CONFLICT(account_id) DO UPDATE SET "
+            "until_ts = excluded.until_ts, reason = excluded.reason, updated_at = excluded.updated_at",
+            (account_id, float(until_ts), str(reason)[:200], now_str()),
+        )
+
+
+def get_cooldown(account_id: int) -> dict[str, Any] | None:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT until_ts, reason, updated_at FROM cooldowns WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "until_ts": float(row["until_ts"]),
+            "reason": row["reason"],
+            "updated_at": row["updated_at"],
+        }
+
+
+def clear_cooldown(account_id: int) -> None:
+    with db() as conn:
+        conn.execute("DELETE FROM cooldowns WHERE account_id = ?", (account_id,))
+
+
+def row_to_chat(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "account_id": row["account_id"],
+        "model": row["model"],
+        "prompt": row["prompt"],
+        "response": row["response"],
+        "status": row["status"],
+        "error": row["error"],
+        "duration_ms": row["duration_ms"],
+        "tokens": row["tokens"],
+        "credits": row["credits"],
+        "created_at": row["created_at"],
+    }
+
+
+def insert_chat(
+    account_id: int,
+    model: str,
+    prompt: str,
+    response: str,
+    status: str,
+    error: str,
+    duration_ms: int,
+    tokens: int,
+    credits: float | None,
+) -> dict[str, Any]:
+    created_at = now_str()
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO chats(account_id, model, prompt, response, status, error, duration_ms, "
+            "tokens, credits, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                account_id,
+                model,
+                prompt,
+                response,
+                status,
+                error,
+                max(0, int(duration_ms)),
+                max(0, int(tokens or 0)),
+                credits,
+                created_at,
+            ),
+        )
+        row = conn.execute("SELECT * FROM chats WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return row_to_chat(row)
+
+
+def list_chats(account_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), 100))
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM chats WHERE account_id = ? ORDER BY id DESC LIMIT ?",
+            (account_id, limit),
+        ).fetchall()
+        return [row_to_chat(row) for row in rows]
+
+
+def status_runs(days: int = 60, limit: int = 5000) -> list[dict[str, Any]]:
+    days = max(1, min(int(days), 120))
+    since = (now_cn() - timedelta(days=days - 1)).strftime("%Y-%m-%d 00:00:00")
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT r.*, a.app AS account_app, a.name AS account_name "
+            "FROM runs r JOIN accounts a ON a.id = r.account_id "
+            "WHERE r.created_at >= ? ORDER BY r.id ASC LIMIT ?",
+            (since, max(1, min(int(limit), 20000))),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = row_to_run(row)
+            item["app"] = row["account_app"]
+            item["account_name"] = row["account_name"]
+            out.append(item)
+        return out
