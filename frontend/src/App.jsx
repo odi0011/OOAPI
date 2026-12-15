@@ -1,6 +1,6 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Avatar, Button, Card, Empty, Flex, FloatButton, Layout, Modal, Result, Skeleton, Spin, Tag,
+  Alert, App as AntApp, Avatar, Button, Card, Empty, Flex, FloatButton, Layout, Modal, Result, Skeleton, Spin, Tag, Tooltip,
 } from 'antd';
 import { LogoutOutlined, PlusOutlined, SettingOutlined, UserOutlined } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
@@ -21,7 +21,7 @@ function hasPermission(user, perm) {
   return Array.isArray(user.permissions) && user.permissions.includes(perm);
 }
 
-function useDashboard(enabled, onUnauthorized) {
+function useDashboard(enabled) {
   const [data, setData] = useState(null);
   const [status, setStatus] = useState(null);
   const [error, setError] = useState('');
@@ -44,14 +44,11 @@ function useDashboard(enabled, onUnauthorized) {
     current.current = null;
     setRefreshing(false);
     const reason = overview.reason || history.reason;
-    if (reason?.status === 401) {
-      onUnauthorized();
-      return;
-    }
+    if (reason?.status === 401) return;
     if (overview.status === 'fulfilled') setData(overview.value);
     if (history.status === 'fulfilled') setStatus(history.value);
     setError(reason?.name === 'AbortError' ? '请求超时' : reason?.message || '');
-  }, [enabled, onUnauthorized]);
+  }, [enabled]);
 
   useEffect(() => {
     if (!enabled) {
@@ -99,7 +96,8 @@ export default function ODAIApp() {
     setPanel(null);
     setAvatarModal(false);
     setAuth((prev) => ({ ...prev, loading: false, user: null }));
-  }, []);
+    loadAuth();
+  }, [loadAuth]);
   useEffect(() => {
     setUnauthorizedHandler(handleUnauthorized);
     return () => setUnauthorizedHandler(null);
@@ -115,7 +113,7 @@ export default function ODAIApp() {
   const canManageUsers = hasPermission(user, 'users:manage');
   const canManageAccount = canUpdate || canDelete || canExecute;
 
-  const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead), handleUnauthorized);
+  const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead));
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
   const [panel, setPanel] = useState(null);
@@ -255,21 +253,27 @@ export default function ODAIApp() {
         <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
         {user && (
           <Flex justify="flex-end" align="center" gap={8} style={{ marginBottom: 16 }}>
-            <Button type="text" size="small" onClick={openAvatarModal} style={{ height: 'auto', padding: '2px 6px' }}>
-              <Flex align="center" gap={6}>
-                <Avatar size={26} src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
-                <span>{user.username}</span>
-                <Tag color={user.role === 'superadmin' ? 'blue' : 'default'} bordered={false} style={{ marginInlineEnd: 0 }}>
-                  {user.role === 'superadmin' ? '超级管理员' : '普通用户'}
-                </Tag>
-              </Flex>
-            </Button>
+            <Tooltip title="点击修改头像">
+              <Button
+                type="text"
+                size="small"
+                aria-label="修改头像"
+                onClick={openAvatarModal}
+                style={{ height: 'auto', padding: '2px 6px' }}
+              >
+                <Flex align="center" gap={6}>
+                  <Avatar size={26} alt={user.username} src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
+                  <span>{user.username}</span>
+                  <Tag color={user.role === 'superadmin' ? 'blue' : 'default'} bordered={false} style={{ marginInlineEnd: 0 }}>
+                    {user.role === 'superadmin' ? '超级管理员' : '普通用户'}
+                  </Tag>
+                </Flex>
+              </Button>
+            </Tooltip>
             <Button size="small" icon={<LogoutOutlined aria-hidden />} onClick={logout}>退出登录</Button>
           </Flex>
         )}
-        {auth.loading ? (
-          <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card>
-        ) : !user ? (
+        {auth.loading || !user ? (
           <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card>
         ) : !canRead ? (
           <Result status="403" title="暂无查看权限" subTitle="请联系超级管理员为您分配查看权限" />

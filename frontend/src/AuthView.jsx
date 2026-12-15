@@ -86,7 +86,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
       keyboard={false}
       footer={null}
       width={440}
-      title="ODAI 账号登录"
+      title={mode === 'login' ? '登录 ODAI' : '注册 ODAI'}
       destroyOnHidden
     >
       <Flex vertical gap={12}>
@@ -96,7 +96,10 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
         <Tabs
           centered
           activeKey={mode}
-          onChange={(key) => { setMode(key); form.resetFields(['confirm', 'email_code']); }}
+          onChange={(key) => {
+            setMode(key);
+            form.resetFields(['confirm', 'email_code']);
+          }}
           items={tabItems}
         />
         <Form form={form} layout="vertical" requiredMark={false} onFinish={submit} disabled={loading}>

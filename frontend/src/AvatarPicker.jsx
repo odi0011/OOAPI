@@ -66,16 +66,17 @@ export default function AvatarPicker({ library = [], count = 6, value, onChange,
           </Button>
         )}
       </Flex>
-      <Flex wrap gap={10}>
-        {choices.map((src) => {
+      <Flex wrap gap={10} role="radiogroup" aria-label="选择头像">
+        {choices.map((src, index) => {
           const selected = value === src;
           return (
             <Button
               key={src}
               type="text"
+              role="radio"
               disabled={disabled}
-              aria-label="选择该头像"
-              aria-pressed={selected}
+              aria-label={`选择第 ${index + 1} 个头像`}
+              aria-checked={selected}
               onClick={() => onChange?.(src)}
               style={{
                 padding: 3,
@@ -85,9 +86,10 @@ export default function AvatarPicker({ library = [], count = 6, value, onChange,
                 border: `2px solid ${selected ? token.colorPrimary : 'transparent'}`,
               }}
             >
-              <Avatar size={46} src={src} />
+              <Avatar size={46} alt={`头像 ${index + 1}`} src={src} />
               {selected && (
                 <CheckCircleFilled
+                  aria-hidden
                   style={{
                     position: 'absolute',
                     right: 0,

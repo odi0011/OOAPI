@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import {
-  App as AntApp, Avatar, Button, Divider, Flex, Form, Input, InputNumber, Popconfirm, Select, Switch, Typography, Upload,
+  Alert, App as AntApp, Avatar, Button, Divider, Flex, Form, Input, InputNumber, Popconfirm, Select, Switch, Typography, Upload,
 } from 'antd';
 import { DeleteOutlined, PlusOutlined, SendOutlined, UndoOutlined, UploadOutlined } from '@ant-design/icons';
 import { api } from './api';
 
 const DEFAULT_AVATARS = Array.from({ length: 10 }, (_, idx) => `/static/avatars/anime-${String(idx + 1).padStart(2, '0')}.svg`);
+const VALID_AVATAR_RE = /^(\/static\/|https?:\/\/|data:image\/)/i;
+const DEFAULT_SMTP_PORTS = { ssl: 465, starttls: 587, none: 25 };
 
 function AvatarLibraryField({ value = [], onChange }) {
   const { message } = AntApp.useApp();
@@ -14,16 +16,21 @@ function AvatarLibraryField({ value = [], onChange }) {
 
   function addSrc(src) {
     const clean = String(src || '').trim();
-    if (!clean) return;
+    if (!clean) return false;
+    if (!VALID_AVATAR_RE.test(clean)) {
+      message.error('头像地址需以 /static/、http(s):// 或 data:image/ 开头');
+      return false;
+    }
     if (list.includes(clean)) {
       message.info('该头像已在头像库中');
-      return;
+      return false;
     }
     if (list.length >= 60) {
       message.error('头像库最多支持 60 个头像');
-      return;
+      return false;
     }
     onChange?.([...list, clean]);
+    return true;
   }
 
   function removeAt(src) {
@@ -43,8 +50,13 @@ function AvatarLibraryField({ value = [], onChange }) {
     reader.onload = () => {
       if (typeof reader.result === 'string') addSrc(reader.result);
     };
+    reader.onerror = () => message.error('读取图片失败，请重试');
     reader.readAsDataURL(file);
     return false;
+  }
+
+  function handleAddUrl() {
+    if (addSrc(urlInput)) setUrlInput('');
   }
 
   return (
@@ -56,14 +68,14 @@ function AvatarLibraryField({ value = [], onChange }) {
         </Popconfirm>
       </Flex>
       <Flex wrap gap={10}>
-        {list.map((src) => (
+        {list.map((src, idx) => (
           <Flex key={src} vertical align="center" gap={4}>
-            <Avatar size={48} src={src} />
+            <Avatar size={48} alt={`头像 ${idx + 1}`} src={src} />
             <Button
               size="small"
               type="text"
               danger
-              aria-label="删除头像"
+              aria-label={`删除第 ${idx + 1} 个头像`}
               icon={<DeleteOutlined aria-hidden />}
               onClick={() => removeAt(src)}
             />
@@ -73,12 +85,13 @@ function AvatarLibraryField({ value = [], onChange }) {
       <Flex gap={8} wrap>
         <Input
           style={{ flex: 1, minWidth: 200 }}
+          aria-label="头像图片地址"
           placeholder="输入图片 URL 或 /static/avatars/..."
           value={urlInput}
           onChange={(e) => setUrlInput(e.target.value)}
-          onPressEnter={() => { addSrc(urlInput); setUrlInput(''); }}
+          onPressEnter={handleAddUrl}
         />
-        <Button icon={<PlusOutlined aria-hidden />} onClick={() => { addSrc(urlInput); setUrlInput(''); }}>
+        <Button icon={<PlusOutlined aria-hidden />} onClick={handleAddUrl}>
           添加链接
         </Button>
         <Upload accept="image/*" showUploadList={false} beforeUpload={handleUpload}>
@@ -90,6 +103,12 @@ function AvatarLibraryField({ value = [], onChange }) {
 }
 
 export function RegistrationSettings() {
+  const form = Form.useFormInstance();
+  const requireEmail = Form.useWatch(['auth', 'require_email_verification'], form);
+  const smtpEnabled = Form.useWatch(['smtp', 'enabled'], form);
+  const smtpHost = Form.useWatch(['smtp', 'host'], form);
+  const smtpMissing = Boolean(requireEmail) && (!smtpEnabled || !String(smtpHost || '').trim());
+
   return (
     <Flex vertical gap={12}>
       <Form.Item name={['auth', 'registration_enabled']} label="允许新用户注册" valuePropName="checked">
@@ -103,6 +122,9 @@ export function RegistrationSettings() {
       >
         <Switch />
       </Form.Item>
+      {smtpMissing && (
+        <Alert type="warning" showIcon message="已开启注册邮箱验证，但尚未在「SMTP 邮件」中启用或填写服务器地址" />
+      )}
       <Form.Item
         name={['auth', 'avatar_choice_count']}
         label="注册/修改时展示头像数量"
@@ -156,6 +178,12 @@ export function SmtpSettings({ hasPassword }) {
         </Form.Item>
         <Form.Item name={['smtp', 'security']} label="加密方式" style={{ flex: 1, minWidth: 120 }}>
           <Select
+            onChange={(nextSec) => {
+              const curPort = Number(form.getFieldValue(['smtp', 'port']));
+              if (!curPort || Object.values(DEFAULT_SMTP_PORTS).includes(curPort)) {
+                form.setFieldValue(['smtp', 'port'], DEFAULT_SMTP_PORTS[nextSec] || 465);
+              }
+            }}
             options={[
               { value: 'ssl', label: 'SSL/TLS' },
               { value: 'starttls', label: 'STARTTLS' },
@@ -187,9 +215,11 @@ export function SmtpSettings({ hasPassword }) {
       <Form.Item label="测试发信" style={{ marginBottom: 0 }}>
         <Flex gap={8}>
           <Input
+            aria-label="测试收件邮箱"
             placeholder="输入收件邮箱测试当前 SMTP 配置"
             value={testEmail}
             onChange={(e) => setTestEmail(e.target.value)}
+            onPressEnter={sendTest}
           />
           <Button icon={<SendOutlined aria-hidden />} loading={testing} onClick={sendTest}>
             发送测试邮件

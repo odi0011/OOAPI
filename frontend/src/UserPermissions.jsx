@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, App as AntApp, Checkbox, Flex, Select, Switch, Table, Tag, Typography } from 'antd';
+import { Alert, App as AntApp, Avatar, Checkbox, Flex, Select, Switch, Table, Tag, Typography } from 'antd';
+import { UserOutlined } from '@ant-design/icons';
 import { api } from './api';
 
 export default function UserPermissions({ currentUserId }) {
@@ -46,11 +47,17 @@ export default function UserPermissions({ currentUserId }) {
       title: '用户',
       dataIndex: 'username',
       key: 'username',
-      width: 120,
+      width: 170,
       render: (name, row) => (
-        <Flex align="center" gap={6} wrap>
-          <Typography.Text strong>{name}</Typography.Text>
-          {row.id === currentUserId && <Tag color="blue" bordered={false}>当前</Tag>}
+        <Flex align="center" gap={8}>
+          <Avatar size={28} alt={name} src={row.avatar || undefined} icon={<UserOutlined aria-hidden />} />
+          <Flex vertical style={{ minWidth: 0 }}>
+            <Flex align="center" gap={6} wrap>
+              <Typography.Text strong ellipsis>{name}</Typography.Text>
+              {row.id === currentUserId && <Tag color="blue" bordered={false} style={{ marginInlineEnd: 0 }}>当前</Tag>}
+            </Flex>
+            {row.email && <Typography.Text type="secondary" style={{ fontSize: 12 }} ellipsis>{row.email}</Typography.Text>}
+          </Flex>
         </Flex>
       ),
     },
@@ -62,6 +69,7 @@ export default function UserPermissions({ currentUserId }) {
       render: (role, row) => (
         <Select
           size="small"
+          aria-label={`${row.username} 角色`}
           style={{ width: 112 }}
           value={role}
           disabled={savingId === row.id}
@@ -94,6 +102,7 @@ export default function UserPermissions({ currentUserId }) {
       render: (enabled, row) => (
         <Switch
           size="small"
+          aria-label={`启用 ${row.username}`}
           checked={enabled}
           loading={savingId === row.id}
           onChange={(nextEnabled) => patchUser(row.id, { enabled: nextEnabled })}
