@@ -1,19 +1,26 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Button, Card, Empty, Flex, FloatButton, Layout, Result, Skeleton, Spin,
+  Alert, App as AntApp, Button, Card, Empty, Flex, FloatButton, Layout, Result, Skeleton, Spin, Tag,
 } from 'antd';
-import { PlusOutlined, SettingOutlined } from '@ant-design/icons';
+import { LogoutOutlined, PlusOutlined, SettingOutlined, UserOutlined } from '@ant-design/icons';
 import { api, consumeSSE } from './api';
 import { DEFAULT_PROMPT } from './shared';
 import { AccountCard, Tools } from './Dashboard';
 import { useModels } from './Models';
+import AuthView from './AuthView';
 
 const AccountDetail = lazy(() => import('./AccountDetail'));
 const ConnectionTest = lazy(() => import('./ConnectionTest'));
 const AccountEditor = lazy(() => import('./AccountEditor'));
 const Settings = lazy(() => import('./Settings'));
 
-function useDashboard() {
+function hasPermission(user, perm) {
+  if (!user) return false;
+  if (user.role === 'superadmin') return true;
+  return Array.isArray(user.permissions) && user.permissions.includes(perm);
+}
+
+function useDashboard(enabled, onUnauthorized) {
   const [data, setData] = useState(null);
   const [status, setStatus] = useState(null);
   const [error, setError] = useState('');
@@ -21,6 +28,7 @@ function useDashboard() {
   const current = useRef(null);
 
   const refresh = useCallback(async (manual = false) => {
+    if (!enabled) return;
     current.current?.abort();
     const controller = new AbortController();
     current.current = controller;
@@ -34,13 +42,23 @@ function useDashboard() {
     if (controller !== current.current) return;
     current.current = null;
     setRefreshing(false);
+    const reason = overview.reason || history.reason;
+    if (reason?.status === 401) {
+      onUnauthorized();
+      return;
+    }
     if (overview.status === 'fulfilled') setData(overview.value);
     if (history.status === 'fulfilled') setStatus(history.value);
-    const reason = overview.reason || history.reason;
     setError(reason?.name === 'AbortError' ? '请求超时' : reason?.message || '');
-  }, []);
+  }, [enabled, onUnauthorized]);
 
   useEffect(() => {
+    if (!enabled) {
+      setData(null);
+      setStatus(null);
+      setError('');
+      return undefined;
+    }
     refresh();
     const update = () => { if (!document.hidden && !current.current) refresh(); };
     const timer = setInterval(update, 10000);
@@ -51,13 +69,37 @@ function useDashboard() {
       current.current?.abort();
       current.current = null;
     };
-  }, [refresh]);
+  }, [enabled, refresh]);
   return { data, status, error, refresh, refreshing };
 }
 
 export default function ODAIApp() {
   const { message } = AntApp.useApp();
-  const { data, status, error, refresh, refreshing } = useDashboard();
+  const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true });
+  const loadAuth = useCallback(async () => {
+    try {
+      const res = await api('/api/auth/me');
+      setAuth({ loading: false, user: res.user || null, hasUsers: Boolean(res.has_users) });
+    } catch {
+      setAuth({ loading: false, user: null, hasUsers: true });
+    }
+  }, []);
+  useEffect(() => { loadAuth(); }, [loadAuth]);
+  const handleUnauthorized = useCallback(() => {
+    setAuth((prev) => ({ ...prev, loading: false, user: null }));
+  }, []);
+
+  const user = auth.user;
+  const canRead = hasPermission(user, 'accounts:read');
+  const canCreate = hasPermission(user, 'accounts:create');
+  const canUpdate = hasPermission(user, 'accounts:update');
+  const canDelete = hasPermission(user, 'accounts:delete');
+  const canExecute = hasPermission(user, 'accounts:execute');
+  const canManageSettings = hasPermission(user, 'settings:manage');
+  const canManageUsers = hasPermission(user, 'users:manage');
+  const canManageAccount = canUpdate || canDelete || canExecute;
+
+  const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead), handleUnauthorized);
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
   const [panel, setPanel] = useState(null);
@@ -78,16 +120,25 @@ export default function ODAIApp() {
     return fields.some((s) => String(s ?? '').toLowerCase().includes(query.trim().toLowerCase()));
   });
   const close = () => setPanel(null);
-  const add = () => setPanel({ type: 'editor' });
-  const edit = (account) => setPanel({ type: 'editor', id: account.id });
-  const settings = () => setPanel({ type: 'settings' });
+  const add = () => { if (canCreate) setPanel({ type: 'editor' }); };
+  const edit = (account) => { if (canUpdate) setPanel({ type: 'editor', id: account.id }); };
+  const settings = () => { if (canManageSettings) setPanel({ type: 'settings' }); };
   const clearFilters = () => { setFilter('all'); setQuery(''); };
   const openAccount = (account, tab, model) => {
     if (tab === 'test') {
-      setPanel({ type: 'test', id: account.id, model });
-    } else setPanel({ type: 'detail', tab, id: account.id });
+      if (canExecute) setPanel({ type: 'test', id: account.id, model });
+    } else if (canManageAccount) {
+      setPanel({ type: 'detail', tab, id: account.id });
+    }
   };
   const testPrompt = data?.settings.chat_prompt?.trim() || DEFAULT_PROMPT;
+
+  async function logout() {
+    try { await api('/api/auth/logout', { method: 'POST' }); } catch { /* ignore */ }
+    setPanel(null);
+    setAuth({ loading: false, user: null, hasUsers: true });
+    message.success('已退出登录');
+  }
 
   async function run(account, kind, options = {}) {
     const { id } = account;
@@ -158,12 +209,41 @@ export default function ODAIApp() {
     if (account?.id && !panel.id && data.settings.auto_test_after_add) run(account, 'test', { auto: true });
   }
 
+  if (auth.loading) {
+    return (
+      <Layout className="shell">
+        <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
+        <Spin fullscreen />
+      </Layout>
+    );
+  }
+
+  if (!user) {
+    return (
+      <>
+        <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
+        <AuthView
+          hasUsers={auth.hasUsers}
+          onAuth={(loggedInUser) => setAuth({ loading: false, user: loggedInUser, hasUsers: true })}
+        />
+      </>
+    );
+  }
+
   return (
     <Layout className="shell">
       <Layout.Content className="dashboard" aria-label="ODAI 账户面板">
         <h1 className="sr-only">ODAI</h1>
         <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
-        {!data ? error ? (
+        <Flex justify="flex-end" align="center" gap={8} style={{ marginBottom: 16 }}>
+          <Tag icon={<UserOutlined aria-hidden />} color={user.role === 'superadmin' ? 'blue' : 'default'} bordered={false}>
+            {user.username} · {user.role === 'superadmin' ? '超级管理员' : '普通用户'}
+          </Tag>
+          <Button size="small" icon={<LogoutOutlined aria-hidden />} onClick={logout}>退出登录</Button>
+        </Flex>
+        {!canRead ? (
+          <Result status="403" title="暂无查看权限" subTitle="请联系超级管理员为您分配查看权限" />
+        ) : !data ? error ? (
           <Result status="warning" title="加载失败" subTitle={error}
             extra={<Button loading={refreshing} onClick={() => refresh(true)}>重试</Button>} />
         ) : <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card> : (
@@ -176,33 +256,39 @@ export default function ODAIApp() {
               <Button size="small" onClick={clearFilters}>清空筛选</Button>
             </Flex>}
             {!shown.length && !!accounts.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的账户" />}
+            {!accounts.length && !canCreate && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无账户" />}
             <div className="account-grid">
               {shown.map((account) => (
                 <AccountCard key={account.id} account={account} app={appById.get(account.app)} today={data.today}
                   row={runsById.get(account.id)} stream={streams[account.id]} catalog={catalogs[account.id]}
                   icons={data.settings.model_icons} onReload={() => load(account.id, true)}
+                  canManageAccount={canManageAccount} canExecute={canExecute}
                   onOpen={(tab, model) => openAccount(account, tab, model)} />
               ))}
-              <Button type="dashed" className="add-account" aria-label="添加账户" onClick={add} icon={<PlusOutlined aria-hidden />} />
+              {canCreate && (
+                <Button type="dashed" className="add-account" aria-label="添加账户" onClick={add} icon={<PlusOutlined aria-hidden />} />
+              )}
             </div>
           </Flex>
         )}
       </Layout.Content>
-      {data && <FloatButton className="panel-actions" type="primary" aria-label="设置" tooltip="设置"
+      {data && canManageSettings && <FloatButton className="panel-actions" type="primary" aria-label="设置" tooltip="设置"
         icon={<SettingOutlined aria-hidden />} onClick={settings} />}
       <Suspense fallback={<Spin fullscreen delay={150} />}>
-        {panel?.type === 'editor' && <AccountEditor apps={apps} account={detail} initialApp={selected}
+        {panel?.type === 'editor' && (panel.id ? canUpdate : canCreate) && <AccountEditor apps={apps} account={detail} initialApp={selected}
           onClose={close} onSaved={saved} />}
-        {panel?.type === 'detail' && detail && <AccountDetail key={detail.id} account={detail}
+        {panel?.type === 'detail' && detail && canManageAccount && <AccountDetail key={detail.id} account={detail}
           app={appById.get(detail.app)} initialTab={panel.tab} stream={streams[detail.id]} settings={data.settings}
           catalog={catalogs[detail.id]} onReload={() => load(detail.id, true)}
+          canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute}
           onClose={close} onEdit={() => edit(detail)} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
-        {panel?.type === 'test' && detail && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
+        {panel?.type === 'test' && detail && canExecute && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
           prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
           icons={data.settings.model_icons} initialModel={panel.model || detail.rules?.test?.model}
           catalog={catalogs[detail.id]} onReload={() => load(detail.id, true)}
           onReset={() => openAccount(detail, 'test')} onStart={(options) => run(detail, 'test', options)} />}
-        {panel?.type === 'settings' && <Settings data={data} catalogs={catalogs} onClose={close}
+        {panel?.type === 'settings' && canManageSettings && <Settings data={data} catalogs={catalogs} onClose={close}
+          user={user} canManageUsers={canManageUsers}
           tools={<Tools data={data} selected={selected} onFilter={setFilter} query={query} onQuery={setQuery}
             batch={batch} onBatch={runAll} refreshing={refreshing} onClose={close}
             onRefresh={() => { refresh(true); accounts.forEach((a) => load(a.id, true)); }} />}

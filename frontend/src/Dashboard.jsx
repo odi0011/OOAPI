@@ -57,25 +57,32 @@ function CheckinTag({ account, today, stream }) {
   return <Tooltip title={tip}><Tag className="checkin-tag" bordered={false} color={color} icon={icons[color]}>{label}</Tag></Tooltip>;
 }
 
-export function AccountCard({ account, app, today, row, stream, catalog, icons, onReload, onOpen }) {
+export function AccountCard({ account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
+  const identityContent = <>
+    <AppIcon app={app} size={42} />
+    <Flex component="span" vertical align="start" className="identity-text">
+      <Text className="account-name" strong ellipsis={{ tooltip: account.name }}>{account.name}</Text>
+      <Flex component="span" align="center" gap={6} className="service-name">
+        <Text type="secondary" ellipsis>{app.short}</Text><Region app={app} />
+      </Flex>
+    </Flex>
+  </>;
   return <Card role="region" aria-label={`${account.name} · ${app.short}`} className={`account-card${stream ? ' streaming' : ''}`}>
     <Flex vertical className="card-stack">
       <Flex align="center" className="card-title">
-        <Button type="text" className="identity" onClick={() => onOpen('overview')}>
-          <AppIcon app={app} size={42} />
-          <Flex component="span" vertical align="start" className="identity-text">
-            <Text className="account-name" strong ellipsis={{ tooltip: account.name }}>{account.name}</Text>
-            <Flex component="span" align="center" gap={6} className="service-name">
-              <Text type="secondary" ellipsis>{app.short}</Text><Region app={app} />
-            </Flex>
-          </Flex>
-        </Button>
+        {canManageAccount ? (
+          <Button type="text" className="identity" onClick={() => onOpen('overview')}>{identityContent}</Button>
+        ) : (
+          <Flex align="center" className="identity">{identityContent}</Flex>
+        )}
         {account.checkin_supported !== false && <CheckinTag {...{ account, today, stream }} />}
-        <Button type="text" className="card-more" icon={<EllipsisOutlined aria-hidden />} aria-haspopup="dialog"
-          aria-label={`${account.name} 账户详情`} onClick={() => onOpen('overview')} />
+        {canManageAccount && (
+          <Button type="text" className="card-more" icon={<EllipsisOutlined aria-hidden />} aria-haspopup="dialog"
+            aria-label={`${account.name} 账户详情`} onClick={() => onOpen('overview')} />
+        )}
       </Flex>
       <AccountFacts {...{ account, app, catalog }} />
-      <ModelRow {...{ app, icons, catalog, onReload }} onTest={(model) => onOpen('test', model)} />
+      <ModelRow {...{ app, icons, catalog, onReload }} onTest={canExecute ? (model) => onOpen('test', model) : null} />
       <StatusBars name={account.name} row={row} />
     </Flex>
   </Card>;

@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { App as AntApp, Button, Checkbox, Flex, Form, Grid, Input, Modal, Select, Tabs, Typography } from 'antd';
-import { CalendarOutlined, ClockCircleOutlined, GlobalOutlined, PictureOutlined, SafetyOutlined, ThunderboltOutlined, ToolOutlined } from '@ant-design/icons';
+import { CalendarOutlined, ClockCircleOutlined, GlobalOutlined, PictureOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { appOptions, DEFAULT_PROMPT } from './shared';
 import TaskRule, { RiskFields, ruleError, systemRule, Toggle } from './TaskRule';
 import IconSettings from './IconSettings';
+import UserPermissions from './UserPermissions';
 
 function Scope({ apps, children }) {
   const [scope, setScope] = useState('all');
@@ -64,7 +65,7 @@ function Risk({ apps }) {
   </Flex>}</Scope>;
 }
 
-export default function Settings({ data, catalogs, onClose, onSaved, tools }) {
+export default function Settings({ data, catalogs, onClose, onSaved, tools, user, canManageUsers }) {
   const { settings, scheduler, apps, accounts } = data;
   const { message } = AntApp.useApp();
   const [form] = Form.useForm();
@@ -96,6 +97,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools }) {
     { key: 'proxy', label: '代理设置', icon: <GlobalOutlined aria-hidden />, children: <Proxy apps={apps} /> },
     { key: 'risk', label: '风控设置', icon: <SafetyOutlined aria-hidden />, children: <Risk apps={apps} /> },
     { key: 'tools', label: '筛选与批量操作', icon: <ToolOutlined aria-hidden />, children: tools },
+    ...(canManageUsers ? [{ key: 'users', label: '用户与权限', icon: <TeamOutlined aria-hidden />, children: <UserPermissions currentUserId={user?.id} /> }] : []),
   ];
   return <Modal title="设置" open centered className="panel-modal settings" width={860}
     onCancel={onClose} closable={!saving} maskClosable={!saving} keyboard={!saving} footer={

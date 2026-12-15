@@ -105,10 +105,13 @@ function initialRules(account, settings) {
 }
 
 export default function AccountDetail(props) {
-  const { account, app, settings, catalog, onReload, initialTab, onClose, onRun, onTest, stream, onRefresh, onEdit } = props;
+  const {
+    account, app, settings, catalog, onReload, initialTab, onClose, onRun, onTest, stream, onRefresh, onEdit,
+    canUpdate = true, canDelete = true, canExecute = true,
+  } = props;
   const { message } = AntApp.useApp();
   const [form] = Form.useForm();
-  const availableKinds = account.checkin_supported === false ? ['test'] : kinds;
+  const availableKinds = canUpdate ? (account.checkin_supported === false ? ['test'] : kinds) : [];
   const [initial] = useState(() => initialRules(account, settings));
   const [tab, setTab] = useState(() => (account.checkin_supported === false && initialTab === 'checkin'
     ? 'overview' : initialTab || 'overview'));
@@ -154,35 +157,35 @@ export default function AccountDetail(props) {
 
   const overview = <Flex vertical gap={18}>
     <AccountFacts detailed {...{ account, app, catalog }} />
-    {app.login_mode === 'relay' && <RelayKeyManager {...{ account, onRefresh, onReload }} />}
-    <ModelList app={app} catalog={catalog} icons={settings.model_icons} onReload={onReload} onTest={onTest} />
+    {canUpdate && app.login_mode === 'relay' && <RelayKeyManager {...{ account, onRefresh, onReload }} />}
+    <ModelList app={app} catalog={catalog} icons={settings.model_icons} onReload={onReload} onTest={canExecute ? onTest : null} />
     {account.cooldown_until * 1000 > Date.now() && <Alert type="warning" showIcon
       message={`冷却至 ${fmtClock(account.cooldown_until)} · ${account.cooldown_reason}`} />}
-    <Space wrap>
-      <Button onClick={onEdit} disabled={saving || !!stream} icon={<EditOutlined aria-hidden />}>编辑</Button>
-      {(account.app.startsWith('trae') || account.cooldown_until) && <Popconfirm title={`${resetLabel}？`} onConfirm={() => update('reset')}>
+    {(canUpdate || canDelete) && <Space wrap>
+      {canUpdate && <Button onClick={onEdit} disabled={saving || !!stream} icon={<EditOutlined aria-hidden />}>编辑</Button>}
+      {canUpdate && (account.app.startsWith('trae') || account.cooldown_until) && <Popconfirm title={`${resetLabel}？`} onConfirm={() => update('reset')}>
         <Button disabled={saving || !!stream}>{resetLabel}</Button>
       </Popconfirm>}
-      <Popconfirm title={`删除「${account.name}」？`} onConfirm={() => update('delete')} okText="删除" okButtonProps={{ danger: true }}>
+      {canDelete && <Popconfirm title={`删除「${account.name}」？`} onConfirm={() => update('delete')} okText="删除" okButtonProps={{ danger: true }}>
         <Button danger disabled={saving || !!stream} icon={<DeleteOutlined aria-hidden />}>删除</Button>
-      </Popconfirm>
-    </Space>
+      </Popconfirm>}
+    </Space>}
   </Flex>;
   return <Modal open centered className="panel-modal account-detail" width={680} onCancel={onClose}
     title={<Flex gap={10} align="center" className="modal-identity"><AppIcon app={app} size={34} />
       <Typography.Text strong ellipsis={{ tooltip: account.name }}>{account.name}</Typography.Text>
       <Typography.Text type="secondary" ellipsis>{app.short}</Typography.Text><Region app={app} /></Flex>}
     footer={<Flex gap={10} justify="end" wrap>
-      {dirty || availableKinds.includes(tab) ? <>
+      {canUpdate && (dirty || availableKinds.includes(tab)) ? <>
         <Button onClick={onClose}>取消</Button>
         <Button type="primary" loading={saving} onClick={() => update('save')}>保存配置</Button>
-      </> : <>
+      </> : canExecute ? <>
         <Button icon={<ThunderboltOutlined aria-hidden />} onClick={() => onTest()} disabled={stream?.kind === 'checkin'}>
           {stream?.kind === 'test' ? '查看测试' : '测试连接'}
         </Button>
         {account.checkin_supported !== false && <Button type="primary" icon={<CheckCircleOutlined aria-hidden />} onClick={() => onRun(account, 'checkin')}
           loading={stream?.kind === 'checkin'} disabled={stream?.kind === 'test'}>签到</Button>}
-      </>}
+      </> : <Button onClick={onClose}>关闭</Button>}
     </Flex>}>
     {stream && <Alert type="info" message={stream.text || stream.status} />}
     <Form form={form} layout="vertical" initialValues={initial} requiredMark={false} onValuesChange={() => setDirty(true)}>

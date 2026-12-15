@@ -92,9 +92,13 @@ export function ModelList({ app, icons, catalog, onReload, onTest }) {
     </Flex>
     {catalog?.error && <Typography.Text type="danger">{catalog.error}</Typography.Text>}
     <Flex wrap gap={8} className="model-cloud">
-      {filtered.map((model) => <Button type="text" size="small" key={model.id} onClick={() => onTest(model.id)}>
-        <ModelTag {...{ app, icons, model }} />
-      </Button>)}
+      {filtered.map((model) => (onTest ? (
+        <Button type="text" size="small" key={model.id} onClick={() => onTest(model.id)}>
+          <ModelTag {...{ app, icons, model }} />
+        </Button>
+      ) : (
+        <ModelTag key={model.id} {...{ app, icons, model }} />
+      )))}
       {!filtered.length && !catalog?.loading && !catalog?.error && <Typography.Text type="secondary">暂无匹配模型</Typography.Text>}
     </Flex>
   </Flex>;
@@ -123,7 +127,7 @@ export function ModelRow(props) {
         icon={<ReloadOutlined aria-hidden />}>重新获取模型</Button></Tooltip>}
   </Flex>;
   return <Popover trigger="click" open={open} onOpenChange={setOpen} placement="bottom" autoAdjustOverflow={{ shiftX: true }}
-    destroyOnHidden content={<ModelList {...props} onTest={(id) => { setOpen(false); props.onTest(id); }} />}>
+    destroyOnHidden content={<ModelList {...props} onTest={props.onTest ? (id) => { setOpen(false); props.onTest(id); } : null} />}>
     <Button type="text" className={`model-line${overflow ? ' has-overflow' : ''}`} block aria-expanded={open}>
       <span className="sr-only">查看全部 {models.length} 个模型：</span>
       <span className="model-track" ref={track}>

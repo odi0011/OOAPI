@@ -17,7 +17,9 @@ async function request(path, { body, ...options } = {}) {
   }
   if (!response.ok) {
     const data = await response.json().catch(() => null);
-    throw new Error(errorMessage(data, response.status));
+    const err = new Error(errorMessage(data, response.status));
+    err.status = response.status;
+    throw err;
   }
   return response;
 }
