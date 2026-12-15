@@ -1,61 +1,92 @@
 import React, { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Badge, Button, Descriptions, Flex, Popover, Tooltip, Typography } from 'antd';
+import { Badge, Button, Descriptions, Flex, Modal, Popover, Tooltip, Typography } from 'antd';
 import { fmtDuration } from './shared';
 
 const labels = { success: '成功', already: '已签到', info: '提示', failed: '失败', unknown: '无记录' };
 const colors = { success: 'success', already: 'success', info: 'warning', failed: 'error', unknown: 'default' };
-const kinds = { test: '状态测试', checkin: '签到', chat: '对话测试' };
+const kinds = { test: '状态测试', checkin: '签到', chat: '对话测试', compact: 'Compact 探测' };
 const count = 60;
+const taskLabel = (run) => `${run.trigger === 'schedule' ? '定时' : '手动'}${kinds[run.kind] || '对话测试'}`;
+const resultText = (run) => (run.status === 'failed' && run.message) || run.response || run.message || '—';
 
-function RunInfo({ run }) {
+function RunTip({ run }) {
   if (!run) return <Typography.Text type="secondary">无记录</Typography.Text>;
-  const result = run.response || run.message;
-  const items = [
-    ['任务', `${run.trigger === 'schedule' ? '定时' : '手动'}${kinds[run.kind] || '对话测试'}`],
-    ['模型', run.model], ['结果', result],
-    ['提示词', run.description && run.description !== result ? run.description : null], ['恢复', run.recovery],
-    ['耗时', fmtDuration(run.duration_ms)], ['Token', run.tokens?.toLocaleString()], ['积分', run.credits],
-  ].filter(([, value]) => value != null && value !== false && value !== '');
-  return (
-    <Flex vertical gap={6} className="run-info">
-      <Flex justify="space-between" align="center" gap={8}>
-        <Typography.Text strong>{run.time}</Typography.Text>
-        <Badge status={colors[run.status]} text={labels[run.status]} />
-      </Flex>
-      <Descriptions size="small" column={1} items={items.map(([label, children]) => ({ key: label, label, children }))} />
+  return <Flex vertical gap={8} className="run-tip">
+    <Flex align="center" gap={7} className={`run-tip-result is-${run.status}`}>
+      <span className="run-tip-result-label">结果</span>
+      <Badge status={colors[run.status]} />
+      <span className="run-tip-result-text">{resultText(run)}</span>
     </Flex>
-  );
+    <Flex vertical gap={4} className="run-tip-meta">
+      {[
+        ['模型', run.model || '—'],
+        ['耗时', fmtDuration(run.duration_ms)],
+        ['时间', run.time || '—'],
+        ['任务', taskLabel(run)],
+      ].map(([label, value]) => (
+        <div className="run-tip-row" key={label}>
+          <span className="run-tip-label">{label}</span>
+          <span className="run-tip-value" title={value}>{value}</span>
+        </div>
+      ))}
+    </Flex>
+  </Flex>;
 }
 
-// A single keyboard stop and a single movable popover for the entire strip.
+function RunDetail({ run, name }) {
+  const result = resultText(run);
+  const items = [
+    ['任务', taskLabel(run)],
+    ['模型', run.model],
+    ['耗时', fmtDuration(run.duration_ms)],
+    ['Token', run.tokens?.toLocaleString()],
+    ['积分', run.credits],
+    ['提示词', run.description && run.description !== result ? run.description : null],
+    ['恢复', run.recovery],
+  ].filter(([, value]) => value != null && value !== false && value !== '').map(([label, children]) => ({ key: label, label, children }));
+  return <Flex vertical gap={14} className="run-detail">
+    <Flex align="center" justify="space-between" gap={8} wrap>
+      <Badge status={colors[run.status]} text={labels[run.status]} />
+      <Typography.Text type="secondary">{name} · {run.time}</Typography.Text>
+    </Flex>
+    <div className={`run-detail-result is-${run.status}`}>
+      <Typography.Text type="secondary" className="run-detail-label">结果</Typography.Text>
+      <div className="run-detail-text">{result}</div>
+    </div>
+    {!!items.length && <Descriptions size="small" column={1} items={items} />}
+  </Flex>;
+}
+
+// A single keyboard stop and a single movable hover tip for the entire strip.
 function StatusBars({ name, row }) {
-  const [cursor, setCursor] = useState(null);
+  const [hover, setHover] = useState(null);
+  const [detail, setDetail] = useState(null);
   const strip = useRef(null);
   const popover = useRef(null);
-  const open = cursor != null && !!row;
-  const close = () => setCursor(null);
+  const open = hover != null && !!row;
+  const closeHover = () => setHover(null);
 
   // The anchor moves between grid columns without changing size, so ResizeObserver alone is insufficient.
   useLayoutEffect(() => {
     if (open) popover.current?.forceAlign();
-  }, [cursor, open]);
+  }, [hover, open]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) return undefined;
     const outside = (event) => {
-      if (!strip.current?.contains(event.target) && !popover.current?.popupElement?.contains(event.target)) close();
+      if (!strip.current?.contains(event.target) && !popover.current?.popupElement?.contains(event.target)) closeHover();
     };
-    const escape = (event) => { if (event.key === 'Escape') close(); };
-    window.addEventListener('blur', close);
-    const scroll = (event) => { if (!popover.current?.popupElement?.contains(event.target)) close(); };
+    const escape = (event) => { if (event.key === 'Escape') closeHover(); };
+    window.addEventListener('blur', closeHover);
+    const scroll = (event) => { if (!popover.current?.popupElement?.contains(event.target)) closeHover(); };
     document.addEventListener('scroll', scroll, true);
-    document.addEventListener('visibilitychange', close);
+    document.addEventListener('visibilitychange', closeHover);
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('keydown', escape);
     return () => {
-      window.removeEventListener('blur', close);
+      window.removeEventListener('blur', closeHover);
       document.removeEventListener('scroll', scroll, true);
-      document.removeEventListener('visibilitychange', close);
+      document.removeEventListener('visibilitychange', closeHover);
       document.removeEventListener('pointerdown', outside, true);
       document.removeEventListener('keydown', escape);
     };
@@ -68,23 +99,46 @@ function StatusBars({ name, row }) {
   const failed = runs.filter((r) => r.status === 'failed').length;
   const total = ok + failed;
   const uptime = total ? `${Number((ok * 100 / total).toFixed(2))}%` : '—';
-  const index = open ? cursor : count - 1;
-  const run = slots[index];
-  function point(event) {
+  const activeIndex = hover ?? count - 1;
+  const activeRun = slots[activeIndex];
+
+  function indexAt(event) {
     const bounds = event.currentTarget.getBoundingClientRect();
     const x = event.clientX - bounds.left;
-    if (x < 0 || x >= bounds.width || event.clientY < bounds.top || event.clientY > bounds.bottom) return close();
-    const item = event.target.dataset.index;
-    setCursor(item == null || event.pointerType === 'touch' ? Math.floor(x * count / bounds.width) : Number(item));
+    if (x < 0 || x >= bounds.width || event.clientY < bounds.top || event.clientY > bounds.bottom) return null;
+    const item = event.target?.dataset?.index;
+    return item == null || event.pointerType === 'touch' ? Math.floor(x * count / bounds.width) : Number(item);
   }
+
+  function point(event) {
+    if (event.pointerType === 'touch') return;
+    setHover(indexAt(event));
+  }
+
+  function openDetail(event) {
+    const dataIndex = event.target?.dataset?.index;
+    const index = dataIndex != null ? Number(dataIndex) : indexAt(event);
+    if (index == null || index < 0 || index >= count) return;
+    const run = slots[index];
+    if (!run) return;
+    closeHover();
+    setDetail(run);
+  }
+
   function changeRun(event) {
     const last = count - 1;
-    const moves = { ArrowLeft: Math.max(index - 1, 0), ArrowRight: Math.min(index + 1, last), Home: 0, End: last };
+    const moves = { ArrowLeft: Math.max(activeIndex - 1, 0), ArrowRight: Math.min(activeIndex + 1, last), Home: 0, End: last };
     if (event.key in moves) {
       event.preventDefault();
-      setCursor(moves[event.key]);
+      setHover(moves[event.key]);
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      if (!slots[activeIndex]) return;
+      event.preventDefault();
+      closeHover();
+      setDetail(slots[activeIndex]);
     }
   }
+
   return (
     <Flex vertical gap={9} className="account-status-bars">
       <Flex justify="space-between" align="center" className="status-label">
@@ -98,22 +152,31 @@ function StatusBars({ name, row }) {
       </Flex>
       <div className="status-bars" ref={strip} data-account={row.id} data-uptime={uptime}
         style={{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }}
-        role="slider" tabIndex={0} aria-label={`${name} 账户状态，左右键查看每次执行`}
-        aria-valuemin={1} aria-valuemax={count} aria-valuenow={index + 1}
-        aria-valuetext={run ? `${run.time} ${kinds[run.kind]} ${labels[run.status]}` : '无记录'} onKeyDown={changeRun}
-        onFocus={(e) => { if (e.currentTarget.matches(':focus-visible')) setCursor(index); }} onBlur={close}
-        onPointerEnter={point} onPointerMove={point} onPointerDown={point} onPointerCancel={close}
-        onPointerLeave={(e) => { if (e.pointerType !== 'touch') close(); }}>
-        {slots.map((item, i) => (
-          <span className={`status-bar ${item?.status || 'unknown'}${open && index === i ? ' current' : ''}`} key={i}
-            data-run={item?.id} data-index={i} aria-hidden="true" />
+        role="slider" tabIndex={0} aria-label={`${name} 账户状态，左右键查看，回车打开详情`}
+        aria-haspopup="dialog" aria-valuemin={1} aria-valuemax={count} aria-valuenow={activeIndex + 1}
+        aria-valuetext={activeRun ? `${activeRun.time} ${kinds[activeRun.kind] || '任务'} ${labels[activeRun.status]}` : '无记录'}
+        onKeyDown={changeRun}
+        onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) setHover(activeIndex); }}
+        onBlur={closeHover}
+        onPointerEnter={point} onPointerMove={point} onPointerLeave={(event) => { if (event.pointerType !== 'touch') closeHover(); }}
+        onPointerCancel={closeHover} onClick={openDetail}>
+        {slots.map((item, index) => (
+          <span className={`status-bar ${item?.status || 'unknown'}${open && activeIndex === index ? ' current' : ''}`}
+            key={index} data-run={item?.id} data-index={index} aria-hidden="true" />
         ))}
-        <Popover ref={popover} open={open} trigger={[]} transitionName="" fresh
+        <Popover ref={popover} open={open} trigger={[]} transitionName="" fresh placement="top"
           autoAdjustOverflow={{ shiftX: true }} align={{ htmlRegion: 'visible' }}
-          classNames={{ root: 'run-popover' }} content={<RunInfo run={run} />}>
-          <span className="run-anchor" aria-hidden="true" style={{ gridColumn: `${index + 1} / span 1` }} />
+          classNames={{ root: 'run-popover' }} content={<RunTip run={activeRun} />}>
+          <span className="run-anchor" aria-hidden="true" style={{ gridColumn: `${activeIndex + 1} / span 1` }} />
         </Popover>
       </div>
+      <Modal open={!!detail} centered className="panel-modal run-detail-modal" width={600}
+        title={<Flex align="center" gap={8}><Typography.Text strong>测试详情</Typography.Text>
+          {detail && <Badge status={colors[detail.status]} text={labels[detail.status]} />}</Flex>}
+        onCancel={() => setDetail(null)}
+        footer={<Flex justify="flex-end"><Button onClick={() => setDetail(null)}>关闭</Button></Flex>}>
+        {detail && <RunDetail run={detail} name={name} />}
+      </Modal>
     </Flex>
   );
 }
