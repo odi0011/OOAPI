@@ -561,6 +561,12 @@ def is_international(app: str, profile: dict[str, Any] | None = None) -> bool:
 
 
 def resolve_proxies(settings: dict[str, Any] | None, app: str, profile: dict[str, Any] | None = None) -> list[str]:
+    proxy_mode = str((profile or {}).get("proxy_mode") or "default").strip().lower()
+    if proxy_mode == "direct":
+        return []
+    if proxy_mode == "custom":
+        raw_custom = str((profile or {}).get("proxy_url") or "")
+        return [part.strip() for part in raw_custom.splitlines() if part.strip()]
     settings = settings or load_settings()
     international = is_international(app, profile)
     if not international and app in (settings.get("direct_apps") or []):

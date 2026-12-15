@@ -55,6 +55,8 @@ class AccountCreate(BaseModel):
     api_key: str | None = None
     device_id: str | None = None
     extra_headers: dict[str, str] | None = None
+    proxy_mode: str | None = None
+    proxy_url: str | None = None
 
 
 class AccountPatch(BaseModel):
@@ -67,6 +69,37 @@ class AccountPatch(BaseModel):
     enabled_checkin: bool | None = None
     enabled_test: bool | None = None
     rules: dict[str, Any] | None = None
+    proxy_mode: str | None = None
+    proxy_url: str | None = None
+
+
+def _apply_account_proxy(
+    profile: dict[str, Any],
+    proxy_mode: str | None,
+    proxy_url: str | None,
+) -> bool:
+    if proxy_mode is None and proxy_url is None:
+        return False
+    mode = (proxy_mode if proxy_mode is not None else str(profile.get("proxy_mode") or "default")).strip().lower()
+    if mode not in ("default", "direct", "custom"):
+        raise _input_error("代理模式无效（仅支持 default / direct / custom）", "proxy_mode")
+    if mode == "default":
+        profile.pop("proxy_mode", None)
+        profile.pop("proxy_url", None)
+    elif mode == "direct":
+        profile["proxy_mode"] = "direct"
+        profile.pop("proxy_url", None)
+    else:
+        raw = proxy_url if proxy_url is not None else str(profile.get("proxy_url") or "")
+        lines = [line.strip() for line in str(raw).splitlines() if line.strip()]
+        if not lines:
+            raise _input_error("选择独立代理时请填写代理地址", "proxy_url")
+        for line in lines:
+            if not line.startswith(("http://", "https://", "socks5://", "socks5h://", "socks4://")):
+                raise _input_error("代理地址需以 http://、https:// 或 socks5:// 开头", "proxy_url")
+        profile["proxy_mode"] = "custom"
+        profile["proxy_url"] = "\n".join(lines)
+    return True
 
 
 class RelayBindBody(BaseModel):
@@ -244,9 +277,12 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
     settings = db.load_settings()
     today = db.today_str()
     failed_today = 0
+    can_edit_accounts = bool(user and auth.has_permission(user, "accounts:update"))
     for account in accounts:
         profile = account.get("profile") or {}
         account["proxy_route"] = "代理" if db.resolve_proxies(settings, account["app"], profile) else "直连"
+        if not can_edit_accounts and "proxy_url" in profile:
+            profile.pop("proxy_url", None)
         account["next_tasks"] = {
             kind: scheduler._next_slot(db.effective_rule(settings, account, kind), db.now_cn())
             for kind in ("test", "checkin")
@@ -540,6 +576,7 @@ def api_create_account(
             )
         except ValueError as exc:
             raise _input_error(str(exc), "credential") from None
+    _apply_account_proxy(profile, body.proxy_mode, body.proxy_url)
     try:
         account_id = db.create_account(app_id, name, credential, profile)
     except sqlite3.IntegrityError:
@@ -664,6 +701,16 @@ def api_update_account(
                     new_credential["key_multiplier"] = validated["credential"].get("key_multiplier")
                 credential = new_credential
                 profile = {**old_profile, **new_profile}
+    proxy_changed = False
+    if body.proxy_mode is not None or body.proxy_url is not None:
+        base_profile = dict(profile if profile is not None else old_profile)
+        proxy_changed = _apply_account_proxy(base_profile, body.proxy_mode, body.proxy_url)
+        profile = base_profile
+    elif profile is not None:
+        # 仅更新凭据时保留原账户独立代理配置
+        for field in ("proxy_mode", "proxy_url"):
+            if field in old_profile and field not in profile:
+                profile[field] = old_profile[field]
     try:
         rules = db.normalize_account_rules(body.rules) if body.rules is not None else None
         checkin_supported = providers.relay_has_session(
@@ -689,7 +736,7 @@ def api_update_account(
             enabled_checkin=enabled_checkin,
             enabled_test=enabled_test,
         )
-        if credential is not None:
+        if credential is not None or proxy_changed:
             chat.invalidate_models(account_id)
             with _balance_lock:
                 _balance_cache.pop(account_id, None)

@@ -45,6 +45,27 @@ function SiteField() {
   </Form.Item>;
 }
 
+function ProxyFields() {
+  const mode = Form.useWatch('proxy_mode') || 'default';
+  return <>
+    <Form.Item label="代理策略" name="proxy_mode" tooltip="超管可为该账户单独覆盖全局/应用代理设置">
+      <Segmented block aria-label="账户代理策略" options={[
+        { value: 'default', label: '跟随系统默认' },
+        { value: 'direct', label: '强制直连' },
+        { value: 'custom', label: '独立代理' },
+      ]} />
+    </Form.Item>
+    {mode === 'custom' && (
+      <Form.Item label="独立代理地址" name="proxy_url"
+        rules={required('请填写独立代理地址')}
+        extra="支持 http://、https://、socks5://，多条换行将按顺序回退">
+        <Input.TextArea autoSize={{ minRows: 2, maxRows: 4 }} autoComplete="off" spellCheck={false}
+          placeholder="http://127.0.0.1:10809" />
+      </Form.Item>
+    )}
+  </>;
+}
+
 function ManualFields({ app, account }) {
   return <>
     <Form.Item label="账户名称" name="name" rules={required('请输入账户名称')}>
@@ -55,6 +76,7 @@ function ManualFields({ app, account }) {
         placeholder={account ? '留空不修改' : app.credential_placeholder} />
     </Form.Item>
     {app.device_id && <Form.Item label="设备 ID" name="device_id"><Input placeholder="可选" /></Form.Item>}
+    <ProxyFields />
     <Collapse size="small" items={[{
       key: 'headers', label: '附加请求头', children: <Form.Item name="headers" noStyle>
         <Input.TextArea aria-label="附加请求头" rows={3} autoComplete="off" spellCheck={false} placeholder='{"Header": "value"}' />
@@ -77,6 +99,7 @@ function RelayKeyFields({ app, account }) {
     <Form.Item name="name" label="账户名称" rules={required('请输入账户名称')}>
       <Input maxLength={60} autoComplete="off" placeholder={app.short} />
     </Form.Item>
+    <ProxyFields />
   </>;
 }
 
@@ -108,6 +131,8 @@ function manualPayload(values, account, app) {
     body.extra_headers = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, String(v)]));
   }
   if (!body.credential && (body.extra_headers || body.device_id)) throw new Error('修改设备 ID 或请求头时请填写凭据');
+  if (values.proxy_mode) body.proxy_mode = values.proxy_mode;
+  if (values.proxy_mode === 'custom') body.proxy_url = (values.proxy_url || '').trim();
   return body;
 }
 
@@ -237,7 +262,12 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
         });
         finish(result);
       } else if (relayKey) {
-        const body = { name: values.name.trim(), base_url: values.base_url.trim() };
+        const body = {
+          name: values.name.trim(),
+          base_url: values.base_url.trim(),
+          proxy_mode: values.proxy_mode || 'default',
+        };
+        if (body.proxy_mode === 'custom') body.proxy_url = (values.proxy_url || '').trim();
         if (!account) body.app = app.id;
         if (values.api_key?.trim()) body.api_key = values.api_key.trim();
         const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
@@ -323,7 +353,12 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
         </Flex>
       }>
       <Form layout="vertical" form={form}
-        initialValues={{ name: account?.name, base_url: account?.profile?.base_url || startingApp?.default_base_url || '' }}
+        initialValues={{
+          name: account?.name,
+          base_url: account?.profile?.base_url || startingApp?.default_base_url || '',
+          proxy_mode: account?.profile?.proxy_mode || 'default',
+          proxy_url: account?.profile?.proxy_url || '',
+        }}
         onFinish={submit} scrollToFirstError={{ focus: true }} onValuesChange={() => setError('')}
         disabled={busy} preserve={false} requiredMark={false} autoComplete="off">
         {session ? waiting ? <>
