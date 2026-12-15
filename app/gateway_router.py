@@ -283,6 +283,10 @@ def select_candidates(
             healthy.append((m, h, tier))
 
     pool = healthy if healthy else sorted(cooling, key=lambda pair: (pair[2], pair[1].open_until))
+    # 如果已有明确支持该模型（Tier 0）或未缓存（Tier 1）的候选，不再向明确不支持该模型的节点（Tier 2）无效重试，
+    # 避免误触发健康节点熔断并保留真实上游报错。
+    if target_model and any(p[2] < 2 for p in pool):
+        pool = [p for p in pool if p[2] < 2]
 
     if strat == "lowest_latency":
         pool.sort(key=lambda pair: (pair[2], -pair[0]["priority"], pair[1].ewma_ms, -pair[0]["weight"]))
