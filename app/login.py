@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from . import db, providers
+from . import db, providers, relay_keys as relay_util
 
 SESSION_SECONDS = 600
 TERMINAL_KEEP_SECONDS = 900
@@ -1652,17 +1652,19 @@ def _fetch_relay_keys(app: str, base_url: str, credential: dict[str, Any]) -> li
 
 def apply_relay_keys(credential: dict[str, Any], keys: list[dict[str, Any]],
                      key_ids: list[str] | None = None, active_id: str | None = None) -> None:
-    available = {item["id"]: item for item in keys}
+    available = {str(item["id"]): item for item in keys if isinstance(item, dict) and item.get("key")}
     if key_ids is None:
         key_ids = credential.get("bound_key_ids") or []
         if not key_ids and credential.get("api_key"):
-            key_ids = [k["id"] for k in keys if k["key"] == credential["api_key"]]
-    bound = list(dict.fromkeys(k for k in key_ids if k in available)) or list(available)[:1]
-    active_id = active_id or credential.get("active_key_id")
-    if active_id not in bound:
-        active_id = bound[0] if bound else None
-    current = available.get(active_id, {})
-    credential.update(relay_keys=keys, bound_key_ids=bound, active_key_id=active_id,
+            key_ids = [k["id"] for k in keys if k.get("key") == credential["api_key"]]
+    bound = list(dict.fromkeys(str(k) for k in key_ids if str(k) in available)) or list(available)[:1]
+    preferred = str(credential.get("active_key_id") or "") or None
+    if active_id is not None and str(active_id) in bound:
+        chosen = str(active_id)
+    else:
+        chosen = relay_util.cheapest_active_id(keys, bound, preferred=preferred)
+    current = available.get(chosen or "", {})
+    credential.update(relay_keys=keys, bound_key_ids=bound, active_key_id=chosen,
                       api_key=current.get("key", ""), key_multiplier=current.get("multiplier"))
 
 

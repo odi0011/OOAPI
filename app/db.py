@@ -840,6 +840,17 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
     if not isinstance(credential, dict):
         credential = {}
     profile = _json_loads(row["profile"], {})
+    keys = _public_relay_keys(credential)
+    bound_keys = [item for item in keys if item.get("bound")]
+    key_multipliers = sorted({float(item["multiplier"]) for item in bound_keys
+                              if isinstance(item.get("multiplier"), (int, float))
+                              and not isinstance(item.get("multiplier"), bool)})
+    key_bound = bool(credential.get("api_key")) or bool(bound_keys)
+    if not keys and key_bound:
+        fallback_multiplier = credential.get("key_multiplier")
+        if isinstance(fallback_multiplier, (int, float)) and not isinstance(fallback_multiplier, bool):
+            key_multipliers = [float(fallback_multiplier)]
+    effective_multiplier = key_multipliers[0] if key_multipliers else credential.get("key_multiplier")
     account = {
         "id": row["id"],
         "app": row["app"],
@@ -847,11 +858,13 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
         "profile": profile,
         "credential_hint": _token_hint(credential),
         "rules": _json_loads(row["rules"], {}),
-        "key_bound": bool(credential.get("api_key")),
+        "key_bound": key_bound,
         "key_sync_error": credential.get("key_sync_error") or "",
-        "key_multiplier": credential.get("key_multiplier"),
+        "key_multiplier": effective_multiplier,
+        "key_multipliers": key_multipliers,
+        "bound_key_count": len(bound_keys) if bound_keys else (1 if key_bound else 0),
         "checkin_supported": relay_has_session(row["app"], credential),
-        "keys": _public_relay_keys(credential),
+        "keys": keys,
         "enabled_checkin": bool(row["enabled_checkin"]),
         "enabled_test": bool(row["enabled_test"]),
         "created_at": row["created_at"],

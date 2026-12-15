@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes, padding as sym_padding, seria
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import db, login, providers
+from . import db, login, providers, relay_keys as relay_util
 
 APP_DIR = Path(__file__).resolve().parent
 QODER_BASEPROMPT = APP_DIR / "qoder_baseprompt.json"
@@ -37,6 +37,7 @@ TRAE_CATALOG_INTL = APP_DIR / "trae_catalog_intl.json"
 
 _models_lock = threading.Lock()
 _models_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+_relay_routes_cache: dict[int, tuple[float, dict[str, list[str]], tuple[tuple[str, Any], ...]]] = {}
 MODELS_TTL = 600
 _job_transport = contextvars.ContextVar("odai_model_job_transport", default=None)
 
@@ -1391,15 +1392,40 @@ def _redact_upstream(text: str, headers: dict[str, str]) -> str:
     return re.sub(r"sk-[\w.-]{8,}", "••••", text)[:240]
 
 
-def _relay_models_for_account(
-    app: str,
-    credential: dict[str, Any],
-    profile: dict[str, Any],
-    settings: dict[str, Any],
-    account_id: int | None,
-) -> list[dict[str, Any]]:
-    base, headers = _relay_auth(app, credential, account_id)
-    proxy = _proxy_for(app, profile)
+def _relay_candidates(app: str, credential: dict[str, Any], account_id: int | None = None) -> list[dict[str, Any]]:
+    if not credential.get("api_key") and account_id and db.relay_has_session(app, credential):
+        try:
+            credential.update(login.sync_relay_keys(account_id, initial=True))
+        except login.LoginError as exc:
+            raise ChatError(exc.message) from None
+    candidates = relay_util.sorted_candidates(credential)
+    if not candidates:
+        raise ChatError(credential.get("key_sync_error") or "未绑定 Key，请在账户详情中同步或添加 API Key")
+    return candidates
+
+
+def _relay_request_base(credential: dict[str, Any], candidate: dict[str, Any]) -> tuple[str, dict[str, str]]:
+    base = str(credential.get("base_url") or "").rstrip("/")
+    if not base:
+        raise ChatError("缺少站点地址")
+    headers = _relay_headers(credential)
+    headers["Authorization"] = "Bearer " + candidate["key"]
+    return base, headers
+
+
+def _relay_fingerprint(candidates: list[dict[str, Any]]) -> tuple[tuple[str, Any], ...]:
+    return tuple((str(item.get("id")), item.get("multiplier")) for item in candidates)
+
+
+def _cached_relay_routes(account_id: int, candidates: list[dict[str, Any]]) -> dict[str, list[str]] | None:
+    with _models_lock:
+        cached = _relay_routes_cache.get(account_id)
+    if not cached or time.time() - cached[0] >= MODELS_TTL or cached[2] != _relay_fingerprint(candidates):
+        return None
+    return cached[1]
+
+
+def _fetch_relay_key_models(base: str, headers: dict[str, str], proxy: str | None) -> list[dict[str, Any]]:
     try:
         with _client(30, proxy) as client:
             resp = client.get(base + "/v1/models", headers=headers)
@@ -1419,19 +1445,93 @@ def _relay_models_for_account(
     return models
 
 
-def _relay_auth(app: str, credential: dict[str, Any], account_id: int | None) -> tuple[str, dict[str, str]]:
-    if not credential.get("api_key") and account_id and db.relay_has_session(app, credential):
-        try:
-            credential.update(login.sync_relay_keys(account_id, initial=True))
-        except login.LoginError as exc:
-            raise ChatError(exc.message) from None
-    key = _clean(credential.get("api_key"))
-    if not key:
-        raise ChatError(credential.get("key_sync_error") or "未绑定 Key，请在账户详情中同步或添加 API Key")
+def _relay_models_for_account(
+    app: str,
+    credential: dict[str, Any],
+    profile: dict[str, Any],
+    settings: dict[str, Any],
+    account_id: int | None,
+) -> list[dict[str, Any]]:
+    candidates = _relay_candidates(app, credential, account_id)
     base = str(credential.get("base_url") or "").rstrip("/")
-    headers = _relay_headers(credential)
-    headers["Authorization"] = "Bearer " + key
-    return base, headers
+    if not base:
+        raise ChatError("缺少站点地址")
+    proxy = _proxy_for(app, profile)
+    per_key: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    last_error: ChatError | None = None
+    for candidate in candidates:
+        headers = _relay_headers(credential)
+        headers["Authorization"] = "Bearer " + candidate["key"]
+        try:
+            rows = _fetch_relay_key_models(base, headers, proxy)
+        except ChatError as exc:
+            last_error = exc
+            continue
+        per_key.append((candidate, rows))
+    if not per_key:
+        raise last_error or ChatError("模型清单为空")
+    models, routes, _ = relay_util.merge_model_catalog(per_key, candidates)
+    if account_id is not None:
+        with _models_lock:
+            _models_cache[account_id] = (time.time(), models)
+            _relay_routes_cache[account_id] = (time.time(), routes, _relay_fingerprint(candidates))
+    return models
+
+
+def _relay_model_candidates(
+    app: str,
+    credential: dict[str, Any],
+    profile: dict[str, Any],
+    settings: dict[str, Any],
+    model: str,
+    account_id: int | None,
+) -> list[dict[str, Any]]:
+    candidates = _relay_candidates(app, credential, account_id)
+    routes = _cached_relay_routes(account_id, candidates) if account_id is not None else None
+    if account_id is not None and routes is None:
+        try:
+            _relay_models_for_account(app, credential, profile, settings, account_id)
+        except ChatError:
+            routes = None
+        else:
+            routes = _cached_relay_routes(account_id, candidates)
+    key = (model or "").strip().lower()
+    if routes and key in routes:
+        allowed = set(routes[key])
+        matched = [item for item in candidates if str(item.get("id")) in allowed]
+        if matched:
+            return matched
+    return candidates
+
+
+def relay_route_candidates(account_id: int, model: str) -> list[dict[str, Any]]:
+    """Internal route list for gateway calls; never serialize the included key values."""
+    secret = db.get_account_secret(account_id)
+    if not secret or secret["app"] not in db.RELAY_APPS:
+        return []
+    app = secret["app"]
+    credential = secret["credential"]
+    profile = secret.get("profile") or {}
+    settings = db.load_settings()
+    try:
+        candidates = _relay_model_candidates(app, credential, profile, settings, model, account_id)
+    except ChatError:
+        return []
+    base = str(credential.get("base_url") or "").rstrip("/")
+    if not base:
+        return []
+    common_headers = _relay_headers(credential)
+    return [
+        {
+            "id": candidate["id"],
+            "key": candidate["key"],
+            "multiplier": candidate.get("multiplier"),
+            "group": candidate.get("group") or "",
+            "base_url": base,
+            "headers": common_headers,
+        }
+        for candidate in candidates
+    ]
 
 
 def compact_endpoint(app: str, protocol: str | None = None) -> str:
@@ -1455,58 +1555,72 @@ def _compact_events(resp: httpx.Response) -> Iterator[dict[str, Any]]:
 
 
 def compact_probe(account_id: int, model: str, prompt: str, protocol: str | None = None) -> Iterator[dict[str, Any]]:
-    """Verify an actual compaction output, never relay or store its encrypted contents."""
+    """Verify an actual compaction output across selected keys, never exposing encrypted content."""
     account = db.get_account_secret(account_id)
     if not account or account["app"] not in db.RELAY_APPS:
         raise ChatError("该应用未提供 Responses 压缩接口")
     app = account["app"]
-    base, headers = _relay_auth(app, account["credential"], account_id)
+    credential = account["credential"]
+    profile = account.get("profile") or {}
+    settings = db.load_settings()
     path = compact_endpoint(app, protocol)
     native = path == "/v1/responses"
-    payload = {"model": model, "input": [{"type": "message", "role": "user", "content": prompt}]}
+    payload: dict[str, Any] = {"model": model, "input": [{"type": "message", "role": "user", "content": prompt}]}
     if native:
         payload.update(stream=True, store=False, instructions="You are a helpful coding assistant.")
         payload["input"].append({"type": "compaction_trigger"})
-        headers.update({"Accept": "text/event-stream", "x-codex-beta-features": "remote_compaction_v2"})
-    found = False
-    usage = {}
-    try:
-        with _client(90, _proxy_for(app, account["profile"])) as client:
+    candidates = _relay_model_candidates(app, credential, profile, settings, model, account_id)
+    proxy = _proxy_for(app, profile)
+    last_error: ChatError | None = None
+    for candidate in candidates:
+        base, headers = _relay_request_base(credential, candidate)
+        if native:
+            headers.update({"Accept": "text/event-stream", "x-codex-beta-features": "remote_compaction_v2"})
+        found = False
+        usage: dict[str, Any] = {}
+        try:
             yield {"type": "request"}
-            with client.stream("POST", base + path, headers=headers, json=payload) as resp:
-                if resp.status_code in (404, 405, 501):
-                    raise ChatError(f"当前站点或分组未提供 {path}（HTTP {resp.status_code}）")
-                if not resp.is_success:
-                    raw = _redact_upstream(resp.read().decode("utf-8", "replace"), headers)
-                    raise ChatError(f"Compact 请求被拒绝（HTTP {resp.status_code}）：{raw}")
-                yield {"type": "connected"}
-                yield {"type": "progress", "message": "正在校验压缩结果…"}
-                for event in _compact_events(resp):
-                    if not isinstance(event, dict):
-                        continue
-                    data = event.get("response") if isinstance(event.get("response"), dict) else event
-                    error = event.get("error") or data.get("error")
-                    if error or event.get("type") in ("error", "response.failed", "response.incomplete") or data.get("status") in ("failed", "incomplete"):
-                        msg = error.get("message") if isinstance(error, dict) else error or event.get("message")
-                        raise ChatError(_redact_upstream(str(msg or "上游未完成压缩"), headers))
-                    if not native and data.get("object") != "response.compaction":
-                        raise ChatError("接口返回了普通响应，未收到 response.compaction")
-                    if isinstance(data.get("usage"), dict):
-                        usage = data["usage"]
-                    items = list(data["output"]) if isinstance(data.get("output"), list) else []
-                    if event.get("type") in ("response.output_item.done", "response.output_item.added"):
-                        items.append(event.get("item"))
-                    found |= any(isinstance(item, dict) and item.get("type") == "compaction"
-                                 and isinstance(item.get("encrypted_content"), str) and item["encrypted_content"].strip()
-                                 for item in items)
-    except httpx.HTTPError as exc:
-        raise ChatError(f"Compact 请求失败（{type(exc).__name__}）") from None
-    except ValueError:
-        raise ChatError("无法解析 Compact 响应，请检查协议与站点地址") from None
-    if not found:
-        raise ChatError("未收到有效的 compaction 压缩项，请检查模型分组或切换压缩协议")
-    yield {"type": "delta", "text": "已收到并验证加密压缩项（compaction）。"}
-    yield {"type": "usage", "tokens": usage.get("total_tokens") or 0}
+            with _client(90, proxy) as client:
+                with client.stream("POST", base + path, headers=headers, json=payload) as resp:
+                    if resp.status_code in (404, 405, 501):
+                        raise ChatError(f"当前站点或分组未提供 {path}（HTTP {resp.status_code}）")
+                    if not resp.is_success:
+                        raw = _redact_upstream(resp.read().decode("utf-8", "replace"), headers)
+                        raise ChatError(f"Compact 请求被拒绝（HTTP {resp.status_code}）：{raw}")
+                    yield {"type": "connected"}
+                    yield {"type": "progress", "message": "正在校验压缩结果…"}
+                    for event in _compact_events(resp):
+                        if not isinstance(event, dict):
+                            continue
+                        data = event.get("response") if isinstance(event.get("response"), dict) else event
+                        error = event.get("error") or data.get("error")
+                        if error or event.get("type") in ("error", "response.failed", "response.incomplete") or data.get("status") in ("failed", "incomplete"):
+                            msg = error.get("message") if isinstance(error, dict) else error or event.get("message")
+                            raise ChatError(_redact_upstream(str(msg or "上游未完成压缩"), headers))
+                        if not native and data.get("object") != "response.compaction":
+                            raise ChatError("接口返回了普通响应，未收到 response.compaction")
+                        if isinstance(data.get("usage"), dict):
+                            usage = data["usage"]
+                        items = list(data["output"]) if isinstance(data.get("output"), list) else []
+                        if event.get("type") in ("response.output_item.done", "response.output_item.added"):
+                            items.append(event.get("item"))
+                        found |= any(isinstance(item, dict) and item.get("type") == "compaction"
+                                     and isinstance(item.get("encrypted_content"), str) and item["encrypted_content"].strip()
+                                     for item in items)
+            if not found:
+                raise ChatError("未收到有效的 compaction 压缩项，请检查模型分组或切换压缩协议")
+            yield {"type": "delta", "text": "已收到并验证加密压缩项（compaction）。"}
+            yield {"type": "usage", "tokens": usage.get("total_tokens") or 0}
+            return
+        except httpx.HTTPError as exc:
+            last_error = ChatError(f"Compact 请求失败（{type(exc).__name__}）")
+        except ValueError:
+            last_error = ChatError("无法解析 Compact 响应，请检查协议与站点地址")
+        except ChatError as exc:
+            last_error = exc
+    if last_error:
+        raise last_error
+    raise ChatError("没有可用的调度渠道")
 
 
 def _relay_chat_stream(
@@ -1517,7 +1631,8 @@ def _relay_chat_stream(
     model: str,
     messages: list[dict[str, Any]],
 ) -> Iterator[dict[str, Any]]:
-    base, headers = _relay_auth(app, credential, profile.get("_account_id"))
+    account_id = profile.get("_account_id")
+    candidates = _relay_model_candidates(app, credential, profile, settings, model, account_id)
     payload = {
         "model": model,
         "messages": [
@@ -1527,10 +1642,27 @@ def _relay_chat_stream(
         "stream": True,
         "max_tokens": 512,
     }
-    headers["Accept"] = "text/event-stream"
-    yield from _stream_openai_sse(
-        base + "/v1/chat/completions", headers, payload, _proxy_for(app, profile), on_reasoning=True
-    )
+    proxy = _proxy_for(app, profile)
+    last_error: ChatError | None = None
+    for candidate in candidates:
+        base, headers = _relay_request_base(credential, candidate)
+        headers["Accept"] = "text/event-stream"
+        emitted = False
+        try:
+            for event in _stream_openai_sse(
+                base + "/v1/chat/completions", headers, payload, proxy, on_reasoning=True
+            ):
+                if event.get("type") in ("delta", "reasoning"):
+                    emitted = True
+                yield event
+            return
+        except ChatError as exc:
+            last_error = exc
+            if emitted:
+                raise
+    if last_error:
+        raise last_error
+    raise ChatError("没有可用的调度渠道")
 
 
 # ---------------------------------------------------------------------------
@@ -1559,9 +1691,6 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
         models = _trae_models(app, credential, profile, settings)
     elif app in db.RELAY_APPS:
         models = _relay_models_for_account(app, credential, profile, settings, account_id)
-        latest = db.get_account_secret(account_id)
-        if not latest or latest["credential"].get("api_key") != credential.get("api_key"):
-            raise ChatError("当前 Key 已切换，请重新获取模型")
     else:
         raise ChatError("该应用暂不支持模型对话")
     with _models_lock:
@@ -1602,6 +1731,7 @@ def chat_stream_for_account(
 def invalidate_models(account_id: int) -> None:
     with _models_lock:
         _models_cache.pop(account_id, None)
+        _relay_routes_cache.pop(account_id, None)
 
 
 def cached_model_ids(account_id: int) -> set[str] | None:

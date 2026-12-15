@@ -701,14 +701,14 @@ def api_update_account(
                         else:
                             match["multiplier"] = new_credential.get("key_multiplier")
                         match_id = str(match.get("id"))
-                        new_credential["active_key_id"] = match_id
                         bound = [str(item) for item in (old_credential.get("bound_key_ids") or [])
                                  if str(item) in {str(k.get("id")) for k in relay_keys if isinstance(k, dict)}]
                         if match_id not in bound:
                             bound.append(match_id)
-                        new_credential["bound_key_ids"] = bound
-                    new_credential["api_key"] = key
-                    new_credential["key_multiplier"] = validated["credential"].get("key_multiplier")
+                        login.apply_relay_keys(new_credential, relay_keys, bound)
+                    else:
+                        new_credential["api_key"] = key
+                        new_credential["key_multiplier"] = validated["credential"].get("key_multiplier")
                 credential = new_credential
                 profile = {**old_profile, **new_profile}
     proxy_changed = False

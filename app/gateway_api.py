@@ -38,31 +38,42 @@ async def _call_relay_nonstream(
     settings: dict[str, Any],
     timeout_sec: float,
 ) -> tuple[str, list[dict[str, Any]] | None, str, dict[str, int]]:
-    cred = secret["credential"]
-    base = str(cred.get("base_url") or "").rstrip("/")
-    api_key = str(cred.get("api_key") or "").strip()
-    if not base or not api_key:
+    candidates = chat.relay_route_candidates(secret["id"], req.model)
+    if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "User-Agent": "ODAI-Gateway/1.0",
-        **(cred.get("headers") or {}),
-    }
     client = router.get_async_client(_account_proxy(secret, settings), timeout_sec)
-    resp = await client.post(base + "/v1/chat/completions", headers=headers, json=req.to_openai_body(force_stream=False))
-    if resp.status_code in (429, 500, 502, 503, 504):
-        raise router.GatewayError(f"上游临时不可用（HTTP {resp.status_code}）", status_code=resp.status_code, code="upstream_retryable")
-    if resp.status_code >= 400:
-        raise router.GatewayError(f"上游返回错误（HTTP {resp.status_code}）：{resp.text[:200]}", status_code=resp.status_code, code="upstream_error")
-    data = resp.json()
-    choices = data.get("choices") or []
-    msg = (choices[0].get("message") or {}) if choices else {}
-    text = str(msg.get("content") or "")
-    tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else None
-    finish = str((choices[0].get("finish_reason") or "stop")) if choices else "stop"
-    return text, tool_calls, finish, _extract_usage(data.get("usage"))
+    last_err: Exception | None = None
+    for cand in candidates:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "ODAI-Gateway/1.0",
+            **(cand.get("headers") or {}),
+            "Authorization": f"Bearer {cand['key']}",
+        }
+        try:
+            resp = await client.post(cand["base_url"] + "/v1/chat/completions", headers=headers,
+                                     json=req.to_openai_body(force_stream=False))
+        except httpx.HTTPError as exc:
+            last_err = router.GatewayError(f"上游连接失败（{type(exc).__name__}）", status_code=502, code="upstream_retryable")
+            continue
+        if resp.status_code in (429, 500, 502, 503, 504):
+            last_err = router.GatewayError(f"上游临时不可用（HTTP {resp.status_code}）", status_code=resp.status_code, code="upstream_retryable")
+            continue
+        if resp.status_code >= 400:
+            detail = chat._redact_upstream(resp.text[:240], headers)
+            last_err = router.GatewayError(f"上游返回错误（HTTP {resp.status_code}）：{detail}", status_code=resp.status_code, code="upstream_error")
+            continue
+        data = resp.json()
+        choices = data.get("choices") or []
+        msg = (choices[0].get("message") or {}) if choices else {}
+        text = str(msg.get("content") or "")
+        tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else None
+        finish = str((choices[0].get("finish_reason") or "stop")) if choices else "stop"
+        return text, tool_calls, finish, _extract_usage(data.get("usage"))
+    if last_err is not None:
+        raise last_err
+    raise router.GatewayError("上游中转站没有可用调度渠道", status_code=502, code="upstream_no_key")
 
 
 async def _stream_relay(
@@ -71,43 +82,60 @@ async def _stream_relay(
     settings: dict[str, Any],
     timeout_sec: float,
 ) -> AsyncIterator[dict[str, Any]]:
-    cred = secret["credential"]
-    base = str(cred.get("base_url") or "").rstrip("/")
-    api_key = str(cred.get("api_key") or "").strip()
-    if not base or not api_key:
+    candidates = chat.relay_route_candidates(secret["id"], req.model)
+    if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-        "User-Agent": "ODAI-Gateway/1.0",
-        **(cred.get("headers") or {}),
-    }
     client = router.get_async_client(_account_proxy(secret, settings), timeout_sec)
-    async with client.stream("POST", base + "/v1/chat/completions", headers=headers, json=req.to_openai_body(force_stream=True)) as resp:
-        if resp.status_code in (429, 500, 502, 503, 504):
-            body = (await resp.aread()).decode("utf-8", errors="ignore")[:200]
-            raise router.GatewayError(f"上游临时不可用（HTTP {resp.status_code}）：{body}", status_code=resp.status_code, code="upstream_retryable")
-        if resp.status_code >= 400:
-            body = (await resp.aread()).decode("utf-8", errors="ignore")[:200]
-            raise router.GatewayError(f"上游返回错误（HTTP {resp.status_code}）：{body}", status_code=resp.status_code, code="upstream_error")
-        async for line in resp.aiter_lines():
-            if not line or not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                break
-            try:
-                chunk = json.loads(payload)
-            except ValueError:
-                continue
-            if isinstance(chunk.get("usage"), dict):
-                yield {"type": "usage", "usage": _extract_usage(chunk["usage"])}
-            choices = chunk.get("choices") or []
-            if choices:
-                delta = (choices[0].get("delta") or {}).get("content")
-                if delta:
-                    yield {"type": "delta", "text": str(delta)}
+    last_err: Exception | None = None
+    for cand in candidates:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "User-Agent": "ODAI-Gateway/1.0",
+            **(cand.get("headers") or {}),
+            "Authorization": f"Bearer {cand['key']}",
+        }
+        emitted = False
+        try:
+            async with client.stream("POST", cand["base_url"] + "/v1/chat/completions", headers=headers,
+                                     json=req.to_openai_body(force_stream=True)) as resp:
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    body = chat._redact_upstream((await resp.aread()).decode("utf-8", errors="ignore"), headers)
+                    raise router.GatewayError(f"上游临时不可用（HTTP {resp.status_code}）：{body[:200]}",
+                                              status_code=resp.status_code, code="upstream_retryable")
+                if resp.status_code >= 400:
+                    body = chat._redact_upstream((await resp.aread()).decode("utf-8", errors="ignore"), headers)
+                    raise router.GatewayError(f"上游返回错误（HTTP {resp.status_code}）：{body[:200]}",
+                                              status_code=resp.status_code, code="upstream_error")
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                    except ValueError:
+                        continue
+                    if isinstance(chunk.get("usage"), dict):
+                        yield {"type": "usage", "usage": _extract_usage(chunk["usage"])}
+                    choices = chunk.get("choices") or []
+                    if choices:
+                        delta = (choices[0].get("delta") or {}).get("content")
+                        if delta:
+                            emitted = True
+                            yield {"type": "delta", "text": str(delta)}
+            return
+        except (router.GatewayError, httpx.HTTPError) as exc:
+            err = exc if isinstance(exc, router.GatewayError) else router.GatewayError(
+                f"上游连接失败（{type(exc).__name__}）", status_code=502, code="upstream_retryable")
+            last_err = err
+            if emitted:
+                raise err
+            continue
+    if last_err is not None:
+        raise last_err
+    raise router.GatewayError("上游中转站没有可用调度渠道", status_code=502, code="upstream_no_key")
 
 
 async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> AsyncIterator[dict[str, Any]]:
