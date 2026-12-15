@@ -1722,6 +1722,8 @@ def relay_login(app: str, base_url: str, username: str, password: str) -> dict[s
     try:
         if app in db.NEWAPI_FAMILY_APPS:
             credential, profile, fallback = _login_newapi(base, username.strip(), password)
+        elif app == "voapi":
+            raise LoginError("VoAPI v2 请通过 API Key 或 JSON 凭据（含会话 JWT token）添加")
         else:
             credential, profile, fallback = _login_sub2api(base, username.strip(), password)
         for existing in db.list_accounts():

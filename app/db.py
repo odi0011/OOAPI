@@ -34,8 +34,20 @@ DEFAULT_RISK: dict[str, Any] = {
 }
 
 INTERNATIONAL_APPS = {"workbuddy_ai", "codebuddy_ai", "qoder_global", "trae_global", "monkeycode_global", "zcode_global"}
-NEWAPI_FAMILY_APPS = ("newapi", "veloera", "donehub", "onehub", "anyrouter")
-RELAY_APPS = (*NEWAPI_FAMILY_APPS, "sub2api")
+NEWAPI_FAMILY_APPS = (
+    "newapi",
+    "oneapi",
+    "veloera",
+    "donehub",
+    "onehub",
+    "anyrouter",
+    "agentrouter",
+    "wong",
+    "rixapi",
+    "superapi",
+    "shellapi",
+)
+RELAY_APPS = (*NEWAPI_FAMILY_APPS, "voapi", "sub2api")
 LOCAL_PROXY = "http://127.0.0.1:10809"
 RULE_DEFAULTS = {"mode": "daily", "start": "00:00", "interval": 60, "weekdays": list(range(1, 8))}
 DEFAULT_PROMPT = "ciallo~"
@@ -713,6 +725,8 @@ def _token_hint(credential: dict[str, Any]) -> str:
 def relay_has_session(app: str, credential: dict[str, Any]) -> bool:
     if app in NEWAPI_FAMILY_APPS:
         return bool(credential.get("cookie") or credential.get("token"))
+    if app == "voapi":
+        return bool(credential.get("token") or credential.get("access_token"))
     if app == "sub2api":
         return bool(credential.get("access_token"))
     return True

@@ -45,10 +45,17 @@ APP_ORDER = (
     "meoo",
     "modelscope",
     "newapi",
+    "oneapi",
     "veloera",
     "donehub",
     "onehub",
     "anyrouter",
+    "agentrouter",
+    "voapi",
+    "wong",
+    "rixapi",
+    "superapi",
+    "shellapi",
     "sub2api",
 )
 
@@ -240,6 +247,17 @@ APPS: dict[str, dict[str, Any]] = {
         "device_id": False,
         "login_mode": "relay",
     },
+    "oneapi": {
+        "id": "oneapi",
+        "short": "One API",
+        "name": "One API 中转站",
+        "region": "中转",
+        "badge": "O",
+        "icon": "/static/icons/oneapi.png",
+        "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token）",
+        "device_id": False,
+        "login_mode": "relay",
+    },
     "veloera": {
         "id": "veloera",
         "short": "Veloera",
@@ -284,6 +302,73 @@ APPS: dict[str, dict[str, Any]] = {
         "device_id": False,
         "login_mode": "relay",
         "default_base_url": "https://anyrouter.top",
+    },
+    "agentrouter": {
+        "id": "agentrouter",
+        "short": "AgentRouter",
+        "name": "AgentRouter 中转站",
+        "region": "中转",
+        "badge": "A",
+        "icon": "/static/icons/agentrouter.png",
+        "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token，默认 https://agentrouter.org）",
+        "device_id": False,
+        "login_mode": "relay",
+        "default_base_url": "https://agentrouter.org",
+    },
+    "voapi": {
+        "id": "voapi",
+        "short": "VoAPI v2",
+        "name": "VoAPI v2 中转站",
+        "region": "中转",
+        "badge": "V",
+        "icon": "/static/icons/voapi.png",
+        "credential_placeholder": "粘贴 JSON（base_url + VoAPI v2 会话 JWT token / api_key）",
+        "device_id": False,
+        "login_mode": "relay",
+    },
+    "wong": {
+        "id": "wong",
+        "short": "WONG 公益站",
+        "name": "WONG 公益站",
+        "region": "中转",
+        "badge": "W",
+        "icon": "/static/icons/wong.png",
+        "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token）",
+        "device_id": False,
+        "login_mode": "relay",
+    },
+    "rixapi": {
+        "id": "rixapi",
+        "short": "Rix-API",
+        "name": "Rix-API 中转站",
+        "region": "中转",
+        "badge": "R",
+        "icon": "/static/icons/rixapi.png",
+        "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token）",
+        "device_id": False,
+        "login_mode": "relay",
+    },
+    "superapi": {
+        "id": "superapi",
+        "short": "Super-API",
+        "name": "Super-API 中转站",
+        "region": "中转",
+        "badge": "S",
+        "icon": "/static/icons/superapi.png",
+        "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token）",
+        "device_id": False,
+        "login_mode": "relay",
+    },
+    "shellapi": {
+        "id": "shellapi",
+        "short": "Shell API",
+        "name": "Shell API / API易",
+        "region": "中转",
+        "badge": "S",
+        "icon": "/static/icons/shellapi.png",
+        "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token）",
+        "device_id": False,
+        "login_mode": "relay",
     },
     "sub2api": {
         "id": "sub2api",
@@ -668,6 +753,8 @@ def parse_credential(
         return _parse_cookie_site(text, advanced, "魔搭 ModelScope", "https://modelscope.cn")
     if app in NEWAPI_FAMILY_APPS:
         return _parse_newapi(text, advanced)
+    if app == "voapi":
+        return _parse_voapi(text, advanced)
     if app == "sub2api":
         return _parse_sub2api(text, advanced)
     raise ValueError("不支持的应用")
@@ -2468,6 +2555,8 @@ def relay_has_session(app: str, credential: dict[str, Any]) -> bool:
     """Whether a relay account has a logged-in web session (required for check-in)."""
     if app in NEWAPI_FAMILY_APPS:
         return bool(_clean_str(credential.get("cookie")) or _clean_str(credential.get("token")))
+    if app == "voapi":
+        return bool(_clean_str(credential.get("token")) or _clean_str(credential.get("access_token")))
     if app == "sub2api":
         return bool(_clean_str(credential.get("access_token")))
     return True
@@ -2521,6 +2610,11 @@ _RELAY_VARIANT_SPECS: dict[str, dict[str, Any]] = {
         "user_headers": ("New-Api-User",),
         "checkin_paths": ("/api/user/checkin",),
     },
+    "oneapi": {
+        "label": "One API",
+        "user_headers": ("One-Api-User", "New-Api-User"),
+        "checkin_paths": ("/api/user/checkin",),
+    },
     "veloera": {
         "label": "Veloera",
         "user_headers": ("Veloera-User", "New-Api-User"),
@@ -2540,6 +2634,31 @@ _RELAY_VARIANT_SPECS: dict[str, dict[str, Any]] = {
         "label": "AnyRouter",
         "user_headers": ("New-Api-User",),
         "checkin_paths": ("/api/user/sign_in", "/api/user/checkin"),
+    },
+    "agentrouter": {
+        "label": "AgentRouter",
+        "user_headers": ("New-Api-User",),
+        "checkin_paths": ("/api/user/sign_in", "/api/user/checkin"),
+    },
+    "wong": {
+        "label": "WONG 公益站",
+        "user_headers": ("New-Api-User",),
+        "checkin_paths": ("/api/user/checkin",),
+    },
+    "rixapi": {
+        "label": "Rix-API",
+        "user_headers": ("Rix-Api-User", "New-Api-User"),
+        "checkin_paths": ("/api/user/checkin",),
+    },
+    "superapi": {
+        "label": "Super-API",
+        "user_headers": ("New-Api-User",),
+        "checkin_paths": ("/api/user/checkin",),
+    },
+    "shellapi": {
+        "label": "Shell API",
+        "user_headers": ("New-Api-User", "One-Api-User"),
+        "checkin_paths": ("/api/user/checkin",),
     },
 }
 
@@ -4416,6 +4535,117 @@ def _modelscope_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> 
 
 
 # ---------------------------------------------------------------------------
+# VoAPI v2（独立协议：原始 JWT Authorization、/api/user/info、/api/check_in）
+# ---------------------------------------------------------------------------
+
+
+def _parse_voapi(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise ValueError("VoAPI v2 凭据需为 JSON（含 base_url 与 token/api_key）") from None
+    if not isinstance(data, dict):
+        raise ValueError("VoAPI v2 凭据应为 JSON 对象")
+    base = _parse_relay_base(data)
+    token = _clean_str(data.get("token") or data.get("access_token") or data.get("jwt")) or ""
+    api_key = _clean_str(data.get("api_key") or data.get("apiKey")) or ""
+    if not token and not api_key:
+        raise ValueError("VoAPI v2 凭据缺少会话 token 或 api_key")
+    credential: dict[str, Any] = {
+        "base_url": base,
+        "token": token,
+        "api_key": api_key,
+        "headers": _merge_headers(data.get("headers"), advanced),
+    }
+    profile: dict[str, Any] = {"base_url": base, "site": urlsplit(base).hostname or ""}
+    uid = _clean_str(data.get("user_id") or data.get("id"))
+    if uid:
+        profile["uid"] = uid
+    return credential, profile
+
+
+def _voapi_headers(credential: dict[str, Any]) -> dict[str, str]:
+    tok = _clean_str(credential.get("token") or credential.get("access_token")) or ""
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "ODAI/1.0",
+    }
+    if tok:
+        # VoAPI v2 使用原始 JWT 作为 Authorization，不加 Bearer 前缀
+        headers["Authorization"] = tok
+    headers.update(credential.get("headers") or {})
+    return headers
+
+
+def _voapi_user_info(credential: dict[str, Any]) -> dict[str, Any]:
+    base = _relay_base(credential)
+    code, body, text = _http("GET", base + "/api/user/info", _voapi_headers(credential))
+    if code == 401 or (isinstance(body, dict) and body.get("code") == 2):
+        raise ProviderError("VoAPI v2 会话已失效，请更新令牌", result="AUTH_REJECTED", details={"http": code})
+    if code != 200 or not isinstance(body, dict) or body.get("code") not in (None, 0):
+        raise ProviderError(
+            f"查询 VoAPI v2 账号失败（HTTP {code}）：{_short(body if body is not None else text, 160)}",
+            details={"http": code},
+        )
+    data = body.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _voapi_balance_value(info: dict[str, Any]) -> float | None:
+    total = 0.0
+    found = False
+    for key in ("basicBalance", "bindBalance"):
+        raw = info.get(key)
+        if raw is None or raw == "":
+            continue
+        try:
+            total += float(raw)
+            found = True
+        except (TypeError, ValueError):
+            continue
+    return round(total, 4) if found else None
+
+
+def _voapi_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    info = _voapi_user_info(credential)
+    bal = _voapi_balance_value(info)
+    details: dict[str, Any] = {}
+    if bal is not None:
+        details["balance"] = bal
+    if info.get("currency"):
+        details["currency"] = info["currency"]
+    msg = f"连接正常（余额 {bal}）" if bal is not None else "连接正常"
+    return _outcome("success", "OK", msg, details)
+
+
+def _voapi_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    base = _relay_base(credential)
+    headers = _voapi_headers(credential)
+    code, body, text = _http("POST", base + "/api/check_in", headers, json_body={})
+    if code == 401 or (isinstance(body, dict) and body.get("code") == 2):
+        raise ProviderError("VoAPI v2 会话已失效，请更新令牌", result="AUTH_REJECTED", details={"http": code})
+    if code in (404, 405):
+        return _outcome("info", "UNSUPPORTED", "站点未开启 VoAPI v2 签到接口（/api/check_in）", {})
+    if not isinstance(body, dict):
+        raise ProviderError(f"VoAPI v2 签到响应异常（HTTP {code}）", details={"http": code})
+    proto_code = body.get("code")
+    msg = str(body.get("msg") or body.get("message") or "")
+    if proto_code == 1 or "已签" in msg or "already" in msg.lower():
+        return _outcome("already", "ALREADY", msg or "今日已签到", {})
+    if proto_code != 0 or not (200 <= code < 300):
+        raise ProviderError(f"VoAPI v2 签到失败：{msg or _short(text, 160)}", details={"http": code})
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    details: dict[str, Any] = {}
+    for key in ("quota", "amount", "reward", "balance"):
+        val = data.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            details["credits"] = val
+            break
+    return _outcome("success", "CLAIMED", msg or "VoAPI v2 签到成功", details)
+
+
+# ---------------------------------------------------------------------------
 # 调度入口
 # ---------------------------------------------------------------------------
 
@@ -4473,6 +4703,9 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
         if app in RELAY_APPS:
             if not relay_has_session(app, credential):
                 return {}
+            if app == "voapi":
+                bal = _voapi_balance_value(_voapi_user_info(credential))
+                return {"balance": bal} if bal is not None else {}
             info = _newapi_self(credential, app) if app in NEWAPI_FAMILY_APPS else _sub2api_me(credential)
             values = {key: info[key] for key in ("balance", "quota", "credits", "remaining")
                       if type(info.get(key)) in (float, int)}
@@ -4544,6 +4777,8 @@ def run_provider(
                 return _modelscope_test(credential, profile)
             if app in NEWAPI_FAMILY_APPS:
                 return _newapi_test(credential, profile, app)
+            if app == "voapi":
+                return _voapi_test(credential, profile)
             if app == "sub2api":
                 return _sub2api_test(credential, profile)
         elif kind == "checkin":
@@ -4573,6 +4808,8 @@ def run_provider(
                 return _modelscope_checkin(credential, profile)
             if app in NEWAPI_FAMILY_APPS:
                 return _newapi_checkin(credential, profile, app)
+            if app == "voapi":
+                return _voapi_checkin(credential, profile)
             if app == "sub2api":
                 return _sub2api_checkin(credential, profile)
         raise ProviderError("不支持的运行类型或应用")
