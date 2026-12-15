@@ -33,7 +33,7 @@ DEFAULT_RISK: dict[str, Any] = {
     "timeout_sec": 20.0,
 }
 
-INTERNATIONAL_APPS = {"workbuddy_ai", "codebuddy_ai", "qoder_global", "trae_global", "monkeycode_global"}
+INTERNATIONAL_APPS = {"workbuddy_ai", "codebuddy_ai", "qoder_global", "trae_global", "monkeycode_global", "zcode_global"}
 NEWAPI_FAMILY_APPS = ("newapi", "veloera", "donehub", "onehub", "anyrouter")
 RELAY_APPS = (*NEWAPI_FAMILY_APPS, "sub2api")
 LOCAL_PROXY = "http://127.0.0.1:10809"

@@ -39,6 +39,8 @@ APP_ORDER = (
     "codearts",
     "monkeycode",
     "monkeycode_global",
+    "zcode",
+    "zcode_global",
     "newapi",
     "veloera",
     "donehub",
@@ -168,6 +170,28 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴 Cookie（含 monkeycode_ai_session）或 JSON",
         "device_id": False,
         "login_mode": "manual",
+    },
+    "zcode": {
+        "id": "zcode",
+        "short": "ZCode",
+        "name": "智谱 ZCode CN",
+        "region": "CN",
+        "badge": "Z",
+        "icon": "/static/icons/zcode.svg",
+        "credential_placeholder": "粘贴 ZCode 凭据 JSON（含 token / access_token）或 JWT",
+        "device_id": False,
+        "login_mode": "qr",
+    },
+    "zcode_global": {
+        "id": "zcode_global",
+        "short": "ZCode Global",
+        "name": "ZCode（Z.ai 国际版）",
+        "region": "国际",
+        "badge": "Z",
+        "icon": "/static/icons/zcode.svg",
+        "credential_placeholder": "粘贴 Z.ai ZCode 凭据 JSON（含 token / access_token）或 JWT",
+        "device_id": False,
+        "login_mode": "qr",
     },
     "newapi": {
         "id": "newapi",
@@ -598,6 +622,8 @@ def parse_credential(
         return _parse_monkeycode(text, advanced, "https://monkeycode-ai.com")
     if app == "monkeycode_global":
         return _parse_monkeycode(text, advanced, "https://monkeycode-ai.net")
+    if app in ("zcode", "zcode_global"):
+        return _parse_zcode(text, advanced, is_global=(app == "zcode_global"))
     if app in NEWAPI_FAMILY_APPS:
         return _parse_newapi(text, advanced)
     if app == "sub2api":
@@ -3971,6 +3997,150 @@ def _monkeycode_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> 
 
 
 # ---------------------------------------------------------------------------
+# 智谱 ZCode（CN / Z.ai 国际版）
+# ---------------------------------------------------------------------------
+
+_ZCODE_API_BASE = "https://zcode.z.ai"
+_ZCODE_APP_VERSION = "3.14.3"
+
+
+def _parse_zcode(
+    text: str, advanced: dict[str, str], *, is_global: bool = False
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    token = ""
+    access_token = ""
+    refresh_token = ""
+    raw_obj: dict[str, Any] = {}
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            raise ValueError("ZCode 凭据 JSON 格式错误") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("ZCode 凭据应为 JSON 对象")
+        raw_obj = parsed
+        token = _clean_str(parsed.get("token") or parsed.get("zcodejwttoken") or parsed.get("jwt")) or ""
+        access_token = _clean_str(parsed.get("access_token") or parsed.get("accessToken") or parsed.get("apiKey")) or ""
+        refresh_token = _clean_str(parsed.get("refresh_token") or parsed.get("refreshToken")) or ""
+        if not token and access_token:
+            token = access_token
+    else:
+        token = re.sub(r"^Bearer\s+", "", text.strip(), flags=re.I)
+
+    if not token:
+        raise ValueError("请提供 ZCode 的 token 或 access_token")
+
+    credential: dict[str, Any] = {
+        "token": token,
+        "access_token": access_token or token,
+        "refresh_token": refresh_token,
+        "provider": "zai" if is_global else str(raw_obj.get("provider") or "bigmodel"),
+    }
+    if advanced:
+        credential["headers"] = dict(advanced)
+
+    profile: dict[str, Any] = {"endpoint": _ZCODE_API_BASE}
+    if is_global:
+        profile["region"] = "global"
+    uid = _clean_str(raw_obj.get("uid") or raw_obj.get("user_id"))
+    email = _clean_str(raw_obj.get("email"))
+    nickname = _clean_str(raw_obj.get("nickname") or raw_obj.get("username"))
+    if uid:
+        profile["uid"] = uid
+    if email:
+        profile["email"] = email
+    if nickname:
+        profile["nickname"] = nickname
+    return credential, profile
+
+
+def _zcode_headers(credential: dict[str, Any]) -> dict[str, str]:
+    tok = str(credential.get("token") or credential.get("access_token") or "").strip()
+    return {
+        "Authorization": f"Bearer {tok}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-Client-Version": _ZCODE_APP_VERSION,
+        "X-App-Version": _ZCODE_APP_VERSION,
+        **(credential.get("headers") or {}),
+    }
+
+
+def _zcode_get(path: str, credential: dict[str, Any]) -> dict[str, Any]:
+    code, body, _ = _http("GET", f"{_ZCODE_API_BASE}{path}", _zcode_headers(credential))
+    if code in (401, 403):
+        raise ProviderError("ZCode 登录态已失效，请重新授权", result="AUTH_EXPIRED", details={"http": code})
+    if code == 429:
+        raise ProviderError("ZCode 请求过于频繁，请稍后重试", result="RATE_LIMITED", details={"http": 429, "retryable": True})
+    if code < 200 or code >= 300 or not isinstance(body, dict):
+        raise ProviderError(f"ZCode 接口异常（HTTP {code}）", result="ERROR", details={"http": code})
+    if body.get("code") not in (None, 0, 200):
+        raise ProviderError(f"ZCode 返回失败（{body.get('code')}）：{body.get('msg') or body.get('message') or '未知错误'}", result="ERROR")
+    data = body.get("data")
+    return data if isinstance(data, dict) else body
+
+
+def _zcode_extract_balance(data: dict[str, Any]) -> float | int | None:
+    for key in ("available_balance", "availableBalance", "balance", "credits", "remaining_credits", "total_balance"):
+        val = data.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _zcode_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    bal_data = _zcode_get("/api/v1/zcode-plan/billing/balance", credential)
+    bal = _zcode_extract_balance(bal_data)
+    details: dict[str, Any] = {}
+    if bal is not None:
+        details["total_reward_credits"] = bal
+        details["balance"] = bal
+    msg = f"连接正常（余额 {bal}）" if bal is not None else "连接正常"
+    return _outcome("success", "OK", msg, details)
+
+
+def _zcode_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    preview = _zcode_get("/api/v1/zcode-plan/billing/preview", credential)
+    plans = preview.get("plans") or preview.get("items") or preview.get("list") or []
+    if not isinstance(plans, list):
+        plans = []
+    claimable = [
+        p for p in plans
+        if isinstance(p, dict) and (p.get("claimable") is True or p.get("can_claim") is True or p.get("status") in ("available", "claimable"))
+    ]
+    if not claimable:
+        bal_data = _zcode_get("/api/v1/zcode-plan/billing/balance", credential)
+        bal = _zcode_extract_balance(bal_data)
+        details = {"total_reward_credits": bal} if bal is not None else {}
+        return _outcome("already", "ALREADY_CHECKED_IN", "当前无可领取活动（今日已领或暂无活动）", details)
+
+    claimed = 0
+    captcha_needed = 0
+    for plan in claimable:
+        plan_id = plan.get("plan_id") or plan.get("planId") or plan.get("id")
+        if plan_id is None:
+            continue
+        code, body, _ = _http(
+            "POST",
+            f"{_ZCODE_API_BASE}/api/v1/zcode-plan/billing/claim",
+            _zcode_headers(credential),
+            json_body={"plan_id": plan_id, "planId": plan_id},
+        )
+        if code in (401, 403):
+            raise ProviderError("ZCode 登录态已失效，请重新授权", result="AUTH_EXPIRED", details={"http": code})
+        msg_text = str((body or {}).get("msg") or (body or {}).get("message") or "") if isinstance(body, dict) else ""
+        if code == 200 and isinstance(body, dict) and body.get("code") in (None, 0, 200):
+            claimed += 1
+        elif "captcha" in msg_text.lower() or "验证" in msg_text:
+            captcha_needed += 1
+    if claimed > 0:
+        return _outcome("success", "CLAIMED", f"已领取 {claimed} 项 ZCode 免费活动", {"claimed_plans": claimed})
+    if captcha_needed > 0:
+        return _outcome("info", "CAPTCHA_REQUIRED", f"有 {captcha_needed} 项活动需图形验证码，请在客户端完成", {"captcha_plans": captcha_needed})
+    return _outcome("already", "ALREADY_CHECKED_IN", "今日已领取或暂无可直领活动", {})
+
+
+# ---------------------------------------------------------------------------
 # 调度入口
 # ---------------------------------------------------------------------------
 
@@ -4014,6 +4184,9 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
         if app in ("monkeycode", "monkeycode_global"):
             st = _monkeycode_status(credential)
             return {"total_reward_credits": st.get("points") or st.get("reward")}
+        if app in ("zcode", "zcode_global"):
+            bal = _zcode_extract_balance(_zcode_get("/api/v1/zcode-plan/billing/balance", credential))
+            return {"total_reward_credits": bal} if bal is not None else {}
         if app in RELAY_APPS:
             if not relay_has_session(app, credential):
                 return {}
@@ -4078,6 +4251,8 @@ def run_provider(
                 return _codearts_test(credential, profile)
             if app in ("monkeycode", "monkeycode_global"):
                 return _monkeycode_test(credential, profile)
+            if app in ("zcode", "zcode_global"):
+                return _zcode_test(credential, profile)
             if app in NEWAPI_FAMILY_APPS:
                 return _newapi_test(credential, profile, app)
             if app == "sub2api":
@@ -4099,6 +4274,8 @@ def run_provider(
                 return _codearts_checkin(credential, profile)
             if app in ("monkeycode", "monkeycode_global"):
                 return _monkeycode_checkin(credential, profile)
+            if app in ("zcode", "zcode_global"):
+                return _zcode_checkin(credential, profile)
             if app in NEWAPI_FAMILY_APPS:
                 return _newapi_checkin(credential, profile, app)
             if app == "sub2api":

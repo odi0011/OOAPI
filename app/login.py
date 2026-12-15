@@ -967,6 +967,75 @@ def _poll_minimax_code(secret: dict[str, Any]) -> dict[str, Any] | None:
     raise LoginError(f"MiniMax 授权失败：{desc}")
 
 
+def _start_zcode(is_global: bool) -> tuple[str, dict[str, Any]]:
+    provider = "zai" if is_global else "bigmodel"
+    poll_token = secrets.token_hex(32)
+    resp = _request(
+        "POST",
+        "https://zcode.z.ai/api/v1/oauth/cli/init",
+        json_body={"provider": provider},
+        headers={"Authorization": f"Bearer {poll_token}", "Accept": "application/json"},
+    )
+    body = _json_of(resp)
+    data = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+    flow_id = str(data.get("flow_id") or "").strip()
+    auth_url = str(data.get("authorize_url") or "").strip()
+    if resp.status_code != 200 or (isinstance(body, dict) and body.get("code") not in (None, 0)) or not flow_id or not auth_url.startswith("https://"):
+        raise LoginError("获取 ZCode 授权链接失败，请稍后重试")
+    return auth_url, {"provider": provider, "flow_id": flow_id, "poll_token": poll_token, "is_global": is_global}
+
+
+def _poll_zcode(secret: dict[str, Any]) -> dict[str, Any] | None:
+    flow_id = str(secret.get("flow_id") or "")
+    poll_token = str(secret.get("poll_token") or "")
+    provider = str(secret.get("provider") or "bigmodel")
+    is_global = bool(secret.get("is_global"))
+    resp = _request(
+        "GET",
+        f"https://zcode.z.ai/api/v1/oauth/cli/poll/{quote(flow_id, safe='')}",
+        headers={"Authorization": f"Bearer {poll_token}", "Accept": "application/json"},
+    )
+    if resp.status_code in (408, 429) or resp.status_code >= 500:
+        return None
+    body = _json_of(resp)
+    if resp.status_code != 200 or not isinstance(body, dict) or body.get("code") not in (None, 0):
+        raise LoginError("ZCode 授权轮询失败，请重试")
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    st = str(data.get("status") or "")
+    if st == "pending":
+        return None
+    if st == "failed":
+        raise LoginError("ZCode 授权已取消或被拒绝")
+    if st != "ready":
+        raise LoginError(f"ZCode 授权返回未知状态：{st}")
+    user = data.get("user") if isinstance(data.get("user"), dict) else {}
+    sub = data.get("zai" if is_global else "bigmodel")
+    sub = sub if isinstance(sub, dict) else {}
+    access_token = str(sub.get("access_token") or sub.get("accessToken") or "").strip()
+    refresh_token = str(sub.get("refresh_token") or sub.get("refreshToken") or "").strip()
+    jwt_tok = str(data.get("token") or "").strip() or access_token
+    if not jwt_tok:
+        raise LoginError("ZCode 授权成功但未返回令牌")
+    app_id = "zcode_global" if is_global else "zcode"
+    payload = json.dumps(
+        {
+            "token": jwt_tok,
+            "access_token": access_token or jwt_tok,
+            "refresh_token": refresh_token,
+            "provider": provider,
+            "uid": user.get("user_id") or user.get("id") or "",
+            "email": user.get("email") or "",
+            "nickname": user.get("nickname") or user.get("username") or "",
+        }
+    )
+    credential, profile = providers.parse_credential(app_id, payload)
+    return {
+        "credential": credential,
+        "profile": profile,
+        "fallback_name": "ZCode 用户",
+    }
+
+
 def start_login(app: str) -> dict[str, Any]:
     token = _with_login_proxy(app)
     try:
@@ -981,6 +1050,9 @@ def start_login(app: str) -> dict[str, Any]:
             mode = "callback"
         elif app == "minimax_code":
             auth_url, secret = _start_minimax_code()
+            mode = "qr"
+        elif app in ("zcode", "zcode_global"):
+            auth_url, secret = _start_zcode(app == "zcode_global")
             mode = "qr"
         else:
             raise LoginError("不支持的应用")
@@ -1045,6 +1117,9 @@ def poll_login(login_id: str) -> dict[str, Any]:
         elif app == "minimax_code":
             result = _poll_minimax_code(secret)
             fallback_name = "MiniMax Code 用户"
+        elif app in ("zcode", "zcode_global"):
+            result = _poll_zcode(secret)
+            fallback_name = "ZCode 用户"
         else:
             result = _poll_qoder(app == "qoder_global", secret)
             fallback_name = "Qoder 用户"
