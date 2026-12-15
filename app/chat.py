@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes, padding as sym_padding, seria
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import db, providers
+from . import db, login, providers
 
 APP_DIR = Path(__file__).resolve().parent
 QODER_BASEPROMPT = APP_DIR / "qoder_baseprompt.json"
@@ -51,9 +51,10 @@ def job_transport(proxy: str | None, timeout: float):
 
 
 class ChatError(Exception):
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, field: str | None = None) -> None:
         super().__init__(message)
         self.message = message
+        self.field = field
 
 
 def _clean(value: Any) -> str:
@@ -80,12 +81,6 @@ def _multiplier(item: dict[str, Any]) -> float | None:
         if match and len(match[1]) <= 16:
             return float(match[1])
     return None
-
-
-def _key_multiplier(item: dict[str, Any]) -> float | None:
-    group = item.get("group")
-    value = _multiplier(item)
-    return _multiplier(group) if value is None and isinstance(group, dict) else value
 
 
 def _parse_factor(value: Any) -> float | None:
@@ -128,7 +123,8 @@ def _scan_key_meta(payload: Any) -> dict[str, Any]:
         if not isinstance(node, dict) or depth > 3 or id(node) in seen:
             return
         seen.add(id(node))
-        for key in ("rate_multiplier", "rateMultiplier", "key_multiplier", "keyMultiplier", "multiplier", "price_factor", "priceFactor"):
+        for key in ("effective_rate_multiplier", "resolved_rate_multiplier", "user_rate_multiplier", "group_rate_multiplier",
+                    "rate_multiplier", "rateMultiplier", "key_multiplier", "keyMultiplier", "multiplier", "price_factor", "priceFactor"):
             if key in node and result["multiplier"] is None:
                 val = _parse_factor(node.get(key))
                 if val is not None:
@@ -171,7 +167,9 @@ def _scan_key_meta(payload: Any) -> dict[str, Any]:
             val = _number_value(node.get("credits"))
             if val is not None:
                 result["values"].setdefault("balance", val)
-        for key in ("quota", "total_available"):
+        if isinstance(node.get("user_quota"), dict):
+            visit(node["user_quota"], depth + 1)
+        for key in (() if node.get("unlimited_quota") else ("quota", "total_available")):
             val = _number_value(node.get(key))
             if val is not None:
                 result["values"].setdefault("quota", val)
@@ -199,7 +197,7 @@ def probe_relay_key_meta(
     if app == "newapi":
         paths = ("/api/usage/token/", "/api/status", "/api/pricing")
     else:
-        paths = ("/api/v1/auth/me", "/api/v1/api-keys/current", "/v1/dashboard/billing/subscription")
+        paths = ("/v1/sub2api/billing", "/v1/usage")
     merged: dict[str, Any] = {
         "values": {}, "multiplier": None, "group": None, "quota_per_unit": None, "ratios": {},
     }
@@ -259,15 +257,14 @@ def validate_relay_key(
 ) -> dict[str, Any]:
     if app not in ("newapi", "sub2api"):
         raise ChatError("仅中转站支持 API Key 添加")
-    key = _clean(api_key)
-    if key.lower().startswith("bearer "):
-        key = key[7:].strip()
-    if not key or any(ch.isspace() for ch in key):
-        raise ChatError("请填写有效的 API Key")
     try:
         base = providers._parse_relay_base({"base_url": base_url})
     except ValueError as exc:
-        raise ChatError(str(exc)) from None
+        raise ChatError(str(exc), field="base_url") from None
+    try:
+        key = providers.normalize_api_key(api_key)
+    except ValueError as exc:
+        raise ChatError(str(exc), field="api_key") from None
     credential: dict[str, Any] = {
         "base_url": base,
         "api_key": key,
@@ -281,27 +278,21 @@ def validate_relay_key(
         with _client(20.0, proxy) as client:
             resp = client.get(base + "/v1/models", headers=headers)
     except httpx.HTTPError as exc:
-        raise ChatError(f"连接站点失败（{type(exc).__name__}）") from None
+        raise ChatError(f"连接站点失败（{type(exc).__name__}）", field="base_url") from None
     if resp.status_code in (401, 403):
-        raise ChatError(f"API Key 无效或已被拒绝（HTTP {resp.status_code}）")
+        raise ChatError(f"API Key 无效或已被拒绝（HTTP {resp.status_code}）", field="api_key")
     if resp.status_code == 404:
-        raise ChatError("站点未提供 /v1/models 接口，请检查站点地址")
+        raise ChatError("站点未提供 /v1/models 接口，请检查站点地址", field="base_url")
     if resp.status_code >= 400:
-        raise ChatError(f"连接站点失败（HTTP {resp.status_code}）：{resp.text[:160]}")
+        raise ChatError(f"连接站点失败（HTTP {resp.status_code}）")
     try:
         body = resp.json()
     except ValueError:
-        raise ChatError("模型列表返回不是 JSON") from None
+        raise ChatError("模型列表返回不是 JSON，请检查站点地址", field="base_url") from None
     models = _relay_model_rows(body)
     if not models:
         raise ChatError("模型列表为空，未获取到可用模型")
     meta = probe_relay_key_meta(app, base, key, credential["headers"], proxy)
-    if meta["key_multiplier"] is None:
-        factors = [_multiplier(item) for item in (body.get("data") if isinstance(body, dict) else body) or []
-                   if isinstance(item, dict)]
-        found = [f for f in factors if f is not None]
-        if found and len(found) == len(models) and len(set(found)) == 1:
-            meta["key_multiplier"] = found[0]
     if meta["key_multiplier"] is not None:
         credential["key_multiplier"] = meta["key_multiplier"]
     return {"credential": credential, "profile": profile, "models_count": len(models), "meta": meta}
@@ -320,7 +311,13 @@ def probe_account_key(account_id: int) -> dict[str, Any]:
         return {"values": {}, "key_multiplier": None}
     proxy = _proxy_for(secret["app"], secret["profile"])
     meta = probe_relay_key_meta(secret["app"], base, key, credential.get("headers"), proxy)
-    if meta["key_multiplier"] is not None and credential.get("key_multiplier") != meta["key_multiplier"]:
+    with login.relay_lock(account_id):
+        latest = db.get_account_secret(account_id)
+        if not latest or latest["credential"].get("api_key") != key:
+            return {"values": {}, "key_multiplier": None}
+        credential = latest["credential"]
+        if meta["key_multiplier"] is None or credential.get("key_multiplier") == meta["key_multiplier"]:
+            return meta
         credential["key_multiplier"] = meta["key_multiplier"]
         active_id = str(credential.get("active_key_id") or "")
         for item in credential.get("relay_keys") or []:
@@ -564,9 +561,10 @@ def _stream_openai_sse(
     reasoning_sent = ""
     with _client(120, proxy) as client:
         try:
+            yield {"type": "request"}
             with client.stream("POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
-                    raw = resp.read().decode("utf-8", "replace")
+                    raw = _redact_upstream(resp.read().decode("utf-8", "replace"), headers)
                     if resp.status_code == 401:
                         raise ChatError("登录态已失效（HTTP 401），请重新登录")
                     if resp.status_code == 429:
@@ -595,7 +593,7 @@ def _stream_openai_sse(
                     if chunk.get("error"):
                         err = chunk.get("error")
                         msg = err.get("message") if isinstance(err, dict) else str(err)
-                        raise ChatError(f"上游错误：{msg}")
+                        raise ChatError(f"上游错误：{_redact_upstream(str(msg), headers)}")
                     if isinstance(chunk.get("usage"), dict):
                         usage = chunk["usage"]
                     for choice in chunk.get("choices") or []:
@@ -960,6 +958,7 @@ def _qoder_chat_stream(
         url = host + "/algo/api/v2/service/pro/sse/agent_chat_generation?Encode=1"
         try:
             with _client(180, proxy) as client:
+                yield {"type": "request"}
                 with client.stream("POST", url, headers=headers, content=encoded) as resp:
                     if resp.status_code >= 400:
                         raw = resp.read().decode("utf-8", "replace")
@@ -1286,6 +1285,7 @@ def _trae_chat_stream(
         url = host + "/api/ide/v1/llm_raw_chat"
         try:
             with _client(180, proxy) as client:
+                yield {"type": "request"}
                 with client.stream("POST", url, headers=headers, json=payload) as resp:
                     if resp.status_code >= 400:
                         raw = resp.read().decode("utf-8", "replace")
@@ -1382,134 +1382,11 @@ def _relay_headers(credential: dict[str, Any]) -> dict[str, str]:
     return headers
 
 
-def _ensure_newapi_key(
-    credential: dict[str, Any], account_id: int | None = None
-) -> tuple[str, dict[str, Any]]:
-    if _clean(credential.get("api_key")):
-        return str(credential["api_key"]), credential
-    base = str(credential.get("base_url") or "").rstrip("/")
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "ODAI/1.0",
-    }
-    cookie = _clean(credential.get("cookie"))
-    if cookie:
-        headers["Cookie"] = cookie
-    token = _clean(credential.get("token"))
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    user_id = _clean(credential.get("user_id"))
-    if user_id:
-        headers["New-Api-User"] = user_id
-    headers.update(credential.get("headers") or {})
-    proxy = _proxy_for("newapi", credential)
-    try:
-        with _client(20, proxy) as client:
-            resp = client.get(base + "/api/token/?p=0&size=100", headers=headers)
-            if resp.status_code >= 400:
-                raise ChatError(f"读取 New API 令牌列表失败（HTTP {resp.status_code}）")
-            body = resp.json()
-            payload = body.get("data") if isinstance(body, dict) else None
-            items = []
-            if isinstance(payload, dict):
-                items = payload.get("items") or payload.get("data") or []
-            elif isinstance(payload, list):
-                items = payload
-            if body.get("success") is False:
-                raise ChatError(str(body.get("message") or "读取令牌列表失败"))
-            token_id = None
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("status") == 1 and item.get("id") is not None:
-                    token_id = item["id"]
-                    break
-            if token_id is None:
-                raise ChatError("New API 站点没有可用的 API 令牌，请先在站点创建一个令牌")
-            key_resp = client.post(base + f"/api/token/{token_id}/key", headers=headers, json={})
-            if key_resp.status_code >= 400:
-                raise ChatError(f"读取 New API 令牌密钥失败（HTTP {key_resp.status_code}）")
-            key_body = key_resp.json()
-            data = key_body.get("data") if isinstance(key_body, dict) else {}
-            key = _clean(data.get("key")) if isinstance(data, dict) else ""
-            if not key:
-                raise ChatError("New API 未返回令牌密钥")
-            if not key.startswith("sk-"):
-                key = "sk-" + key
-            multiple = _key_multiplier(item)
-            if multiple is None and isinstance(item.get("group"), str) and item["group"]:
-                try:
-                    groups = client.get(base + "/api/user/self/groups", headers=headers).json().get("data")
-                    group = groups.get(item["group"]) if isinstance(groups, dict) else None
-                    if isinstance(group, dict):
-                        multiple = _key_multiplier(group)
-                except (httpx.HTTPError, ValueError, AttributeError):
-                    pass
-            credential = {**credential, "api_key": key, "key_multiplier": multiple}
-            if account_id is not None:
-                sec = db.get_account_secret(account_id)
-                if sec is not None:
-                    db.update_account(account_id, credential=credential)
-            return key, credential
-    except httpx.HTTPError as exc:
-        raise ChatError(f"读取 New API 令牌失败（{type(exc).__name__}）") from None
-    except ValueError:
-        raise ChatError("New API 响应不是 JSON") from None
-
-
-def _ensure_sub2api_key(
-    credential: dict[str, Any], account_id: int | None = None
-) -> tuple[str, dict[str, Any]]:
-    if _clean(credential.get("api_key")):
-        return str(credential["api_key"]), credential
-    base = str(credential.get("base_url") or "").rstrip("/")
-    token = _clean(credential.get("access_token"))
-    if not token:
-        raise ChatError("缺少 Sub2API 登录令牌")
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "ODAI/1.0",
-        "Authorization": "Bearer " + token,
-    }
-    headers.update(credential.get("headers") or {})
-    proxy = _proxy_for("sub2api", credential)
-    try:
-        with _client(20, proxy) as client:
-            resp = client.get(base + "/api/v1/api-keys?page=1&page_size=100", headers=headers)
-            if resp.status_code == 401:
-                raise ChatError("Sub2API 登录态已失效（HTTP 401），请重新登录")
-            if resp.status_code >= 400:
-                raise ChatError(f"读取 Sub2API API Key 失败（HTTP {resp.status_code}）")
-            body = resp.json()
-            data = body.get("data") if isinstance(body, dict) else {}
-            items = data.get("items") if isinstance(data, dict) else []
-            key = ""
-            for item in items or []:
-                if not isinstance(item, dict):
-                    continue
-                if str(item.get("status") or "active") == "active" and _clean(item.get("key")):
-                    key = _clean(item.get("key"))
-                    break
-            if not key:
-                raise ChatError("Sub2API 站点没有可用的 API Key，请先在站点创建一个 Key")
-            credential = {**credential, "api_key": key, "key_multiplier": _key_multiplier(item)}
-            if account_id is not None:
-                sec = db.get_account_secret(account_id)
-                if sec is not None:
-                    db.update_account(account_id, credential=credential)
-            return key, credential
-    except httpx.HTTPError as exc:
-        raise ChatError(f"读取 Sub2API API Key 失败（{type(exc).__name__}）") from None
-    except ValueError:
-        raise ChatError("Sub2API 响应不是 JSON") from None
-
-
-def _relay_models(
-    app: str, credential: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any]
-) -> list[dict[str, Any]]:
-    return _relay_models_for_account(app, credential, profile, settings, None)
+def _redact_upstream(text: str, headers: dict[str, str]) -> str:
+    for header, value in headers.items():
+        if header.lower() in ("authorization", "x-api-key", "cookie", "x-token") and value:
+            text = text.replace(value.split(" ")[-1], "••••")
+    return re.sub(r"sk-[\w.-]{8,}", "••••", text)[:240]
 
 
 def _relay_models_for_account(
@@ -1519,17 +1396,8 @@ def _relay_models_for_account(
     settings: dict[str, Any],
     account_id: int | None,
 ) -> list[dict[str, Any]]:
-    if app == "newapi":
-        key, _ = _ensure_newapi_key(credential, account_id)
-    else:
-        key, _ = _ensure_sub2api_key(credential, account_id)
-    base = str(credential.get("base_url") or "").rstrip("/")
+    base, headers = _relay_auth(app, credential, account_id)
     proxy = _proxy_for(app, profile)
-    headers = {
-        "Accept": "application/json",
-        "Authorization": "Bearer " + key,
-        "User-Agent": "ODAI/1.0",
-    }
     try:
         with _client(30, proxy) as client:
             resp = client.get(base + "/v1/models", headers=headers)
@@ -1538,78 +1406,105 @@ def _relay_models_for_account(
     if resp.status_code == 401:
         raise ChatError("API Key 被拒绝（HTTP 401），请重新登录或检查站点 API Key")
     if resp.status_code >= 400:
-        raise ChatError(f"获取模型清单失败（HTTP {resp.status_code}）：{resp.text[:200]}")
+        raise ChatError(f"获取模型清单失败（HTTP {resp.status_code}）：{_redact_upstream(resp.text, headers)}")
     try:
         body = resp.json()
     except ValueError:
         raise ChatError("模型清单返回不是 JSON") from None
-    rows = body.get("data") if isinstance(body, dict) else body
-    models = []
-    for item in rows or []:
-        if isinstance(item, str):
-            models.append({"id": item, "name": item})
-        elif isinstance(item, dict):
-            mid = _clean(item.get("id") or item.get("name"))
-            if mid:
-                models.append(
-                    {
-                        "id": mid,
-                        "name": _clean(item.get("display_name")) or mid,
-                        "context_length": item.get("context_length")
-                        or item.get("context_window"),
-                    }
-                )
+    models = _relay_model_rows(body)
     if not models:
         raise ChatError("模型清单为空")
-    if account_id is not None and _clean(credential.get("api_key")) and credential.get("key_multiplier") is None:
-        try:
-            probe_account_key(account_id)
-        except Exception:
-            pass
     return models
 
 
 def _relay_auth(app: str, credential: dict[str, Any], account_id: int | None) -> tuple[str, dict[str, str]]:
-    get_key = _ensure_newapi_key if app == "newapi" else _ensure_sub2api_key
-    key, _ = get_key(credential, account_id)
+    if not credential.get("api_key") and account_id and db.relay_has_session(app, credential):
+        try:
+            credential.update(login.sync_relay_keys(account_id, initial=True))
+        except login.LoginError as exc:
+            raise ChatError(exc.message) from None
+    key = _clean(credential.get("api_key"))
+    if not key:
+        raise ChatError(credential.get("key_sync_error") or "未绑定 Key，请在账户详情中同步或添加 API Key")
     base = str(credential.get("base_url") or "").rstrip("/")
     headers = _relay_headers(credential)
     headers["Authorization"] = "Bearer " + key
     return base, headers
 
 
-def compact_probe(account_id: int, model: str, prompt: str) -> Iterator[dict[str, Any]]:
-    """Validate a relay's Responses compact endpoint without exposing its opaque output."""
+def compact_endpoint(app: str, protocol: str | None = None) -> str:
+    native = protocol == "native" if protocol else app == "sub2api"
+    return "/v1/responses" if native else "/v1/responses/compact"
+
+
+def _compact_events(resp: httpx.Response) -> Iterator[dict[str, Any]]:
+    if "text/event-stream" not in resp.headers.get("content-type", ""):
+        resp.read()
+        yield resp.json()
+        return
+    for line in resp.iter_lines():
+        if not line.startswith("data:"):
+            continue
+        raw = line[5:].strip()
+        if raw == "[DONE]":
+            return
+        if raw:
+            yield json.loads(raw)
+
+
+def compact_probe(account_id: int, model: str, prompt: str, protocol: str | None = None) -> Iterator[dict[str, Any]]:
+    """Verify an actual compaction output, never relay or store its encrypted contents."""
     account = db.get_account_secret(account_id)
     if not account or account["app"] not in ("newapi", "sub2api"):
-        raise ChatError("该应用不支持 Compact 探测")
+        raise ChatError("该应用未提供 Responses 压缩接口")
     app = account["app"]
     base, headers = _relay_auth(app, account["credential"], account_id)
-    payload = {"model": model, "input": [{"role": "user", "content": prompt}]}
+    path = compact_endpoint(app, protocol)
+    native = path == "/v1/responses"
+    payload = {"model": model, "input": [{"type": "message", "role": "user", "content": prompt}]}
+    if native:
+        payload.update(stream=True, store=False, instructions="You are a helpful coding assistant.")
+        payload["input"].append({"type": "compaction_trigger"})
+        headers.update({"Accept": "text/event-stream", "x-codex-beta-features": "remote_compaction_v2"})
+    found = False
+    usage = {}
     try:
-        with _client(60, _proxy_for(app, account.get("profile"))) as client:
-            resp = client.post(base + "/v1/responses/compact", headers=headers, json=payload)
-        if resp.status_code in (404, 405, 501):
-            raise ChatError(f"中转站不支持 Compact 接口（HTTP {resp.status_code}）")
-        if not resp.is_success:
-            raise ChatError(f"Compact 探测失败（HTTP {resp.status_code}）")
-        data = resp.json()
+        with _client(90, _proxy_for(app, account["profile"])) as client:
+            yield {"type": "request"}
+            with client.stream("POST", base + path, headers=headers, json=payload) as resp:
+                if resp.status_code in (404, 405, 501):
+                    raise ChatError(f"当前站点或分组未提供 {path}（HTTP {resp.status_code}）")
+                if not resp.is_success:
+                    raw = _redact_upstream(resp.read().decode("utf-8", "replace"), headers)
+                    raise ChatError(f"Compact 请求被拒绝（HTTP {resp.status_code}）：{raw}")
+                yield {"type": "connected"}
+                yield {"type": "progress", "message": "正在校验压缩结果…"}
+                for event in _compact_events(resp):
+                    if not isinstance(event, dict):
+                        continue
+                    data = event.get("response") if isinstance(event.get("response"), dict) else event
+                    error = event.get("error") or data.get("error")
+                    if error or event.get("type") in ("error", "response.failed", "response.incomplete") or data.get("status") in ("failed", "incomplete"):
+                        msg = error.get("message") if isinstance(error, dict) else error or event.get("message")
+                        raise ChatError(_redact_upstream(str(msg or "上游未完成压缩"), headers))
+                    if not native and data.get("object") != "response.compaction":
+                        raise ChatError("接口返回了普通响应，未收到 response.compaction")
+                    if isinstance(data.get("usage"), dict):
+                        usage = data["usage"]
+                    items = list(data["output"]) if isinstance(data.get("output"), list) else []
+                    if event.get("type") in ("response.output_item.done", "response.output_item.added"):
+                        items.append(event.get("item"))
+                    found |= any(isinstance(item, dict) and item.get("type") == "compaction"
+                                 and isinstance(item.get("encrypted_content"), str) and item["encrypted_content"].strip()
+                                 for item in items)
     except httpx.HTTPError as exc:
         raise ChatError(f"Compact 请求失败（{type(exc).__name__}）") from None
     except ValueError:
-        raise ChatError("Compact 接口未返回 JSON") from None
-    if not isinstance(data, dict) or data.get("error") or data.get("object") != "response.compaction":
-        raise ChatError("未收到有效的 Compact 响应")
-    output = data.get("output")
-    if not isinstance(output, list) or not any(
-        isinstance(item, dict) and item.get("type") == "compaction" and item.get("encrypted_content")
-        for item in output
-    ):
-        raise ChatError("Compact 响应缺少压缩结果")
-    yield {"type": "delta", "text": "Compact 接口验证通过"}
-    usage = data.get("usage") or {}
-    if isinstance(usage, dict):
-        yield {"type": "usage", "tokens": usage.get("total_tokens") or 0}
+        raise ChatError("无法解析 Compact 响应，请检查协议与站点地址") from None
+    if not found:
+        raise ChatError("未收到有效的 compaction 压缩项，请检查模型分组或切换压缩协议")
+    yield {"type": "delta", "text": "已收到并验证加密压缩项（compaction）。"}
+    yield {"type": "usage", "tokens": usage.get("total_tokens") or 0}
 
 
 def _relay_chat_stream(
@@ -1662,6 +1557,9 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
         models = _trae_models(app, credential, profile, settings)
     elif app in ("newapi", "sub2api"):
         models = _relay_models_for_account(app, credential, profile, settings, account_id)
+        latest = db.get_account_secret(account_id)
+        if not latest or latest["credential"].get("api_key") != credential.get("api_key"):
+            raise ChatError("当前 Key 已切换，请重新获取模型")
     else:
         raise ChatError("该应用暂不支持模型对话")
     with _models_lock:

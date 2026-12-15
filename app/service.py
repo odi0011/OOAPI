@@ -148,7 +148,7 @@ def _emit_chunks(progress: Any, message: str) -> None:
         time.sleep(0.012)
 
 
-def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str, Any]) -> dict[str, Any]:
+def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str, Any], metrics: dict[str, Any]) -> dict[str, Any]:
     account_id = secret["id"]
     prompt = rule.get("prompt") or settings["chat_prompt"]
     model = rule.get("model") or secret["profile"].get("selected_model")
@@ -159,7 +159,9 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
             details["model"] = model
         pieces = []
         for event in chat.chat_stream_for_account(account_id, model, prompt):
-            if event["type"] == "delta":
+            if event["type"] == "request":
+                metrics["requests"] = metrics.get("requests", 0) + 1
+            elif event["type"] == "delta":
                 pieces.append(event["text"])
             elif event["type"] == "usage":
                 details["metrics"] = {"tokens": event.get("tokens"), "credits": event.get("credits"), "requests": 1}
@@ -214,7 +216,7 @@ def _run_with_risk(
         try:
             if kind == "test" and rule.get("test_type") == "model":
                 with chat.job_transport(proxy, timeout):
-                    outcome = _model_test(secret, settings, rule)
+                    outcome = _model_test(secret, settings, rule, metrics)
                 break
             outcome = providers.run_provider(
                 kind,
@@ -349,7 +351,7 @@ def run_account_job(
             duration_ms = int((time.monotonic() - started_monotonic) * 1000)
             run = db.insert_run(
                 account_id,
-                run_kind,
+                kind,
                 trigger,
                 outcome["status"],
                 outcome["result"],
@@ -365,6 +367,8 @@ def run_account_job(
 
         outcome, attempts, risk_events = _run_with_risk(secret, kind, settings, progress)
         details = outcome["details"]
+        if run_kind == "chat" and not details.get("metrics", {}).get("requests"):
+            run_kind = "test"
         raw_message = str(outcome.get("message") or "")
 
         if outcome.get("status") == "failed" or outcome.get("result") in (

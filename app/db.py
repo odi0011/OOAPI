@@ -36,6 +36,8 @@ DEFAULT_RISK: dict[str, Any] = {
 INTERNATIONAL_APPS = {"workbuddy_ai", "codebuddy_ai", "qoder_global", "trae_global"}
 LOCAL_PROXY = "http://127.0.0.1:10809"
 RULE_DEFAULTS = {"mode": "daily", "start": "00:00", "interval": 60, "weekdays": list(range(1, 8))}
+DEFAULT_PROMPT = "ciallo~"
+OLD_DEFAULT_PROMPT = "你好，请用一句话介绍你自己"
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "timezone": "Asia/Shanghai",
@@ -48,7 +50,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "model_icons": {},
     "test_description": "",
     "test_descriptions": {},
-    "chat_prompt": "你好，请用一句话介绍你自己",
+    "chat_prompt": DEFAULT_PROMPT,
     "auto_test_after_add": True,
     "default_proxy": "",
     "international_proxy": LOCAL_PROXY,
@@ -245,7 +247,7 @@ def normalize_settings(
             raise ValueError("请添加执行时间")
     out["model_icons"] = normalize_icons(merged["model_icons"])
     out["test_description"] = str(merged.get("test_description") or "").strip()[:200]
-    out["chat_prompt"] = str(merged.get("chat_prompt") or "你好，请用一句话介绍你自己").strip()[:1000]
+    out["chat_prompt"] = str(merged.get("chat_prompt") or "").strip()[:1000] or DEFAULT_PROMPT
     out["auto_test_after_add"] = bool(merged.get("auto_test_after_add", True))
 
     descriptions: dict[str, str] = {}
@@ -502,6 +504,23 @@ def init_db() -> None:
         )
         if "rules" not in {row["name"] for row in conn.execute("PRAGMA table_info(accounts)")}:
             conn.execute("ALTER TABLE accounts ADD COLUMN rules TEXT NOT NULL DEFAULT '{}'")
+        if conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('prompt_v2', 'true')").rowcount:
+            row = conn.execute("SELECT value FROM settings WHERE key='schedule'").fetchone()
+            settings = _json_loads(row["value"], {}) if row else {}
+            if isinstance(settings, dict) and settings.get("chat_prompt") == OLD_DEFAULT_PROMPT:
+                settings["chat_prompt"] = DEFAULT_PROMPT
+                conn.execute("UPDATE settings SET value=? WHERE key='schedule'", (json.dumps(settings, ensure_ascii=False),))
+            for account in conn.execute("SELECT id, rules FROM accounts").fetchall():
+                rules = _json_loads(account["rules"], {})
+                if isinstance(rules.get("test"), dict) and rules["test"].get("prompt") == OLD_DEFAULT_PROMPT:
+                    rules["test"]["prompt"] = DEFAULT_PROMPT
+                    conn.execute("UPDATE accounts SET rules=? WHERE id=?",
+                                 (json.dumps(rules, ensure_ascii=False), account["id"]))
+        conn.execute("""UPDATE runs SET kind = 'compact' WHERE kind = 'chat'
+                        AND CASE WHEN json_valid(details) THEN json_extract(details, '$.mode') = 'compact' ELSE 0 END""")
+        conn.execute("""UPDATE runs SET kind = 'test' WHERE kind = 'chat' AND
+                        (result = 'COOLDOWN' OR status = 'info' OR
+                         CASE WHEN json_valid(details) THEN json_extract(details, '$.attempts') = 0 ELSE 0 END)""")
     try:
         os.chmod(DB_PATH, 0o600)
     except OSError:
@@ -578,6 +597,7 @@ def _public_relay_keys(credential: dict[str, Any]) -> list[dict[str, Any]]:
                 "name": str(item.get("name") or item.get("group") or f"Key {index + 1}")[:60],
                 "hint": "尾号 ••••" + tail if tail else "已保存",
                 "group": item.get("group") if isinstance(item.get("group"), str) else "",
+                "platform": item.get("platform") or "",
                 "multiplier": item.get("multiplier"),
                 "bound": kid in bound_ids,
                 "active": kid == active_id,
@@ -601,6 +621,8 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
         "profile": profile,
         "credential_hint": _token_hint(credential),
         "rules": _json_loads(row["rules"], {}),
+        "key_bound": bool(credential.get("api_key")),
+        "key_sync_error": credential.get("key_sync_error") or "",
         "key_multiplier": credential.get("key_multiplier"),
         "checkin_supported": relay_has_session(row["app"], credential),
         "keys": _public_relay_keys(credential),
