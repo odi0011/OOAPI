@@ -322,7 +322,7 @@ def api_balance(
             return cached[1]
     proxies = db.resolve_proxies(db.load_settings(), account["app"], account["profile"])
     values: dict[str, Any] = {}
-    if account["app"] in ("newapi", "sub2api") and account["credential"].get("api_key"):
+    if account["app"] in db.RELAY_APPS and account["credential"].get("api_key"):
         try:
             values = chat.probe_account_key(account_id).get("values") or {}
         except chat.ChatError:
@@ -336,7 +336,7 @@ def api_balance(
         except providers.ProviderError:
             values = {}
     result = {"values": values, "updated_at": db.now_str()}
-    if account["app"] in ("newapi", "sub2api"):
+    if account["app"] in db.RELAY_APPS:
         result["key_multiplier"] = (db.get_account(account_id) or {}).get("key_multiplier")
     if any(v is not None for v in values.values()):
         with _balance_lock:
@@ -361,7 +361,7 @@ def api_account_models(
     selected = profile.get("selected_model") or (models[0]["id"] if models else "")
     if models and not any(item.get("id") == selected for item in models):
         selected = models[0]["id"]
-    if account["app"] in ("newapi", "sub2api"):
+    if account["app"] in db.RELAY_APPS:
         account = db.get_account(account_id) or account
     return {"models": models, "selected": selected, "key_multiplier": account.get("key_multiplier"),
             "key_bound": account.get("key_bound")}
@@ -389,7 +389,7 @@ def _chat_sse(account_id: int, body: ChatBody):
         return
     app_id = secret["app"]
     compact = body.mode == "compact"
-    if compact and app_id not in ("newapi", "sub2api"):
+    if compact and app_id not in db.RELAY_APPS:
         yield 'data: {"type":"error","message":"该应用不支持 Compact 探测"}\n\n'
         return
     profile = secret.get("profile") or {}
@@ -419,7 +419,7 @@ def _chat_sse(account_id: int, body: ChatBody):
             model = models[0]["id"]
         if compact:
             endpoint = chat.compact_endpoint(app_id, body.protocol)
-        elif app_id in ("newapi", "sub2api"):
+        elif app_id in db.RELAY_APPS:
             endpoint = "/v1/chat/completions"
         elif app_id in ("qoder", "qoder_global"):
             endpoint = "/algo/api/v2/service/pro/sse/agent_chat_generation"
@@ -517,7 +517,7 @@ def api_create_account(
         raise _input_error("账户名称不能为空", "name")
     if len(name) > 60:
         raise HTTPException(status_code=400, detail="账户名称最多 60 个字符")
-    relay = app_id in ("newapi", "sub2api")
+    relay = app_id in db.RELAY_APPS
     raw_key = (body.api_key or "").strip()
     key_only = relay and (body.api_key is not None or not body.credential)
     if key_only:
@@ -601,7 +601,7 @@ def api_update_account(
             if old_base and old_base != "https://openapi.qoder.com.cn":
                 credential["base_url"] = old_base
                 profile["base_url"] = old_base
-    elif app_id in ("newapi", "sub2api"):
+    elif app_id in db.RELAY_APPS:
         raw_key = (body.api_key or "").strip()
         candidate_base: str | None = None
         if body.base_url is not None:
@@ -732,7 +732,7 @@ def _bind_relay_keys(account_id: int, body: RelayBindBody) -> dict[str, Any]:
     existing = db.get_account_secret(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="账户不存在")
-    if existing["app"] not in ("newapi", "sub2api"):
+    if existing["app"] not in db.RELAY_APPS:
         raise HTTPException(status_code=400, detail="仅中转站账户支持绑定 API Key")
     credential = dict(existing["credential"])
     relay_keys = credential.get("relay_keys")

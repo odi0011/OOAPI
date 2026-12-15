@@ -25,7 +25,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from .db import TZ
+from .db import NEWAPI_FAMILY_APPS, RELAY_APPS, TZ
 
 APP_ORDER = (
     "workbuddy",
@@ -40,6 +40,10 @@ APP_ORDER = (
     "monkeycode",
     "monkeycode_global",
     "newapi",
+    "veloera",
+    "donehub",
+    "onehub",
+    "anyrouter",
     "sub2api",
 )
 
@@ -175,6 +179,51 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token）",
         "device_id": False,
         "login_mode": "relay",
+    },
+    "veloera": {
+        "id": "veloera",
+        "short": "Veloera",
+        "name": "Veloera 中转站",
+        "region": "中转",
+        "badge": "V",
+        "icon": "/static/icons/veloera.png",
+        "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token）",
+        "device_id": False,
+        "login_mode": "relay",
+    },
+    "donehub": {
+        "id": "donehub",
+        "short": "Done-Hub",
+        "name": "Done-Hub 中转站",
+        "region": "中转",
+        "badge": "D",
+        "icon": "/static/icons/donehub.png",
+        "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token）",
+        "device_id": False,
+        "login_mode": "relay",
+    },
+    "onehub": {
+        "id": "onehub",
+        "short": "One-Hub",
+        "name": "One-Hub 中转站",
+        "region": "中转",
+        "badge": "O",
+        "icon": "/static/icons/onehub.png",
+        "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token）",
+        "device_id": False,
+        "login_mode": "relay",
+    },
+    "anyrouter": {
+        "id": "anyrouter",
+        "short": "AnyRouter",
+        "name": "AnyRouter 中转站",
+        "region": "中转",
+        "badge": "A",
+        "icon": "/static/icons/anyrouter.png",
+        "credential_placeholder": "粘贴 JSON（站点地址 + Cookie/Token，默认 https://anyrouter.top）",
+        "device_id": False,
+        "login_mode": "relay",
+        "default_base_url": "https://anyrouter.top",
     },
     "sub2api": {
         "id": "sub2api",
@@ -549,7 +598,7 @@ def parse_credential(
         return _parse_monkeycode(text, advanced, "https://monkeycode-ai.com")
     if app == "monkeycode_global":
         return _parse_monkeycode(text, advanced, "https://monkeycode-ai.net")
-    if app == "newapi":
+    if app in NEWAPI_FAMILY_APPS:
         return _parse_newapi(text, advanced)
     if app == "sub2api":
         return _parse_sub2api(text, advanced)
@@ -2349,7 +2398,7 @@ def _relay_base(credential: dict[str, Any]) -> str:
 
 def relay_has_session(app: str, credential: dict[str, Any]) -> bool:
     """Whether a relay account has a logged-in web session (required for check-in)."""
-    if app == "newapi":
+    if app in NEWAPI_FAMILY_APPS:
         return bool(_clean_str(credential.get("cookie")) or _clean_str(credential.get("token")))
     if app == "sub2api":
         return bool(_clean_str(credential.get("access_token")))
@@ -2398,7 +2447,40 @@ def _relay_cookie_from_response(response: httpx.Response) -> str:
     return "; ".join(parts)
 
 
-def _newapi_headers(credential: dict[str, Any]) -> dict[str, str]:
+_RELAY_VARIANT_SPECS: dict[str, dict[str, Any]] = {
+    "newapi": {
+        "label": "New API",
+        "user_headers": ("New-Api-User",),
+        "checkin_paths": ("/api/user/checkin",),
+    },
+    "veloera": {
+        "label": "Veloera",
+        "user_headers": ("Veloera-User", "New-Api-User"),
+        "checkin_paths": ("/api/user/check_in", "/api/user/checkin"),
+    },
+    "donehub": {
+        "label": "Done-Hub",
+        "user_headers": ("Rix-Api-User", "New-Api-User"),
+        "checkin_paths": ("/api/user/checkin", "/api/user/check_in"),
+    },
+    "onehub": {
+        "label": "One-Hub",
+        "user_headers": ("New-Api-User", "One-Api-User"),
+        "checkin_paths": ("/api/user/checkin",),
+    },
+    "anyrouter": {
+        "label": "AnyRouter",
+        "user_headers": ("New-Api-User",),
+        "checkin_paths": ("/api/user/sign_in", "/api/user/checkin"),
+    },
+}
+
+
+def _relay_variant_spec(app: str) -> dict[str, Any]:
+    return _RELAY_VARIANT_SPECS.get(app) or _RELAY_VARIANT_SPECS["newapi"]
+
+
+def _newapi_headers(credential: dict[str, Any], app: str = "newapi") -> dict[str, str]:
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
@@ -2412,7 +2494,8 @@ def _newapi_headers(credential: dict[str, Any]) -> dict[str, str]:
         headers["Authorization"] = "Bearer " + token
     user_id = _clean_str(credential.get("user_id"))
     if user_id:
-        headers["New-Api-User"] = user_id
+        for hdr in _relay_variant_spec(app)["user_headers"]:
+            headers[hdr] = user_id
     headers.update(credential.get("headers") or {})
     return headers
 
@@ -2429,9 +2512,9 @@ def _newapi_parse(body: Any) -> tuple[bool, str, dict[str, Any]]:
     return bool(success), message, data if isinstance(data, dict) else {}
 
 
-def _newapi_self(credential: dict[str, Any]) -> dict[str, Any]:
+def _newapi_self(credential: dict[str, Any], app: str = "newapi") -> dict[str, Any]:
     base = _relay_base(credential)
-    code, body, text = _http("GET", base + "/api/user/self", _newapi_headers(credential))
+    code, body, text = _http("GET", base + "/api/user/self", _newapi_headers(credential, app))
     if code == 401:
         raise ProviderError(
             "New API 登录态已失效（HTTP 401），请重新登录站点",
@@ -2457,9 +2540,11 @@ def _newapi_self(credential: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def _newapi_checkin_status(credential: dict[str, Any]) -> dict[str, Any] | None:
+def _newapi_checkin_status(credential: dict[str, Any], app: str = "newapi") -> dict[str, Any] | None:
     base = _relay_base(credential)
-    code, body, text = _http("GET", base + "/api/user/checkin", _newapi_headers(credential))
+    spec = _relay_variant_spec(app)
+    path = spec["checkin_paths"][0]
+    code, body, text = _http("GET", base + path, _newapi_headers(credential, app))
     if code == 401:
         raise ProviderError(
             "New API 登录态已失效（HTTP 401），请重新登录站点",
@@ -2492,9 +2577,9 @@ def _newapi_checkin_status(credential: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _newapi_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
-    self_data = _newapi_self(credential)
-    status = _newapi_checkin_status(credential)
+def _newapi_test(credential: dict[str, Any], profile: dict[str, Any], app: str = "newapi") -> dict[str, Any]:
+    self_data = _newapi_self(credential, app)
+    status = _newapi_checkin_status(credential, app)
     details: dict[str, Any] = {}
     name = (
         _clean_str(self_data.get("display_name"))
@@ -2533,19 +2618,21 @@ def _newapi_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[st
     return _outcome("success", "OK", message, details)
 
 
-def _newapi_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
-    status = _newapi_checkin_status(credential)
+def _newapi_checkin(credential: dict[str, Any], profile: dict[str, Any], app: str = "newapi") -> dict[str, Any]:
+    spec = _relay_variant_spec(app)
+    label = spec["label"]
+    status = _newapi_checkin_status(credential, app)
     details: dict[str, Any] = {}
-    if status is None:
+    if status is None and app == "newapi":
         return _outcome(
             "info",
             "UNSUPPORTED",
-            "站点未提供 New API 标准签到接口（/api/user/checkin）",
+            f"站点未提供 {label} 标准签到接口（{spec['checkin_paths'][0]}）",
             details,
         )
-    if status.get("enabled") is False:
+    if isinstance(status, dict) and status.get("enabled") is False:
         return _outcome("info", "INACTIVE", status.get("message") or "站点未开启签到功能", details)
-    if status.get("checked_in") is True:
+    if isinstance(status, dict) and status.get("checked_in") is True:
         if status.get("total_checkins") is not None:
             details["total_checkins"] = status["total_checkins"]
         if status.get("total_quota") is not None:
@@ -2553,10 +2640,21 @@ def _newapi_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict
         return _outcome("already", "ALREADY", "今日已签到", details)
 
     base = _relay_base(credential)
-    code, body, text = _http("POST", base + "/api/user/checkin", _newapi_headers(credential), json_body={})
+    code, body, text = 404, None, ""
+    for path in spec["checkin_paths"]:
+        code, body, text = _http("POST", base + path, _newapi_headers(credential, app), json_body={})
+        if code not in (404, 405):
+            break
+    if code in (404, 405):
+        return _outcome(
+            "info",
+            "UNSUPPORTED",
+            f"站点未提供 {label} 签到接口（{spec['checkin_paths'][0]}）",
+            details,
+        )
     if code == 401:
         raise ProviderError(
-            "New API 登录态已失效（HTTP 401），请重新登录站点",
+            f"{label} 登录态已失效（HTTP 401），请重新登录站点",
             result="AUTH_REJECTED",
             details={"http": code},
         )
@@ -2574,10 +2672,10 @@ def _newapi_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict
         return _outcome("already", "ALREADY", message or "今日已签到", details)
     if not ok or not (200 <= code < 300):
         raise ProviderError(
-            f"New API 签到失败：{message or _short(body if body is not None else text, 200)}",
+            f"{label} 签到失败：{message or _short(body if body is not None else text, 200)}",
             details={"http": code},
         )
-    quota = data.get("quota_awarded")
+    quota = data.get("quota_awarded") if data.get("quota_awarded") is not None else data.get("quota")
     if isinstance(quota, (int, float)) and not isinstance(quota, bool):
         details["credits"] = quota
         details["quota_awarded"] = quota
@@ -3916,13 +4014,13 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
         if app in ("monkeycode", "monkeycode_global"):
             st = _monkeycode_status(credential)
             return {"total_reward_credits": st.get("points") or st.get("reward")}
-        if app in ("newapi", "sub2api"):
+        if app in RELAY_APPS:
             if not relay_has_session(app, credential):
                 return {}
-            info = _newapi_self(credential) if app == "newapi" else _sub2api_me(credential)
+            info = _newapi_self(credential, app) if app in NEWAPI_FAMILY_APPS else _sub2api_me(credential)
             values = {key: info[key] for key in ("balance", "quota", "credits", "remaining")
                       if type(info.get(key)) in (float, int)}
-            if app == "newapi" and "quota" in values:
+            if app in NEWAPI_FAMILY_APPS and "quota" in values:
                 unit = profile.get("quota_per_unit")
                 if not unit:
                     try:
@@ -3953,7 +4051,7 @@ def run_provider(
 ) -> dict[str, Any]:
     tokens = set_http_context(proxy, timeout, progress, metrics if metrics is not None else {})
     try:
-        if app in ("newapi", "sub2api") and not relay_has_session(app, credential):
+        if app in RELAY_APPS and not relay_has_session(app, credential):
             if kind == "test":
                 return _relay_key_test(credential)
             if kind == "checkin":
@@ -3980,8 +4078,8 @@ def run_provider(
                 return _codearts_test(credential, profile)
             if app in ("monkeycode", "monkeycode_global"):
                 return _monkeycode_test(credential, profile)
-            if app == "newapi":
-                return _newapi_test(credential, profile)
+            if app in NEWAPI_FAMILY_APPS:
+                return _newapi_test(credential, profile, app)
             if app == "sub2api":
                 return _sub2api_test(credential, profile)
         elif kind == "checkin":
@@ -4001,8 +4099,8 @@ def run_provider(
                 return _codearts_checkin(credential, profile)
             if app in ("monkeycode", "monkeycode_global"):
                 return _monkeycode_checkin(credential, profile)
-            if app == "newapi":
-                return _newapi_checkin(credential, profile)
+            if app in NEWAPI_FAMILY_APPS:
+                return _newapi_checkin(credential, profile, app)
             if app == "sub2api":
                 return _sub2api_checkin(credential, profile)
         raise ProviderError("不支持的运行类型或应用")

@@ -194,7 +194,7 @@ def probe_relay_key_meta(
         "User-Agent": "ODAI/1.0",
     }
     headers.update(extra_headers or {})
-    if app == "newapi":
+    if app in db.NEWAPI_FAMILY_APPS:
         paths = ("/api/usage/token/", "/api/status", "/api/pricing")
     else:
         paths = ("/v1/sub2api/billing", "/v1/usage")
@@ -255,7 +255,7 @@ def _relay_model_rows(body: Any) -> list[dict[str, Any]]:
 def validate_relay_key(
     app: str, base_url: str, api_key: str, extra_headers: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    if app not in ("newapi", "sub2api"):
+    if app not in db.RELAY_APPS:
         raise ChatError("仅中转站支持 API Key 添加")
     try:
         base = providers._parse_relay_base({"base_url": base_url})
@@ -300,7 +300,7 @@ def validate_relay_key(
 
 def probe_account_key(account_id: int) -> dict[str, Any]:
     secret = db.get_account_secret(account_id)
-    if not secret or secret["app"] not in ("newapi", "sub2api"):
+    if not secret or secret["app"] not in db.RELAY_APPS:
         return {"values": {}, "key_multiplier": None}
     credential = secret["credential"]
     key = _clean(credential.get("api_key"))
@@ -1455,7 +1455,7 @@ def _compact_events(resp: httpx.Response) -> Iterator[dict[str, Any]]:
 def compact_probe(account_id: int, model: str, prompt: str, protocol: str | None = None) -> Iterator[dict[str, Any]]:
     """Verify an actual compaction output, never relay or store its encrypted contents."""
     account = db.get_account_secret(account_id)
-    if not account or account["app"] not in ("newapi", "sub2api"):
+    if not account or account["app"] not in db.RELAY_APPS:
         raise ChatError("该应用未提供 Responses 压缩接口")
     app = account["app"]
     base, headers = _relay_auth(app, account["credential"], account_id)
@@ -1555,7 +1555,7 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
         models = _qoder_models(app, credential, profile, settings)
     elif app in ("trae", "trae_global"):
         models = _trae_models(app, credential, profile, settings)
-    elif app in ("newapi", "sub2api"):
+    elif app in db.RELAY_APPS:
         models = _relay_models_for_account(app, credential, profile, settings, account_id)
         latest = db.get_account_secret(account_id)
         if not latest or latest["credential"].get("api_key") != credential.get("api_key"):
@@ -1583,7 +1583,7 @@ def chat_stream_for_account_messages(
         yield from _qoder_chat_stream(app, credential, profile, settings, model, messages)
     elif app in ("trae", "trae_global"):
         yield from _trae_chat_stream(app, credential, profile, settings, model, messages)
-    elif app in ("newapi", "sub2api"):
+    elif app in db.RELAY_APPS:
         yield from _relay_chat_stream(app, credential, profile, settings, model, messages)
     else:
         raise ChatError("该应用暂不支持模型对话")

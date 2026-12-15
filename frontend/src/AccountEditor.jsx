@@ -142,6 +142,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
     form.resetFields();
     setAppId(id);
     setMode(next?.login_mode === 'relay' ? 'relay-key' : next?.login_mode === 'manual' ? 'manual' : 'login');
+    if (next?.default_base_url) form.setFieldValue('base_url', next.default_base_url);
     setSession(null);
     setError('');
   }

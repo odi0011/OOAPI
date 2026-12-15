@@ -205,7 +205,7 @@ def _same_account(account: dict[str, Any], app: str, profile: dict[str, Any]) ->
     if account["app"] != app or not profile.get("uid") or str(saved.get("uid")) != str(profile["uid"]):
         return False
     # Relay user IDs are local to each deployment.
-    return app not in ("newapi", "sub2api") or saved.get("base_url") == profile.get("base_url")
+    return app not in db.RELAY_APPS or saved.get("base_url") == profile.get("base_url")
 
 
 def _store_account(
@@ -1615,7 +1615,7 @@ def sync_relay_keys(account_id: int, *, initial: bool = False) -> dict[str, Any]
         if not secret:
             raise LoginError("账户不存在", status_code=404)
         app, credential = secret["app"], secret["credential"]
-        if app not in ("newapi", "sub2api") or not db.relay_has_session(app, credential):
+        if app not in db.RELAY_APPS or not db.relay_has_session(app, credential):
             raise LoginError("请先使用账号密码登录中转站")
         if initial and (credential.get("api_key") or "relay_keys" in credential or credential.get("key_sync_error")):
             return credential
@@ -1637,7 +1637,7 @@ def _relay_cookie(response: httpx.Response) -> str:
 
 
 def relay_login(app: str, base_url: str, username: str, password: str) -> dict[str, Any]:
-    if app not in ("newapi", "sub2api"):
+    if app not in db.RELAY_APPS:
         raise LoginError("该应用不需要中转站登录")
     base = _normalize_relay_base(base_url)
     username = _relay_username(app, username)
@@ -1645,7 +1645,7 @@ def relay_login(app: str, base_url: str, username: str, password: str) -> dict[s
         raise LoginError("请输入密码（最多 500 个字符）", field="password")
     token = _LOGIN_PROXY.set(_login_proxy_for(app, {"base_url": base}))
     try:
-        if app == "newapi":
+        if app in db.NEWAPI_FAMILY_APPS:
             credential, profile, fallback = _login_newapi(base, username.strip(), password)
         else:
             credential, profile, fallback = _login_sub2api(base, username.strip(), password)
