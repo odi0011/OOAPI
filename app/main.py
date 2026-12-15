@@ -114,6 +114,25 @@ class AuthCredentials(BaseModel):
     password: str = Field(min_length=6, max_length=128)
 
 
+class RegisterBody(AuthCredentials):
+    avatar: str = Field(default="", max_length=600_000)
+    email: str = Field(default="", max_length=200)
+    email_code: str = Field(default="", max_length=16)
+
+
+class SendCodeBody(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+
+
+class ProfilePatchBody(BaseModel):
+    avatar: str = Field(min_length=1, max_length=600_000)
+
+
+class SmtpTestBody(BaseModel):
+    to_email: str = Field(min_length=3, max_length=200)
+    smtp: dict[str, Any] | None = None
+
+
 class UserPatchBody(BaseModel):
     role: Literal["superadmin", "viewer"] | None = None
     permissions: list[str] | None = None
@@ -128,18 +147,48 @@ def api_auth_me(request: Request) -> dict[str, Any]:
         "user": user,
         "has_users": auth.has_users(),
         "permissions_meta": auth.PERMISSION_META,
+        "auth_config": auth.public_auth_config(),
     }
 
 
-@app.post("/api/auth/register")
-def api_auth_register(body: AuthCredentials, response: Response) -> dict[str, Any]:
+@app.post("/api/auth/send-code")
+def api_auth_send_code(body: SendCodeBody) -> dict[str, Any]:
     try:
-        user = auth.register_user(body.username, body.password)
+        auth.send_register_code(body.email)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"ok": True}
+
+
+@app.post("/api/auth/register")
+def api_auth_register(body: RegisterBody, response: Response) -> dict[str, Any]:
+    try:
+        user = auth.register_user(
+            body.username,
+            body.password,
+            avatar=body.avatar,
+            email=body.email,
+            email_code=body.email_code,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     token = auth.create_session(user["id"])
     auth.set_session_cookie(response, token)
     return {"user": user}
+
+
+@app.patch("/api/auth/profile")
+def api_auth_profile(
+    body: ProfilePatchBody,
+    user: dict[str, Any] = Depends(auth.get_current_user),
+) -> dict[str, Any]:
+    try:
+        updated = auth.update_profile(user["id"], avatar=body.avatar)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="用户不存在") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"user": updated}
 
 
 @app.post("/api/auth/login")
@@ -212,7 +261,7 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
         if latest.get("status") == "failed":
             failed_today += 1
     sched = scheduler.next_run_info(settings)
-    exposed_settings = settings
+    exposed_settings = db.sanitize_settings(settings)
     if user and not auth.has_permission(user, "settings:manage"):
         exposed_settings = {
             "timezone": settings.get("timezone"),
@@ -886,7 +935,7 @@ def api_get_settings(
     _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
 ) -> dict[str, Any]:
     settings = db.load_settings()
-    return {"settings": settings, "scheduler": scheduler.next_run_info(settings)}
+    return {"settings": db.sanitize_settings(settings), "scheduler": scheduler.next_run_info(settings)}
 
 
 @app.put("/api/settings")
@@ -898,7 +947,19 @@ def api_put_settings(
         settings = db.save_settings(body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    return {"settings": settings, "scheduler": scheduler.next_run_info(settings)}
+    return {"settings": db.sanitize_settings(settings), "scheduler": scheduler.next_run_info(settings)}
+
+
+@app.post("/api/settings/smtp/test")
+def api_test_smtp(
+    body: SmtpTestBody,
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    try:
+        auth.test_smtp(body.to_email, body.smtp)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"ok": True}
 
 
 def _status_daily(days: int = 60) -> dict[str, Any]:

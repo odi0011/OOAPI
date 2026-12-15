@@ -9,8 +9,12 @@ import json
 import os
 import re
 import secrets
+import smtplib
 import sqlite3
+import ssl
 import time
+from email.message import EmailMessage
+from email.utils import formataddr
 from typing import Any
 
 from fastapi import Depends, HTTPException, Request, Response
@@ -20,6 +24,7 @@ from . import db
 COOKIE_NAME = "odai_session"
 SESSION_TTL_SEC = int(os.environ.get("ODAI_SESSION_TTL_SEC", "604800"))
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 PERMISSION_META: list[dict[str, str]] = [
     {"key": "accounts:read", "label": "查看账户"},
@@ -84,14 +89,32 @@ def _row_to_user(row: sqlite3.Row) -> dict[str, Any]:
     except ValueError:
         raw_perms = []
     perms = _normalize_permissions(role, raw_perms)
+    keys = row.keys()
     return {
         "id": int(row["id"]),
         "username": row["username"],
+        "avatar": (row["avatar"] if "avatar" in keys else "") or "",
+        "email": (row["email"] if "email" in keys else "") or "",
         "role": role,
         "permissions": perms,
         "enabled": bool(row["enabled"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+    }
+
+
+def public_auth_config(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    cfg = settings or db.load_settings()
+    auth_cfg = cfg.get("auth") or db.DEFAULT_AUTH_SETTINGS
+    smtp_cfg = cfg.get("smtp") or db.DEFAULT_SMTP_SETTINGS
+    library = list(auth_cfg.get("avatar_library") or db.DEFAULT_AVATARS)
+    count = int(auth_cfg.get("avatar_choice_count") or 6)
+    return {
+        "registration_enabled": bool(auth_cfg.get("registration_enabled", True)),
+        "require_email_verification": bool(auth_cfg.get("require_email_verification", False)),
+        "smtp_enabled": bool(smtp_cfg.get("enabled") and smtp_cfg.get("host")),
+        "avatar_choice_count": count,
+        "avatar_library": library,
     }
 
 
@@ -113,45 +136,194 @@ def ensure_env_superadmin() -> None:
         if existing:
             return
         now = db.now_str()
+        default_avatar = secrets.choice(db.DEFAULT_AVATARS)
         conn.execute(
             """
-            INSERT OR IGNORE INTO users (username, password_hash, role, permissions, enabled, created_at, updated_at)
-            VALUES (?, ?, 'superadmin', ?, 1, ?, ?)
+            INSERT OR IGNORE INTO users (username, password_hash, role, permissions, avatar, email, enabled, created_at, updated_at)
+            VALUES (?, ?, 'superadmin', ?, ?, '', 1, ?, ?)
             """,
             (
                 username,
                 hash_password(password),
                 json.dumps(list(ALL_PERMISSIONS)),
+                default_avatar,
                 now,
                 now,
             ),
         )
 
 
-def register_user(username: str, password: str) -> dict[str, Any]:
+def send_smtp_email(smtp_cfg: dict[str, Any], to_email: str, subject: str, body: str) -> None:
+    host = str(smtp_cfg.get("host") or "").strip()
+    if not host:
+        raise ValueError("请先配置 SMTP 服务器地址")
+    port = int(smtp_cfg.get("port") or 465)
+    security = str(smtp_cfg.get("security") or "ssl").lower()
+    username = str(smtp_cfg.get("username") or "").strip()
+    password = str(smtp_cfg.get("password") or "")
+    from_email = str(smtp_cfg.get("from_email") or username).strip()
+    from_name = str(smtp_cfg.get("from_name") or "ODAI").strip() or "ODAI"
+    if not from_email:
+        raise ValueError("请先配置发件人邮箱")
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = formataddr((from_name, from_email))
+    msg["To"] = to_email
+    msg.set_content(body)
+
+    try:
+        if security == "ssl":
+            ctx = ssl.create_default_context()
+            with smtplib.SMTP_SSL(host, port, timeout=15, context=ctx) as client:
+                if username:
+                    client.login(username, password)
+                client.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=15) as client:
+                if security == "starttls":
+                    client.starttls(context=ssl.create_default_context())
+                if username:
+                    client.login(username, password)
+                client.send_message(msg)
+    except Exception as exc:
+        raise ValueError(f"邮件发送失败：{exc}") from None
+
+
+def send_register_code(email: str) -> None:
+    addr = email.strip().lower()
+    if not EMAIL_RE.fullmatch(addr) or len(addr) > 200:
+        raise ValueError("请输入有效的邮箱地址")
+    settings = db.load_settings()
+    auth_cfg = settings["auth"]
+    smtp_cfg = settings["smtp"]
+    if has_users() and not auth_cfg["registration_enabled"]:
+        raise ValueError("管理员已关闭新用户注册")
+    if not smtp_cfg.get("enabled") or not smtp_cfg.get("host"):
+        raise ValueError("尚未启用或配置 SMTP 邮件服务")
+
+    now_ts = int(time.time())
+    with db.db() as conn:
+        recent = conn.execute(
+            "SELECT expires_at FROM email_codes WHERE email = ? AND purpose = 'register' ORDER BY id DESC LIMIT 1",
+            (addr,),
+        ).fetchone()
+        if recent and int(recent["expires_at"]) - 540 > now_ts:
+            raise ValueError("发送过于频繁，请 60 秒后再试")
+        code = f"{secrets.randbelow(1000000):06d}"
+        conn.execute(
+            """
+            INSERT INTO email_codes (email, code, purpose, expires_at, used, created_at)
+            VALUES (?, ?, 'register', ?, 0, ?)
+            """,
+            (addr, code, now_ts + 600, db.now_str()),
+        )
+    send_smtp_email(
+        smtp_cfg,
+        addr,
+        "ODAI 注册验证码",
+        f"您的注册验证码为：{code}\n\n验证码 10 分钟内有效，如非本人操作请忽略。",
+    )
+
+
+def test_smtp(to_email: str, smtp_override: dict[str, Any] | None = None) -> None:
+    addr = to_email.strip()
+    if not EMAIL_RE.fullmatch(addr) or len(addr) > 200:
+        raise ValueError("请输入有效的测试收件邮箱")
+    saved = db.load_settings()["smtp"]
+    smtp_cfg = db._normalize_smtp_settings(smtp_override, existing=saved) if smtp_override is not None else saved
+    send_smtp_email(
+        smtp_cfg,
+        addr,
+        "ODAI SMTP 测试邮件",
+        "这是一封来自 ODAI 面板的 SMTP 配置测试邮件，收到即表示邮件服务配置正常。",
+    )
+
+
+def register_user(
+    username: str,
+    password: str,
+    *,
+    avatar: str = "",
+    email: str = "",
+    email_code: str = "",
+) -> dict[str, Any]:
     uname = username.strip()
     if not USERNAME_RE.fullmatch(uname):
         raise ValueError("用户名需为 3–32 位字母、数字或 _ . -")
     if len(password) < 6 or len(password) > 128:
         raise ValueError("密码长度需为 6–128 位")
+    settings = db.load_settings()
+    auth_cfg = settings["auth"]
+    library = list(auth_cfg.get("avatar_library") or db.DEFAULT_AVATARS)
+    chosen_avatar = avatar.strip()
+    if chosen_avatar not in library:
+        chosen_avatar = secrets.choice(library)
+
+    clean_email = email.strip().lower()
+    if clean_email and (not EMAIL_RE.fullmatch(clean_email) or len(clean_email) > 200):
+        raise ValueError("请输入有效的邮箱地址")
+
     now = db.now_str()
+    now_ts = int(time.time())
     pw_hash = hash_password(password)
     with db.db() as conn:
         count = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
+        if count > 0 and not auth_cfg.get("registration_enabled", True):
+            raise ValueError("管理员已关闭新用户注册")
+        need_email = count > 0 and bool(auth_cfg.get("require_email_verification"))
+        if need_email:
+            if not clean_email:
+                raise ValueError("请输入邮箱地址")
+            code_clean = email_code.strip()
+            if not code_clean:
+                raise ValueError("请输入邮箱验证码")
+            code_row = conn.execute(
+                """
+                SELECT id, code, expires_at FROM email_codes
+                WHERE email = ? AND purpose = 'register' AND used = 0
+                ORDER BY id DESC LIMIT 1
+                """,
+                (clean_email,),
+            ).fetchone()
+            if not code_row or int(code_row["expires_at"]) < now_ts or not hmac.compare_digest(code_row["code"], code_clean):
+                raise ValueError("邮箱验证码无效或已过期")
+            conn.execute("UPDATE email_codes SET used = 1 WHERE id = ?", (code_row["id"],))
+        if clean_email:
+            dup_email = conn.execute("SELECT id FROM users WHERE email = ? LIMIT 1", (clean_email,)).fetchone()
+            if dup_email:
+                raise ValueError("该邮箱已被注册")
         role = "superadmin" if count == 0 else "viewer"
         perms = ROLE_DEFAULT_PERMISSIONS[role]
         try:
             cur = conn.execute(
                 """
-                INSERT INTO users (username, password_hash, role, permissions, enabled, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 1, ?, ?)
+                INSERT INTO users (username, password_hash, role, permissions, avatar, email, enabled, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
-                (uname, pw_hash, role, json.dumps(perms), now, now),
+                (uname, pw_hash, role, json.dumps(perms), chosen_avatar, clean_email, now, now),
             )
         except sqlite3.IntegrityError:
             raise ValueError("用户名已存在") from None
         row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
         return _row_to_user(row)
+
+
+def update_profile(user_id: int, *, avatar: str) -> dict[str, Any]:
+    library = list((db.load_settings().get("auth") or {}).get("avatar_library") or db.DEFAULT_AVATARS)
+    chosen = avatar.strip()
+    if chosen not in library:
+        raise ValueError("请选择头像库中的有效头像")
+    with db.db() as conn:
+        row = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            raise KeyError("用户不存在")
+        conn.execute(
+            "UPDATE users SET avatar = ?, updated_at = ? WHERE id = ?",
+            (chosen, db.now_str(), user_id),
+        )
+        updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _row_to_user(updated)
 
 
 def authenticate(username: str, password: str) -> dict[str, Any]:

@@ -39,6 +39,26 @@ RULE_DEFAULTS = {"mode": "daily", "start": "00:00", "interval": 60, "weekdays": 
 DEFAULT_PROMPT = "ciallo~"
 OLD_DEFAULT_PROMPT = "你好，请用一句话介绍你自己"
 
+DEFAULT_AVATARS: list[str] = [f"/static/avatars/anime-{index:02d}.svg" for index in range(1, 11)]
+
+DEFAULT_AUTH_SETTINGS: dict[str, Any] = {
+    "registration_enabled": True,
+    "require_email_verification": False,
+    "avatar_choice_count": 6,
+    "avatar_library": list(DEFAULT_AVATARS),
+}
+
+DEFAULT_SMTP_SETTINGS: dict[str, Any] = {
+    "enabled": False,
+    "host": "",
+    "port": 465,
+    "security": "ssl",
+    "username": "",
+    "password": "",
+    "from_name": "ODAI",
+    "from_email": "",
+}
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "timezone": "Asia/Shanghai",
     "checkin_enabled": True,
@@ -58,6 +78,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "direct_apps": [],
     "risk": dict(DEFAULT_RISK),
     "app_risk": {},
+    "auth": copy.deepcopy(DEFAULT_AUTH_SETTINGS),
+    "smtp": copy.deepcopy(DEFAULT_SMTP_SETTINGS),
 }
 
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -289,8 +311,100 @@ def normalize_settings(
             if normalized:
                 app_risk[app_key] = normalized
     out["app_risk"] = app_risk
+    out["auth"] = _normalize_auth_settings(merged.get("auth"))
+    out["smtp"] = _normalize_smtp_settings(
+        merged.get("smtp"),
+        existing=(base or {}).get("smtp") if isinstance(base, dict) else None,
+    )
     out["timezone"] = "Asia/Shanghai"
     return out
+
+
+_AVATAR_DATA_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=]+$", re.IGNORECASE)
+
+
+def _valid_avatar_src(src: str) -> bool:
+    if not src or len(src) > 600_000:
+        return False
+    if src.startswith("/static/"):
+        return ".." not in src and not any(ch.isspace() for ch in src)
+    if src.startswith(("http://", "https://")):
+        return bool(urlsplit(src).hostname) and not any(ch.isspace() for ch in src)
+    return bool(_AVATAR_DATA_RE.fullmatch(src))
+
+
+def _normalize_auth_settings(raw: Any) -> dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    count = data.get("avatar_choice_count", DEFAULT_AUTH_SETTINGS["avatar_choice_count"])
+    if isinstance(count, bool):
+        raise ValueError("头像展示数量必须是整数")
+    try:
+        count_int = int(count)
+    except (TypeError, ValueError):
+        raise ValueError("头像展示数量必须是整数") from None
+    if not 1 <= count_int <= 24:
+        raise ValueError("头像展示数量应在 1–24 之间")
+    raw_lib = data.get("avatar_library")
+    library: list[str] = []
+    if isinstance(raw_lib, list):
+        for item in raw_lib:
+            src = str(item or "").strip()
+            if _valid_avatar_src(src) and src not in library:
+                library.append(src)
+            if len(library) >= 60:
+                break
+    if not library:
+        library = list(DEFAULT_AVATARS)
+    return {
+        "registration_enabled": bool(data.get("registration_enabled", True)),
+        "require_email_verification": bool(data.get("require_email_verification", False)),
+        "avatar_choice_count": count_int,
+        "avatar_library": library,
+    }
+
+
+def _normalize_smtp_settings(raw: Any, *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    prev = existing if isinstance(existing, dict) else {}
+    port = data.get("port", DEFAULT_SMTP_SETTINGS["port"])
+    if isinstance(port, bool):
+        raise ValueError("SMTP 端口必须是整数")
+    try:
+        port_int = int(port)
+    except (TypeError, ValueError):
+        raise ValueError("SMTP 端口必须是整数") from None
+    if not 1 <= port_int <= 65535:
+        raise ValueError("SMTP 端口应在 1–65535 之间")
+    security = str(data.get("security") or "ssl").strip().lower()
+    if security not in ("ssl", "starttls", "none"):
+        raise ValueError("SMTP 加密方式无效")
+    clear_pw = bool(data.get("clear_password"))
+    raw_pw = data.get("password")
+    if clear_pw:
+        password = ""
+    elif raw_pw is not None and str(raw_pw) != "":
+        password = str(raw_pw)[:200]
+    else:
+        password = str(prev.get("password") or "")[:200]
+    return {
+        "enabled": bool(data.get("enabled", False)),
+        "host": str(data.get("host") or "").strip()[:200],
+        "port": port_int,
+        "security": security,
+        "username": str(data.get("username") or "").strip()[:200],
+        "password": password,
+        "from_name": str(data.get("from_name") or "ODAI").strip()[:80] or "ODAI",
+        "from_email": str(data.get("from_email") or "").strip()[:200],
+    }
+
+
+def sanitize_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    cleaned = copy.deepcopy(settings)
+    smtp = cleaned.get("smtp")
+    if isinstance(smtp, dict):
+        smtp["has_password"] = bool(smtp.get("password"))
+        smtp["password"] = ""
+    return cleaned
 
 
 def load_settings(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
@@ -500,10 +614,28 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_sessions_user
                 ON sessions(user_id);
+
+            CREATE TABLE IF NOT EXISTS email_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL,
+                code TEXT NOT NULL,
+                purpose TEXT NOT NULL DEFAULT 'register',
+                expires_at INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_email_codes_lookup
+                ON email_codes(email, purpose, id DESC);
             """
         )
         if "rules" not in {row["name"] for row in conn.execute("PRAGMA table_info(accounts)")}:
             conn.execute("ALTER TABLE accounts ADD COLUMN rules TEXT NOT NULL DEFAULT '{}'")
+        user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+        if "avatar" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
+        if "email" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
         if conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('prompt_v2', 'true')").rowcount:
             row = conn.execute("SELECT value FROM settings WHERE key='schedule'").fetchone()
             settings = _json_loads(row["value"], {}) if row else {}
