@@ -13,12 +13,12 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import chat, db, login, providers, scheduler, service
+from . import auth, chat, db, login, providers, scheduler, service
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,6 +35,7 @@ STATIC_DIR = BASE_DIR / "static"
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    auth.ensure_env_superadmin()
     scheduler.start_scheduler()
     try:
         yield
@@ -102,11 +103,87 @@ class ChatBody(BaseModel):
     mode: Literal["regular", "compact"] = "regular"
 
 
+class AuthCredentials(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=6, max_length=128)
+
+
+class UserPatchBody(BaseModel):
+    role: Literal["superadmin", "viewer"] | None = None
+    permissions: list[str] | None = None
+    enabled: bool | None = None
+
+
+@app.get("/api/auth/me")
+def api_auth_me(request: Request) -> dict[str, Any]:
+    user = auth.get_current_user_optional(request)
+    return {
+        "authenticated": user is not None,
+        "user": user,
+        "has_users": auth.has_users(),
+        "permissions_meta": auth.PERMISSION_META,
+    }
+
+
+@app.post("/api/auth/register")
+def api_auth_register(body: AuthCredentials, response: Response) -> dict[str, Any]:
+    try:
+        user = auth.register_user(body.username, body.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    token = auth.create_session(user["id"])
+    auth.set_session_cookie(response, token)
+    return {"user": user}
+
+
+@app.post("/api/auth/login")
+def api_auth_login(body: AuthCredentials, response: Response) -> dict[str, Any]:
+    try:
+        user = auth.authenticate(body.username, body.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from None
+    token = auth.create_session(user["id"])
+    auth.set_session_cookie(response, token)
+    return {"user": user}
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout(request: Request, response: Response) -> dict[str, Any]:
+    auth.delete_session(auth.extract_token(request))
+    auth.clear_session_cookie(response)
+    return {"ok": True}
+
+
+@app.get("/api/users")
+def api_list_users(_user: dict[str, Any] = Depends(auth.require_permission("users:manage"))) -> dict[str, Any]:
+    return {"users": auth.list_users(), "permissions_meta": auth.PERMISSION_META}
+
+
+@app.patch("/api/users/{user_id}")
+def api_update_user(
+    user_id: int,
+    body: UserPatchBody,
+    _user: dict[str, Any] = Depends(auth.require_permission("users:manage")),
+) -> dict[str, Any]:
+    try:
+        updated = auth.update_user(
+            user_id,
+            role=body.role,
+            permissions=body.permissions,
+            enabled=body.enabled,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="用户不存在") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"user": updated}
+
+
 def _apps_meta() -> list[dict[str, Any]]:
     return [providers.APPS[app_id] for app_id in providers.APP_ORDER]
 
 
-def _overview() -> dict[str, Any]:
+def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
     accounts = db.list_accounts()
     settings = db.load_settings()
     today = db.today_str()
@@ -129,10 +206,20 @@ def _overview() -> dict[str, Any]:
         if latest.get("status") == "failed":
             failed_today += 1
     sched = scheduler.next_run_info(settings)
+    exposed_settings = settings
+    if user and not auth.has_permission(user, "settings:manage"):
+        exposed_settings = {
+            "timezone": settings.get("timezone"),
+            "model_icons": settings.get("model_icons") or {},
+            "chat_prompt": settings.get("chat_prompt") or "",
+            "test_description": settings.get("test_description") or "",
+            "test_descriptions": settings.get("test_descriptions") or {},
+            "auto_test_after_add": False,
+        }
     return {
         "apps": _apps_meta(),
         "accounts": accounts,
-        "settings": settings,
+        "settings": exposed_settings,
         "scheduler": {**sched, "alive": scheduler.scheduler_alive()},
         "today": today,
         "summary": {
@@ -144,12 +231,15 @@ def _overview() -> dict[str, Any]:
 
 
 @app.get("/api/overview")
-def api_overview() -> dict[str, Any]:
-    return _overview()
+def api_overview(user: dict[str, Any] = Depends(auth.require_permission("accounts:read"))) -> dict[str, Any]:
+    return _overview(user)
 
 
 @app.get("/api/accounts/{account_id}")
-def api_account_detail(account_id: int) -> dict[str, Any]:
+def api_account_detail(
+    account_id: int,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
+) -> dict[str, Any]:
     account = db.get_account(account_id)
     if account is None:
         raise HTTPException(status_code=404, detail="账户不存在")
@@ -163,7 +253,11 @@ _balance_lock = threading.Lock()
 
 
 @app.get("/api/accounts/{account_id}/balance")
-def api_balance(account_id: int, refresh: bool = False) -> dict[str, Any]:
+def api_balance(
+    account_id: int,
+    refresh: bool = False,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
+) -> dict[str, Any]:
     account = db.get_account_secret(account_id)
     if not account:
         raise HTTPException(status_code=404, detail="账户不存在")
@@ -196,7 +290,11 @@ def api_balance(account_id: int, refresh: bool = False) -> dict[str, Any]:
 
 
 @app.get("/api/accounts/{account_id}/models")
-def api_account_models(account_id: int, refresh: bool = Query(default=False)) -> dict[str, Any]:
+def api_account_models(
+    account_id: int,
+    refresh: bool = Query(default=False),
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
+) -> dict[str, Any]:
     account = db.get_account(account_id)
     if account is None:
         raise HTTPException(status_code=404, detail="账户不存在")
@@ -219,7 +317,11 @@ def api_account_models(account_id: int, refresh: bool = Query(default=False)) ->
 
 
 @app.post("/api/accounts/{account_id}/model")
-def api_account_select_model(account_id: int, body: ModelSelectBody) -> dict[str, Any]:
+def api_account_select_model(
+    account_id: int,
+    body: ModelSelectBody,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
+) -> dict[str, Any]:
     existing = db.get_account_secret(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="账户不存在")
@@ -357,7 +459,11 @@ def _chat_sse(account_id: int, body: ChatBody):
 
 
 @app.post("/api/accounts/{account_id}/chat/stream")
-def api_account_chat_stream(account_id: int, body: ChatBody):
+def api_account_chat_stream(
+    account_id: int,
+    body: ChatBody,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:execute")),
+):
     if db.get_account(account_id) is None:
         raise HTTPException(status_code=404, detail="账户不存在")
     return StreamingResponse(
@@ -372,7 +478,10 @@ def api_account_chat_stream(account_id: int, body: ChatBody):
 
 
 @app.post("/api/accounts")
-def api_create_account(body: AccountCreate) -> dict[str, Any]:
+def api_create_account(
+    body: AccountCreate,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+) -> dict[str, Any]:
     app_id = body.app.strip()
     if app_id not in providers.APPS:
         raise HTTPException(status_code=400, detail="不支持的应用")
@@ -414,7 +523,11 @@ def api_create_account(body: AccountCreate) -> dict[str, Any]:
 
 
 @app.patch("/api/accounts/{account_id}")
-def api_update_account(account_id: int, body: AccountPatch) -> dict[str, Any]:
+def api_update_account(
+    account_id: int,
+    body: AccountPatch,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
+) -> dict[str, Any]:
     existing = db.get_account_secret(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="账户不存在")
@@ -559,7 +672,11 @@ def api_update_account(account_id: int, body: AccountPatch) -> dict[str, Any]:
 
 
 @app.post("/api/accounts/{account_id}/relay-keys")
-def api_relay_keys(account_id: int, body: RelayBindBody) -> dict[str, Any]:
+def api_relay_keys(
+    account_id: int,
+    body: RelayBindBody,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
+) -> dict[str, Any]:
     existing = db.get_account_secret(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="账户不存在")
@@ -598,7 +715,10 @@ def api_relay_keys(account_id: int, body: RelayBindBody) -> dict[str, Any]:
 
 
 @app.delete("/api/accounts/{account_id}")
-def api_delete_account(account_id: int) -> dict[str, Any]:
+def api_delete_account(
+    account_id: int,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:delete")),
+) -> dict[str, Any]:
     if not db.delete_account(account_id):
         raise HTTPException(status_code=404, detail="账户不存在")
     chat.invalidate_models(account_id)
@@ -608,7 +728,11 @@ def api_delete_account(account_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/accounts/{account_id}/run/{kind}")
-def api_run_account(account_id: int, kind: str) -> dict[str, Any]:
+def api_run_account(
+    account_id: int,
+    kind: str,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:execute")),
+) -> dict[str, Any]:
     if kind not in ("test", "checkin"):
         raise HTTPException(status_code=400, detail="任务类型只能是 test 或 checkin")
     if db.get_account(account_id) is None:
@@ -620,7 +744,11 @@ def api_run_account(account_id: int, kind: str) -> dict[str, Any]:
 
 
 @app.post("/api/accounts/{account_id}/run/{kind}/stream")
-def api_run_account_stream(account_id: int, kind: str) -> StreamingResponse:
+def api_run_account_stream(
+    account_id: int,
+    kind: str,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:execute")),
+) -> StreamingResponse:
     if kind not in ("test", "checkin"):
         raise HTTPException(status_code=400, detail="任务类型只能是 test 或 checkin")
     if db.get_account(account_id) is None:
@@ -637,7 +765,10 @@ def api_run_account_stream(account_id: int, kind: str) -> StreamingResponse:
 
 
 @app.post("/api/accounts/{account_id}/reset-risk")
-def api_reset_risk(account_id: int) -> dict[str, Any]:
+def api_reset_risk(
+    account_id: int,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
+) -> dict[str, Any]:
     existing = db.get_account_secret(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="账户不存在")
@@ -658,7 +789,10 @@ def api_reset_risk(account_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/actions/run-all")
-def api_run_all(body: RunAllBody) -> dict[str, Any]:
+def api_run_all(
+    body: RunAllBody,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:execute")),
+) -> dict[str, Any]:
     if body.kind not in ("test", "checkin"):
         raise HTTPException(status_code=400, detail="任务类型只能是 test 或 checkin")
     ids = db.all_account_ids()
@@ -674,7 +808,10 @@ def api_run_all(body: RunAllBody) -> dict[str, Any]:
 
 
 @app.post("/api/login/start")
-def api_login_start(body: LoginStart) -> dict[str, Any]:
+def api_login_start(
+    body: LoginStart,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+) -> dict[str, Any]:
     app_id = body.app.strip()
     if app_id not in providers.APPS:
         raise HTTPException(status_code=400, detail="不支持的应用")
@@ -687,7 +824,10 @@ def api_login_start(body: LoginStart) -> dict[str, Any]:
 
 
 @app.post("/api/login/relay")
-def api_login_relay(body: RelayLoginBody) -> dict[str, Any]:
+def api_login_relay(
+    body: RelayLoginBody,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+) -> dict[str, Any]:
     try:
         return {
             "login": login.relay_login(
@@ -699,7 +839,10 @@ def api_login_relay(body: RelayLoginBody) -> dict[str, Any]:
 
 
 @app.get("/api/login/{login_id}")
-def api_login_poll(login_id: str) -> dict[str, Any]:
+def api_login_poll(
+    login_id: str,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+) -> dict[str, Any]:
     try:
         return {"login": login.poll_login(login_id)}
     except login.LoginError as exc:
@@ -707,7 +850,11 @@ def api_login_poll(login_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/login/{login_id}/callback")
-def api_login_callback(login_id: str, body: TraeCallbackBody) -> dict[str, Any]:
+def api_login_callback(
+    login_id: str,
+    body: TraeCallbackBody,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+) -> dict[str, Any]:
     try:
         return {"login": login.submit_trae_callback(login_id, body.callback_url)}
     except login.LoginError as exc:
@@ -715,13 +862,19 @@ def api_login_callback(login_id: str, body: TraeCallbackBody) -> dict[str, Any]:
 
 
 @app.post("/api/login/{login_id}/cancel")
-def api_login_cancel(login_id: str) -> dict[str, Any]:
+def api_login_cancel(
+    login_id: str,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+) -> dict[str, Any]:
     login.cancel_login(login_id)
     return {"ok": True}
 
 
 @app.get("/api/login/{login_id}/qr.svg")
-def api_login_qr(login_id: str) -> Response:
+def api_login_qr(
+    login_id: str,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+) -> Response:
     try:
         svg = login.qr_svg(login_id)
     except login.LoginError as exc:
@@ -737,18 +890,24 @@ def api_login_qr(login_id: str) -> Response:
 def api_runs(
     account_id: int | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
 ) -> dict[str, Any]:
     return {"runs": db.list_runs(account_id, limit)}
 
 
 @app.get("/api/settings")
-def api_get_settings() -> dict[str, Any]:
+def api_get_settings(
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
     settings = db.load_settings()
     return {"settings": settings, "scheduler": scheduler.next_run_info(settings)}
 
 
 @app.put("/api/settings")
-def api_put_settings(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+def api_put_settings(
+    body: dict[str, Any] = Body(...),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
     try:
         settings = db.save_settings(body)
     except ValueError as exc:
@@ -908,7 +1067,10 @@ def _status_entry(run: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.get("/api/status")
-def api_status(days: int | None = Query(default=None, ge=1, le=120)) -> dict[str, Any]:
+def api_status(
+    days: int | None = Query(default=None, ge=1, le=120),
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
+) -> dict[str, Any]:
     if days is not None:
         return _status_daily(days)
     recent = db.recent_runs(db.all_account_ids())
