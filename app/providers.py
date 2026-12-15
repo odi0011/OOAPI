@@ -37,6 +37,8 @@ APP_ORDER = (
     "trae_global",
     "minimax_code",
     "codearts",
+    "monkeycode",
+    "monkeycode_global",
     "newapi",
     "sub2api",
 )
@@ -138,6 +140,28 @@ APPS: dict[str, dict[str, Any]] = {
         "badge": "华",
         "icon": "/static/icons/codearts.png",
         "credential_placeholder": "粘贴 CodeArts 凭据 JSON（含 AK/SK/STS 与可选 oauth_context）或 AK|SK|STS",
+        "device_id": False,
+        "login_mode": "manual",
+    },
+    "monkeycode": {
+        "id": "monkeycode",
+        "short": "MonkeyCode",
+        "name": "长亭 MonkeyCode CN",
+        "region": "CN",
+        "badge": "猴",
+        "icon": "/static/icons/monkeycode.png",
+        "credential_placeholder": "粘贴 Cookie（含 monkeycode_ai_session）或 JSON",
+        "device_id": False,
+        "login_mode": "manual",
+    },
+    "monkeycode_global": {
+        "id": "monkeycode_global",
+        "short": "MonkeyCode Global",
+        "name": "长亭 MonkeyCode 国际版",
+        "region": "国际",
+        "badge": "猴",
+        "icon": "/static/icons/monkeycode.png",
+        "credential_placeholder": "粘贴 Cookie（含 monkeycode_ai_session）或 JSON",
         "device_id": False,
         "login_mode": "manual",
     },
@@ -521,6 +545,10 @@ def parse_credential(
         return _parse_minimax_code(text, advanced)
     if app == "codearts":
         return _parse_codearts(text, advanced)
+    if app == "monkeycode":
+        return _parse_monkeycode(text, advanced, "https://monkeycode-ai.com")
+    if app == "monkeycode_global":
+        return _parse_monkeycode(text, advanced, "https://monkeycode-ai.net")
     if app == "newapi":
         return _parse_newapi(text, advanced)
     if app == "sub2api":
@@ -3643,6 +3671,208 @@ def _codearts_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> di
 
 
 # ---------------------------------------------------------------------------
+# 长亭 MonkeyCode（CN / 国际版）
+# ---------------------------------------------------------------------------
+
+_MONKEYCODE_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _parse_monkeycode(
+    text: str, advanced: dict[str, str], default_origin: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    cookie = ""
+    origin = default_origin
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            raise ValueError("MonkeyCode 凭据 JSON 格式错误") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("MonkeyCode 凭据应为 JSON 对象")
+        cookie = _clean_str(parsed.get("cookie") or parsed.get("Cookie")) or ""
+        sess = _clean_str(parsed.get("monkeycode_ai_session") or parsed.get("session")) or ""
+        if not cookie and sess:
+            cookie = sess if "=" in sess else f"monkeycode_ai_session={sess}"
+        raw_origin = _clean_str(parsed.get("origin") or parsed.get("base_url"))
+        if raw_origin:
+            origin = raw_origin.rstrip("/")
+    else:
+        raw = text.strip()
+        if raw.lower().startswith("cookie:"):
+            raw = raw.split(":", 1)[1].strip()
+        cookie = raw if "=" in raw else f"monkeycode_ai_session={raw}"
+
+    if not cookie or "monkeycode_ai_session=" not in cookie:
+        raise ValueError("MonkeyCode 凭据缺少 monkeycode_ai_session Cookie")
+    parsed_url = urlsplit(origin)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+        raise ValueError("MonkeyCode 站点地址无效")
+
+    credential: dict[str, Any] = {"cookie": cookie, "origin": origin}
+    if advanced:
+        credential["headers"] = dict(advanced)
+    profile: dict[str, Any] = {"endpoint": origin}
+    if origin.endswith(".net"):
+        profile["region"] = "global"
+    return credential, profile
+
+
+def _monkeycode_headers(credential: dict[str, Any]) -> dict[str, str]:
+    origin = str(credential.get("origin") or "https://monkeycode-ai.com").rstrip("/")
+    return {
+        "User-Agent": _MONKEYCODE_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Origin": origin,
+        "Referer": f"{origin}/",
+        "Cookie": str(credential.get("cookie") or ""),
+        **(credential.get("headers") or {}),
+    }
+
+
+def _monkeycode_unwrap(code: int, body: Any, *, envelope: bool) -> Any:
+    if code in (401, 403):
+        raise ProviderError("MonkeyCode 会话已过期，请更新 monkeycode_ai_session Cookie", result="AUTH_EXPIRED", details={"http": code})
+    if code == 429:
+        raise ProviderError("MonkeyCode 请求过于频繁，请稍后重试", result="RATE_LIMITED", details={"http": 429, "retryable": True})
+    if code < 200 or code >= 300 or not isinstance(body, dict):
+        raise ProviderError(f"MonkeyCode 接口异常（HTTP {code}）", result="ERROR", details={"http": code})
+    if not envelope:
+        return body
+    if body.get("success") is False:
+        err = body.get("error") or body.get("message") or body.get("msg") or "请求被拒绝"
+        raise ProviderError(f"MonkeyCode 拒绝请求：{err}", result="ERROR")
+    if "code" in body and body.get("code") not in (0, 200, None):
+        err = body.get("message") or body.get("msg") or f"code={body.get('code')}"
+        raise ProviderError(f"MonkeyCode 拒绝请求：{err}", result="ERROR")
+    return body.get("data") if "data" in body else body
+
+
+def _monkeycode_prng(seed: str, size: int) -> str:
+    state = 2_166_136_261
+    for byte in seed.encode("utf-8"):
+        state = ((state ^ byte) * 16_777_619) & 0xFFFFFFFF
+    out: list[str] = []
+    while sum(len(part) for part in out) < size:
+        state = (state ^ (state << 13)) & 0xFFFFFFFF
+        state ^= state >> 17
+        state = (state ^ (state << 5)) & 0xFFFFFFFF
+        out.append(f"{state:08x}")
+    return "".join(out)[:size]
+
+
+def _monkeycode_solve_cap(challenge: dict[str, Any], *, max_hashes: int = 8_000_000) -> list[int]:
+    inner = challenge.get("challenge")
+    if not isinstance(inner, dict):
+        raise ProviderError("MonkeyCode Cap challenge 格式异常", result="ERROR")
+    count = int(inner.get("c") or 0)
+    size = int(inner.get("s") or 0)
+    difficulty = int(inner.get("d") or 0)
+    token = str(challenge.get("token") or "")
+    if not (1 <= count <= 100 and 1 <= size <= 64 and 1 <= difficulty <= 4 and token):
+        raise ProviderError("MonkeyCode Cap challenge 参数超出范围", result="ERROR")
+    expires = int(challenge.get("expires") or 0)
+    expires_ms = expires * 1000 if 0 < expires < 100_000_000_000 else expires
+    lifetime_ms = expires_ms - int(time.time() * 1000)
+    if lifetime_ms <= 0:
+        raise ProviderError("MonkeyCode Cap challenge 已过期", result="ERROR")
+    deadline = time.monotonic() + min(lifetime_ms, 60_000) / 1000.0
+    total_hashes = 0
+    solutions: list[int] = []
+    for idx in range(1, count + 1):
+        seed = f"{token}{idx}"
+        salt = _monkeycode_prng(seed, size)
+        target = [int(ch, 16) for ch in _monkeycode_prng(seed + "d", difficulty)]
+        found: int | None = None
+        for nonce in range(4_000_000):
+            total_hashes += 1
+            if total_hashes > max_hashes:
+                raise ProviderError("MonkeyCode Cap 计算超过预算", result="ERROR")
+            if total_hashes % 4096 == 1 and time.monotonic() >= deadline:
+                raise ProviderError("MonkeyCode Cap 计算超时", result="TIMEOUT")
+            digest = hashlib.sha256((salt + str(nonce)).encode("utf-8")).digest()
+            if all(
+                ((digest[pos // 2] >> 4) if pos % 2 == 0 else (digest[pos // 2] & 0x0F)) == expected
+                for pos, expected in enumerate(target)
+            ):
+                found = nonce
+                break
+        if found is None:
+            raise ProviderError("MonkeyCode Cap 求解失败", result="ERROR")
+        solutions.append(found)
+    return solutions
+
+
+def _monkeycode_status(credential: dict[str, Any]) -> dict[str, Any]:
+    origin = str(credential.get("origin") or "https://monkeycode-ai.com").rstrip("/")
+    code, body, _text = _http("GET", f"{origin}/api/v1/users/wallet/checkin", _monkeycode_headers(credential))
+    data = _monkeycode_unwrap(code, body, envelope=True)
+    if not isinstance(data, dict) or not isinstance(data.get("checked_in"), bool):
+        raise ProviderError("MonkeyCode 签到状态缺少 checked_in 字段", result="ERROR")
+    return data
+
+
+def _monkeycode_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    status = _monkeycode_status(credential)
+    state = "今日已签" if status["checked_in"] else "今日可签"
+    details = {
+        k: status[k]
+        for k in ("checked_in", "checked_in_at", "next_checkin_at", "streak", "continuous_days", "reward", "points")
+        if k in status
+    }
+    if isinstance(status.get("points"), (int, float)):
+        details["total_reward_credits"] = status["points"]
+    return _outcome("success", "OK", f"连接正常 · {state}", details)
+
+
+def _monkeycode_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    origin = str(credential.get("origin") or "https://monkeycode-ai.com").rstrip("/")
+    headers = _monkeycode_headers(credential)
+    before = _monkeycode_status(credential)
+    if before["checked_in"]:
+        details = {k: before[k] for k in ("checked_in", "checked_in_at", "streak", "continuous_days", "reward", "points") if k in before}
+        return _outcome("already", "ALREADY_CHECKED_IN", "今日已签到", details)
+
+    c_code, c_body, _ = _http("POST", f"{origin}/api/v1/public/captcha/challenge", headers, json_body={})
+    challenge = _monkeycode_unwrap(c_code, c_body, envelope=False)
+    solutions = _monkeycode_solve_cap(challenge)
+
+    r_code, r_body, _ = _http(
+        "POST",
+        f"{origin}/api/v1/public/captcha/redeem",
+        headers,
+        json_body={"token": challenge["token"], "solutions": solutions},
+    )
+    redeemed = _monkeycode_unwrap(r_code, r_body, envelope=False)
+    captcha_token = redeemed.get("token") if isinstance(redeemed, dict) and redeemed.get("success") is True else None
+    if not isinstance(captcha_token, str) or not captcha_token:
+        raise ProviderError("MonkeyCode Cap 验证未通过", result="ERROR")
+
+    s_code, s_body, _ = _http(
+        "POST",
+        f"{origin}/api/v1/users/wallet/checkin",
+        headers,
+        json_body={"captcha_token": captcha_token},
+    )
+    _monkeycode_unwrap(s_code, s_body, envelope=True)
+
+    after = _monkeycode_status(credential)
+    if not after.get("checked_in"):
+        raise ProviderError("MonkeyCode 回读状态仍为未签到", result="ERROR")
+    reward = after.get("reward") or after.get("points") or 100
+    details = {
+        k: after[k]
+        for k in ("checked_in", "checked_in_at", "streak", "continuous_days", "reward", "points")
+        if k in after
+    }
+    details["reward_credits"] = reward
+    return _outcome("success", "CLAIMED", f"签到成功（+{reward} 积分）", details)
+
+
+# ---------------------------------------------------------------------------
 # 调度入口
 # ---------------------------------------------------------------------------
 
@@ -3683,6 +3913,9 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
                     profile={**profile, **(res.get("_profile_patch") or {})},
                 )
             return {"total_reward_credits": res["details"].get("total_reward_credits")}
+        if app in ("monkeycode", "monkeycode_global"):
+            st = _monkeycode_status(credential)
+            return {"total_reward_credits": st.get("points") or st.get("reward")}
         if app in ("newapi", "sub2api"):
             if not relay_has_session(app, credential):
                 return {}
@@ -3745,6 +3978,8 @@ def run_provider(
                 return _minimax_test(credential, profile)
             if app == "codearts":
                 return _codearts_test(credential, profile)
+            if app in ("monkeycode", "monkeycode_global"):
+                return _monkeycode_test(credential, profile)
             if app == "newapi":
                 return _newapi_test(credential, profile)
             if app == "sub2api":
@@ -3764,6 +3999,8 @@ def run_provider(
                 return _minimax_checkin(credential, profile)
             if app == "codearts":
                 return _codearts_checkin(credential, profile)
+            if app in ("monkeycode", "monkeycode_global"):
+                return _monkeycode_checkin(credential, profile)
             if app == "newapi":
                 return _newapi_checkin(credential, profile)
             if app == "sub2api":

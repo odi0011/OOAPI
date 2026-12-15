@@ -33,7 +33,7 @@ DEFAULT_RISK: dict[str, Any] = {
     "timeout_sec": 20.0,
 }
 
-INTERNATIONAL_APPS = {"workbuddy_ai", "codebuddy_ai", "qoder_global", "trae_global"}
+INTERNATIONAL_APPS = {"workbuddy_ai", "codebuddy_ai", "qoder_global", "trae_global", "monkeycode_global"}
 LOCAL_PROXY = "http://127.0.0.1:10809"
 RULE_DEFAULTS = {"mode": "daily", "start": "00:00", "interval": 60, "weekdays": list(range(1, 8))}
 DEFAULT_PROMPT = "ciallo~"
