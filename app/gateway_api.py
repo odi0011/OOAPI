@@ -150,7 +150,7 @@ async def _execute_nonstream(
     cb_thresh = int(gw.get("circuit_breaker_threshold") or 3)
     cb_cool = int(gw.get("circuit_breaker_cooldown_sec") or 60)
 
-    candidates = router.select_candidates(key_info["group_id"], strategy=key_info["group_strategy"])
+    candidates = router.select_candidates(key_info["group_id"], model=req.model, strategy=key_info["group_strategy"])
     last_err: Exception | None = None
     req_id = proto.new_req_id()
 
@@ -161,7 +161,7 @@ async def _execute_nonstream(
             continue
         t0 = time.monotonic()
         try:
-            if secret["app"] in db.RELAY_APPS:
+            if secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api":
                 text, tool_calls, finish, usage = await _call_relay_nonstream(secret, req, settings, timeout_sec)
             else:
                 chunks: list[str] = []
@@ -240,8 +240,12 @@ async def _execute_stream(
     timeout_sec = float(gw.get("request_timeout_sec") or 120.0)
     cb_thresh = int(gw.get("circuit_breaker_threshold") or 3)
     cb_cool = int(gw.get("circuit_breaker_cooldown_sec") or 60)
-    candidates = router.select_candidates(key_info["group_id"], strategy=key_info["group_strategy"])
+    candidates = router.select_candidates(key_info["group_id"], model=req.model, strategy=key_info["group_strategy"])
     req_id = proto.new_req_id()
+
+    def _sse_err(err_msg: str, status_code: int) -> str:
+        payload = proto.format_protocol_error(req.protocol, err_msg, status_code=status_code)
+        return proto.sse_event("error", payload) if req.protocol == "claude" else proto.sse_data(payload)
 
     async def _gen() -> AsyncIterator[str]:
         last_err: Exception | None = None
@@ -258,7 +262,7 @@ async def _execute_stream(
             try:
                 stream_iter = (
                     _stream_relay(secret, req, settings, timeout_sec)
-                    if secret["app"] in db.RELAY_APPS
+                    if secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api"
                     else _stream_ide_bridge(aid, req)
                 )
                 async for ev in stream_iter:
@@ -306,13 +310,23 @@ async def _execute_stream(
                 last_err = exc
                 router.health_tracker.record_failure(aid, threshold=cb_thresh, cooldown_sec=cb_cool)
                 if started:
-                    # Already sent bytes to client — emit protocol error frame and stop safely
                     err_msg = exc.message if isinstance(exc, router.GatewayError) else str(exc)
-                    yield proto.sse_data(proto.format_protocol_error(req.protocol, err_msg, status_code=502))
+                    gateway_db.record_usage(
+                        key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+                        account_id=aid, protocol=req.protocol, model=req.model,
+                        prompt_tokens=0, completion_tokens=0, status_code=502, error=err_msg, client_ip=client_ip,
+                    )
+                    yield _sse_err(err_msg, 502)
                     return
 
         msg = last_err.message if isinstance(last_err, router.GatewayError) else "所有上游节点流式请求失败"
-        yield proto.sse_data(proto.format_protocol_error(req.protocol, msg, status_code=502))
+        status = last_err.status_code if isinstance(last_err, router.GatewayError) else 502
+        gateway_db.record_usage(
+            key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+            account_id=None, protocol=req.protocol, model=req.model,
+            prompt_tokens=0, completion_tokens=0, status_code=status, error=msg, client_ip=client_ip,
+        )
+        yield _sse_err(msg, status)
 
     return StreamingResponse(
         _gen(),

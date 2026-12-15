@@ -241,8 +241,15 @@ class HealthTracker:
 health_tracker = HealthTracker()
 
 
-def select_candidates(group_id: int, *, strategy: str | None = None) -> list[dict[str, Any]]:
-    """按分组策略 + 健康分 + 熔断状态返回有序候选上游账户列表。"""
+def select_candidates(
+    group_id: int,
+    *,
+    model: str | None = None,
+    strategy: str | None = None,
+) -> list[dict[str, Any]]:
+    """按分组策略 + 模型亲和度 + 健康分 + 熔断状态返回有序候选上游账户列表。"""
+    from . import chat
+
     group = gateway_db.get_group(group_id)
     if not group or not group["enabled"]:
         raise GatewayError("账户分组不存在或已停用", status_code=503, code="group_unavailable")
@@ -254,33 +261,49 @@ def select_candidates(group_id: int, *, strategy: str | None = None) -> list[dic
     if not members:
         raise GatewayError("该分组尚未绑定任何可用上游账户", status_code=503, code="no_group_members")
 
+    target_model = (model or "").strip().lower()
+
+    def _affinity_tier(account_id: int) -> int:
+        if not target_model:
+            return 0
+        ids = chat.cached_model_ids(account_id)
+        if ids is None:
+            return 1  # uncached: neutral fallback
+        return 0 if target_model in ids else 2  # 0=confirmed supports, 2=known mismatch
+
     now = time.monotonic()
-    healthy: list[tuple[dict[str, Any], AccountHealth]] = []
-    cooling: list[tuple[dict[str, Any], AccountHealth]] = []
+    healthy: list[tuple[dict[str, Any], AccountHealth, int]] = []
+    cooling: list[tuple[dict[str, Any], AccountHealth, int]] = []
     for m in members:
         h = health_tracker.get(m["account_id"])
+        tier = _affinity_tier(m["account_id"])
         if h.open_until > now:
-            cooling.append((m, h))
+            cooling.append((m, h, tier))
         else:
-            healthy.append((m, h))
+            healthy.append((m, h, tier))
 
-    pool = healthy if healthy else sorted(cooling, key=lambda pair: pair[1].open_until)
+    pool = healthy if healthy else sorted(cooling, key=lambda pair: (pair[2], pair[1].open_until))
 
     if strat == "lowest_latency":
-        pool.sort(key=lambda pair: (-pair[0]["priority"], pair[1].ewma_ms, -pair[0]["weight"]))
+        pool.sort(key=lambda pair: (pair[2], -pair[0]["priority"], pair[1].ewma_ms, -pair[0]["weight"]))
     elif strat == "priority":
-        pool.sort(key=lambda pair: (-pair[0]["priority"], -pair[0]["weight"], pair[1].ewma_ms))
+        pool.sort(key=lambda pair: (pair[2], -pair[0]["priority"], -pair[0]["weight"], pair[1].ewma_ms))
     elif strat == "weighted_rr":
-        pool.sort(key=lambda pair: (-pair[0]["priority"], -pair[0]["weight"], pair[0]["account_id"]))
-        if len(pool) > 1:
-            offset = health_tracker.next_rr(group_id) % len(pool)
-            pool = pool[offset:] + pool[:offset]
+        pool.sort(key=lambda pair: (pair[2], -pair[0]["priority"], -pair[0]["weight"], pair[0]["account_id"]))
+        # Rotate within the top affinity tier only
+        top_tier = pool[0][2]
+        same_tier = [p for p in pool if p[2] == top_tier]
+        others = [p for p in pool if p[2] != top_tier]
+        if len(same_tier) > 1:
+            offset = health_tracker.next_rr(group_id) % len(same_tier)
+            same_tier = same_tier[offset:] + same_tier[:offset]
+        pool = same_tier + others
     else:
-        # smart: priority tier + composite health score (weight * success_rate / latency_factor)
-        def _smart_key(pair: tuple[dict[str, Any], AccountHealth]) -> tuple[int, float]:
-            m, h = pair
+        # smart: model affinity tier -> priority -> composite health score (weight * success_rate / latency_factor)
+        def _smart_key(pair: tuple[dict[str, Any], AccountHealth, int]) -> tuple[int, int, float]:
+            m, h, tier = pair
             score = (m["weight"] * h.success_rate) / (1.0 + h.ewma_ms / 1500.0)
-            return (-m["priority"], -score)
+            return (tier, -m["priority"], -score)
 
         pool.sort(key=_smart_key)
 

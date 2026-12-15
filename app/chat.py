@@ -1602,3 +1602,12 @@ def chat_stream_for_account(
 def invalidate_models(account_id: int) -> None:
     with _models_lock:
         _models_cache.pop(account_id, None)
+
+
+def cached_model_ids(account_id: int) -> set[str] | None:
+    """Non-blocking O(1) lookup of an account's cached model IDs for model-affinity routing."""
+    with _models_lock:
+        cached = _models_cache.get(account_id)
+    if not cached:
+        return None
+    return {str(m.get("id") or "").strip().lower() for m in cached[1] if isinstance(m, dict) and m.get("id")}
