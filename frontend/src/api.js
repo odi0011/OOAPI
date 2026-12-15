@@ -19,6 +19,7 @@ async function request(path, { body, ...options } = {}) {
     const data = await response.json().catch(() => null);
     const err = new Error(errorMessage(data, response.status));
     err.status = response.status;
+    err.field = data?.detail?.field;
     throw err;
   }
   return response;
@@ -47,7 +48,7 @@ export async function consumeSSE(path, body, onEvent) {
       for (const line of lines) {
         if (!line.startsWith('data:')) continue;
         const event = JSON.parse(line.slice(5));
-        if (event.type === 'error') throw new Error(event.message || '执行失败');
+        if (event.type === 'error') throw Object.assign(new Error(event.message || '执行失败'), { result: event });
         if (event.type === 'done') result = event;
         else onEvent(event);
       }

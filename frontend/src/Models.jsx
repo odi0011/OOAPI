@@ -9,7 +9,10 @@ export function useModels(accounts) {
   const requests = useRef(new Map());
   const balances = useRef(new Map());
   const loadBalance = useCallback(async (id, force = false) => {
-    if (balances.current.has(id)) return;
+    if (balances.current.has(id)) {
+      if (!force) return;
+      balances.current.get(id).abort();
+    }
     const controller = new AbortController();
     balances.current.set(id, controller);
     try {
@@ -23,7 +26,7 @@ export function useModels(accounts) {
     } catch { /* The most recent run still provides account figures when the balance service is unavailable. */ }
     finally { if (balances.current.get(id) === controller) balances.current.delete(id); }
   }, []);
-  const load = useCallback(async (id, force = false) => {
+  const load = useCallback(async (id, force = false, keyChanged = false) => {
     if (requests.current.has(id)) {
       if (!force) return;
       requests.current.get(id).abort();
@@ -31,13 +34,13 @@ export function useModels(accounts) {
     const controller = new AbortController();
     requests.current.set(id, controller);
     const update = (changes) => setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], ...changes } }));
-    update({ loading: true, error: '' });
+    update({ loading: true, error: '', ...(keyChanged && { models: [], selected: undefined, balance: null, key_multiplier: null }) });
     loadBalance(id, force);
     try {
       const result = await api(`/api/accounts/${id}/models${force ? '?refresh=true' : ''}`, { signal: controller.signal });
-      if (!controller.signal.aborted) update({ ...result, loading: false });
+      if (!controller.signal.aborted) update({ models: result.models, selected: result.selected, loading: false });
     } catch (err) {
-      if (!controller.signal.aborted) update({ loading: false, error: err.message });
+      if (!controller.signal.aborted) update({ loading: false, models: [], selected: undefined, error: err.message });
     } finally {
       if (requests.current.get(id) === controller) requests.current.delete(id);
     }
@@ -108,7 +111,7 @@ export function ModelRow(props) {
   const [open, setOpen] = useState(false);
   const [overflow, setOverflow] = useState(false);
   const track = useRef(null);
-  const { catalog, app, icons, onReload } = props;
+  const { catalog, app, icons, onReload, account, onManageKeys } = props;
   const models = catalog?.models || [];
   useLayoutEffect(() => {
     const el = track.current;
@@ -120,7 +123,11 @@ export function ModelRow(props) {
     window.addEventListener('resize', check);
     document.fonts?.ready?.then(check).catch(() => {});
     return () => { observer?.disconnect(); window.removeEventListener('resize', check); };
-  }, [models.length, icons, app?.id]);
+  }, [models, icons, app?.id, account.key_bound]);
+  if (app.login_mode === 'relay' && !account.key_bound) return <Flex className="model-line" align="center">
+    {onManageKeys ? <Button type="link" size="small" onClick={onManageKeys}>管理 API Key</Button> :
+      <Typography.Text type="secondary">未绑定 API Key</Typography.Text>}
+  </Flex>;
   if (!models.length) return <Flex className="model-line" align="center">
     {!catalog || catalog.loading ? <Skeleton.Button active size="small" block /> :
       <Tooltip title={catalog.error}><Button type="text" size="small" onClick={onReload}

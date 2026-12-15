@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Alert, App as AntApp, Button, Checkbox, Collapse, Flex, Form, Modal, Popconfirm, Segmented, Skeleton, Space, Tabs, Tag, Typography,
 } from 'antd';
-import { CheckCircleOutlined, DeleteOutlined, EditOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { CheckCircleOutlined, DeleteOutlined, EditOutlined, SyncOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { AppIcon, fmtClock, Region } from './shared';
 import AccountFacts from './AccountFacts';
@@ -13,36 +13,43 @@ import TaskRule, { RiskFields, ruleError, systemRule } from './TaskRule';
 const kinds = ['test', 'checkin'];
 const titles = { test: '测试配置', checkin: '签到配置' };
 
-function RelayKeyManager({ account, onRefresh, onReload }) {
+function RelayKeyManager({ account, onRefresh, onReload, stream }) {
   const { message } = AntApp.useApp();
   const keys = account.keys || [];
   const boundIds = keys.filter((item) => item.bound).map((item) => item.id);
   const [selected, setSelected] = useState(boundIds);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState('');
+  const [error, setError] = useState('');
+  const busy = !!pending || !!stream;
   const signature = keys.map((item) => `${item.id}:${item.bound}:${item.active}`).join(',');
   useEffect(() => {
     setSelected(account.keys?.filter((item) => item.bound).map((item) => item.id) || []);
   }, [account.id, signature]);
-  if (!keys.length) return null;
+  if (!account.checkin_supported) return null;
   const activeId = keys.find((item) => item.active)?.id;
   const changed = selected.length !== boundIds.length || selected.some((id) => !boundIds.includes(id));
-  async function save(body) {
+  async function save(body, sync = false) {
     if (busy) return;
-    setBusy(true);
+    setPending(sync ? 'sync' : 'save');
+    setError('');
     try {
-      await api(`/api/accounts/${account.id}/relay-keys`, { method: 'POST', body });
-      message.success('已更新绑定 Key');
+      const result = await api(`/api/accounts/${account.id}/relay-keys${sync ? '/sync' : ''}`, { method: 'POST', body });
+      message.success(sync ? `已同步 ${result.account.keys.length} 个可用 Key` : '已更新绑定 Key');
       await onRefresh();
-      onReload();
-    } catch (err) { message.error(err.message); }
-    finally { setBusy(false); }
+      onReload(true);
+    } catch (err) { setError(err.message); }
+    finally { setPending(''); }
   }
   return <Flex vertical gap={8} className="relay-keys-box">
-    <Flex justify="space-between" align="center" gap={8}>
-      <Typography.Text strong>站点 API Key</Typography.Text>
-      <Typography.Text type="secondary">已绑定 {boundIds.length} / {keys.length}</Typography.Text>
+    <Flex justify="space-between" align="center" gap={8} wrap>
+      <Flex align="center" gap={8} wrap><Typography.Text strong>API Key</Typography.Text>
+        <Typography.Text type="secondary">已绑定 {boundIds.length} / {keys.length}</Typography.Text></Flex>
+      <Button size="small" icon={<SyncOutlined aria-hidden />} loading={pending === 'sync'} disabled={busy || changed}
+        onClick={() => save(undefined, true)}>同步 Key</Button>
     </Flex>
-    <Flex vertical gap={6} className="relay-keys-list">
+    {(error || account.key_sync_error) ? <Alert type="error" showIcon message={error || account.key_sync_error} /> :
+      !keys.length && <Typography.Text type="secondary">请先在站点创建可用 Key，再点击同步。</Typography.Text>}
+    {!!keys.length && <Flex vertical gap={6} className="relay-keys-list">
       {keys.map((item) => (
         <Flex key={item.id} align="center" gap={8} className="relay-key-row">
           <Checkbox aria-label={`绑定 ${item.name}`} checked={selected.includes(item.id)} disabled={busy}
@@ -50,14 +57,15 @@ function RelayKeyManager({ account, onRefresh, onReload }) {
               ? [...prev, item.id] : prev.filter((id) => id !== item.id))} />
           <Flex vertical flex={1} className="relay-key-meta">
             <Typography.Text ellipsis={{ tooltip: item.name }}>{item.name}</Typography.Text>
-            <Typography.Text type="secondary">{item.hint}{item.multiplier != null ? ` · ${item.multiplier}×` : ''}</Typography.Text>
+            <Typography.Text type="secondary" ellipsis={{ tooltip: item.group }}>{[item.platform, item.group !== item.name && item.group,
+              item.hint, item.multiplier != null && `${item.multiplier}×`].filter(Boolean).join(' · ')}</Typography.Text>
           </Flex>
           {item.id === activeId ? <Tag color="blue" bordered={false}>当前</Tag> :
-            item.bound ? <Button size="small" type="link" disabled={busy} onClick={() => save({ active_key_id: item.id })}>设为当前</Button> : null}
+            item.bound ? <Button size="small" type="link" disabled={busy || changed} onClick={() => save({ active_key_id: item.id })}>设为当前</Button> : null}
         </Flex>
       ))}
-    </Flex>
-    {changed && <Button size="small" type="primary" loading={busy} onClick={() => save({ key_ids: selected })}>
+    </Flex>}
+    {changed && <Button size="small" type="primary" disabled={!!stream} loading={pending === 'save'} onClick={() => save({ key_ids: selected })}>
       保存 Key 绑定（不勾选默认首个）
     </Button>}
   </Flex>;
@@ -157,8 +165,9 @@ export default function AccountDetail(props) {
 
   const overview = <Flex vertical gap={18}>
     <AccountFacts detailed {...{ account, app, catalog }} />
-    {canUpdate && app.login_mode === 'relay' && <RelayKeyManager {...{ account, onRefresh, onReload }} />}
-    <ModelList app={app} catalog={catalog} icons={settings.model_icons} onReload={onReload} onTest={canExecute ? onTest : null} />
+    {canUpdate && app.login_mode === 'relay' && <RelayKeyManager {...{ account, onRefresh, onReload, stream }} />}
+    {(app.login_mode !== 'relay' || account.key_bound) && <ModelList app={app} catalog={catalog} icons={settings.model_icons}
+      onReload={() => onReload()} onTest={canExecute ? onTest : null} />}
     {account.cooldown_until * 1000 > Date.now() && <Alert type="warning" showIcon
       message={`冷却至 ${fmtClock(account.cooldown_until)} · ${account.cooldown_reason}`} />}
     {(canUpdate || canDelete) && <Space wrap>
@@ -180,7 +189,8 @@ export default function AccountDetail(props) {
         <Button onClick={onClose}>取消</Button>
         <Button type="primary" loading={saving} onClick={() => update('save')}>保存配置</Button>
       </> : canExecute ? <>
-        <Button icon={<ThunderboltOutlined aria-hidden />} onClick={() => onTest()} disabled={stream?.kind === 'checkin'}>
+        <Button icon={<ThunderboltOutlined aria-hidden />} onClick={() => onTest()}
+          disabled={stream?.kind === 'checkin' || (app.login_mode === 'relay' && !account.key_bound)}>
           {stream?.kind === 'test' ? '查看测试' : '测试连接'}
         </Button>
         {account.checkin_supported !== false && <Button type="primary" icon={<CheckCircleOutlined aria-hidden />} onClick={() => onRun(account, 'checkin')}

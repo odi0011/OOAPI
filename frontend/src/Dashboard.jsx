@@ -82,7 +82,8 @@ export function AccountCard({ account, app, today, row, stream, catalog, icons, 
         )}
       </Flex>
       <AccountFacts {...{ account, app, catalog }} />
-      <ModelRow {...{ app, icons, catalog, onReload }} onTest={canExecute ? (model) => onOpen('test', model) : null} />
+      <ModelRow {...{ account, app, icons, catalog, onReload }} onManageKeys={canManageAccount ? () => onOpen('overview') : null}
+        onTest={canExecute ? (model) => onOpen('test', model) : null} />
       <StatusBars name={account.name} row={row} />
     </Flex>
   </Card>;

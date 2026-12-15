@@ -7,6 +7,43 @@ import { AppIcon, AppLabel, appOptions } from './shared';
 import { api } from './api';
 
 const required = (message) => [{ required: true, whitespace: true, message }];
+const rule = (check) => ({ validator: async (_, value) => {
+  const message = check(value?.trim() || '');
+  if (message) throw new Error(message);
+} });
+const cleanEmail = (input) => input.replace(/[\u200b-\u200d\ufeff]/g, '').replace(/＠/g, '@').replace(/[。．]/g, '.');
+const domainPart = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+function emailError(value) {
+  const [local, domain, extra] = value.split('@');
+  if (!domain || extra != null || !/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}$/i.test(local) ||
+    local.startsWith('.') || local.endsWith('.') || local.includes('..') || !domain.includes('.') ||
+    /\.\d+$/.test(domain) || !domain.split('.').every((part) => domainPart.test(part))) {
+    return '请输入有效的邮箱地址，例如 name@example.com';
+  }
+}
+function siteError(value) {
+  const address = /^https?:\/\//i.test(value) ? value : `https://${value}`;
+  const host = address.split('/')[2];
+  const error = '请输入有效的站点地址，例如 https://example.com';
+  if (!host || host.includes('@') || host.endsWith(':') || /[\s\\?#\x00-\x1f\x7f]/.test(value) || value.length > 500) return error;
+  try {
+    const { hostname, port } = new URL(address);
+    if (port === '0' || (/^[\d.]+(:\d+)?$/.test(host) && hostname !== host.split(':')[0])) return error;
+    if (hostname !== 'localhost' && !hostname.startsWith('[') && (!hostname.includes('.') ||
+      !hostname.split('.').every((part) => domainPart.test(part)))) return error;
+  } catch { return error; }
+}
+function keyError(value) {
+  const key = value.replace(/^Bearer\s+/i, '');
+  if (value && (!/^[!-~]{8,512}$/.test(key) || key.includes('*') || key.includes('...'))) {
+    return '请输入完整的 API Key，不能包含空格或遮挡符号';
+  }
+}
+function SiteField() {
+  return <Form.Item name="base_url" label="站点地址" validateFirst rules={[...required('请输入站点地址'), rule(siteError)]}>
+    <Input placeholder="https://example.com" autoComplete="off" spellCheck={false} inputMode="url" />
+  </Form.Item>;
+}
 
 function ManualFields({ app, account }) {
   return <>
@@ -28,11 +65,13 @@ function ManualFields({ app, account }) {
 
 function RelayKeyFields({ app, account }) {
   return <>
-    <Form.Item name="base_url" label="站点地址" rules={required('请输入站点地址')}>
-      <Input placeholder="https://" autoComplete="off" spellCheck={false} />
-    </Form.Item>
+    <SiteField />
     <Form.Item name="api_key" label={account ? 'API Key（留空不修改）' : 'API Key'}
-      rules={account ? [] : required('请输入 API Key')}>
+      dependencies={['base_url']} validateFirst rules={[
+        ...(!account ? required('请输入 API Key') : []), rule(keyError),
+        ({ getFieldValue }) => rule((value) => account && !value &&
+          getFieldValue('base_url')?.trim().replace(/\/+$/, '') !== account.profile.base_url && '修改站点地址时请重新填写 API Key'),
+      ]}>
       <Input.Password placeholder={account ? '留空不修改' : 'sk-...'} autoComplete="off" spellCheck={false} />
     </Form.Item>
     <Form.Item name="name" label="账户名称" rules={required('请输入账户名称')}>
@@ -42,15 +81,16 @@ function RelayKeyFields({ app, account }) {
 }
 
 function RelayFields({ app }) {
-  const label = app.id === 'sub2api' ? '邮箱' : '用户名或邮箱';
+  const sub = app.id === 'sub2api';
+  const label = sub ? '邮箱' : '用户名或邮箱';
   return <>
-    <Form.Item name="base_url" label="站点地址" rules={required('请输入站点地址')}>
-      <Input placeholder="https://" autoComplete="off" />
+    <SiteField />
+    <Form.Item name="username" label={label} normalize={sub ? cleanEmail : undefined} validateFirst
+      rules={[...required(`请输入${label}`), { max: 200, message: `${label}最多 200 个字符` }, ...(sub ? [rule(emailError)] : [])]}>
+      <Input autoComplete="username" inputMode={sub ? 'email' : 'text'} spellCheck={false} autoCapitalize="none"
+        placeholder={sub ? 'name@example.com' : undefined} />
     </Form.Item>
-    <Form.Item name="username" label={label} rules={required(`请输入${label}`)}>
-      <Input autoComplete="username" />
-    </Form.Item>
-    <Form.Item name="password" label="密码" rules={required('请输入密码')}>
+    <Form.Item name="password" label="密码" rules={[...required('请输入密码'), { max: 500, message: '密码最多 500 个字符' }]}>
       <Input.Password autoComplete="current-password" />
     </Form.Item>
   </>;
@@ -91,6 +131,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
   const manual = mode === 'manual';
   const relayKey = relay && mode === 'relay-key';
   const finished = useRef(false);
+  const carried = useRef(null);
   const savedRef = useRef(onSaved);
   savedRef.current = onSaved;
 
@@ -105,16 +146,24 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
   }
 
   function switchMode(next) {
-    const values = form.getFieldsValue();
+    const { name, base_url } = form.getFieldsValue();
+    carried.current = { name, base_url };
     form.resetFields();
-    if (values.name || values.base_url) form.setFieldsValue({ name: values.name, base_url: values.base_url });
     setMode(next);
     setError('');
   }
 
+  useEffect(() => {
+    if (!carried.current) return;
+    form.setFieldsValue(carried.current);
+    carried.current = null;
+  }, [mode, form]);
+
   function finish(result) {
     if (finished.current) return;
     const updated = result.updated ?? !!account;
+    if (result.account?.key_sync_error) message.warning(`登录成功，${result.account.key_sync_error}。可在账户详情中重试。`);
+    else if (result.mode === 'relay' && !result.keys?.length) message.info('登录成功，站点没有可用 Key。创建后可在账户详情中同步。');
     if (!account && result.keys?.length) {
       setKeyChoice({
         account: result.account,
@@ -206,7 +255,12 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
         if (login.status === 'success') finish(login);
         else setSession(login);
       }
-    } catch (err) { setError(err.message); }
+    } catch (err) {
+      if (err.field && Object.hasOwn(values, err.field)) {
+        form.setFields([{ name: err.field, errors: [err.message] }]);
+        requestAnimationFrame(() => form.scrollToField(err.field, { focus: true }));
+      } else setError(err.message);
+    }
     finally { setBusy(false); }
   }
 
@@ -221,8 +275,9 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
           </Flex>
         }>
         <Flex vertical gap={12}>
-          <Alert type="success" showIcon message="登录成功，已获取站点可用 API Key" />
-          <Typography.Text type="secondary">可绑定多个 Key；不勾选或直接关闭时默认绑定第一个。</Typography.Text>
+          <Alert type={keyChoice.account.key_sync_error ? 'warning' : 'success'} showIcon
+            message={keyChoice.account.key_sync_error ? '同步失败，显示上次保存的 Key' : `登录成功，已获取 ${keyChoice.keys.length} 个可用 Key`} />
+          <Typography.Text type="secondary">可多选，未勾选时默认绑定第一个。关闭窗口保留当前绑定。</Typography.Text>
           <Flex vertical gap={8} className="relay-key-list">
             {keyChoice.keys.map((item) => (
               <Checkbox key={item.id} checked={keyChoice.selected.includes(item.id)}
@@ -234,6 +289,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
                 }))}>
                 <Flex component="span" align="center" gap={8} wrap>
                   <span>{item.name}</span>
+                  {item.group && item.group !== item.name && <Typography.Text type="secondary">{item.group}</Typography.Text>}
                   <Tag bordered={false}>{item.hint}</Tag>
                   {item.multiplier != null && <span className="model-factor">{item.multiplier}×</span>}
                 </Flex>
@@ -241,7 +297,6 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
             ))}
           </Flex>
           {keyError && <Alert type="error" showIcon message={keyError} />}
-          <Typography.Text type="secondary">默认使用第一个绑定的 Key 获取模型、余额和测试；可在账户详情中切换当前 Key 或调整绑定。</Typography.Text>
         </Flex>
       </Modal>
     );
@@ -267,7 +322,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
       }>
       <Form layout="vertical" form={form}
         initialValues={{ name: account?.name, base_url: account?.profile?.base_url || '' }}
-        onFinish={submit} scrollToFirstError={{ focus: true }}
+        onFinish={submit} scrollToFirstError={{ focus: true }} onValuesChange={() => setError('')}
         disabled={busy} preserve={false} requiredMark={false} autoComplete="off">
         {session ? waiting ? <>
           <Flex vertical align="center" gap={12} className="authorization">
