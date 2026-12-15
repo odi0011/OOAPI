@@ -1,12 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Alert, App as AntApp, Button, Flex, Input, Modal, Segmented, Select, Tooltip, Typography } from 'antd';
+import React, { useState } from 'react';
+import { Alert, Button, Flex, Input, Modal, Segmented, Select, Tooltip, Typography } from 'antd';
 import {
   CheckCircleFilled, ClockCircleOutlined, CloseCircleFilled, CompressOutlined, LoadingOutlined,
   MessageOutlined, ReloadOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
-import { AppIcon, fmtDuration } from './shared';
+import { AppIcon, factorClass, fmtDuration, fmtFactor } from './shared';
 import { ModelIcon } from './Models';
-import { api } from './api';
 
 const { Text } = Typography;
 const modes = [
@@ -21,12 +20,6 @@ const protocols = [
 function ProbeResult({ running, test, compact, error, loading, path }) {
   const reply = test?.text || test?.response;
   const failure = test?.error || error;
-  const ref = useRef(null);
-  const follow = useRef(true);
-  useEffect(() => { if (running) follow.current = true; }, [running]);
-  useEffect(() => {
-    if (follow.current && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
-  }, [reply]);
   const [state, Icon, status] = running ? ['running', LoadingOutlined,
     reply ? '正在接收响应' : test.connected && !compact ? '已连接，等待回复' : test.status] :
     failure ? ['error', CloseCircleFilled, error ? '模型加载失败' : compact ? '压缩未通过' : '对话失败'] :
@@ -40,8 +33,7 @@ function ProbeResult({ running, test, compact, error, loading, path }) {
       {test?.duration_ms != null && <Text type="secondary" className="probe-metrics">{metrics.join(' · ')}</Text>}
     </Flex>
     {failure && <Text type="danger" role="alert" className="probe-reply">{failure}</Text>}
-    {reply && <div ref={ref} role="log" aria-label="测试结果" tabIndex={0} className="probe-reply"
-      onScroll={({ currentTarget: el }) => { follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 20; }}>{reply}</div>}
+    {reply && <div role="log" aria-label="测试结果" className="probe-reply">{reply}</div>}
     {(test?.endpoint || path) && <span className="probe-path">POST {test?.endpoint || path}</span>}
     {!test && !failure && !loading && <Text type="secondary" className="probe-tip">
       {compact ? '验证上下文压缩能力（中转站走原生 Responses Compact，其他平台由网关自动执行智能上下文压缩），不计入对话可用率。' : '发送一次提示词，结果计入最近 60 次对话测试。'}
@@ -50,40 +42,26 @@ function ProbeResult({ running, test, compact, error, loading, path }) {
 }
 
 export default function ConnectionTest({ account, app, prompt, stream, outcome, onReset, onStart, onClose,
-  catalog, initialModel, onReload, onRefresh, onManageKeys, canUpdate, icons }) {
-  const { message } = AntApp.useApp();
+  catalog, initialModel, onReload, onManageKeys, icons }) {
   const { models = [], loading = !catalog, error, selected } = catalog || {};
   const [choice, setChoice] = useState(stream?.model || initialModel);
   const [mode, setMode] = useState(stream?.mode || 'regular');
   const [protocol, setProtocol] = useState(stream?.protocol || (app.id === 'sub2api' ? 'native' : 'legacy'));
   const [input, setInput] = useState(stream?.prompt || prompt);
-  const [switching, setSwitching] = useState(false);
   const running = stream?.kind === 'test';
   const test = running ? stream : outcome;
   const relay = app.login_mode === 'relay';
   const keys = account.keys?.filter((item) => item.bound) || [];
-  const current = keys.find((item) => item.active);
+  const keyCount = Math.max(keys.length, account.key_bound ? 1 : 0);
   const compact = mode === 'compact';
   const path = compact
     ? (relay ? (protocol === 'native' ? '/v1/responses' : '/v1/responses/compact') : '/v1/responses/compact (网关智能压缩)')
     : relay ? '/v1/chat/completions' : '';
   const unsupported = false;
   const model = models.some((m) => m.id === choice) ? choice : selected || models[0]?.id;
-  const busy = !!stream || switching;
+  const busy = !!stream;
   const label = error ? '重新加载模型' : outcome?.error ? '重试' : outcome ? '再次测试' : compact ? '测试压缩' : '开始测试';
   const refreshModels = () => { onReset(); onReload(); };
-
-  async function switchKey(id) {
-    setSwitching(true);
-    try {
-      await api(`/api/accounts/${account.id}/relay-keys`, { method: 'POST', body: { active_key_id: id } });
-      setChoice(undefined);
-      onReset();
-      await onRefresh();
-      await onReload(true);
-    } catch (err) { message.error(err.message); }
-    finally { setSwitching(false); }
-  }
 
   return <Modal open centered className="panel-modal connection-test" width={590} onCancel={onClose}
     title={<Flex align="center" gap={10} className="probe-title"><AppIcon app={app} size={28} />
@@ -104,16 +82,11 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
         onChange={(value) => { setMode(value); onReset(); }} />
       {unsupported ? <Alert type="info" showIcon message={`${app.short} 的当前接口不提供 Responses 压缩`}
         description="Compact 需要支持 Responses 的中转站。请在 Sub2API 或 New API 账户中选择 OpenAI 分组的 Key 测试。" /> : <>
-        {relay && account.checkin_supported && <Flex vertical className="probe-field">
-          <Flex justify="space-between" align="center"><label htmlFor="test-key">当前 Key</label>
-            {onManageKeys && <Button type="link" disabled={busy} onClick={onManageKeys}>管理绑定</Button>}</Flex>
-          <Select id="test-key" value={current?.id} placeholder={account.key_bound ? account.credential_hint : '未绑定 Key'}
-            loading={switching} disabled={busy || !canUpdate || keys.length < 2} onChange={switchKey} virtual={false}
-            options={keys.map((item) => ({ value: item.id, label: [item.name, item.platform || item.group, item.hint,
-              item.multiplier != null && `${item.multiplier}×`].filter(Boolean).join(' · ') }))} />
-          {compact && current?.platform && current.platform !== 'openai' && <Text type="secondary" className="probe-hint">
-            当前为 {current.platform} 分组，建议切换到支持 Responses 的 OpenAI 分组。
-          </Text>}
+        {relay && account.key_bound && <Flex align="center" justify="space-between" gap={8} wrap className="probe-field">
+          <Text type="secondary">
+            已绑定 {keyCount} 个 Key · 同模型自动选择最低倍率，失败自动切换
+          </Text>
+          {onManageKeys && <Button type="link" disabled={busy} onClick={onManageKeys}>管理绑定</Button>}
         </Flex>}
         <div className={compact && relay ? 'probe-mode' : undefined}>
           <Flex vertical className="probe-field">
@@ -123,7 +96,7 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
               prefix={model && <ModelIcon {...{ app, icons }} model={models.find((item) => item.id === model) || { id: model }} />}
               optionRender={({ data }) => <Flex align="center" gap={8}>
                 <ModelIcon app={app} icons={icons} model={data.model} /><Text ellipsis>{data.label}</Text>
-                {!relay && data.model.multiplier != null && <Text type="secondary">{data.model.multiplier}×</Text>}
+                {data.model.multiplier != null && <span className={`factor-text ${factorClass(data.model.multiplier)}`}>{fmtFactor(data.model.multiplier)}</span>}
               </Flex>}
               filterOption={(q, item) => `${item.label} ${item.value}`.toLowerCase().includes(q.toLowerCase())}
               options={models.map((m) => ({ value: m.id, label: m.name || m.id, title: m.id, model: m }))} />

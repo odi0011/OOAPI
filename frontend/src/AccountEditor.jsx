@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Button, Checkbox, Col, Collapse, Empty, Flex, Form, Grid, Image,
-  Input, Modal, Row, Segmented, Spin, Tag, Typography,
+  Alert, App as AntApp, Button, Col, Collapse, Empty, Flex, Form, Grid, Image,
+  Input, Modal, Row, Segmented, Spin, Typography,
 } from 'antd';
 import { ArrowLeftOutlined, ExportOutlined, LoginOutlined, SearchOutlined } from '@ant-design/icons';
 import { AppIcon, AppLabel } from './shared';
+import RelayKeyTags from './RelayKeyTags';
 import { api } from './api';
 
 const required = (message) => [{ required: true, whitespace: true, message }];
@@ -374,25 +375,10 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
         <Flex vertical gap={12}>
           <Alert type={keyChoice.account.key_sync_error ? 'warning' : 'success'} showIcon
             message={keyChoice.account.key_sync_error ? '同步失败，显示上次保存的 Key' : `登录成功，已获取 ${keyChoice.keys.length} 个可用 Key`} />
-          <Typography.Text type="secondary">可多选，未勾选时默认绑定第一个。关闭窗口保留当前绑定。</Typography.Text>
-          <Flex vertical gap={8} className="relay-key-list">
-            {keyChoice.keys.map((item) => (
-              <Checkbox key={item.id} checked={keyChoice.selected.includes(item.id)}
-                onChange={(event) => setKeyChoice((prev) => ({
-                  ...prev,
-                  selected: event.target.checked
-                    ? [...prev.selected, item.id]
-                    : prev.selected.filter((id) => id !== item.id),
-                }))}>
-                <Flex component="span" align="center" gap={8} wrap>
-                  <span>{item.name}</span>
-                  {item.group && item.group !== item.name && <Typography.Text type="secondary">{item.group}</Typography.Text>}
-                  <Tag bordered={false}>{item.hint}</Tag>
-                  {item.multiplier != null && <span className="model-factor">{item.multiplier}×</span>}
-                </Flex>
-              </Checkbox>
-            ))}
-          </Flex>
+          <Typography.Text type="secondary">点击 Tag 可多选，未选择时默认绑定第一个；关闭窗口保留当前绑定。</Typography.Text>
+          <RelayKeyTags keys={keyChoice.keys} selected={keyChoice.selected} disabled={keySubmitting}
+            fallbackIcon={app?.icon} label="选择绑定 API Key"
+            onChange={(selected) => setKeyChoice((prev) => ({ ...prev, selected }))} />
           {keyError && <Alert type="error" showIcon message={keyError} />}
         </Flex>
       </Modal>
@@ -461,8 +447,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
             />
           </Flex>
           {filteredApps.length ? (
-            <Row gutter={[8, 8]} role="list" aria-label="选择应用" className="app-picker"
-              style={{ maxHeight: '58vh', overflowY: 'auto', paddingRight: 2 }}>
+            <Row gutter={[8, 8]} role="list" aria-label="选择应用" className="app-picker">
               {filteredApps.map((item) => {
                 const meta = loginModeMeta(item.login_mode);
                 return (

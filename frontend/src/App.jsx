@@ -353,8 +353,8 @@ export default function ODAIApp() {
         {panel?.type === 'test' && detail && canExecute && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
           prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
           icons={data.settings.model_icons} initialModel={panel.model || detail.rules?.test?.model}
-          catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)} onRefresh={refresh}
-          onManageKeys={canUpdate ? () => openAccount(detail, 'overview') : null} canUpdate={canUpdate}
+          catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
+          onManageKeys={canUpdate ? () => openAccount(detail, 'overview') : null}
           onReset={() => openAccount(detail, 'test')} onStart={(options) => run(detail, 'test', options)} />}
         {panel?.type === 'settings' && canManageSettings && <Settings data={data} catalogs={catalogs} onClose={close}
           user={user} canManageUsers={canManageUsers}

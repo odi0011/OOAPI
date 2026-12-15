@@ -1,8 +1,10 @@
 import React from 'react';
 import { Descriptions, Flex, Tooltip, Typography } from 'antd';
+import { factorClass, fmtFactor } from './shared';
 
 const { Text } = Typography;
 const amount = (value, precision = 6) => value == null ? '—' : Number(value).toLocaleString('zh-CN', { maximumFractionDigits: precision });
+const numeric = (value) => typeof value === 'number' && Number.isFinite(value);
 
 function balance(account, relay, snapshot) {
   const p = account.profile || {};
@@ -28,36 +30,80 @@ function balance(account, relay, snapshot) {
   return [relay ? '余额' : '积分', '—'];
 }
 
+function FactorList({ values = [], ellipsis = true }) {
+  const list = values.filter(numeric);
+  if (!list.length) return <Text type="secondary">—</Text>;
+  const content = list.map((value, index) => (
+    <React.Fragment key={`${value}-${index}`}>
+      {index > 0 && <span className="factor-sep">, </span>}
+      <span className={`factor-text ${factorClass(value)}`}>{fmtFactor(value)}</span>
+    </React.Fragment>
+  ));
+  if (!ellipsis) return <Flex wrap gap={3} className="factor-list">{content}</Flex>;
+  return <Tooltip title={list.map(fmtFactor).join(' · ')}><span className="factor-list is-ellipsis">{content}</span></Tooltip>;
+}
+
 export default function AccountFacts({ account, app, catalog, detailed = false }) {
   const profile = account.profile || {};
   const relay = app.login_mode === 'relay';
   const id = profile.email || profile.username || profile.uid || profile.nickname || profile.site || account.name;
-  const multiplier = catalog?.key_multiplier ?? account.key_multiplier;
-  const keyFactor = !account.key_bound ? '未绑定 Key' : multiplier == null ? '—' : `${multiplier}×`;
-  const fields = [
-    ['凭据', account.credential_hint || '—'],
-    relay ? ['Key 倍率', keyFactor] : ['到期时间', profile.expires_at || '—'],
-    balance(account, relay, catalog?.balance),
-  ];
-  const unbound = (label) => label === 'Key 倍率' && !account.key_bound;
+  const boundKeys = (account.keys || []).filter((item) => item.bound);
+  const boundCount = account.bound_key_count ?? (boundKeys.length || (account.key_bound ? 1 : 0));
+  const multiKey = relay && boundCount > 1;
+  const serverFactors = Array.isArray(account.key_multipliers) ? account.key_multipliers.filter(numeric) : [];
+  const keyFactors = serverFactors.length ? serverFactors : (() => {
+    const values = boundKeys.map((item) => Number(item.multiplier)).filter(Number.isFinite);
+    const fallback = catalog?.key_multiplier ?? account.key_multiplier;
+    if (!values.length && fallback != null && Number.isFinite(Number(fallback))) values.push(Number(fallback));
+    return [...new Set(values)].sort((a, b) => a - b);
+  })();
+  const credential = account.credential_hint || '—';
+  const credentialValue = multiKey ? '多key调度' : credential;
+  const [balanceLabel, balanceValue] = balance(account, relay, catalog?.balance);
+  const keyValue = !account.key_bound
+    ? <Text type="danger">未绑定 Key</Text>
+    : <FactorList values={keyFactors} ellipsis={!detailed} />;
   const identity = <Text className="account-id" ellipsis={detailed ? false : { tooltip: String(id) }} copyable={{ text: String(id) }}>{String(id)}</Text>;
+  const credentialNode = relay && !multiKey && credential.startsWith('尾号 ')
+    ? <Text><span className="hint-prefix">尾号 </span>{credential.slice(3)}</Text>
+    : <Text>{credentialValue}</Text>;
+
   if (detailed) {
-    const entries = [['账号', identity], ...fields, ...(relay ? [['站点', profile.site || profile.base_url || '—']] : []),
-      ['网络', account.proxy_route], ['下次测试', account.next_tasks?.test?.display || '—'],
-      ...(account.checkin_supported !== false ? [['下次签到', account.next_tasks?.checkin?.display || '—']] : [])];
-    return <Descriptions size="small" column={1} items={entries.map(([label, children]) => ({ key: label, label,
-      children: unbound(label) ? <Text type="danger">{children}</Text> : children }))} />;
+    const entries = [
+      ['账号', identity],
+      ['凭据', credentialNode],
+      relay ? ['Key 倍率', keyValue] : ['到期时间', profile.expires_at || '—'],
+      [balanceLabel, balanceValue],
+      ...(relay ? [['站点', profile.site || profile.base_url || '—']] : []),
+      ['网络', account.proxy_route],
+      ['下次测试', account.next_tasks?.test?.display || '—'],
+      ...(account.checkin_supported !== false ? [['下次签到', account.next_tasks?.checkin?.display || '—']] : []),
+    ];
+    return <Descriptions size="small" column={1} items={entries.map(([label, children]) => ({ key: label, label, children }))} />;
   }
+
+  const fields = [
+    {
+      label: '凭据',
+      node: relay && !multiKey && credential.startsWith('尾号 ')
+        ? <Tooltip title={credentialValue}><Text ellipsis><span className="hint-prefix">尾号 </span>{credential.slice(3)}</Text></Tooltip>
+        : <Tooltip title={credentialValue}><Text ellipsis>{credentialValue}</Text></Tooltip>,
+    },
+    relay
+      ? { label: 'Key 倍率', node: keyValue }
+      : { label: '到期时间', node: <Tooltip title={profile.expires_at || '—'}><Text ellipsis>{profile.expires_at || '—'}</Text></Tooltip> },
+    { label: balanceLabel, node: <Tooltip title={balanceValue}><Text ellipsis>{balanceValue}</Text></Tooltip> },
+  ];
+
   return <Flex vertical className="account-facts" gap={9}>
     <Flex align="center" gap={8} className="fact-account">
       <Text type="secondary">账号</Text>{identity}
       {relay && profile.site && profile.site !== id && <Text className="relay-site" type="secondary" ellipsis={{ tooltip: profile.site }}>{profile.site}</Text>}
     </Flex>
     <div className={`fact-grid${relay ? ' relay-facts' : ''}`}>
-      {fields.map(([label, value]) => <Flex key={label} vertical gap={2}>
-        <Text type="secondary" className="fact-label">{label}</Text>
-        <Tooltip title={value}><Text ellipsis type={unbound(label) ? 'danger' : undefined}>{label === '凭据' && value.startsWith('尾号 ') ?
-          <><span className="hint-prefix">尾号 </span>{value.slice(3)}</> : value}</Text></Tooltip>
+      {fields.map((field) => <Flex key={field.label} vertical gap={2}>
+        <Text type="secondary" className="fact-label">{field.label}</Text>
+        {field.node}
       </Flex>)}
     </div>
   </Flex>;

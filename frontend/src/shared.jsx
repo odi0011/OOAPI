@@ -16,6 +16,21 @@ export function fmtDuration(ms) {
   return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
 }
 
+export function fmtFactor(value) {
+  const number = Number(value);
+  if (value == null || !Number.isFinite(number)) return '—';
+  return `${number}×`;
+}
+
+export function factorClass(value) {
+  const number = Number(value);
+  if (value == null || !Number.isFinite(number)) return 'factor-neutral';
+  if (number < 0.5) return 'factor-success';
+  if (number < 1) return 'factor-warning';
+  if (number > 1) return 'factor-danger';
+  return 'factor-neutral';
+}
+
 export function AppIcon({ app, size = 24 }) {
   return (
     <Avatar className="app-icon" size={size} shape="square" src={app.icon || undefined} alt="">

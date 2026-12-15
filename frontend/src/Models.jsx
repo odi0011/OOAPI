@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { Avatar, Button, Flex, Input, Popover, Skeleton, Tag, Tooltip, Typography } from 'antd';
 import { EllipsisOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { factorClass, fmtFactor } from './shared';
 import { modelIcon } from './modelIcons';
 
 export function useModels(accounts) {
@@ -79,7 +80,7 @@ function ModelTag({ app, model, icons }) {
   return <Tag className="model-tag" title={`${model.name || model.id} · ${model.id}`}>
     <ModelIcon {...{ app, model, icons }} />
     <span className="model-name">{model.name || model.id}</span>
-    {app.login_mode !== 'relay' && model.multiplier != null && <span className="model-factor">{model.multiplier}×</span>}
+    {model.multiplier != null && <span className={`model-factor factor-text ${factorClass(model.multiplier)}`}>{fmtFactor(model.multiplier)}</span>}
   </Tag>;
 }
 
@@ -91,7 +92,7 @@ export function ModelList({ app, icons, catalog, onReload, onTest }) {
     <Flex gap={8}>
       <Input allowClear aria-label="搜索模型" placeholder={`搜索模型（${models.length}）`} value={q}
         prefix={<SearchOutlined aria-hidden />} onChange={(e) => setQ(e.target.value)} />
-      <Button aria-label="刷新模型" loading={catalog?.loading} icon={<ReloadOutlined aria-hidden />} onClick={onReload} />
+      <Button aria-label="刷新模型" loading={catalog?.loading} icon={<ReloadOutlined aria-hidden />} onClick={() => onReload?.()} />
     </Flex>
     {catalog?.error && <Typography.Text type="danger">{catalog.error}</Typography.Text>}
     <Flex wrap gap={8} className="model-cloud">
@@ -130,7 +131,7 @@ export function ModelRow(props) {
   </Flex>;
   if (!models.length) return <Flex className="model-line" align="center">
     {!catalog || catalog.loading ? <Skeleton.Button active size="small" block /> :
-      <Tooltip title={catalog.error}><Button type="text" size="small" onClick={onReload}
+      <Tooltip title={catalog.error}><Button type="text" size="small" onClick={() => onReload?.()}
         icon={<ReloadOutlined aria-hidden />}>重新获取模型</Button></Tooltip>}
   </Flex>;
   return <Popover trigger="click" open={open} onOpenChange={setOpen} placement="bottom" autoAdjustOverflow={{ shiftX: true }}
