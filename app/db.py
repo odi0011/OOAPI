@@ -73,6 +73,23 @@ DEFAULT_SMTP_SETTINGS: dict[str, Any] = {
     "from_email": "",
 }
 
+DEFAULT_GATEWAY_SETTINGS: dict[str, Any] = {
+    "enabled": True,
+    "api_prefix": "/v1",
+    "public_base_url": "",
+    "currency_name": "OD币",
+    "default_strategy": "smart",
+    "max_failover_attempts": 3,
+    "circuit_breaker_threshold": 3,
+    "circuit_breaker_cooldown_sec": 60,
+    "request_timeout_sec": 120.0,
+    "price_sync_source": "litellm",
+    "fallback_input_per_m": 1.0,
+    "fallback_output_per_m": 3.0,
+    "last_price_sync_at": "",
+    "last_price_sync_count": 0,
+}
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "timezone": "Asia/Shanghai",
     "checkin_enabled": True,
@@ -94,6 +111,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "app_risk": {},
     "auth": copy.deepcopy(DEFAULT_AUTH_SETTINGS),
     "smtp": copy.deepcopy(DEFAULT_SMTP_SETTINGS),
+    "gateway": copy.deepcopy(DEFAULT_GATEWAY_SETTINGS),
 }
 
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -330,6 +348,7 @@ def normalize_settings(
         merged.get("smtp"),
         existing=(base or {}).get("smtp") if isinstance(base, dict) else None,
     )
+    out["gateway"] = _normalize_gateway_settings(merged.get("gateway"))
     out["timezone"] = "Asia/Shanghai"
     return out
 
@@ -409,6 +428,51 @@ def _normalize_smtp_settings(raw: Any, *, existing: dict[str, Any] | None = None
         "password": password,
         "from_name": str(data.get("from_name") or "ODAI").strip()[:80] or "ODAI",
         "from_email": str(data.get("from_email") or "").strip()[:200],
+    }
+
+
+_API_PREFIX_RE = re.compile(r"^/[A-Za-z0-9/_-]{1,48}$")
+
+
+def _normalize_gateway_settings(raw: Any) -> dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    prefix = "/" + str(data.get("api_prefix") or "/v1").strip().strip("/")
+    if prefix == "/":
+        prefix = "/v1"
+    if not _API_PREFIX_RE.fullmatch(prefix) or ".." in prefix or prefix.startswith(("/api/", "/static")) or prefix == "/api":
+        raise ValueError("统一 API 后缀格式无效（示例：/v1、/od/v1、/gateway/v1，不能与 /api 或 /static 冲突）")
+    strategy = str(data.get("default_strategy") or "smart").strip().lower()
+    if strategy not in ("smart", "weighted_rr", "lowest_latency", "priority"):
+        raise ValueError("调度策略无效")
+    source = str(data.get("price_sync_source") or "litellm").strip().lower()
+    if source not in ("litellm", "openrouter", "both"):
+        raise ValueError("官方定价同步源无效")
+    def _num(key: str, low: float, high: float, is_int: bool) -> int | float:
+        val = data.get(key, DEFAULT_GATEWAY_SETTINGS[key])
+        if isinstance(val, bool):
+            raise ValueError(f"网关参数 {key} 必须是数字")
+        try:
+            n = float(val)
+        except (TypeError, ValueError):
+            raise ValueError(f"网关参数 {key} 必须是数字") from None
+        if n != n or n < low or n > high:
+            raise ValueError(f"网关参数 {key} 应在 {low:g}–{high:g} 之间")
+        return int(round(n)) if is_int else round(n, 4)
+    return {
+        "enabled": bool(data.get("enabled", True)),
+        "api_prefix": prefix,
+        "public_base_url": str(data.get("public_base_url") or "").strip().rstrip("/")[:200],
+        "currency_name": "OD币",
+        "default_strategy": strategy,
+        "max_failover_attempts": _num("max_failover_attempts", 1, 10, True),
+        "circuit_breaker_threshold": _num("circuit_breaker_threshold", 1, 20, True),
+        "circuit_breaker_cooldown_sec": _num("circuit_breaker_cooldown_sec", 5, 3600, True),
+        "request_timeout_sec": _num("request_timeout_sec", 10, 600, False),
+        "price_sync_source": source,
+        "fallback_input_per_m": _num("fallback_input_per_m", 0, 10000, False),
+        "fallback_output_per_m": _num("fallback_output_per_m", 0, 10000, False),
+        "last_price_sync_at": str(data.get("last_price_sync_at") or "")[:40],
+        "last_price_sync_count": int(data.get("last_price_sync_count") or 0),
     }
 
 

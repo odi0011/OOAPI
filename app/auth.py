@@ -32,6 +32,7 @@ PERMISSION_META: list[dict[str, str]] = [
     {"key": "accounts:update", "label": "编辑账户"},
     {"key": "accounts:delete", "label": "删除账户"},
     {"key": "accounts:execute", "label": "测试与签到"},
+    {"key": "keys:manage", "label": "管理个人 API Key"},
     {"key": "settings:manage", "label": "系统设置"},
     {"key": "users:manage", "label": "用户与权限"},
 ]
@@ -41,7 +42,7 @@ VALID_ROLES = ("superadmin", "viewer")
 
 ROLE_DEFAULT_PERMISSIONS: dict[str, list[str]] = {
     "superadmin": list(ALL_PERMISSIONS),
-    "viewer": ["accounts:read"],
+    "viewer": ["accounts:read", "keys:manage"],
 }
 
 

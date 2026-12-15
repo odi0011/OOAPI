@@ -1,0 +1,935 @@
+"""统一 AI 网关数据层：账户分组、用户 API Key、模型 OD币定价与调用用量日志。"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import secrets
+import sqlite3
+from datetime import timedelta
+from typing import Any
+
+from . import db
+
+VALID_VISIBILITY = ("public", "exclusive")
+VALID_STRATEGIES = ("smart", "weighted_rr", "lowest_latency", "priority")
+
+
+def init_gateway_tables(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS account_groups (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            name            TEXT    NOT NULL UNIQUE,
+            description     TEXT    NOT NULL DEFAULT '',
+            visibility      TEXT    NOT NULL DEFAULT 'public',
+            daily_limit_od  REAL,
+            weekly_limit_od REAL,
+            rpm_limit       INTEGER,
+            allowed_models  TEXT    NOT NULL DEFAULT '[]',
+            strategy        TEXT    NOT NULL DEFAULT 'smart',
+            enabled         INTEGER NOT NULL DEFAULT 1,
+            created_at      TEXT    NOT NULL,
+            updated_at      TEXT    NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS account_group_members (
+            group_id    INTEGER NOT NULL REFERENCES account_groups(id) ON DELETE CASCADE,
+            account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            weight      INTEGER NOT NULL DEFAULT 100,
+            priority    INTEGER NOT NULL DEFAULT 0,
+            enabled     INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (group_id, account_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_group_members_account ON account_group_members(account_id);
+
+        CREATE TABLE IF NOT EXISTS group_user_access (
+            group_id    INTEGER NOT NULL REFERENCES account_groups(id) ON DELETE CASCADE,
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            PRIMARY KEY (group_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_group_user_access_user ON group_user_access(user_id);
+
+        CREATE TABLE IF NOT EXISTS gateway_keys (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id         INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            group_id        INTEGER NOT NULL REFERENCES account_groups(id) ON DELETE CASCADE,
+            name            TEXT    NOT NULL,
+            key_prefix      TEXT    NOT NULL,
+            key_hash        TEXT    NOT NULL UNIQUE,
+            allowed_ips     TEXT    NOT NULL DEFAULT '[]',
+            allowed_models  TEXT    NOT NULL DEFAULT '[]',
+            quota_limit_od  REAL,
+            daily_limit_od  REAL,
+            weekly_limit_od REAL,
+            used_od         REAL    NOT NULL DEFAULT 0,
+            rpm_limit       INTEGER,
+            expires_at      TEXT,
+            enabled         INTEGER NOT NULL DEFAULT 1,
+            last_used_at    TEXT,
+            created_at      TEXT    NOT NULL,
+            updated_at      TEXT    NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_gateway_keys_user ON gateway_keys(user_id);
+        CREATE INDEX IF NOT EXISTS idx_gateway_keys_group ON gateway_keys(group_id);
+
+        CREATE TABLE IF NOT EXISTS model_prices (
+            model_id          TEXT    PRIMARY KEY,
+            provider          TEXT    NOT NULL DEFAULT '',
+            input_per_m       REAL    NOT NULL DEFAULT 0,
+            output_per_m      REAL    NOT NULL DEFAULT 0,
+            cache_read_per_m  REAL    NOT NULL DEFAULT 0,
+            cache_write_per_m REAL    NOT NULL DEFAULT 0,
+            context_window    INTEGER NOT NULL DEFAULT 0,
+            max_output        INTEGER NOT NULL DEFAULT 0,
+            source            TEXT    NOT NULL DEFAULT 'manual',
+            is_override       INTEGER NOT NULL DEFAULT 0,
+            updated_at        TEXT    NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_prices_provider ON model_prices(provider);
+
+        CREATE TABLE IF NOT EXISTS gateway_usage_logs (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            key_id             INTEGER REFERENCES gateway_keys(id) ON DELETE SET NULL,
+            user_id            INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            group_id           INTEGER REFERENCES account_groups(id) ON DELETE SET NULL,
+            account_id         INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+            protocol           TEXT    NOT NULL DEFAULT 'openai',
+            model              TEXT    NOT NULL DEFAULT '',
+            prompt_tokens      INTEGER NOT NULL DEFAULT 0,
+            completion_tokens  INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_od            REAL    NOT NULL DEFAULT 0,
+            latency_ms         INTEGER NOT NULL DEFAULT 0,
+            ttft_ms            INTEGER NOT NULL DEFAULT 0,
+            status_code        INTEGER NOT NULL DEFAULT 200,
+            error              TEXT    NOT NULL DEFAULT '',
+            client_ip          TEXT    NOT NULL DEFAULT '',
+            created_at         TEXT    NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_key_time ON gateway_usage_logs(key_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_group_time ON gateway_usage_logs(group_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_user_time ON gateway_usage_logs(user_id, created_at DESC);
+        """
+    )
+
+
+def ensure_tables() -> None:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+
+
+def hash_api_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def _parse_json_list(raw: str | None) -> list[str]:
+    try:
+        parsed = json.loads(raw or "[]")
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except ValueError:
+        pass
+    return []
+
+
+def _clean_opt_od(value: Any, label: str) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{label}必须是数字")
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label}必须是数字") from None
+    if num != num or num < 0 or num > 1_000_000_000:
+        raise ValueError(f"{label}必须大于等于 0")
+    return round(num, 6)
+
+
+def _clean_opt_rpm(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("RPM 限流必须是整数")
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("RPM 限流必须是整数") from None
+    if num < 1 or num > 100000:
+        raise ValueError("RPM 限流应在 1–100000 之间")
+    return num
+
+
+def normalize_ip_rules(rules: list[str] | str | None) -> list[str]:
+    if rules is None:
+        return []
+    items = [s.strip() for s in rules.replace(",", "\n").splitlines()] if isinstance(rules, str) else [str(s).strip() for s in rules]
+    out: list[str] = []
+    for item in items:
+        if not item:
+            continue
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            raise ValueError(f"无效的 IP 或 CIDR 规则：{item}") from None
+        norm = str(net) if "/" in item else str(net.network_address)
+        if norm not in out:
+            out.append(norm)
+    if len(out) > 100:
+        raise ValueError("IP 白名单最多配置 100 条")
+    return out
+
+
+def normalize_model_list(models: list[str] | str | None) -> list[str]:
+    if models is None:
+        return []
+    items = [s.strip() for s in models.replace(",", "\n").splitlines()] if isinstance(models, str) else [str(s).strip() for s in models]
+    out: list[str] = []
+    for item in items:
+        if item and item not in out:
+            out.append(item[:128])
+    if len(out) > 500:
+        raise ValueError("模型限制列表最多配置 500 项")
+    return out
+
+
+def _period_starts() -> tuple[str, str]:
+    now = db.now_cn()
+    day_start = now.strftime("%Y-%m-%d 00:00:00")
+    week_start = (now - timedelta(days=now.weekday())).strftime("%Y-%m-%d 00:00:00")
+    return day_start, week_start
+
+
+def get_group_spend(conn: sqlite3.Connection, group_id: int) -> dict[str, float]:
+    day_start, week_start = _period_starts()
+    row = conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_od ELSE 0 END), 0) AS daily_od,
+            COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_od ELSE 0 END), 0) AS weekly_od,
+            COALESCE(SUM(cost_od), 0) AS total_od
+        FROM gateway_usage_logs WHERE group_id = ?
+        """,
+        (day_start, week_start, group_id),
+    ).fetchone()
+    return {
+        "daily_od": round(float(row["daily_od"] or 0), 6),
+        "weekly_od": round(float(row["weekly_od"] or 0), 6),
+        "total_od": round(float(row["total_od"] or 0), 6),
+    }
+
+
+def get_key_spend(conn: sqlite3.Connection, key_id: int) -> dict[str, float]:
+    day_start, week_start = _period_starts()
+    row = conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_od ELSE 0 END), 0) AS daily_od,
+            COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_od ELSE 0 END), 0) AS weekly_od
+        FROM gateway_usage_logs WHERE key_id = ?
+        """,
+        (day_start, week_start, key_id),
+    ).fetchone()
+    return {
+        "daily_od": round(float(row["daily_od"] or 0), 6),
+        "weekly_od": round(float(row["weekly_od"] or 0), 6),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 账户分组 CRUD
+# ---------------------------------------------------------------------------
+
+
+def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    gid = row["id"]
+    members = [
+        {
+            "account_id": m["account_id"],
+            "account_name": m["account_name"],
+            "app": m["app"],
+            "weight": m["weight"],
+            "priority": m["priority"],
+            "enabled": bool(m["enabled"]),
+        }
+        for m in conn.execute(
+            """
+            SELECT m.account_id, a.name AS account_name, a.app, m.weight, m.priority, m.enabled
+            FROM account_group_members m
+            JOIN accounts a ON a.id = m.account_id
+            WHERE m.group_id = ?
+            ORDER BY m.priority DESC, m.weight DESC, m.account_id ASC
+            """,
+            (gid,),
+        ).fetchall()
+    ]
+    user_ids = [
+        r["user_id"]
+        for r in conn.execute(
+            "SELECT user_id FROM group_user_access WHERE group_id = ? ORDER BY user_id ASC",
+            (gid,),
+        ).fetchall()
+    ]
+    spend = get_group_spend(conn, gid)
+    return {
+        "id": gid,
+        "name": row["name"],
+        "description": row["description"],
+        "visibility": row["visibility"],
+        "daily_limit_od": row["daily_limit_od"],
+        "weekly_limit_od": row["weekly_limit_od"],
+        "rpm_limit": row["rpm_limit"],
+        "allowed_models": _parse_json_list(row["allowed_models"]),
+        "strategy": row["strategy"],
+        "enabled": bool(row["enabled"]),
+        "members": members,
+        "allowed_user_ids": user_ids,
+        "spend": spend,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> list[dict[str, Any]]:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        if is_superadmin:
+            rows = conn.execute("SELECT * FROM account_groups ORDER BY id ASC").fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT g.* FROM account_groups g
+                WHERE g.enabled = 1 AND (
+                    g.visibility = 'public'
+                    OR EXISTS (SELECT 1 FROM group_user_access a WHERE a.group_id = g.id AND a.user_id = ?)
+                )
+                ORDER BY g.id ASC
+                """,
+                (user_id,),
+            ).fetchall()
+        return [_serialize_group(conn, r) for r in rows]
+
+
+def get_group(group_id: int) -> dict[str, Any] | None:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        row = conn.execute("SELECT * FROM account_groups WHERE id = ?", (group_id,)).fetchone()
+        return _serialize_group(conn, row) if row else None
+
+
+def user_can_access_group(group_id: int, user_id: int, is_superadmin: bool) -> bool:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        row = conn.execute("SELECT visibility, enabled FROM account_groups WHERE id = ?", (group_id,)).fetchone()
+        if not row or not row["enabled"]:
+            return False
+        if is_superadmin or row["visibility"] == "public":
+            return True
+        access = conn.execute(
+            "SELECT 1 FROM group_user_access WHERE group_id = ? AND user_id = ?",
+            (group_id, user_id),
+        ).fetchone()
+        return access is not None
+
+
+def _replace_group_relations(
+    conn: sqlite3.Connection,
+    group_id: int,
+    members: list[dict[str, Any]] | None,
+    allowed_user_ids: list[int] | None,
+) -> None:
+    if members is not None:
+        conn.execute("DELETE FROM account_group_members WHERE group_id = ?", (group_id,))
+        for m in members:
+            aid = int(m["account_id"])
+            weight = max(1, min(1000, int(m.get("weight", 100))))
+            priority = max(-100, min(100, int(m.get("priority", 0))))
+            enabled = 1 if m.get("enabled", True) else 0
+            conn.execute(
+                "INSERT OR REPLACE INTO account_group_members(group_id, account_id, weight, priority, enabled) VALUES(?,?,?,?,?)",
+                (group_id, aid, weight, priority, enabled),
+            )
+    if allowed_user_ids is not None:
+        conn.execute("DELETE FROM group_user_access WHERE group_id = ?", (group_id,))
+        for uid in allowed_user_ids:
+            conn.execute(
+                "INSERT OR IGNORE INTO group_user_access(group_id, user_id) VALUES(?,?)",
+                (group_id, int(uid)),
+            )
+
+
+def create_group(payload: dict[str, Any]) -> dict[str, Any]:
+    name = str(payload.get("name") or "").strip()[:64]
+    if not name:
+        raise ValueError("分组名称不能为空")
+    visibility = str(payload.get("visibility") or "public").strip().lower()
+    if visibility not in VALID_VISIBILITY:
+        raise ValueError("分组可见性只能是 public 或 exclusive")
+    strategy = str(payload.get("strategy") or "smart").strip().lower()
+    if strategy not in VALID_STRATEGIES:
+        raise ValueError("调度策略无效")
+    daily = _clean_opt_od(payload.get("daily_limit_od"), "日限额")
+    weekly = _clean_opt_od(payload.get("weekly_limit_od"), "周限额")
+    rpm = _clean_opt_rpm(payload.get("rpm_limit"))
+    models = normalize_model_list(payload.get("allowed_models"))
+    now = db.now_str()
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO account_groups(
+                    name, description, visibility, daily_limit_od, weekly_limit_od,
+                    rpm_limit, allowed_models, strategy, enabled, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    name,
+                    str(payload.get("description") or "").strip()[:240],
+                    visibility,
+                    daily,
+                    weekly,
+                    rpm,
+                    json.dumps(models, ensure_ascii=False),
+                    strategy,
+                    1 if payload.get("enabled", True) else 0,
+                    now,
+                    now,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError(f"分组名称“{name}”已存在") from None
+        gid = int(cur.lastrowid)
+        _replace_group_relations(conn, gid, payload.get("members"), payload.get("allowed_user_ids"))
+        row = conn.execute("SELECT * FROM account_groups WHERE id = ?", (gid,)).fetchone()
+        return _serialize_group(conn, row)
+
+
+def update_group(group_id: int, payload: dict[str, Any]) -> dict[str, Any] | None:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        existing = conn.execute("SELECT * FROM account_groups WHERE id = ?", (group_id,)).fetchone()
+        if not existing:
+            return None
+        name = str(payload.get("name", existing["name"]) or "").strip()[:64]
+        if not name:
+            raise ValueError("分组名称不能为空")
+        visibility = str(payload.get("visibility", existing["visibility"]) or "public").strip().lower()
+        if visibility not in VALID_VISIBILITY:
+            raise ValueError("分组可见性只能是 public 或 exclusive")
+        strategy = str(payload.get("strategy", existing["strategy"]) or "smart").strip().lower()
+        if strategy not in VALID_STRATEGIES:
+            raise ValueError("调度策略无效")
+        daily = _clean_opt_od(payload["daily_limit_od"], "日限额") if "daily_limit_od" in payload else existing["daily_limit_od"]
+        weekly = _clean_opt_od(payload["weekly_limit_od"], "周限额") if "weekly_limit_od" in payload else existing["weekly_limit_od"]
+        rpm = _clean_opt_rpm(payload["rpm_limit"]) if "rpm_limit" in payload else existing["rpm_limit"]
+        models_json = (
+            json.dumps(normalize_model_list(payload["allowed_models"]), ensure_ascii=False)
+            if "allowed_models" in payload
+            else existing["allowed_models"]
+        )
+        enabled = int(bool(payload["enabled"])) if "enabled" in payload else existing["enabled"]
+        desc = str(payload["description"]).strip()[:240] if "description" in payload else existing["description"]
+        try:
+            conn.execute(
+                """
+                UPDATE account_groups
+                SET name=?, description=?, visibility=?, daily_limit_od=?, weekly_limit_od=?,
+                    rpm_limit=?, allowed_models=?, strategy=?, enabled=?, updated_at=?
+                WHERE id=?
+                """,
+                (name, desc, visibility, daily, weekly, rpm, models_json, strategy, enabled, db.now_str(), group_id),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError(f"分组名称“{name}”已存在") from None
+        _replace_group_relations(conn, group_id, payload.get("members"), payload.get("allowed_user_ids"))
+        row = conn.execute("SELECT * FROM account_groups WHERE id = ?", (group_id,)).fetchone()
+        return _serialize_group(conn, row)
+
+
+def delete_group(group_id: int) -> bool:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        cur = conn.execute("DELETE FROM account_groups WHERE id = ?", (group_id,))
+        return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# 用户 API Key CRUD
+# ---------------------------------------------------------------------------
+
+
+def _serialize_key(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    spend = get_key_spend(conn, row["id"])
+    return {
+        "id": row["id"],
+        "user_id": row["user_id"],
+        "username": row["username"] if "username" in row.keys() else "",
+        "group_id": row["group_id"],
+        "group_name": row["group_name"] if "group_name" in row.keys() else "",
+        "name": row["name"],
+        "key_prefix": row["key_prefix"],
+        "allowed_ips": _parse_json_list(row["allowed_ips"]),
+        "allowed_models": _parse_json_list(row["allowed_models"]),
+        "quota_limit_od": row["quota_limit_od"],
+        "daily_limit_od": row["daily_limit_od"],
+        "weekly_limit_od": row["weekly_limit_od"],
+        "used_od": round(float(row["used_od"] or 0), 6),
+        "daily_used_od": spend["daily_od"],
+        "weekly_used_od": spend["weekly_od"],
+        "rpm_limit": row["rpm_limit"],
+        "expires_at": row["expires_at"],
+        "enabled": bool(row["enabled"]),
+        "last_used_at": row["last_used_at"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def create_gateway_key(user_id: int, payload: dict[str, Any], *, is_superadmin: bool = False) -> tuple[dict[str, Any], str]:
+    group_id = int(payload.get("group_id") or 0)
+    if not user_can_access_group(group_id, user_id, is_superadmin):
+        raise ValueError("无权使用该分组创建 API Key，或分组已停用")
+    name = str(payload.get("name") or "").strip()[:64]
+    if not name:
+        raise ValueError("Key 名称不能为空")
+    ips = normalize_ip_rules(payload.get("allowed_ips"))
+    models = normalize_model_list(payload.get("allowed_models"))
+    quota = _clean_opt_od(payload.get("quota_limit_od"), "总额度限制（OD币）")
+    daily = _clean_opt_od(payload.get("daily_limit_od"), "日限额（OD币）")
+    weekly = _clean_opt_od(payload.get("weekly_limit_od"), "周限额（OD币）")
+    rpm = _clean_opt_rpm(payload.get("rpm_limit"))
+    expires_at = str(payload.get("expires_at") or "").strip()[:32] or None
+    raw_key = "sk-od-" + secrets.token_urlsafe(32)
+    prefix = raw_key[:12] + "..." + raw_key[-4:]
+    now = db.now_str()
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        cur = conn.execute(
+            """
+            INSERT INTO gateway_keys(
+                user_id, group_id, name, key_prefix, key_hash, allowed_ips, allowed_models,
+                quota_limit_od, daily_limit_od, weekly_limit_od, used_od, rpm_limit,
+                expires_at, enabled, created_at, updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,1,?,?)
+            """,
+            (
+                user_id,
+                group_id,
+                name,
+                prefix,
+                hash_api_key(raw_key),
+                json.dumps(ips, ensure_ascii=False),
+                json.dumps(models, ensure_ascii=False),
+                quota,
+                daily,
+                weekly,
+                rpm,
+                expires_at,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute(
+            """
+            SELECT k.*, g.name AS group_name, u.username AS username
+            FROM gateway_keys k
+            JOIN account_groups g ON g.id = k.group_id
+            JOIN users u ON u.id = k.user_id
+            WHERE k.id = ?
+            """,
+            (int(cur.lastrowid),),
+        ).fetchone()
+        return _serialize_key(conn, row), raw_key
+
+
+def list_gateway_keys(*, user_id: int | None = None) -> list[dict[str, Any]]:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        if user_id is None:
+            rows = conn.execute(
+                """
+                SELECT k.*, g.name AS group_name, u.username AS username
+                FROM gateway_keys k
+                JOIN account_groups g ON g.id = k.group_id
+                JOIN users u ON u.id = k.user_id
+                ORDER BY k.id DESC
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT k.*, g.name AS group_name, u.username AS username
+                FROM gateway_keys k
+                JOIN account_groups g ON g.id = k.group_id
+                JOIN users u ON u.id = k.user_id
+                WHERE k.user_id = ?
+                ORDER BY k.id DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        return [_serialize_key(conn, r) for r in rows]
+
+
+def update_gateway_key(key_id: int, payload: dict[str, Any], *, user_id: int | None = None) -> dict[str, Any] | None:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        row = conn.execute("SELECT * FROM gateway_keys WHERE id = ?", (key_id,)).fetchone()
+        if not row:
+            return None
+        if user_id is not None and row["user_id"] != user_id:
+            return None
+        name = str(payload.get("name", row["name"]) or "").strip()[:64]
+        if not name:
+            raise ValueError("Key 名称不能为空")
+        ips_json = (
+            json.dumps(normalize_ip_rules(payload["allowed_ips"]), ensure_ascii=False)
+            if "allowed_ips" in payload
+            else row["allowed_ips"]
+        )
+        models_json = (
+            json.dumps(normalize_model_list(payload["allowed_models"]), ensure_ascii=False)
+            if "allowed_models" in payload
+            else row["allowed_models"]
+        )
+        quota = _clean_opt_od(payload["quota_limit_od"], "总额度限制（OD币）") if "quota_limit_od" in payload else row["quota_limit_od"]
+        daily = _clean_opt_od(payload["daily_limit_od"], "日限额（OD币）") if "daily_limit_od" in payload else row["daily_limit_od"]
+        weekly = _clean_opt_od(payload["weekly_limit_od"], "周限额（OD币）") if "weekly_limit_od" in payload else row["weekly_limit_od"]
+        rpm = _clean_opt_rpm(payload["rpm_limit"]) if "rpm_limit" in payload else row["rpm_limit"]
+        expires_at = (str(payload["expires_at"]).strip()[:32] or None) if "expires_at" in payload else row["expires_at"]
+        enabled = int(bool(payload["enabled"])) if "enabled" in payload else row["enabled"]
+        conn.execute(
+            """
+            UPDATE gateway_keys
+            SET name=?, allowed_ips=?, allowed_models=?, quota_limit_od=?, daily_limit_od=?,
+                weekly_limit_od=?, rpm_limit=?, expires_at=?, enabled=?, updated_at=?
+            WHERE id=?
+            """,
+            (name, ips_json, models_json, quota, daily, weekly, rpm, expires_at, enabled, db.now_str(), key_id),
+        )
+        updated = conn.execute(
+            """
+            SELECT k.*, g.name AS group_name, u.username AS username
+            FROM gateway_keys k
+            JOIN account_groups g ON g.id = k.group_id
+            JOIN users u ON u.id = k.user_id
+            WHERE k.id = ?
+            """,
+            (key_id,),
+        ).fetchone()
+        return _serialize_key(conn, updated)
+
+
+def delete_gateway_key(key_id: int, *, user_id: int | None = None) -> bool:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        if user_id is None:
+            cur = conn.execute("DELETE FROM gateway_keys WHERE id = ?", (key_id,))
+        else:
+            cur = conn.execute("DELETE FROM gateway_keys WHERE id = ? AND user_id = ?", (key_id, user_id))
+        return cur.rowcount > 0
+
+
+def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
+    if not raw_key or not raw_key.startswith("sk-od-"):
+        return None
+    digest = hash_api_key(raw_key)
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        row = conn.execute(
+            """
+            SELECT k.*, g.name AS group_name, g.enabled AS group_enabled,
+                   g.daily_limit_od AS group_daily_limit_od,
+                   g.weekly_limit_od AS group_weekly_limit_od,
+                   g.rpm_limit AS group_rpm_limit,
+                   g.allowed_models AS group_allowed_models,
+                   g.strategy AS group_strategy,
+                   u.username AS username, u.enabled AS user_enabled
+            FROM gateway_keys k
+            JOIN account_groups g ON g.id = k.group_id
+            JOIN users u ON u.id = k.user_id
+            WHERE k.key_hash = ?
+            """,
+            (digest,),
+        ).fetchone()
+        if not row:
+            return None
+        key_spend = get_key_spend(conn, row["id"])
+        group_spend = get_group_spend(conn, row["group_id"])
+        return {
+            "id": row["id"],
+            "user_id": row["user_id"],
+            "username": row["username"],
+            "user_disabled": not bool(row["user_enabled"]),
+            "group_id": row["group_id"],
+            "group_name": row["group_name"],
+            "group_enabled": bool(row["group_enabled"]),
+            "group_daily_limit_od": row["group_daily_limit_od"],
+            "group_weekly_limit_od": row["group_weekly_limit_od"],
+            "group_rpm_limit": row["group_rpm_limit"],
+            "group_allowed_models": _parse_json_list(row["group_allowed_models"]),
+            "group_strategy": row["group_strategy"],
+            "name": row["name"],
+            "allowed_ips": _parse_json_list(row["allowed_ips"]),
+            "allowed_models": _parse_json_list(row["allowed_models"]),
+            "quota_limit_od": row["quota_limit_od"],
+            "daily_limit_od": row["daily_limit_od"],
+            "weekly_limit_od": row["weekly_limit_od"],
+            "used_od": round(float(row["used_od"] or 0), 6),
+            "daily_used_od": key_spend["daily_od"],
+            "weekly_used_od": key_spend["weekly_od"],
+            "group_daily_used_od": group_spend["daily_od"],
+            "group_weekly_used_od": group_spend["weekly_od"],
+            "rpm_limit": row["rpm_limit"],
+            "expires_at": row["expires_at"],
+            "enabled": bool(row["enabled"]),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 模型价格表（官方同步 + 超管覆盖）
+# ---------------------------------------------------------------------------
+
+
+def list_model_prices(*, search: str = "", overrides_only: bool = False, limit: int = 200, offset: int = 0) -> dict[str, Any]:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append("(model_id LIKE ? OR provider LIKE ?)")
+            params.extend([like, like])
+        if overrides_only:
+            clauses.append("is_override = 1")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        total = conn.execute(f"SELECT COUNT(*) AS c FROM model_prices {where}", params).fetchone()["c"]
+        rows = conn.execute(
+            f"SELECT * FROM model_prices {where} ORDER BY is_override DESC, model_id ASC LIMIT ? OFFSET ?",
+            [*params, max(1, min(1000, limit)), max(0, offset)],
+        ).fetchall()
+        return {
+            "total": int(total),
+            "items": [
+                {
+                    "model_id": r["model_id"],
+                    "provider": r["provider"],
+                    "input_per_m": r["input_per_m"],
+                    "output_per_m": r["output_per_m"],
+                    "cache_read_per_m": r["cache_read_per_m"],
+                    "cache_write_per_m": r["cache_write_per_m"],
+                    "context_window": r["context_window"],
+                    "max_output": r["max_output"],
+                    "source": r["source"],
+                    "is_override": bool(r["is_override"]),
+                    "updated_at": r["updated_at"],
+                }
+                for r in rows
+            ],
+        }
+
+
+def get_model_price_row(model_id: str) -> dict[str, Any] | None:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        r = conn.execute("SELECT * FROM model_prices WHERE model_id = ?", (model_id,)).fetchone()
+        return dict(r) if r else None
+
+
+def upsert_model_price_override(model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    mid = model_id.strip()[:160]
+    if not mid:
+        raise ValueError("模型 ID 不能为空")
+    inp = _clean_opt_od(payload.get("input_per_m", 0), "输入单价（OD币/1M）") or 0.0
+    out = _clean_opt_od(payload.get("output_per_m", 0), "输出单价（OD币/1M）") or 0.0
+    cr = _clean_opt_od(payload.get("cache_read_per_m", 0), "缓存读取单价") or 0.0
+    cw = _clean_opt_od(payload.get("cache_write_per_m", 0), "缓存写入单价") or 0.0
+    ctx = max(0, int(payload.get("context_window") or 0))
+    max_out = max(0, int(payload.get("max_output") or 0))
+    provider = str(payload.get("provider") or "custom").strip()[:64]
+    now = db.now_str()
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        conn.execute(
+            """
+            INSERT INTO model_prices(
+                model_id, provider, input_per_m, output_per_m, cache_read_per_m,
+                cache_write_per_m, context_window, max_output, source, is_override, updated_at
+            ) VALUES(?,?,?,?,?,?,?,?, 'manual', 1, ?)
+            ON CONFLICT(model_id) DO UPDATE SET
+                provider=excluded.provider,
+                input_per_m=excluded.input_per_m,
+                output_per_m=excluded.output_per_m,
+                cache_read_per_m=excluded.cache_read_per_m,
+                cache_write_per_m=excluded.cache_write_per_m,
+                context_window=CASE WHEN excluded.context_window > 0 THEN excluded.context_window ELSE model_prices.context_window END,
+                max_output=CASE WHEN excluded.max_output > 0 THEN excluded.max_output ELSE model_prices.max_output END,
+                source='manual',
+                is_override=1,
+                updated_at=excluded.updated_at
+            """,
+            (mid, provider, inp, out, cr, cw, ctx, max_out, now),
+        )
+        r = conn.execute("SELECT * FROM model_prices WHERE model_id = ?", (mid,)).fetchone()
+        return {**dict(r), "is_override": bool(r["is_override"])}
+
+
+def delete_model_price(model_id: str) -> bool:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        cur = conn.execute("DELETE FROM model_prices WHERE model_id = ?", (model_id,))
+        return cur.rowcount > 0
+
+
+def bulk_upsert_official_prices(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """同步官方价格：仅更新非超管覆盖项（is_override = 0），绝不冲掉超管单独设定。"""
+    now = db.now_str()
+    inserted_or_updated = 0
+    skipped_overrides = 0
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        override_ids = {
+            r["model_id"]
+            for r in conn.execute("SELECT model_id FROM model_prices WHERE is_override = 1").fetchall()
+        }
+        batch = []
+        for item in rows:
+            mid = str(item.get("model_id") or "").strip()[:160]
+            if not mid:
+                continue
+            if mid in override_ids:
+                skipped_overrides += 1
+                continue
+            batch.append(
+                (
+                    mid,
+                    str(item.get("provider") or "")[:64],
+                    round(float(item.get("input_per_m") or 0), 6),
+                    round(float(item.get("output_per_m") or 0), 6),
+                    round(float(item.get("cache_read_per_m") or 0), 6),
+                    round(float(item.get("cache_write_per_m") or 0), 6),
+                    int(item.get("context_window") or 0),
+                    int(item.get("max_output") or 0),
+                    str(item.get("source") or "litellm")[:32],
+                    now,
+                )
+            )
+        conn.executemany(
+            """
+            INSERT INTO model_prices(
+                model_id, provider, input_per_m, output_per_m, cache_read_per_m,
+                cache_write_per_m, context_window, max_output, source, is_override, updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?, 0, ?)
+            ON CONFLICT(model_id) DO UPDATE SET
+                provider=excluded.provider,
+                input_per_m=excluded.input_per_m,
+                output_per_m=excluded.output_per_m,
+                cache_read_per_m=excluded.cache_read_per_m,
+                cache_write_per_m=excluded.cache_write_per_m,
+                context_window=excluded.context_window,
+                max_output=excluded.max_output,
+                source=excluded.source,
+                updated_at=excluded.updated_at
+            WHERE model_prices.is_override = 0
+            """,
+            batch,
+        )
+        inserted_or_updated = len(batch)
+    return {"synced": inserted_or_updated, "skipped_overrides": skipped_overrides}
+
+
+# ---------------------------------------------------------------------------
+# 用量日志与 OD币扣费
+# ---------------------------------------------------------------------------
+
+
+def record_usage(
+    *,
+    key_id: int | None,
+    user_id: int | None,
+    group_id: int | None,
+    account_id: int | None,
+    protocol: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    cost_od: float = 0.0,
+    latency_ms: int = 0,
+    ttft_ms: int = 0,
+    status_code: int = 200,
+    error: str = "",
+    client_ip: str = "",
+) -> int:
+    now = db.now_str()
+    cost_val = round(max(0.0, float(cost_od)), 8)
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        cur = conn.execute(
+            """
+            INSERT INTO gateway_usage_logs(
+                key_id, user_id, group_id, account_id, protocol, model,
+                prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
+                cost_od, latency_ms, ttft_ms, status_code, error, client_ip, created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                key_id,
+                user_id,
+                group_id,
+                account_id,
+                protocol[:24],
+                model[:160],
+                max(0, int(prompt_tokens)),
+                max(0, int(completion_tokens)),
+                max(0, int(cache_read_tokens)),
+                max(0, int(cache_write_tokens)),
+                cost_val,
+                max(0, int(latency_ms)),
+                max(0, int(ttft_ms)),
+                int(status_code),
+                str(error or "")[:300],
+                str(client_ip or "")[:64],
+                now,
+            ),
+        )
+        if key_id is not None:
+            conn.execute(
+                "UPDATE gateway_keys SET used_od = used_od + ?, last_used_at = ? WHERE id = ?",
+                (cost_val, now, key_id),
+            )
+        return int(cur.lastrowid)
+
+
+def list_usage_logs(*, user_id: int | None = None, key_id: int | None = None, group_id: int | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    with db.db() as conn:
+        init_gateway_tables(conn)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            clauses.append("l.user_id = ?")
+            params.append(user_id)
+        if key_id is not None:
+            clauses.append("l.key_id = ?")
+            params.append(key_id)
+        if group_id is not None:
+            clauses.append("l.group_id = ?")
+            params.append(group_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"""
+            SELECT l.*, k.name AS key_name, g.name AS group_name, a.name AS account_name
+            FROM gateway_usage_logs l
+            LEFT JOIN gateway_keys k ON k.id = l.key_id
+            LEFT JOIN account_groups g ON g.id = l.group_id
+            LEFT JOIN accounts a ON a.id = l.account_id
+            {where}
+            ORDER BY l.id DESC LIMIT ?
+            """,
+            [*params, max(1, min(500, limit))],
+        ).fetchall()
+        return [dict(r) for r in rows]
