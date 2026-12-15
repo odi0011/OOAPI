@@ -1,0 +1,592 @@
+"""四端协议自动适配转换层：普通端（Plain）、OpenAI、Claude（Anthropic）、Google Gemini。"""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class CanonicalRequest:
+    protocol: str  # "plain" | "openai" | "openai_responses" | "claude" | "gemini"
+    model: str
+    messages: list[dict[str, Any]]
+    stream: bool = False
+    temperature: float | None = None
+    top_p: float | None = None
+    max_tokens: int | None = None
+    stop: list[str] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: Any = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_openai_body(self, *, force_stream: bool | None = None) -> dict[str, Any]:
+        stream = self.stream if force_stream is None else force_stream
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": self.messages,
+            "stream": stream,
+        }
+        if stream:
+            body["stream_options"] = {"include_usage": True}
+        if self.temperature is not None:
+            body["temperature"] = self.temperature
+        if self.top_p is not None:
+            body["top_p"] = self.top_p
+        if self.max_tokens is not None:
+            body["max_tokens"] = self.max_tokens
+        if self.stop:
+            body["stop"] = self.stop
+        if self.tools:
+            body["tools"] = self.tools
+        if self.tool_choice is not None:
+            body["tool_choice"] = self.tool_choice
+        return body
+
+
+def new_req_id(prefix: str = "chatcmpl") -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:24]}"
+
+
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, len(text) // 3)
+
+
+def _extract_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
+                parts.append(str(item.get("text") or ""))
+        return "".join(parts)
+    return str(content or "")
+
+
+# ---------------------------------------------------------------------------
+# Inbound Parsers（四端请求 -> 统一内部格式）
+# ---------------------------------------------------------------------------
+
+
+def parse_openai_chat(body: dict[str, Any]) -> CanonicalRequest:
+    model = str(body.get("model") or "").strip()
+    messages = body.get("messages")
+    if not model:
+        raise ValueError("缺少 model 字段")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages 必须为非空数组")
+    stop = body.get("stop")
+    stop_list = [stop] if isinstance(stop, str) else (list(stop) if isinstance(stop, list) else None)
+    return CanonicalRequest(
+        protocol="openai",
+        model=model,
+        messages=messages,
+        stream=bool(body.get("stream")),
+        temperature=body.get("temperature"),
+        top_p=body.get("top_p"),
+        max_tokens=body.get("max_completion_tokens") or body.get("max_tokens"),
+        stop=stop_list,
+        tools=body.get("tools") if isinstance(body.get("tools"), list) else None,
+        tool_choice=body.get("tool_choice"),
+    )
+
+
+def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
+    model = str(body.get("model") or "").strip()
+    if not model:
+        raise ValueError("缺少 model 字段")
+    messages: list[dict[str, Any]] = []
+    if body.get("instructions"):
+        messages.append({"role": "system", "content": str(body["instructions"])})
+    inp = body.get("input")
+    if isinstance(inp, str):
+        messages.append({"role": "user", "content": inp})
+    elif isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, str):
+                messages.append({"role": "user", "content": item})
+            elif isinstance(item, dict):
+                role = str(item.get("role") or "user")
+                messages.append({"role": role, "content": _extract_text(item.get("content"))})
+    if not messages:
+        raise ValueError("input 不能为空")
+    return CanonicalRequest(
+        protocol="openai_responses",
+        model=model,
+        messages=messages,
+        stream=bool(body.get("stream")),
+        temperature=body.get("temperature"),
+        top_p=body.get("top_p"),
+        max_tokens=body.get("max_output_tokens") or body.get("max_tokens"),
+        tools=body.get("tools") if isinstance(body.get("tools"), list) else None,
+        tool_choice=body.get("tool_choice"),
+    )
+
+
+def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
+    model = str(body.get("model") or "").strip()
+    if not model:
+        raise ValueError("缺少 model 字段")
+    raw_messages = body.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise ValueError("messages 必须为非空数组")
+    messages: list[dict[str, Any]] = []
+    system = body.get("system")
+    if system:
+        messages.append({"role": "system", "content": _extract_text(system)})
+
+    for msg in raw_messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user")
+        content = msg.get("content")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            messages.append({"role": role, "content": str(content or "")})
+            continue
+        text_parts: list[dict[str, Any]] = []
+        tool_calls: list[dict[str, Any]] = []
+        tool_results: list[dict[str, Any]] = []
+        for blk in content:
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+            if btype == "text":
+                text_parts.append({"type": "text", "text": str(blk.get("text") or "")})
+            elif btype == "image" and isinstance(blk.get("source"), dict):
+                src = blk["source"]
+                if src.get("type") == "base64":
+                    url = f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"
+                    text_parts.append({"type": "image_url", "image_url": {"url": url}})
+                elif src.get("url"):
+                    text_parts.append({"type": "image_url", "image_url": {"url": src["url"]}})
+            elif btype == "tool_use":
+                tool_calls.append(
+                    {
+                        "id": str(blk.get("id") or f"call_{uuid.uuid4().hex[:12]}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(blk.get("name") or ""),
+                            "arguments": json.dumps(blk.get("input") or {}, ensure_ascii=False),
+                        },
+                    }
+                )
+            elif btype == "tool_result":
+                tool_results.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(blk.get("tool_use_id") or ""),
+                        "content": _extract_text(blk.get("content")),
+                    }
+                )
+        if tool_results:
+            messages.extend(tool_results)
+        if text_parts or tool_calls:
+            entry: dict[str, Any] = {"role": role}
+            if len(text_parts) == 1 and text_parts[0]["type"] == "text":
+                entry["content"] = text_parts[0]["text"]
+            elif text_parts:
+                entry["content"] = text_parts
+            else:
+                entry["content"] = ""
+            if tool_calls:
+                entry["tool_calls"] = tool_calls
+            messages.append(entry)
+
+    tools: list[dict[str, Any]] | None = None
+    if isinstance(body.get("tools"), list) and body["tools"]:
+        tools = []
+        for t in body["tools"]:
+            if isinstance(t, dict) and t.get("name"):
+                tools.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": t["name"],
+                            "description": str(t.get("description") or ""),
+                            "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
+                        },
+                    }
+                )
+    stop = body.get("stop_sequences")
+    return CanonicalRequest(
+        protocol="claude",
+        model=model,
+        messages=messages,
+        stream=bool(body.get("stream")),
+        temperature=body.get("temperature"),
+        top_p=body.get("top_p"),
+        max_tokens=body.get("max_tokens"),
+        stop=list(stop) if isinstance(stop, list) else None,
+        tools=tools or None,
+    )
+
+
+def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = False) -> CanonicalRequest:
+    clean_model = (model or "").strip()
+    if clean_model.startswith("models/"):
+        clean_model = clean_model[7:]
+    if not clean_model:
+        raise ValueError("缺少 Gemini 模型名")
+    messages: list[dict[str, Any]] = []
+    sys_inst = body.get("systemInstruction") or body.get("system_instruction")
+    if isinstance(sys_inst, dict) and isinstance(sys_inst.get("parts"), list):
+        sys_txt = "".join(str(p.get("text") or "") for p in sys_inst["parts"] if isinstance(p, dict))
+        if sys_txt:
+            messages.append({"role": "system", "content": sys_txt})
+
+    contents = body.get("contents")
+    if not isinstance(contents, list) or not contents:
+        raise ValueError("contents 必须为非空数组")
+    for item in contents:
+        if not isinstance(item, dict):
+            continue
+        role = "assistant" if item.get("role") == "model" else "user"
+        parts = item.get("parts") if isinstance(item.get("parts"), list) else []
+        out_parts: list[dict[str, Any]] = []
+        for p in parts:
+            if not isinstance(p, dict):
+                continue
+            if "text" in p:
+                out_parts.append({"type": "text", "text": str(p["text"])})
+            elif isinstance(p.get("inlineData"), dict):
+                inl = p["inlineData"]
+                url = f"data:{inl.get('mimeType', 'image/png')};base64,{inl.get('data', '')}"
+                out_parts.append({"type": "image_url", "image_url": {"url": url}})
+        if len(out_parts) == 1 and out_parts[0]["type"] == "text":
+            messages.append({"role": role, "content": out_parts[0]["text"]})
+        elif out_parts:
+            messages.append({"role": role, "content": out_parts})
+
+    gen = body.get("generationConfig") if isinstance(body.get("generationConfig"), dict) else {}
+    tools: list[dict[str, Any]] | None = None
+    if isinstance(body.get("tools"), list):
+        decls = []
+        for t in body["tools"]:
+            if isinstance(t, dict) and isinstance(t.get("functionDeclarations"), list):
+                for fd in t["functionDeclarations"]:
+                    if isinstance(fd, dict) and fd.get("name"):
+                        decls.append(
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": fd["name"],
+                                    "description": str(fd.get("description") or ""),
+                                    "parameters": fd.get("parameters") or {"type": "object", "properties": {}},
+                                },
+                            }
+                        )
+        tools = decls or None
+    return CanonicalRequest(
+        protocol="gemini",
+        model=clean_model,
+        messages=messages,
+        stream=stream,
+        temperature=gen.get("temperature"),
+        top_p=gen.get("topP"),
+        max_tokens=gen.get("maxOutputTokens"),
+        stop=gen.get("stopSequences") if isinstance(gen.get("stopSequences"), list) else None,
+        tools=tools,
+    )
+
+
+def parse_plain_chat(body: dict[str, Any]) -> CanonicalRequest:
+    model = str(body.get("model") or "").strip()
+    if not model:
+        raise ValueError("缺少 model 字段")
+    messages: list[dict[str, Any]] = []
+    if body.get("system"):
+        messages.append({"role": "system", "content": str(body["system"])})
+    if isinstance(body.get("messages"), list) and body["messages"]:
+        messages.extend(body["messages"])
+    elif body.get("prompt") or body.get("message") or body.get("input"):
+        messages.append({"role": "user", "content": str(body.get("prompt") or body.get("message") or body.get("input"))})
+    if not messages:
+        raise ValueError("请提供 prompt 或 messages")
+    return CanonicalRequest(
+        protocol="plain",
+        model=model,
+        messages=messages,
+        stream=bool(body.get("stream")),
+        temperature=body.get("temperature"),
+        top_p=body.get("top_p"),
+        max_tokens=body.get("max_tokens"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Outbound Non-Streaming Formatters（统一内部结果 -> 四端原生响应）
+# ---------------------------------------------------------------------------
+
+
+def format_openai_chat(
+    req_id: str,
+    model: str,
+    text: str,
+    usage: dict[str, int],
+    *,
+    tool_calls: list[dict[str, Any]] | None = None,
+    finish_reason: str = "stop",
+) -> dict[str, Any]:
+    msg: dict[str, Any] = {"role": "assistant", "content": text}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    return {
+        "id": req_id,
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+        "usage": {
+            "prompt_tokens": usage.get("prompt_tokens", 0),
+            "completion_tokens": usage.get("completion_tokens", 0),
+            "total_tokens": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
+        },
+    }
+
+
+def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str, int]) -> dict[str, Any]:
+    return {
+        "id": req_id.replace("chatcmpl", "resp"),
+        "object": "response",
+        "created_at": int(time.time()),
+        "status": "completed",
+        "model": model,
+        "output": [
+            {
+                "type": "message",
+                "id": f"msg_{uuid.uuid4().hex[:16]}",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }
+        ],
+        "output_text": text,
+        "usage": {
+            "input_tokens": usage.get("prompt_tokens", 0),
+            "output_tokens": usage.get("completion_tokens", 0),
+            "total_tokens": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
+        },
+    }
+
+
+def _claude_stop_reason(finish_reason: str) -> str:
+    mapping = {"length": "max_tokens", "tool_calls": "tool_use", "stop": "end_turn"}
+    return mapping.get(finish_reason, "end_turn")
+
+
+def format_claude_message(
+    req_id: str,
+    model: str,
+    text: str,
+    usage: dict[str, int],
+    *,
+    tool_calls: list[dict[str, Any]] | None = None,
+    finish_reason: str = "stop",
+) -> dict[str, Any]:
+    blocks: list[dict[str, Any]] = []
+    if text:
+        blocks.append({"type": "text", "text": text})
+    for tc in tool_calls or []:
+        fn = tc.get("function") or {}
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except ValueError:
+            args = {}
+        blocks.append({"type": "tool_use", "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}", "name": fn.get("name", ""), "input": args})
+    if not blocks:
+        blocks.append({"type": "text", "text": ""})
+    return {
+        "id": req_id.replace("chatcmpl", "msg"),
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": blocks,
+        "stop_reason": _claude_stop_reason(finish_reason),
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": usage.get("prompt_tokens", 0),
+            "output_tokens": usage.get("completion_tokens", 0),
+            "cache_read_input_tokens": usage.get("cache_read_tokens", 0),
+            "cache_creation_input_tokens": usage.get("cache_write_tokens", 0),
+        },
+    }
+
+
+def format_gemini_response(model: str, text: str, usage: dict[str, int], *, finish_reason: str = "stop") -> dict[str, Any]:
+    reason = "MAX_TOKENS" if finish_reason == "length" else "STOP"
+    return {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": text}]},
+                "finishReason": reason,
+                "index": 0,
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": usage.get("prompt_tokens", 0),
+            "candidatesTokenCount": usage.get("completion_tokens", 0),
+            "totalTokenCount": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
+        },
+        "modelVersion": model,
+    }
+
+
+def format_plain_response(req_id: str, model: str, text: str, usage: dict[str, int], cost_od: float) -> dict[str, Any]:
+    return {
+        "id": req_id,
+        "model": model,
+        "content": text,
+        "usage": {
+            "prompt_tokens": usage.get("prompt_tokens", 0),
+            "completion_tokens": usage.get("completion_tokens", 0),
+            "total_tokens": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
+        },
+        "cost_od": cost_od,
+        "currency": "OD币",
+    }
+
+
+def format_protocol_error(protocol: str, message: str, *, status_code: int = 400, code: str = "gateway_error") -> dict[str, Any]:
+    if protocol == "claude":
+        return {"type": "error", "error": {"type": code, "message": message}}
+    if protocol == "gemini":
+        return {"error": {"code": status_code, "message": message, "status": code.upper()}}
+    return {"error": {"message": message, "type": code, "code": code}}
+
+
+# ---------------------------------------------------------------------------
+# Streaming SSE Encoders（统一增量 -> 四端原生 SSE 事件流）
+# ---------------------------------------------------------------------------
+
+
+def sse_data(payload: Any) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def sse_event(event: str, payload: Any) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def stream_start_chunks(protocol: str, req_id: str, model: str, prompt_tokens: int = 0) -> list[str]:
+    if protocol == "claude":
+        msg_id = req_id.replace("chatcmpl", "msg")
+        return [
+            sse_event(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": model,
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": prompt_tokens, "output_tokens": 0},
+                    },
+                },
+            ),
+            sse_event(
+                "content_block_start",
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            ),
+        ]
+    if protocol == "openai_responses":
+        return [
+            sse_event(
+                "response.created",
+                {"type": "response.created", "response": {"id": req_id.replace("chatcmpl", "resp"), "status": "in_progress", "model": model}},
+            )
+        ]
+    return []
+
+
+def stream_delta_chunk(protocol: str, req_id: str, model: str, delta_text: str) -> str:
+    if protocol == "claude":
+        return sse_event(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta_text}},
+        )
+    if protocol == "gemini":
+        return sse_data({"candidates": [{"content": {"role": "model", "parts": [{"text": delta_text}]}, "index": 0}], "modelVersion": model})
+    if protocol == "openai_responses":
+        return sse_event("response.output_text.delta", {"type": "response.output_text.delta", "delta": delta_text})
+    if protocol == "plain":
+        return sse_data({"delta": delta_text})
+    return sse_data(
+        {
+            "id": req_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "delta": {"content": delta_text}, "finish_reason": None}],
+        }
+    )
+
+
+def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, usage: dict[str, int], cost_od: float) -> list[str]:
+    if protocol == "claude":
+        return [
+            sse_event("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            sse_event(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": usage.get("completion_tokens", 0)},
+                },
+            ),
+            sse_event("message_stop", {"type": "message_stop"}),
+        ]
+    if protocol == "gemini":
+        return [
+            sse_data(
+                {
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "STOP", "index": 0}],
+                    "usageMetadata": {
+                        "promptTokenCount": usage.get("prompt_tokens", 0),
+                        "candidatesTokenCount": usage.get("completion_tokens", 0),
+                        "totalTokenCount": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
+                    },
+                    "modelVersion": model,
+                }
+            )
+        ]
+    if protocol == "openai_responses":
+        return [
+            sse_event(
+                "response.completed",
+                {"type": "response.completed", "response": format_openai_responses(req_id, model, full_text, usage)},
+            )
+        ]
+    if protocol == "plain":
+        return [sse_data({"done": True, "usage": usage, "cost_od": cost_od, "currency": "OD币"})]
+    return [
+        sse_data(
+            {
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": usage.get("prompt_tokens", 0),
+                    "completion_tokens": usage.get("completion_tokens", 0),
+                    "total_tokens": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
+                },
+            }
+        ),
+        "data: [DONE]\n\n",
+    ]
