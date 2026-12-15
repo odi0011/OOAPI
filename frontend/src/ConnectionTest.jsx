@@ -44,7 +44,7 @@ function ProbeResult({ running, test, compact, error, loading, path }) {
       onScroll={({ currentTarget: el }) => { follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 20; }}>{reply}</div>}
     {(test?.endpoint || path) && <span className="probe-path">POST {test?.endpoint || path}</span>}
     {!test && !failure && !loading && <Text type="secondary" className="probe-tip">
-      {compact ? '收到有效的加密压缩项才算通过，不计入对话可用率。' : '发送一次提示词，结果计入最近 60 次对话测试。'}
+      {compact ? '验证上下文压缩能力（中转站走原生 Responses Compact，其他平台由网关自动执行智能上下文压缩），不计入对话可用率。' : '发送一次提示词，结果计入最近 60 次对话测试。'}
     </Text>}
   </Flex>;
 }
@@ -64,8 +64,10 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
   const keys = account.keys?.filter((item) => item.bound) || [];
   const current = keys.find((item) => item.active);
   const compact = mode === 'compact';
-  const path = compact ? (protocol === 'native' ? '/v1/responses' : '/v1/responses/compact') : relay ? '/v1/chat/completions' : '';
-  const unsupported = compact && !relay;
+  const path = compact
+    ? (relay ? (protocol === 'native' ? '/v1/responses' : '/v1/responses/compact') : '/v1/responses/compact (网关智能压缩)')
+    : relay ? '/v1/chat/completions' : '';
+  const unsupported = false;
   const model = models.some((m) => m.id === choice) ? choice : selected || models[0]?.id;
   const busy = !!stream || switching;
   const label = error ? '重新加载模型' : outcome?.error ? '重试' : outcome ? '再次测试' : compact ? '测试压缩' : '开始测试';
@@ -113,7 +115,7 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
             当前为 {current.platform} 分组，建议切换到支持 Responses 的 OpenAI 分组。
           </Text>}
         </Flex>}
-        <div className={compact ? 'probe-mode' : undefined}>
+        <div className={compact && relay ? 'probe-mode' : undefined}>
           <Flex vertical className="probe-field">
             <label htmlFor="test-model">测试模型</label>
             <Select id="test-model" showSearch value={test?.model || model} loading={loading} placeholder="选择模型"
@@ -126,7 +128,7 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
               filterOption={(q, item) => `${item.label} ${item.value}`.toLowerCase().includes(q.toLowerCase())}
               options={models.map((m) => ({ value: m.id, label: m.name || m.id, title: m.id, model: m }))} />
           </Flex>
-          {compact && <Flex vertical className="probe-field">
+          {compact && relay && <Flex vertical className="probe-field">
             <label htmlFor="test-protocol">压缩协议</label>
             <Select id="test-protocol" options={protocols} virtual={false} disabled={busy} value={protocol}
               onChange={(value) => { setProtocol(value); onReset(); }} />

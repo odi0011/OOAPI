@@ -426,9 +426,8 @@ def _chat_sse(account_id: int, body: ChatBody):
         return
     app_id = secret["app"]
     compact = body.mode == "compact"
-    if compact and app_id not in db.RELAY_APPS:
-        yield 'data: {"type":"error","message":"该应用不支持 Compact 探测"}\n\n'
-        return
+    relay_compact = compact and app_id in db.RELAY_APPS
+    gateway_compact = compact and app_id not in db.RELAY_APPS
     profile = secret.get("profile") or {}
     prompt = (body.prompt or "").strip()
     messages = body.messages
@@ -454,8 +453,10 @@ def _chat_sse(account_id: int, body: ChatBody):
             if not models:
                 raise chat.ChatError("该账户没有可用模型")
             model = models[0]["id"]
-        if compact:
+        if relay_compact:
             endpoint = chat.compact_endpoint(app_id, body.protocol)
+        elif gateway_compact:
+            endpoint = "/v1/responses/compact (网关智能压缩)"
         elif app_id in db.RELAY_APPS:
             endpoint = "/v1/chat/completions"
         elif app_id in ("qoder", "qoder_global"):
@@ -473,8 +474,17 @@ def _chat_sse(account_id: int, body: ChatBody):
         requests = 0
         error = ""
         try:
-            events = (chat.compact_probe(account_id, model, prompt, body.protocol) if compact else
-                      chat.chat_stream_for_account_messages(account_id, model, messages))
+            if relay_compact:
+                events = chat.compact_probe(account_id, model, prompt, body.protocol)
+            elif gateway_compact:
+                from . import gateway_protocols as _gp
+                compact_msgs = [
+                    {"role": "system", "content": _gp.COMPACT_SYSTEM_PROMPT},
+                    {"role": "user", "content": f"请高保真压缩以下上下文，输出精简要点：\n\n{prompt}"},
+                ]
+                events = chat.chat_stream_for_account_messages(account_id, model, compact_msgs)
+            else:
+                events = chat.chat_stream_for_account_messages(account_id, model, messages)
             for event in events:
                 if event["type"] == "request":
                     requests += 1

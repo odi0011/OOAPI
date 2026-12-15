@@ -47,20 +47,25 @@ body { background: var(--pale); -webkit-font-smoothing: antialiased; }
   border-color: #cbd7eb; box-shadow: 0 5px 16px rgba(28, 55, 99, .065);
 }
 .account-card.streaming { border-color: #9db8ff; }
-.account-card .card-stack { gap: 16px; }
-.account-card .card-title { gap: 8px; height: 46px; }
+.account-card .card-stack { gap: 14px; }
+.account-card .card-title { gap: 8px; min-height: 44px; height: auto; }
 .account-card .identity {
-  flex: 1; min-width: 0; justify-content: flex-start; text-align: left; height: auto;
-  padding: 0; border: 0; gap: 12px;
+  flex: 1; min-width: 0; display: flex; align-items: center; justify-content: flex-start; text-align: left;
+  height: auto; padding: 0; border: 0; overflow: hidden;
+}
+.account-card .identity > span { min-width: 0; max-width: 100%; width: 100%; }
+.account-card .identity-inner {
+  display: flex; flex-direction: row; align-items: center; flex-wrap: nowrap;
+  gap: 10px; min-width: 0; width: 100%;
 }
 .account-card .identity.ant-btn:hover { background: transparent; }
 .identity:hover .account-name, .identity:focus-visible .account-name { color: var(--primary); }
 .identity-text, .service-name { min-width: 0; max-width: 100%; }
-.identity-text { gap: 3px; }
-.identity-text .account-name { max-width: 100%; font-size: 17px; line-height: 1.4; }
-.identity-text .service-name .ant-typography { font-size: 13px; font-weight: 400; }
-.account-card .card-more { width: 32px; color: #52637b; font-size: 20px; }
-.account-facts { background: #f6f8fc; border-radius: 10px; padding: 11px 14px; font-variant-numeric: tabular-nums; }
+.identity-text { gap: 2px; flex: 1; }
+.identity-text .account-name { max-width: 100%; font-size: 16px; line-height: 1.35; }
+.identity-text .service-name .ant-typography { font-size: 12.5px; font-weight: 400; }
+.account-card .card-more { width: 32px; flex-shrink: 0; color: #52637b; font-size: 20px; }
+.account-facts { background: #f6f8fc; border: 1px solid #edf1f7; border-radius: 10px; padding: 11px 13px; font-variant-numeric: tabular-nums; }
 .account-facts .ant-typography { font-size: 13px; line-height: 20px; }
 .account-facts .ant-typography-secondary { font-size: 12px; flex: none; color: #55677f; }
 .fact-account { height: 21px; }
@@ -77,8 +82,8 @@ body { background: var(--pale); -webkit-font-smoothing: antialiased; }
 .account-card .model-line.ant-btn:hover { background: transparent; }
 .model-track { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; height: 28px; overflow: hidden; }
 .model-track .model-tag { flex: none; }
-.model-more { position: absolute; inset-block: 0; inset-inline-end: 0; width: 34px; display: flex; align-items: center; justify-content: flex-end;
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0) 0%, #fff 42%); color: #5f7694; font-size: 17px; pointer-events: none; }
+.model-more { position: absolute; inset-block: 0; inset-inline-end: 0; width: 48px; display: flex; align-items: center; justify-content: flex-end;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0) 0%, #fff 56%); color: #5f7694; font-size: 17px; pointer-events: none; }
 .model-icon.ant-avatar { flex: none; background: transparent; border-radius: 3px; }
 .model-icon.ant-avatar img { object-fit: contain; }
 .model-tag.ant-tag { display: inline-flex; align-items: center; gap: 5px; margin: 0; height: 27px;

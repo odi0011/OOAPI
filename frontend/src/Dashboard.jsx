@@ -58,22 +58,24 @@ function CheckinTag({ account, today, stream }) {
 }
 
 export function AccountCard({ account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
-  const identityContent = <>
-    <AppIcon app={app} size={42} />
-    <Flex component="span" vertical align="start" className="identity-text">
-      <Text className="account-name" strong ellipsis={{ tooltip: account.name }}>{account.name}</Text>
-      <Flex component="span" align="center" gap={6} className="service-name">
-        <Text type="secondary" ellipsis>{app.short}</Text><Region app={app} />
+  const identityContent = (
+    <Flex component="span" align="center" gap={10} className="identity-inner">
+      <AppIcon app={app} size={40} />
+      <Flex component="span" vertical align="start" className="identity-text">
+        <Text className="account-name" strong ellipsis={{ tooltip: account.name }}>{account.name}</Text>
+        <Flex component="span" align="center" gap={6} className="service-name">
+          <Text type="secondary" ellipsis>{app.short}</Text><Region app={app} />
+        </Flex>
       </Flex>
     </Flex>
-  </>;
+  );
   return <Card role="region" aria-label={`${account.name} · ${app.short}`} className={`account-card${stream ? ' streaming' : ''}`}>
     <Flex vertical className="card-stack">
       <Flex align="center" className="card-title">
         {canManageAccount ? (
           <Button type="text" className="identity" onClick={() => onOpen('overview')}>{identityContent}</Button>
         ) : (
-          <Flex align="center" className="identity">{identityContent}</Flex>
+          <div className="identity">{identityContent}</div>
         )}
         {account.checkin_supported !== false && <CheckinTag {...{ account, today, stream }} />}
         {canManageAccount && (

@@ -201,6 +201,8 @@ async def _execute_nonstream(
                 body = proto.format_gemini_response(req.model, text, usage, finish_reason=finish)
             elif req.protocol == "openai_responses":
                 body = proto.format_openai_responses(req_id, req.model, text, usage)
+            elif req.protocol == "openai_responses_compact":
+                body = proto.format_openai_responses_compact(req_id, req.model, text, usage)
             elif req.protocol == "plain":
                 body = proto.format_plain_response(req_id, req.model, text, usage, cost_od)
             else:
@@ -403,6 +405,8 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                 canonical = proto.parse_openai_chat(body)
             elif subpath == "/responses":
                 canonical = proto.parse_openai_responses(body)
+            elif subpath == "/responses/compact":
+                canonical = proto.parse_openai_responses_compact(body)
             elif subpath == "/messages":
                 canonical = proto.parse_claude_messages(body)
             elif subpath == "/chat":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 import uuid
@@ -99,6 +100,27 @@ def parse_openai_chat(body: dict[str, Any]) -> CanonicalRequest:
     )
 
 
+COMPACT_SYSTEM_PROMPT = (
+    "You are a lossless context compaction engine for an AI gateway. "
+    "Compress the conversation history into a concise, high-density structured state summary "
+    "that preserves all goals, technical decisions, file paths, identifiers, constraints, "
+    "error fixes, and pending tasks so a subsequent model turn can continue seamlessly without losing context."
+)
+
+
+def _decode_compaction_item(item: dict[str, Any]) -> str:
+    raw = str(item.get("encrypted_content") or "").strip()
+    if raw:
+        try:
+            decoded = base64.b64decode(raw.encode("ascii")).decode("utf-8", errors="ignore").strip()
+            if decoded:
+                return f"[Compacted Context]\n{decoded}"
+        except Exception:
+            pass
+    text = _extract_text(item.get("content") or item.get("summary"))
+    return f"[Compacted Context]\n{text}" if text else ""
+
+
 def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
     model = str(body.get("model") or "").strip()
     if not model:
@@ -114,6 +136,11 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
             if isinstance(item, str):
                 messages.append({"role": "user", "content": item})
             elif isinstance(item, dict):
+                if item.get("type") == "compaction":
+                    restored = _decode_compaction_item(item)
+                    if restored:
+                        messages.append({"role": "system", "content": restored})
+                    continue
                 role = str(item.get("role") or "user")
                 messages.append({"role": role, "content": _extract_text(item.get("content"))})
     if not messages:
@@ -128,6 +155,28 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
         max_tokens=body.get("max_output_tokens") or body.get("max_tokens"),
         tools=body.get("tools") if isinstance(body.get("tools"), list) else None,
         tool_choice=body.get("tool_choice"),
+    )
+
+
+def parse_openai_responses_compact(body: dict[str, Any]) -> CanonicalRequest:
+    base = parse_openai_responses(body)
+    transcript_parts: list[str] = []
+    for msg in base.messages:
+        role = str(msg.get("role") or "user").upper()
+        content = _extract_text(msg.get("content"))
+        if content:
+            transcript_parts.append(f"[{role}]\n{content}")
+    compact_messages = [
+        {"role": "system", "content": COMPACT_SYSTEM_PROMPT},
+        {"role": "user", "content": "请将以下上下文高保真压缩：\n\n" + "\n\n".join(transcript_parts)},
+    ]
+    return CanonicalRequest(
+        protocol="openai_responses_compact",
+        model=base.model,
+        messages=compact_messages,
+        stream=False,
+        temperature=0.2,
+        max_tokens=base.max_tokens or 2048,
     )
 
 
@@ -372,6 +421,35 @@ def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str,
             }
         ],
         "output_text": text,
+        "usage": {
+            "input_tokens": usage.get("prompt_tokens", 0),
+            "output_tokens": usage.get("completion_tokens", 0),
+            "total_tokens": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
+        },
+    }
+
+
+def format_openai_responses_compact(req_id: str, model: str, text: str, usage: dict[str, int]) -> dict[str, Any]:
+    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    return {
+        "id": req_id.replace("chatcmpl", "resp_cmp"),
+        "object": "response.compaction",
+        "created_at": int(time.time()),
+        "model": model,
+        "output": [
+            {
+                "type": "compaction",
+                "id": f"cmp_{uuid.uuid4().hex[:16]}",
+                "encrypted_content": encoded,
+            },
+            {
+                "type": "message",
+                "id": f"msg_{uuid.uuid4().hex[:16]}",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            },
+        ],
         "usage": {
             "input_tokens": usage.get("prompt_tokens", 0),
             "output_tokens": usage.get("completion_tokens", 0),
