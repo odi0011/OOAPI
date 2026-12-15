@@ -1,3 +1,9 @@
+let onUnauthorized = null;
+
+export function setUnauthorizedHandler(handler) {
+  onUnauthorized = handler;
+}
+
 function errorMessage(body, status) {
   const detail = body?.detail;
   if (Array.isArray(detail)) return detail.map((item) => item.msg).filter(Boolean).join('；');
@@ -20,6 +26,9 @@ async function request(path, { body, ...options } = {}) {
     const err = new Error(errorMessage(data, response.status));
     err.status = response.status;
     err.field = data?.detail?.field;
+    if (response.status === 401 && !String(path).startsWith('/api/auth/login') && onUnauthorized) {
+      onUnauthorized();
+    }
     throw err;
   }
   return response;

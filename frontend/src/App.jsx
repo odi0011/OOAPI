@@ -1,13 +1,14 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Button, Card, Empty, Flex, FloatButton, Layout, Result, Skeleton, Spin, Tag,
+  Alert, App as AntApp, Avatar, Button, Card, Empty, Flex, FloatButton, Layout, Modal, Result, Skeleton, Spin, Tag,
 } from 'antd';
 import { LogoutOutlined, PlusOutlined, SettingOutlined, UserOutlined } from '@ant-design/icons';
-import { api, consumeSSE } from './api';
+import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { DEFAULT_PROMPT } from './shared';
 import { AccountCard, Tools } from './Dashboard';
 import { useModels } from './Models';
 import AuthView from './AuthView';
+import AvatarPicker from './AvatarPicker';
 
 const AccountDetail = lazy(() => import('./AccountDetail'));
 const ConnectionTest = lazy(() => import('./ConnectionTest'));
@@ -75,19 +76,34 @@ function useDashboard(enabled, onUnauthorized) {
 
 export default function ODAIApp() {
   const { message } = AntApp.useApp();
-  const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true });
+  const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true, authConfig: null });
+  const [avatarModal, setAvatarModal] = useState(false);
+  const [pickedAvatar, setPickedAvatar] = useState('');
+  const [savingAvatar, setSavingAvatar] = useState(false);
+
   const loadAuth = useCallback(async () => {
     try {
       const res = await api('/api/auth/me');
-      setAuth({ loading: false, user: res.user || null, hasUsers: Boolean(res.has_users) });
+      setAuth({
+        loading: false,
+        user: res.user || null,
+        hasUsers: Boolean(res.has_users),
+        authConfig: res.auth_config || null,
+      });
     } catch {
-      setAuth({ loading: false, user: null, hasUsers: true });
+      setAuth((prev) => ({ ...prev, loading: false, user: null }));
     }
   }, []);
   useEffect(() => { loadAuth(); }, [loadAuth]);
   const handleUnauthorized = useCallback(() => {
+    setPanel(null);
+    setAvatarModal(false);
     setAuth((prev) => ({ ...prev, loading: false, user: null }));
   }, []);
+  useEffect(() => {
+    setUnauthorizedHandler(handleUnauthorized);
+    return () => setUnauthorizedHandler(null);
+  }, [handleUnauthorized]);
 
   const user = auth.user;
   const canRead = hasPermission(user, 'accounts:read');
@@ -136,8 +152,29 @@ export default function ODAIApp() {
   async function logout() {
     try { await api('/api/auth/logout', { method: 'POST' }); } catch { /* ignore */ }
     setPanel(null);
-    setAuth({ loading: false, user: null, hasUsers: true });
+    setAvatarModal(false);
+    setAuth((prev) => ({ ...prev, loading: false, user: null, hasUsers: true }));
     message.success('已退出登录');
+  }
+
+  function openAvatarModal() {
+    setPickedAvatar(user?.avatar || '');
+    setAvatarModal(true);
+  }
+
+  async function saveAvatar() {
+    if (!pickedAvatar || savingAvatar) return;
+    setSavingAvatar(true);
+    try {
+      const res = await api('/api/auth/profile', { method: 'PATCH', body: { avatar: pickedAvatar } });
+      setAuth((prev) => ({ ...prev, user: res.user }));
+      setAvatarModal(false);
+      message.success('头像已更新');
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setSavingAvatar(false);
+    }
   }
 
   async function run(account, kind, options = {}) {
@@ -211,39 +248,30 @@ export default function ODAIApp() {
         (appById.get(account.app)?.login_mode !== 'relay' || account.key_bound)) run(account, 'test', { auto: true });
   }
 
-  if (auth.loading) {
-    return (
-      <Layout className="shell">
-        <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
-        <Spin fullscreen />
-      </Layout>
-    );
-  }
-
-  if (!user) {
-    return (
-      <>
-        <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
-        <AuthView
-          hasUsers={auth.hasUsers}
-          onAuth={(loggedInUser) => setAuth({ loading: false, user: loggedInUser, hasUsers: true })}
-        />
-      </>
-    );
-  }
-
   return (
     <Layout className="shell">
       <Layout.Content className="dashboard" aria-label="ODAI 账户面板">
         <h1 className="sr-only">ODAI</h1>
         <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
-        <Flex justify="flex-end" align="center" gap={8} style={{ marginBottom: 16 }}>
-          <Tag icon={<UserOutlined aria-hidden />} color={user.role === 'superadmin' ? 'blue' : 'default'} bordered={false}>
-            {user.username} · {user.role === 'superadmin' ? '超级管理员' : '普通用户'}
-          </Tag>
-          <Button size="small" icon={<LogoutOutlined aria-hidden />} onClick={logout}>退出登录</Button>
-        </Flex>
-        {!canRead ? (
+        {user && (
+          <Flex justify="flex-end" align="center" gap={8} style={{ marginBottom: 16 }}>
+            <Button type="text" size="small" onClick={openAvatarModal} style={{ height: 'auto', padding: '2px 6px' }}>
+              <Flex align="center" gap={6}>
+                <Avatar size={26} src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
+                <span>{user.username}</span>
+                <Tag color={user.role === 'superadmin' ? 'blue' : 'default'} bordered={false} style={{ marginInlineEnd: 0 }}>
+                  {user.role === 'superadmin' ? '超级管理员' : '普通用户'}
+                </Tag>
+              </Flex>
+            </Button>
+            <Button size="small" icon={<LogoutOutlined aria-hidden />} onClick={logout}>退出登录</Button>
+          </Flex>
+        )}
+        {auth.loading ? (
+          <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card>
+        ) : !user ? (
+          <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card>
+        ) : !canRead ? (
           <Result status="403" title="暂无查看权限" subTitle="请联系超级管理员为您分配查看权限" />
         ) : !data ? error ? (
           <Result status="warning" title="加载失败" subTitle={error}
@@ -274,8 +302,35 @@ export default function ODAIApp() {
           </Flex>
         )}
       </Layout.Content>
-      {data && canManageSettings && <FloatButton className="panel-actions" type="primary" aria-label="设置" tooltip="设置"
+      {user && data && canManageSettings && <FloatButton className="panel-actions" type="primary" aria-label="设置" tooltip="设置"
         icon={<SettingOutlined aria-hidden />} onClick={settings} />}
+      <AuthView
+        open={!auth.loading && !user}
+        hasUsers={auth.hasUsers}
+        authConfig={auth.authConfig}
+        onAuth={(loggedInUser) => {
+          setAuth((prev) => ({ ...prev, loading: false, user: loggedInUser, hasUsers: true }));
+          loadAuth();
+        }}
+      />
+      <Modal
+        open={avatarModal && Boolean(user)}
+        centered
+        title="修改头像"
+        okText="保存头像"
+        confirmLoading={savingAvatar}
+        onOk={saveAvatar}
+        onCancel={() => setAvatarModal(false)}
+        destroyOnHidden
+      >
+        <AvatarPicker
+          library={auth.authConfig?.avatar_library || []}
+          count={auth.authConfig?.avatar_choice_count || 6}
+          value={pickedAvatar}
+          onChange={setPickedAvatar}
+          disabled={savingAvatar}
+        />
+      </Modal>
       <Suspense fallback={<Spin fullscreen delay={150} />}>
         {panel?.type === 'editor' && (panel.id ? canUpdate : canCreate) && <AccountEditor apps={apps} account={detail} initialApp={selected}
           onClose={close} onSaved={saved} />}
@@ -295,7 +350,7 @@ export default function ODAIApp() {
           tools={<Tools data={data} selected={selected} onFilter={setFilter} query={query} onQuery={setQuery}
             batch={batch} onBatch={runAll} refreshing={refreshing} onClose={close}
             onRefresh={() => { refresh(true); accounts.forEach((a) => load(a.id, true)); }} />}
-          onSaved={() => { close(); refresh(); }} />}
+          onSaved={() => { close(); refresh(); loadAuth(); }} />}
       </Suspense>
     </Layout>
   );
