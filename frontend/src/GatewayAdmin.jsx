@@ -1,0 +1,481 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Alert, App as AntApp, Button, Checkbox, Flex, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Typography,
+} from 'antd';
+import { DeleteOutlined, EditOutlined, PlusOutlined, SyncOutlined } from '@ant-design/icons';
+import { api } from './api';
+
+const STRATEGY_OPTIONS = [
+  { value: 'smart', label: '智能综合（健康分+延迟+权重）' },
+  { value: 'weighted_rr', label: '加权轮询' },
+  { value: 'lowest_latency', label: '最低延迟优先' },
+  { value: 'priority', label: '严格优先级' },
+];
+
+export function GroupSettings({ accounts }) {
+  const { message } = AntApp.useApp();
+  const [groups, setGroups] = useState([]);
+  const [users, setUsers] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [editing, setEditing] = useState(null); // null | {} | group
+  const [saving, setSaving] = useState(false);
+  const [form] = Form.useForm();
+  const visibility = Form.useWatch('visibility', form);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [gRes, uRes] = await Promise.all([api('/api/groups'), api('/api/users').catch(() => ({ users: [] }))]);
+      setGroups(gRes.groups || []);
+      setUsers(uRes.users || []);
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [message]);
+
+  useEffect(() => { load(); }, [load]);
+
+  function openEditor(group) {
+    setEditing(group || {});
+    form.setFieldsValue(group ? {
+      name: group.name,
+      description: group.description,
+      visibility: group.visibility,
+      strategy: group.strategy,
+      daily_limit_od: group.daily_limit_od,
+      weekly_limit_od: group.weekly_limit_od,
+      rpm_limit: group.rpm_limit,
+      allowed_models: (group.allowed_models || []).join('\n'),
+      account_ids: (group.members || []).map((m) => m.account_id),
+      allowed_user_ids: group.allowed_user_ids || [],
+      enabled: group.enabled,
+    } : {
+      name: '',
+      description: '',
+      visibility: 'public',
+      strategy: 'smart',
+      daily_limit_od: null,
+      weekly_limit_od: null,
+      rpm_limit: null,
+      allowed_models: '',
+      account_ids: [],
+      allowed_user_ids: [],
+      enabled: true,
+    });
+  }
+
+  async function submitGroup() {
+    const vals = await form.validateFields();
+    setSaving(true);
+    try {
+      const payload = {
+        name: vals.name,
+        description: vals.description || '',
+        visibility: vals.visibility,
+        strategy: vals.strategy,
+        daily_limit_od: vals.daily_limit_od ?? null,
+        weekly_limit_od: vals.weekly_limit_od ?? null,
+        rpm_limit: vals.rpm_limit ?? null,
+        allowed_models: vals.allowed_models || '',
+        members: (vals.account_ids || []).map((id) => ({ account_id: id, weight: 100, priority: 0, enabled: true })),
+        allowed_user_ids: vals.visibility === 'exclusive' ? (vals.allowed_user_ids || []) : [],
+        enabled: vals.enabled !== false,
+      };
+      if (editing?.id) {
+        await api(`/api/groups/${editing.id}`, { method: 'PATCH', body: payload });
+        message.success('分组已更新');
+      } else {
+        await api('/api/groups', { method: 'POST', body: payload });
+        message.success('分组已创建');
+      }
+      setEditing(null);
+      load();
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function removeGroup(id) {
+    try {
+      await api(`/api/groups/${id}`, { method: 'DELETE' });
+      message.success('分组已删除');
+      load();
+    } catch (err) {
+      message.error(err.message);
+    }
+  }
+
+  return (
+    <Flex vertical gap={12}>
+      <Flex justify="space-between" align="center" wrap gap={8}>
+        <Typography.Text type="secondary">
+          将上游账户分组并设置公开/专属可见性与 OD币（1 OD币 = 1 USD）日/周限额，供用户创建 API Key。
+        </Typography.Text>
+        <Button type="primary" size="small" icon={<PlusOutlined aria-hidden />} onClick={() => openEditor(null)}>
+          新建分组
+        </Button>
+      </Flex>
+      <Table
+        size="small"
+        rowKey="id"
+        loading={loading}
+        dataSource={groups}
+        pagination={false}
+        columns={[
+          {
+            title: '分组名称',
+            dataIndex: 'name',
+            render: (name, g) => (
+              <Space size={6}>
+                <span>{name}</span>
+                <Tag color={g.visibility === 'public' ? 'green' : 'purple'} bordered={false}>
+                  {g.visibility === 'public' ? '公开' : '专属'}
+                </Tag>
+                {!g.enabled && <Tag bordered={false}>已停用</Tag>}
+              </Space>
+            ),
+          },
+          { title: '成员账户', render: (_, g) => `${(g.members || []).length} 个` },
+          {
+            title: '日/周限额 (OD币)',
+            render: (_, g) => `${g.daily_limit_od ?? '不限'} / ${g.weekly_limit_od ?? '不限'}`,
+          },
+          {
+            title: '今日已耗',
+            render: (_, g) => `${Number(g.spend?.daily_od || 0).toFixed(4)} OD币`,
+          },
+          {
+            title: '操作',
+            width: 110,
+            render: (_, g) => (
+              <Space size={4}>
+                <Button size="small" type="text" aria-label={`编辑分组 ${g.name}`} icon={<EditOutlined />} onClick={() => openEditor(g)} />
+                <Popconfirm title="删除分组将同时删除该分组下的 API Key，确认？" onConfirm={() => removeGroup(g.id)}>
+                  <Button size="small" type="text" danger aria-label={`删除分组 ${g.name}`} icon={<DeleteOutlined />} />
+                </Popconfirm>
+              </Space>
+            ),
+          },
+        ]}
+      />
+      <Modal
+        open={Boolean(editing)}
+        centered
+        width={560}
+        title={editing?.id ? '编辑账户分组' : '新建账户分组'}
+        confirmLoading={saving}
+        onOk={submitGroup}
+        onCancel={() => setEditing(null)}
+        destroyOnHidden
+      >
+        <Form form={form} layout="vertical" requiredMark={false}>
+          <Form.Item name="name" label="分组名称" rules={[{ required: true, message: '请输入分组名称' }]}>
+            <Input maxLength={64} placeholder="例如：主力模型池 / VIP 专属池" />
+          </Form.Item>
+          <Form.Item name="description" label="分组说明">
+            <Input maxLength={240} placeholder="可选说明" />
+          </Form.Item>
+          <Flex gap={12}>
+            <Form.Item name="visibility" label="可见性" style={{ flex: 1 }}>
+              <Select options={[{ value: 'public', label: '公开（所有用户可建 Key）' }, { value: 'exclusive', label: '专属（仅指定用户/超管）' }]} />
+            </Form.Item>
+            <Form.Item name="strategy" label="调度策略" style={{ flex: 1 }}>
+              <Select options={STRATEGY_OPTIONS} />
+            </Form.Item>
+          </Flex>
+          {visibility === 'exclusive' && (
+            <Form.Item name="allowed_user_ids" label="授权用户（专属分组）">
+              <Select
+                mode="multiple"
+                placeholder="选择允许使用此专属分组的用户"
+                options={users.map((u) => ({ value: u.id, label: `${u.username} (${u.role === 'superadmin' ? '超管' : '普通'})` }))}
+              />
+            </Form.Item>
+          )}
+          <Form.Item name="account_ids" label="绑定的上游账户">
+            <Select
+              mode="multiple"
+              showSearch
+              optionFilterProp="label"
+              placeholder="选择归属该分组的上游账户"
+              options={(accounts || []).map((a) => ({ value: a.id, label: `${a.name} (${a.app})` }))}
+            />
+          </Form.Item>
+          <Flex gap={12}>
+            <Form.Item name="daily_limit_od" label="日限额（OD币）" style={{ flex: 1 }}>
+              <InputNumber min={0} step={1} style={{ width: '100%' }} placeholder="留空不限" />
+            </Form.Item>
+            <Form.Item name="weekly_limit_od" label="周限额（OD币）" style={{ flex: 1 }}>
+              <InputNumber min={0} step={5} style={{ width: '100%' }} placeholder="留空不限" />
+            </Form.Item>
+            <Form.Item name="rpm_limit" label="分组 RPM" style={{ flex: 1 }}>
+              <InputNumber min={1} precision={0} style={{ width: '100%' }} placeholder="留空不限" />
+            </Form.Item>
+          </Flex>
+          <Form.Item name="allowed_models" label="允许模型白名单（每行一个，支持 * 通配，留空不限）">
+            <Input.TextArea rows={2} placeholder="例如：\ngpt-4o\nclaude-*" spellCheck={false} />
+          </Form.Item>
+          <Form.Item name="enabled" label="启用分组" valuePropName="checked">
+            <Switch />
+          </Form.Item>
+        </Form>
+      </Modal>
+    </Flex>
+  );
+}
+
+export function PricingSettings() {
+  const { message } = AntApp.useApp();
+  const [data, setData] = useState({ items: [], total: 0, last_price_sync_at: '', price_sync_source: 'litellm' });
+  const [search, setSearch] = useState('');
+  const [overridesOnly, setOverridesOnly] = useState(false);
+  const [source, setSource] = useState('litellm');
+  const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [editing, setEditing] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [form] = Form.useForm();
+
+  const load = useCallback(async (q = search, ov = overridesOnly) => {
+    setLoading(true);
+    try {
+      const qs = new URLSearchParams({ search: q, overrides_only: String(ov), limit: '100' });
+      const res = await api(`/api/pricing?${qs.toString()}`);
+      setData(res);
+      if (res.price_sync_source) setSource(res.price_sync_source);
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [message, overridesOnly, search]);
+
+  useEffect(() => { load(); }, [load]);
+
+  async function syncOfficial() {
+    setSyncing(true);
+    try {
+      const res = await api('/api/pricing/sync', { method: 'POST', body: { source } });
+      message.success(`已同步 ${res.synced} 个官方模型价格（保留 ${res.skipped_overrides} 项超管覆盖）`);
+      load();
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  function openEdit(item) {
+    setEditing(item || {});
+    form.setFieldsValue(item ? {
+      model_id: item.model_id,
+      provider: item.provider,
+      input_per_m: item.input_per_m,
+      output_per_m: item.output_per_m,
+      cache_read_per_m: item.cache_read_per_m,
+      cache_write_per_m: item.cache_write_per_m,
+    } : {
+      model_id: '',
+      provider: 'custom',
+      input_per_m: 1,
+      output_per_m: 3,
+      cache_read_per_m: 0,
+      cache_write_per_m: 0,
+    });
+  }
+
+  async function savePrice() {
+    const vals = await form.validateFields();
+    setSaving(true);
+    try {
+      await api(`/api/pricing/${encodeURIComponent(vals.model_id.trim())}`, { method: 'PUT', body: vals });
+      message.success('模型自定义价格已保存（官方同步时自动保护）');
+      setEditing(null);
+      load();
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function removePrice(modelId) {
+    try {
+      await api(`/api/pricing/${encodeURIComponent(modelId)}`, { method: 'DELETE' });
+      message.success('已删除该模型定价');
+      load();
+    } catch (err) {
+      message.error(err.message);
+    }
+  }
+
+  return (
+    <Flex vertical gap={12}>
+      <Alert
+        type="info"
+        showIcon
+        message={`统一货币：1 OD币 = 1 USD（单位：OD币 / 1M Tokens） · 共 ${data.total} 条定价${data.last_price_sync_at ? ` · 上次官方同步：${data.last_price_sync_at}` : ''}`}
+      />
+      <Flex justify="space-between" align="center" wrap gap={8}>
+        <Space wrap>
+          <Input.Search
+            allowClear
+            size="small"
+            placeholder="搜索模型 ID 或厂商"
+            style={{ width: 200 }}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            onSearch={(val) => load(val, overridesOnly)}
+          />
+          <Checkbox checked={overridesOnly} onChange={(e) => { setOverridesOnly(e.target.checked); load(search, e.target.checked); }}>
+            仅看超管覆盖
+          </Checkbox>
+        </Space>
+        <Space wrap>
+          <Select
+            size="small"
+            value={source}
+            onChange={setSource}
+            aria-label="官方定价同步源"
+            options={[
+              { value: 'litellm', label: 'LiteLLM 官方库' },
+              { value: 'openrouter', label: 'OpenRouter 实时库' },
+              { value: 'both', label: '双源合并同步' },
+            ]}
+          />
+          <Button size="small" icon={<SyncOutlined spin={syncing} />} loading={syncing} onClick={syncOfficial}>
+            同步官方价格
+          </Button>
+          <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => openEdit(null)}>
+            自定义单价
+          </Button>
+        </Space>
+      </Flex>
+      <Table
+        size="small"
+        rowKey="model_id"
+        loading={loading}
+        dataSource={data.items}
+        pagination={{ pageSize: 10, showSizeChanger: false }}
+        columns={[
+          {
+            title: '模型 ID',
+            dataIndex: 'model_id',
+            ellipsis: true,
+            render: (mid, r) => (
+              <Space size={4}>
+                <span>{mid}</span>
+                {r.is_override && <Tag color="gold" bordered={false}>超管覆盖</Tag>}
+              </Space>
+            ),
+          },
+          { title: '输入 (OD/1M)', dataIndex: 'input_per_m', width: 110 },
+          { title: '输出 (OD/1M)', dataIndex: 'output_per_m', width: 110 },
+          { title: '来源', dataIndex: 'source', width: 90, render: (s) => <Tag bordered={false}>{s}</Tag> },
+          {
+            title: '操作',
+            width: 90,
+            render: (_, r) => (
+              <Space size={4}>
+                <Button size="small" type="text" aria-label={`编辑 ${r.model_id}`} icon={<EditOutlined />} onClick={() => openEdit(r)} />
+                <Popconfirm title="删除该定价（可重新同步恢复官方价）？" onConfirm={() => removePrice(r.model_id)}>
+                  <Button size="small" type="text" danger aria-label={`删除 ${r.model_id}`} icon={<DeleteOutlined />} />
+                </Popconfirm>
+              </Space>
+            ),
+          },
+        ]}
+      />
+      <Modal
+        open={Boolean(editing)}
+        centered
+        title={editing?.model_id ? `设定模型价格：${editing.model_id}` : '新增自定义模型定价'}
+        confirmLoading={saving}
+        onOk={savePrice}
+        onCancel={() => setEditing(null)}
+        destroyOnHidden
+      >
+        <Form form={form} layout="vertical" requiredMark={false}>
+          <Form.Item name="model_id" label="模型 ID" rules={[{ required: true, message: '请输入模型 ID' }]}>
+            <Input disabled={Boolean(editing?.model_id)} placeholder="例如：gpt-4o / claude-sonnet-4" spellCheck={false} />
+          </Form.Item>
+          <Flex gap={12}>
+            <Form.Item name="input_per_m" label="输入单价（OD币/1M）" style={{ flex: 1 }}>
+              <InputNumber min={0} step={0.1} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name="output_per_m" label="输出单价（OD币/1M）" style={{ flex: 1 }}>
+              <InputNumber min={0} step={0.1} style={{ width: '100%' }} />
+            </Form.Item>
+          </Flex>
+          <Flex gap={12}>
+            <Form.Item name="cache_read_per_m" label="缓存读取（OD币/1M）" style={{ flex: 1 }}>
+              <InputNumber min={0} step={0.05} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name="cache_write_per_m" label="缓存写入（OD币/1M）" style={{ flex: 1 }}>
+              <InputNumber min={0} step={0.05} style={{ width: '100%' }} />
+            </Form.Item>
+          </Flex>
+        </Form>
+      </Modal>
+    </Flex>
+  );
+}
+
+export function GatewaySettings() {
+  return (
+    <Flex vertical gap={12}>
+      <Form.Item name={['gateway', 'enabled']} label="启用统一四端 API 网关" valuePropName="checked">
+        <Switch />
+      </Form.Item>
+      <Flex gap={12}>
+        <Form.Item
+          name={['gateway', 'api_prefix']}
+          label="统一 API 后缀 / 前缀"
+          tooltip="实时生效，无需重启。示例：/v1、/od/v1、/gateway/v1"
+          style={{ flex: 1 }}
+        >
+          <Input placeholder="/v1" spellCheck={false} />
+        </Form.Item>
+        <Form.Item
+          name={['gateway', 'public_base_url']}
+          label="对外展示域名（可选）"
+          tooltip="留空则前端自动使用当前浏览器访问域名"
+          style={{ flex: 1 }}
+        >
+          <Input placeholder="https://api.example.com" spellCheck={false} />
+        </Form.Item>
+      </Flex>
+      <Flex gap={12}>
+        <Form.Item name={['gateway', 'default_strategy']} label="默认调度策略" style={{ flex: 1 }}>
+          <Select options={STRATEGY_OPTIONS} />
+        </Form.Item>
+        <Form.Item name={['gateway', 'max_failover_attempts']} label="最大故障转移次数" style={{ flex: 1 }}>
+          <InputNumber min={1} max={10} precision={0} style={{ width: '100%' }} />
+        </Form.Item>
+      </Flex>
+      <Flex gap={12}>
+        <Form.Item name={['gateway', 'circuit_breaker_threshold']} label="熔断连续失败阈值" style={{ flex: 1 }}>
+          <InputNumber min={1} max={20} precision={0} style={{ width: '100%' }} />
+        </Form.Item>
+        <Form.Item name={['gateway', 'circuit_breaker_cooldown_sec']} label="熔断冷却时间（秒）" style={{ flex: 1 }}>
+          <InputNumber min={5} max={3600} precision={0} style={{ width: '100%' }} />
+        </Form.Item>
+        <Form.Item name={['gateway', 'request_timeout_sec']} label="上游超时（秒）" style={{ flex: 1 }}>
+          <InputNumber min={10} max={600} style={{ width: '100%' }} />
+        </Form.Item>
+      </Flex>
+      <Flex gap={12}>
+        <Form.Item name={['gateway', 'fallback_input_per_m']} label="未收录模型兜底输入价 (OD币/1M)" style={{ flex: 1 }}>
+          <InputNumber min={0} step={0.1} style={{ width: '100%' }} />
+        </Form.Item>
+        <Form.Item name={['gateway', 'fallback_output_per_m']} label="未收录模型兜底输出价 (OD币/1M)" style={{ flex: 1 }}>
+          <InputNumber min={0} step={0.1} style={{ width: '100%' }} />
+        </Form.Item>
+      </Flex>
+    </Flex>
+  );
+}

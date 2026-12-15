@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
 import { App as AntApp, Button, Checkbox, Flex, Form, Grid, Input, Modal, Select, Tabs, Typography } from 'antd';
-import { CalendarOutlined, ClockCircleOutlined, GlobalOutlined, MailOutlined, PictureOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
+import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, MailOutlined, PictureOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { appOptions, DEFAULT_PROMPT } from './shared';
 import TaskRule, { RiskFields, ruleError, systemRule, Toggle } from './TaskRule';
 import IconSettings from './IconSettings';
 import UserPermissions from './UserPermissions';
 import { RegistrationSettings, SmtpSettings } from './AuthSettings';
+import { GatewaySettings, GroupSettings, PricingSettings } from './GatewayAdmin';
 
 function Scope({ apps, children }) {
   const [scope, setScope] = useState('all');
@@ -97,6 +98,9 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
     </Form.Item> },
     { key: 'proxy', label: '代理设置', icon: <GlobalOutlined aria-hidden />, children: <Proxy apps={apps} /> },
     { key: 'risk', label: '风控设置', icon: <SafetyOutlined aria-hidden />, children: <Risk apps={apps} /> },
+    { key: 'groups', label: '账户分组', icon: <AppstoreOutlined aria-hidden />, children: <GroupSettings accounts={accounts} /> },
+    { key: 'pricing', label: '模型定价', icon: <DollarOutlined aria-hidden />, children: <PricingSettings /> },
+    { key: 'gateway', label: '网关配置', icon: <ApiOutlined aria-hidden />, children: <GatewaySettings /> },
     { key: 'auth', label: '登录与注册', icon: <UserAddOutlined aria-hidden />, children: <RegistrationSettings /> },
     { key: 'smtp', label: 'SMTP 邮件', icon: <MailOutlined aria-hidden />, children: <SmtpSettings hasPassword={Boolean(settings.smtp?.has_password)} /> },
     { key: 'tools', label: '筛选与批量操作', icon: <ToolOutlined aria-hidden />, children: tools },

@@ -2,7 +2,7 @@ import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useStat
 import {
   Alert, App as AntApp, Avatar, Button, Card, Empty, Flex, FloatButton, Layout, Modal, Result, Skeleton, Spin, Tag, Tooltip,
 } from 'antd';
-import { LogoutOutlined, PlusOutlined, SettingOutlined, UserOutlined } from '@ant-design/icons';
+import { KeyOutlined, LogoutOutlined, PlusOutlined, SettingOutlined, UserOutlined } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { DEFAULT_PROMPT } from './shared';
 import { AccountCard, Tools } from './Dashboard';
@@ -14,6 +14,7 @@ const AccountDetail = lazy(() => import('./AccountDetail'));
 const ConnectionTest = lazy(() => import('./ConnectionTest'));
 const AccountEditor = lazy(() => import('./AccountEditor'));
 const Settings = lazy(() => import('./Settings'));
+const UserKeysModal = lazy(() => import('./UserKeysModal'));
 
 function hasPermission(user, perm) {
   if (!user) return false;
@@ -75,6 +76,7 @@ export default function ODAIApp() {
   const { message } = AntApp.useApp();
   const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true, authConfig: null });
   const [avatarModal, setAvatarModal] = useState(false);
+  const [keysModal, setKeysModal] = useState(false);
   const [pickedAvatar, setPickedAvatar] = useState('');
   const [savingAvatar, setSavingAvatar] = useState(false);
 
@@ -95,6 +97,7 @@ export default function ODAIApp() {
   const handleUnauthorized = useCallback(() => {
     setPanel(null);
     setAvatarModal(false);
+    setKeysModal(false);
     setAuth((prev) => ({ ...prev, loading: false, user: null }));
     loadAuth();
   }, [loadAuth]);
@@ -111,6 +114,7 @@ export default function ODAIApp() {
   const canExecute = hasPermission(user, 'accounts:execute');
   const canManageSettings = hasPermission(user, 'settings:manage');
   const canManageUsers = hasPermission(user, 'users:manage');
+  const canManageKeys = hasPermission(user, 'keys:manage');
   const canManageAccount = canUpdate || canDelete || canExecute;
 
   const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead));
@@ -253,6 +257,9 @@ export default function ODAIApp() {
         <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
         {user && (
           <Flex justify="flex-end" align="center" gap={8} style={{ marginBottom: 16 }}>
+            {canManageKeys && (
+              <Button size="small" icon={<KeyOutlined aria-hidden />} onClick={() => setKeysModal(true)}>API 密钥</Button>
+            )}
             <Tooltip title="点击修改头像">
               <Button
                 type="text"
@@ -355,6 +362,7 @@ export default function ODAIApp() {
             batch={batch} onBatch={runAll} refreshing={refreshing} onClose={close}
             onRefresh={() => { refresh(true); accounts.forEach((a) => load(a.id, true)); }} />}
           onSaved={() => { close(); refresh(); loadAuth(); }} />}
+        {keysModal && user && canManageKeys && <UserKeysModal open={keysModal} onClose={() => setKeysModal(false)} />}
       </Suspense>
     </Layout>
   );
