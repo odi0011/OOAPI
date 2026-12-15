@@ -1,119 +1,149 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Button, ConfigProvider, Flex, Form, Modal, Select, Tag, Tooltip, Typography } from 'antd';
+import { Alert, App as AntApp, Button, Flex, Input, Modal, Segmented, Select, Tooltip, Typography } from 'antd';
 import {
-  CaretRightOutlined, CheckOutlined, CloseOutlined, CommentOutlined,
-  LoadingOutlined, ReloadOutlined, SyncOutlined,
+  CheckCircleFilled, ClockCircleOutlined, CloseCircleFilled, CompressOutlined, LoadingOutlined,
+  MessageOutlined, ReloadOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
-import { AppIcon, fmtDuration, Region } from './shared';
+import { AppIcon, fmtDuration } from './shared';
 import { ModelIcon } from './Models';
+import { api } from './api';
 
 const { Text } = Typography;
-const theme = {
-  token: { colorPrimary: '#078375', controlHeight: 40, borderRadius: 10 },
-  components: {
-    Select: { optionSelectedBg: '#ecf8f6', optionSelectedColor: '#006c61' },
-    Button: { primaryShadow: 'none' },
-  },
-};
+const modes = [
+  { value: 'regular', label: '对话测试', icon: <MessageOutlined aria-hidden /> },
+  { value: 'compact', label: 'Compact 压缩', icon: <CompressOutlined aria-hidden /> },
+];
+const protocols = [
+  { value: 'native', label: '原生流式 v2' },
+  { value: 'legacy', label: '独立接口 v1' },
+];
 
-function TestLog({ name, test, running, error, loading }) {
-  const log = useRef(null);
+function ProbeResult({ running, test, compact, error, loading, path }) {
+  const reply = test?.text || test?.response;
+  const failure = test?.error || error;
+  const ref = useRef(null);
   const follow = useRef(true);
-  const response = test?.text || test?.response;
   useEffect(() => { if (running) follow.current = true; }, [running]);
   useEffect(() => {
-    if (follow.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [test, loading, error]);
-
-  return <div className="test-log" ref={log} role="log" aria-label="连接测试日志" tabIndex={0}
-    onScroll={({ currentTarget: node }) => {
-      follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 12;
-    }}>
-    {!test ? (
-      error ? <div className="log-error">{error}</div> :
-        <div>{loading ? '正在加载模型…' : '等待开始测试'}</div>
-    ) : <>
-      {running && <div className="log-pending"><LoadingOutlined aria-hidden /> {response ? '接收响应中…' : '连接 API 中…'}</div>}
-      <div className="log-info">开始测试账号：{name}</div>
-      {(test.connected || response) && <div className="log-success">已连接到 API</div>}
-      {test.model && <div className="log-path">使用模型：{test.model}</div>}
-      <div>发送测试消息：{JSON.stringify(test.prompt)}</div>
-      {test.endpoint && <div className="log-path">{running ? `正在通过 ${test.endpoint} 测试连接` :
-        test.error ? `请求接口：${test.endpoint}` : `已通过 ${test.endpoint} 验证`}</div>}
-      {response && <><div className="log-pending">响应：</div><div className="log-reply">{response}</div></>}
-      {test.error && <div className="log-error">{test.error}</div>}
-      {!running && <div className={`log-result ${test.error ? 'log-error' : 'log-success'}`}>
-        {test.error ? <><CloseOutlined aria-hidden /> 测试失败</> : <><CheckOutlined aria-hidden /> 测试完成</>}
-        {test.duration_ms != null && ` · ${fmtDuration(test.duration_ms)}`}
-      </div>}
-    </>}
-  </div>;
+    if (follow.current && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+  }, [reply]);
+  const [state, Icon, status] = running ? ['running', LoadingOutlined,
+    reply ? '正在接收响应' : test.connected && !compact ? '已连接，等待回复' : test.status] :
+    failure ? ['error', CloseCircleFilled, error ? '模型加载失败' : compact ? '压缩未通过' : '对话失败'] :
+      test ? ['success', CheckCircleFilled, compact ? '压缩验证通过' : '对话成功'] :
+        ['idle', ClockCircleOutlined, loading ? '加载模型中…' : '等待测试'];
+  const metrics = [fmtDuration(test?.duration_ms), test?.tokens > 0 && `${test.tokens.toLocaleString()} Token`,
+    test?.credits != null && `${test.credits} 积分`].filter(Boolean);
+  return <Flex className={`probe-result is-${state}`} vertical gap={8}>
+    <Flex align="center" justify="space-between" gap={6} wrap role="status">
+      <Flex align="center" gap={7} className="probe-status"><Icon aria-hidden />{status}</Flex>
+      {test?.duration_ms != null && <Text type="secondary" className="probe-metrics">{metrics.join(' · ')}</Text>}
+    </Flex>
+    {failure && <Text type="danger" role="alert" className="probe-reply">{failure}</Text>}
+    {reply && <div ref={ref} role="log" aria-label="测试结果" tabIndex={0} className="probe-reply"
+      onScroll={({ currentTarget: el }) => { follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 20; }}>{reply}</div>}
+    {(test?.endpoint || path) && <span className="probe-path">POST {test?.endpoint || path}</span>}
+    {!test && !failure && !loading && <Text type="secondary" className="probe-tip">
+      {compact ? '收到有效的加密压缩项才算通过，不计入对话可用率。' : '发送一次提示词，结果计入最近 60 次对话测试。'}
+    </Text>}
+  </Flex>;
 }
 
 export default function ConnectionTest({ account, app, prompt, stream, outcome, onReset, onStart, onClose,
-  catalog, initialModel, onReload, icons }) {
+  catalog, initialModel, onReload, onRefresh, onManageKeys, canUpdate, icons }) {
+  const { message } = AntApp.useApp();
   const { models = [], loading = !catalog, error, selected } = catalog || {};
   const [choice, setChoice] = useState(stream?.model || initialModel);
-  const preferred = choice || account.profile?.selected_model;
-  const model = models.some((m) => m.id === preferred) ? preferred : selected || models[0]?.id;
   const [mode, setMode] = useState(stream?.mode || 'regular');
+  const [protocol, setProtocol] = useState(stream?.protocol || (app.id === 'sub2api' ? 'native' : 'legacy'));
+  const [input, setInput] = useState(stream?.prompt || prompt);
+  const [switching, setSwitching] = useState(false);
   const running = stream?.kind === 'test';
   const test = running ? stream : outcome;
   const relay = app.login_mode === 'relay';
-  const busy = !!stream || loading;
+  const keys = account.keys?.filter((item) => item.bound) || [];
+  const current = keys.find((item) => item.active);
+  const compact = mode === 'compact';
+  const path = compact ? (protocol === 'native' ? '/v1/responses' : '/v1/responses/compact') : relay ? '/v1/chat/completions' : '';
+  const unsupported = compact && !relay;
+  const model = models.some((m) => m.id === choice) ? choice : selected || models[0]?.id;
+  const busy = !!stream || switching;
+  const label = error ? '重新加载模型' : outcome?.error ? '重试' : outcome ? '再次测试' : compact ? '测试压缩' : '开始测试';
+  const refreshModels = () => { onReset(); onReload(); };
 
-  function reload() {
-    onReset();
-    onReload();
+  async function switchKey(id) {
+    setSwitching(true);
+    try {
+      await api(`/api/accounts/${account.id}/relay-keys`, { method: 'POST', body: { active_key_id: id } });
+      setChoice(undefined);
+      onReset();
+      await onRefresh();
+      await onReload(true);
+    } catch (err) { message.error(err.message); }
+    finally { setSwitching(false); }
   }
 
-  const [color, status] = running ? ['processing', '测试中'] : test?.error || error ? ['error', '失败'] :
-    test ? ['success', '已通过'] : loading ? ['default', '加载中'] : ['default', '待测试'];
-  const label = running ? '测试中…' : error || outcome ? '重试' : '开始测试';
-  const modes = [{ value: 'regular', label: '常规请求' },
-    { value: 'compact', label: 'Compact 探测', disabled: !relay, title: relay ? 'Compact 探测' : '仅适用于兼容的中转站' }];
-  const currentPrompt = test?.prompt || prompt;
-  return <ConfigProvider theme={theme}>
-    <Modal open centered title="测试账号连接" width={510} className="connection-test" onCancel={onClose}
-      footer={<Flex justify="end" gap={10}>
-        <Button onClick={onClose}>关闭</Button>
-        <Button type="primary" className={outcome && !running ? 'test-again' : undefined}
-          loading={running} disabled={!running && (busy || (!error && !model))}
-          icon={error || outcome ? <SyncOutlined aria-hidden /> : <CaretRightOutlined aria-hidden />}
-          onClick={error ? reload : () => onStart({ model, mode })}>{label}</Button>
-      </Flex>}>
-      <Flex vertical className="test-content">
-        <Flex className="test-account" align="center" gap={12}>
-          <AppIcon app={app} size={40} />
-          <Flex vertical flex={1} className="test-identity">
-            <Text strong ellipsis={{ tooltip: account.name }}>{account.name}</Text>
-            <Flex align="center" gap={6}><Text type="secondary" ellipsis>{app.short}</Text><Region app={app} /></Flex>
-          </Flex>
-          <Tag color={color} bordered={false}>{status}</Tag>
-        </Flex>
-        <Form layout="vertical" component="div" requiredMark={false}>
-          <Form.Item label="选择测试模型" htmlFor="test-model" className="model-field">
-            <Select id="test-model" showSearch loading={loading} value={test?.model || model}
-              placeholder="选择测试模型" disabled={busy || !!error} onChange={(value) => { setChoice(value); onReset(); }} virtual={false}
+  return <Modal open centered className="panel-modal connection-test" width={590} onCancel={onClose}
+    title={<Flex align="center" gap={10} className="probe-title"><AppIcon app={app} size={28} />
+      <span className="probe-heading">模型连接测试</span>
+      <Text type="secondary" ellipsis={{ tooltip: `${app.short} · ${account.name}` }} className="probe-context">{app.short} · {account.name}</Text>
+    </Flex>}
+    footer={<Flex align="center" justify="space-between" gap={8} className="probe-footer">
+      <Button type="text" icon={<ReloadOutlined aria-hidden />} disabled={busy || loading || unsupported} onClick={refreshModels}>刷新模型</Button>
+      {unsupported ? <Button onClick={() => setMode('regular')}>返回对话测试</Button> :
+        <Button type="primary" loading={running} icon={outcome ? <ReloadOutlined aria-hidden /> : <ThunderboltOutlined aria-hidden />}
+          disabled={!running && (busy || loading || (!error && (!model || !input.trim())))}
+          onClick={error ? refreshModels : () => onStart({ model, mode, prompt: input.trim(), protocol: compact ? protocol : undefined })}>
+          {running ? '测试中' : label}
+        </Button>}
+    </Flex>}>
+    <Flex vertical className="probe-form">
+      <Segmented block aria-label="测试方式" value={mode} options={modes} disabled={busy}
+        onChange={(value) => { setMode(value); onReset(); }} />
+      {unsupported ? <Alert type="info" showIcon message={`${app.short} 的当前接口不提供 Responses 压缩`}
+        description="Compact 需要支持 Responses 的中转站。请在 Sub2API 或 New API 账户中选择 OpenAI 分组的 Key 测试。" /> : <>
+        {relay && account.checkin_supported && <Flex vertical className="probe-field">
+          <Flex justify="space-between" align="center"><label htmlFor="test-key">当前 Key</label>
+            {onManageKeys && <Button type="link" disabled={busy} onClick={onManageKeys}>管理绑定</Button>}</Flex>
+          <Select id="test-key" value={current?.id} placeholder={account.key_bound ? account.credential_hint : '未绑定 Key'}
+            loading={switching} disabled={busy || !canUpdate || keys.length < 2} onChange={switchKey} virtual={false}
+            options={keys.map((item) => ({ value: item.id, label: [item.name, item.platform || item.group, item.hint,
+              item.multiplier != null && `${item.multiplier}×`].filter(Boolean).join(' · ') }))} />
+          {compact && current?.platform && current.platform !== 'openai' && <Text type="secondary" className="probe-hint">
+            当前为 {current.platform} 分组，建议切换到支持 Responses 的 OpenAI 分组。
+          </Text>}
+        </Flex>}
+        <div className={compact ? 'probe-mode' : undefined}>
+          <Flex vertical className="probe-field">
+            <label htmlFor="test-model">测试模型</label>
+            <Select id="test-model" showSearch value={test?.model || model} loading={loading} placeholder="选择模型"
+              disabled={busy || loading || !!error} virtual={false} onChange={(value) => { setChoice(value); onReset(); }}
+              prefix={model && <ModelIcon {...{ app, icons }} model={models.find((item) => item.id === model) || { id: model }} />}
               optionRender={({ data }) => <Flex align="center" gap={8}>
                 <ModelIcon app={app} icons={icons} model={data.model} /><Text ellipsis>{data.label}</Text>
                 {!relay && data.model.multiplier != null && <Text type="secondary">{data.model.multiplier}×</Text>}
               </Flex>}
               filterOption={(q, item) => `${item.label} ${item.value}`.toLowerCase().includes(q.toLowerCase())}
               options={models.map((m) => ({ value: m.id, label: m.name || m.id, title: m.id, model: m }))} />
-          </Form.Item>
-          <Form.Item label="测试模式" htmlFor="test-mode">
-            <Select id="test-mode" value={mode} options={modes} virtual={false} disabled={busy}
-              onChange={(value) => { setMode(value); onReset(); }} />
-          </Form.Item>
-        </Form>
-        <TestLog name={account.name} test={test} running={running} error={error} loading={loading} />
-        <Flex justify="space-between" align="center" gap={10} className="test-meta">
-          <Tooltip title="刷新模型列表"><Button type="text" size="small" disabled={busy} onClick={reload}
-            icon={<ReloadOutlined aria-hidden />} aria-label="刷新模型列表">刷新模型</Button></Tooltip>
-          <Text type="secondary" ellipsis={{ tooltip: currentPrompt }}><CommentOutlined aria-hidden /> 提示词：{JSON.stringify(currentPrompt)}</Text>
+          </Flex>
+          {compact && <Flex vertical className="probe-field">
+            <label htmlFor="test-protocol">压缩协议</label>
+            <Select id="test-protocol" options={protocols} virtual={false} disabled={busy} value={protocol}
+              onChange={(value) => { setProtocol(value); onReset(); }} />
+          </Flex>}
+        </div>
+        <Flex vertical className="probe-field">
+          <Flex justify="space-between" align="center"><label htmlFor="test-input">本次提示词</label>
+            {input !== prompt && <Tooltip title={prompt}><Button type="link" disabled={busy}
+              onClick={() => { setInput(prompt); onReset(); }}>恢复默认</Button></Tooltip>}
+          </Flex>
+          <Input.TextArea id="test-input" autoSize={{ minRows: 1, maxRows: 4 }} value={input} maxLength={1000}
+            status={!input.trim() ? 'error' : undefined} aria-invalid={!input.trim()} disabled={busy}
+            onChange={(event) => { setInput(event.target.value); onReset(); }} />
+          {!input.trim() && <Text type="danger" role="alert">请输入测试提示词</Text>}
         </Flex>
-      </Flex>
-    </Modal>
-  </ConfigProvider>;
+        <ProbeResult {...{ test, running, compact, error, loading, path }} />
+      </>}
+    </Flex>
+  </Modal>;
 }

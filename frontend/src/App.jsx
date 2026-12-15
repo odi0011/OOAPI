@@ -147,7 +147,8 @@ export default function ODAIApp() {
     const test = kind === 'test';
     const model = options.model || account.profile?.selected_model || undefined;
     const path = `/api/accounts/${id}/${test ? 'chat' : 'run/checkin'}/stream`;
-    const body = test ? { model, prompt: account.rules?.test?.prompt || testPrompt, mode: options.mode || 'regular' } : undefined;
+    const body = test ? { model, prompt: options.prompt || account.rules?.test?.prompt || testPrompt,
+      mode: options.mode || 'regular', protocol: options.protocol } : undefined;
     const update = (fn) => setStreams((prev) => ({ ...prev, [id]: fn(prev[id]) }));
     update(() => ({ kind, ...body, text: '', status: test ? '正在连接…' : '签到中…' }));
     let outcome;
@@ -166,13 +167,13 @@ export default function ODAIApp() {
       });
       if (test) {
         outcome = { ...body, ...result.chat, endpoint: result.run?.details?.endpoint || endpoint };
-        if (outcome.model) remember(id, outcome.model);
+        if (outcome.model && body.mode === 'regular') remember(id, outcome.model);
       } else if (result.run) {
         const level = { failed: 'error', info: 'info' }[result.run.status] || 'success';
         message[level](result.run.message || '签到完成');
       }
     } catch (err) {
-      if (test) outcome = { ...body, endpoint, status: 'failed', error: err.message };
+      if (test) outcome = { ...body, ...err.result?.chat, endpoint, status: 'failed', error: err.message };
       else message.error(err.message);
     } finally {
       if (outcome) {
@@ -204,9 +205,10 @@ export default function ODAIApp() {
     close();
     if (!panel.id) clearFilters();
     message.success(updated ? '账户已更新' : '账户已添加');
-    if (updated && account?.id) load(account.id, true);
+    if (updated && account?.id) load(account.id, true, true);
     await refresh();
-    if (account?.id && !panel.id && data.settings.auto_test_after_add) run(account, 'test', { auto: true });
+    if (account?.id && !panel.id && data.settings.auto_test_after_add &&
+        (appById.get(account.app)?.login_mode !== 'relay' || account.key_bound)) run(account, 'test', { auto: true });
   }
 
   if (auth.loading) {
@@ -279,13 +281,14 @@ export default function ODAIApp() {
           onClose={close} onSaved={saved} />}
         {panel?.type === 'detail' && detail && canManageAccount && <AccountDetail key={detail.id} account={detail}
           app={appById.get(detail.app)} initialTab={panel.tab} stream={streams[detail.id]} settings={data.settings}
-          catalog={catalogs[detail.id]} onReload={() => load(detail.id, true)}
+          catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
           canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute}
           onClose={close} onEdit={() => edit(detail)} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
         {panel?.type === 'test' && detail && canExecute && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
           prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
           icons={data.settings.model_icons} initialModel={panel.model || detail.rules?.test?.model}
-          catalog={catalogs[detail.id]} onReload={() => load(detail.id, true)}
+          catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)} onRefresh={refresh}
+          onManageKeys={canUpdate ? () => openAccount(detail, 'overview') : null} canUpdate={canUpdate}
           onReset={() => openAccount(detail, 'test')} onStart={(options) => run(detail, 'test', options)} />}
         {panel?.type === 'settings' && canManageSettings && <Settings data={data} catalogs={catalogs} onClose={close}
           user={user} canManageUsers={canManageUsers}

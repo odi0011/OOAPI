@@ -1,7 +1,7 @@
 import React from 'react';
 import { Avatar, Badge, Flex, Tag, Tooltip, Typography } from 'antd';
 
-export const DEFAULT_PROMPT = '你好，请用一句话介绍你自己';
+export const DEFAULT_PROMPT = 'ciallo~';
 
 export function fmtTime(value) {
   return value?.slice(0, 16) || '—';
