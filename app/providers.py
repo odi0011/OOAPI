@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import contextvars
 import hashlib
+import ipaddress
 import json
 import math
 import random
@@ -967,13 +968,32 @@ def _parse_relay_base(data: dict[str, Any]) -> str:
         data.get("url")
     ) or _clean_str(data.get("site"))
     if not raw:
-        raise ValueError("凭据 JSON 缺少 base_url（站点地址）")
+        raise ValueError("请输入站点地址")
+    if len(raw) > 500 or re.search(r"[\s\\?#\x00-\x1f\x7f]", raw):
+        raise ValueError("请输入有效的站点地址，不含空格、查询参数或锚点")
     if not re.match(r"^https?://", raw, re.IGNORECASE):
         raw = "https://" + raw
-    parsed = urlsplit(raw)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("base_url 格式无效")
-    return raw.rstrip("/")
+    try:
+        parsed = urlsplit(raw)
+        if not parsed.hostname or parsed.username is not None or parsed.netloc.endswith(":") or parsed.port == 0:
+            raise ValueError
+        host = parsed.hostname.encode("idna").decode("ascii")
+        if ":" in host or re.fullmatch(r"[\d.]+", host):
+            ipaddress.ip_address(host)
+        elif host != "localhost" and ("." not in host or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in host.split(".")
+        )):
+            raise ValueError
+    except (UnicodeError, ValueError):
+        raise ValueError("请输入有效的站点地址，例如 https://example.com") from None
+    return re.sub(r"/v1$", "", raw.rstrip("/"), flags=re.I)
+
+
+def normalize_api_key(value: str) -> str:
+    key = re.sub(r"^Bearer\s+", "", value.strip(), flags=re.I)
+    if not re.fullmatch(r"[!-~]{8,512}", key) or "*" in key or "..." in key:
+        raise ValueError("请输入完整的 API Key，不能包含空格或遮挡符号")
+    return key
 
 
 def _parse_newapi(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:

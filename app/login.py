@@ -81,10 +81,11 @@ _LOGIN_PROXY: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 
 
 class LoginError(Exception):
-    def __init__(self, message: str, *, status_code: int = 400) -> None:
+    def __init__(self, message: str, *, status_code: int = 400, field: str | None = None) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+        self.field = field
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +198,14 @@ def _account_base_name(profile: dict[str, Any], fallback: str) -> str:
     return fallback
 
 
+def _same_account(account: dict[str, Any], app: str, profile: dict[str, Any]) -> bool:
+    saved = account.get("profile") or {}
+    if account["app"] != app or not profile.get("uid") or str(saved.get("uid")) != str(profile["uid"]):
+        return False
+    # Relay user IDs are local to each deployment.
+    return app not in ("newapi", "sub2api") or saved.get("base_url") == profile.get("base_url")
+
+
 def _store_account(
     app: str, credential: dict[str, Any], profile: dict[str, Any], fallback_name: str
 ) -> tuple[dict[str, Any], bool]:
@@ -204,7 +213,7 @@ def _store_account(
     uid = profile.get("uid")
     if uid:
         for account in accounts:
-            if account["app"] == app and str((account.get("profile") or {}).get("uid") or "") == str(uid):
+            if _same_account(account, app, profile):
                 db.update_account(account["id"], credential=credential, profile=profile)
                 return db.get_account(account["id"]), False
     names = {account["name"] for account in accounts if account["app"] == app}
@@ -1079,15 +1088,40 @@ RELAY_UA = (
 
 
 def _normalize_relay_base(value: str) -> str:
-    base = (value or "").strip()
-    if not base:
-        raise LoginError("请填写站点地址")
-    if not re.match(r"^https?://", base, re.IGNORECASE):
-        base = "https://" + base
-    parsed = urlsplit(base)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise LoginError("站点地址格式无效")
-    return base.rstrip("/")
+    try:
+        return providers._parse_relay_base({"base_url": value})
+    except ValueError as exc:
+        raise LoginError(str(exc), field="base_url") from None
+
+
+def _relay_username(app: str, value: str) -> str:
+    value = value.strip()
+    if app == "sub2api":
+        value = re.sub(r"[\u200b-\u200d\ufeff]", "", value).replace("＠", "@").replace("。", ".").replace("．", ".")
+        user, _, domain = value.partition("@")
+        if not (re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}", user)
+                and not user.startswith(".") and not user.endswith(".") and ".." not in user
+                and "." in domain and not domain.split(".")[-1].isdigit()
+                and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part)
+                        for part in domain.split("."))):
+            raise LoginError("请输入有效的邮箱地址，例如 name@example.com", field="username")
+    if not value or len(value) > 200:
+        raise LoginError("请输入用户名或邮箱（最多 200 个字符）", field="username")
+    return value
+
+
+def _relay_login_error(status: int, message: str) -> LoginError:
+    if re.search(r"LoginRequest\.Email|invalid email (address|format)|validation for 'Email'", message, re.I):
+        return LoginError("站点未接受该邮箱，请检查邮箱格式", field="username")
+    if status in (404, 405):
+        return LoginError("未找到登录接口，请检查站点地址及中转类型", field="base_url")
+    if status == 429:
+        return LoginError("登录请求过于频繁，请稍后再试")
+    if status == 401 or re.search(r"password|invalid credentials|密码|账号或邮箱", message, re.I):
+        return LoginError("账号或密码不正确，请重新输入", field="password")
+    if re.search(r"turnstile|captcha|人机|验证码", message, re.I):
+        return LoginError("站点要求人机验证，请使用 API Key 或手动凭据")
+    return LoginError(f"站点拒绝登录（HTTP {status}），请检查账号和登录方式")
 
 
 def _relay_json(response: httpx.Response) -> tuple[Any, str]:
@@ -1201,7 +1235,7 @@ def _login_newapi(base_url: str, username: str, password: str) -> tuple[dict[str
         raise LoginError(f"登录请求失败（{type(exc).__name__}）", status_code=502) from None
     body, message = _relay_json(login_resp)
     if not _relay_success(body, login_resp):
-        raise LoginError(message or f"登录失败（HTTP {login_resp.status_code}）")
+        raise _relay_login_error(login_resp.status_code, message)
     data = body.get("data") if isinstance(body, dict) else {}
     if not isinstance(data, dict):
         data = {}
@@ -1263,11 +1297,9 @@ def _login_sub2api(base_url: str, username: str, password: str) -> tuple[dict[st
         raise LoginError(f"无法连接站点（{type(exc).__name__}）", status_code=502) from None
     body, message = _relay_json(response)
     if not isinstance(body, dict):
-        raise LoginError(f"站点返回异常（HTTP {response.status_code}），请确认是 Sub2API 站点")
-    code = body.get("code")
-    ok = (code in (0, "0", 200, "200") if code is not None else True) and 200 <= response.status_code < 300
-    if not ok:
-        raise LoginError(message or f"登录失败（HTTP {response.status_code}）")
+        raise LoginError(f"站点返回异常（HTTP {response.status_code}），请确认是 Sub2API 站点", field="base_url")
+    if not _relay_success(body, response):
+        raise _relay_login_error(response.status_code, message)
     data = body.get("data") if isinstance(body.get("data"), dict) else {}
     if data.get("requires_2fa") or data.get("requires2fa"):
         raise LoginError("该账号启用了二次验证（2FA），暂不支持自动登录，请使用手动 Token")
@@ -1341,116 +1373,186 @@ def _key_factor(item: dict[str, Any], groups: dict[str, Any] | None = None) -> f
     return None
 
 
-def _fetch_relay_keys(app: str, base_url: str, credential: dict[str, Any]) -> list[dict[str, Any]]:
-    """Fetch every active API key available to the logged-in relay account."""
-    if app == "newapi":
-        headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": RELAY_UA,
-        }
-        if credential.get("cookie"):
-            headers["Cookie"] = str(credential["cookie"])
-        if credential.get("token"):
-            headers["Authorization"] = "Bearer " + str(credential["token"])
-        if credential.get("user_id"):
-            headers["New-Api-User"] = str(credential["user_id"])
-        headers.update(credential.get("headers") or {})
-        try:
-            resp = _request("GET", base_url + "/api/token/?p=0&size=100", headers=headers)
-            body = _json_of(resp)
-        except httpx.HTTPError:
-            return []
-        if not isinstance(body, dict):
-            return []
-        data = body.get("data")
-        if isinstance(data, dict):
-            items = data.get("items") or data.get("data") or []
-        else:
-            items = data if isinstance(data, list) else []
-        if not isinstance(items, list):
-            return []
-        groups: dict[str, Any] = {}
-        try:
-            group_resp = _request("GET", base_url + "/api/user/self/groups", headers=headers)
-            group_body = _json_of(group_resp)
-            if isinstance(group_body, dict) and isinstance(group_body.get("data"), dict):
-                groups = group_body["data"]
-        except httpx.HTTPError:
-            pass
-        keys: list[dict[str, Any]] = []
-        for item in items[:80]:
-            if not isinstance(item, dict):
-                continue
-            status = item.get("status", 1)
-            if str(status).lower() not in ("1", "true", "active", "enabled"):
-                continue
-            token_id = item.get("id")
-            if token_id is None:
-                continue
-            key = ""
-            try:
-                key_resp = _request("POST", base_url + f"/api/token/{token_id}/key", headers=headers, json_body={})
-                key_body = _json_of(key_resp)
-                key_data = key_body.get("data") if isinstance(key_body, dict) else {}
-                key = str(key_data.get("key") or "").strip() if isinstance(key_data, dict) else ""
-            except httpx.HTTPError:
-                continue
-            if not key:
-                continue
-            if not key.startswith("sk-"):
-                key = "sk-" + key
-            group = item.get("group") if isinstance(item.get("group"), str) else ""
-            keys.append({
-                "id": f"newapi-{token_id}",
-                "name": str(item.get("name") or group or f"Key {len(keys) + 1}").strip()[:60],
-                "key": key,
-                "group": group,
-                "multiplier": _key_factor(item, groups),
-            })
-        return keys
+def _active_key(item: dict[str, Any]) -> bool:
+    if str(item.get("status", 1)).lower() not in ("active", "1", "true", "enabled"):
+        return False
+    group = item.get("group")
+    if isinstance(group, dict) and group.get("status") in ("disabled", "inactive", "expired"):
+        return False
+    _, expires = providers.normalize_expiry(item.get("expires_at") or item.get("expired_time"))
+    if expires and expires <= time.time():
+        return False
+    quota = _relay_factor(item.get("quota"))
+    if quota and (_relay_factor(item.get("quota_used")) or 0) >= quota:
+        return False
+    return not (item.get("unlimited_quota") is False and _relay_factor(item.get("remain_quota")) == 0)
 
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": RELAY_UA,
-        "Authorization": "Bearer " + str(credential.get("access_token") or ""),
-    }
-    headers.update(credential.get("headers") or {})
-    try:
-        response = _request("GET", base_url + "/api/v1/api-keys?page=1&page_size=100", headers=headers)
-        body = _json_of(response)
-    except httpx.HTTPError:
-        return []
-    if not isinstance(body, dict):
-        return []
-    data = body.get("data")
-    if isinstance(data, dict):
-        items = data.get("items") or data.get("data") or []
+
+def _refresh_sub2api(base: str, credential: dict[str, Any]) -> None:
+    response = _request("POST", base + "/api/v1/auth/refresh", headers={"User-Agent": RELAY_UA},
+                        json_body={"refresh_token": credential["refresh_token"]})
+    body = _json_of(response)
+    data = body.get("data") if _relay_success(body, response) else None
+    if not isinstance(data, dict) or not data.get("access_token"):
+        raise LoginError("Sub2API 登录已失效，请重新登录")
+    credential["access_token"] = data["access_token"]
+    if data.get("refresh_token"):
+        credential["refresh_token"] = data["refresh_token"]
+
+
+def _fetch_relay_keys(app: str, base_url: str, credential: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read all pages before replacing bindings. An upstream error is not an empty list."""
+    sub = app == "sub2api"
+    label = "Sub2API" if sub else "New API"
+    headers = providers._sub2api_headers(credential) if sub else providers._newapi_headers(credential)
+    headers["User-Agent"] = RELAY_UA
+    refreshed = False
+
+    def request(path: str, payload: dict | None = None) -> Any:
+        nonlocal refreshed
+
+        def send():
+            return _request("GET" if payload is None else "POST", base_url + path, headers=headers, json_body=payload)
+
+        try:
+            resp = send()
+            if resp.status_code == 401 and sub and not refreshed and credential.get("refresh_token"):
+                _refresh_sub2api(base_url, credential)
+                refreshed = True
+                headers["Authorization"] = "Bearer " + credential["access_token"]
+                resp = send()
+        except httpx.HTTPError as exc:
+            raise LoginError(f"同步 {label} Key 失败（{type(exc).__name__}），请稍后重试", status_code=502) from None
+        body = _json_of(resp)
+        if resp.status_code == 401:
+            raise LoginError(f"{label} 登录已失效，请重新登录")
+        if not _relay_success(body, resp) or "data" not in body:
+            raise LoginError(f"{label} 未能返回 Key 数据（HTTP {resp.status_code}），请检查站点和读取权限",
+                             status_code=resp.status_code if resp.status_code in (404, 405) else 502)
+        return body["data"]
+
+    items: dict[str, dict[str, Any]] = {}
+    for page in range(1, 101):
+        path = f"/api/v1/keys?page={page}&page_size=100" if sub else f"/api/token/?p={page}&page_size=100"
+        data = request(path)
+        rows = data.get("items", data.get("data")) if isinstance(data, dict) else data
+        if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get("id") for r in rows):
+            raise LoginError(f"{label} 返回的 Key 列表格式无效")
+        before = len(items)
+        items.update((str(r["id"]), r) for r in rows)
+        if not isinstance(data, dict):
+            break
+        try:
+            total, pages = int(data.get("total") or 0), int(data.get("pages") or 0)
+        except (TypeError, ValueError):
+            raise LoginError(f"{label} 返回的分页信息无效") from None
+        if (total and len(items) >= total) or (not total and page >= pages):
+            break
+        if len(items) == before or (pages and page >= pages):
+            raise LoginError(f"{label} 未返回完整的 Key 列表，请重新同步")
     else:
-        items = data if isinstance(data, list) else []
-    if not isinstance(items, list):
+        raise LoginError("Key 列表超过 100 页，未更新绑定")
+
+    active = {kid: item for kid, item in items.items() if _active_key(item)}
+    if not active:
         return []
+    try:
+        groups = request("/api/v1/groups/rates" if sub else "/api/user/self/groups")
+    except LoginError:
+        groups = None  # A site may not expose account-specific rates.
+    groups = groups if isinstance(groups, dict) else {}
+    secrets_by_id = {}
+    if not sub:
+        ids = list(active)
+        if not all(kid.isdecimal() for kid in ids):
+            raise LoginError("New API 令牌 ID 无效")
+        for start in range(0, len(ids), 100):
+            batch = ids[start:start + 100]
+            try:
+                data = request("/api/token/batch/keys", {"ids": list(map(int, batch))})
+                if isinstance(data, dict) and isinstance(data.get("keys"), dict):
+                    secrets_by_id.update(data["keys"])
+            except LoginError as exc:
+                if exc.status_code not in (404, 405):
+                    raise
+            for kid in batch:
+                if not secrets_by_id.get(kid):
+                    data = request(f"/api/token/{kid}/key", {})
+                    secrets_by_id[kid] = data.get("key") if isinstance(data, dict) else None
     keys = []
-    for item in items[:100]:
-        if not isinstance(item, dict):
-            continue
-        status = str(item.get("status") or "active").lower()
-        if status not in ("active", "1", "true", "enabled"):
-            continue
-        key = str(item.get("key") or "").strip()
-        if not key:
-            continue
+    for kid, item in active.items():
+        key = _text_of(item.get("key") if sub else secrets_by_id[kid])
+        if not key or not key.isascii() or re.search(r"[\s*]|\.\.\.", key):
+            raise LoginError(f"{label} 未提供完整的 Key，请检查读取权限或手动添加")
+        if not sub and not key.startswith("sk-"):
+            key = "sk-" + key
         group = item.get("group")
-        group_name = group.get("name") if isinstance(group, dict) else group if isinstance(group, str) else ""
+        info = group if isinstance(group, dict) else {}
+        group_name = _text_of(info.get("name") or group)
+        rate = _relay_factor(groups.get(str(item.get("group_id") or info.get("id")))) if sub else None
         keys.append({
-            "id": f"sub2api-{item.get('id', len(keys) + 1)}",
-            "name": str(item.get("name") or group_name or f"Key {len(keys) + 1}").strip()[:60],
-            "key": key,
-            "group": group_name if isinstance(group_name, str) else "",
-            "multiplier": _key_factor(item),
+            "id": f"{app}-{kid}", "key": key,
+            "name": (_text_of(item.get("name")) or group_name or f"Key {len(keys) + 1}")[:60],
+            "group": group_name, "platform": _text_of(info.get("platform")),
+            "multiplier": rate if rate is not None else _key_factor(item, groups),
         })
     return keys
+
+
+def apply_relay_keys(credential: dict[str, Any], keys: list[dict[str, Any]],
+                     key_ids: list[str] | None = None, active_id: str | None = None) -> None:
+    available = {item["id"]: item for item in keys}
+    if key_ids is None:
+        key_ids = credential.get("bound_key_ids") or []
+        if not key_ids and credential.get("api_key"):
+            key_ids = [k["id"] for k in keys if k["key"] == credential["api_key"]]
+    bound = list(dict.fromkeys(k for k in key_ids if k in available)) or list(available)[:1]
+    active_id = active_id or credential.get("active_key_id")
+    if active_id not in bound:
+        active_id = bound[0] if bound else None
+    current = available.get(active_id, {})
+    credential.update(relay_keys=keys, bound_key_ids=bound, active_key_id=active_id,
+                      api_key=current.get("key", ""), key_multiplier=current.get("multiplier"))
+
+
+def _sync_keys(app: str, credential: dict[str, Any]) -> None:
+    try:
+        keys = _fetch_relay_keys(app, credential["base_url"], credential)
+    except LoginError as exc:
+        credential["key_sync_error"] = exc.message
+        raise
+    credential.pop("key_sync_error", None)
+    known = {item["key"] for item in keys}
+    keys.extend(k for k in credential.get("relay_keys", []) if k["id"].startswith("manual-") and k["key"] not in known)
+    apply_relay_keys(credential, keys)
+
+
+_relay_locks = [threading.RLock() for _ in range(32)]
+
+
+def relay_lock(account_id: int):
+    return _relay_locks[account_id % len(_relay_locks)]
+
+
+def sync_relay_keys(account_id: int, *, initial: bool = False) -> dict[str, Any]:
+    """Internal only: the returned credential must never be serialized to the client."""
+    with relay_lock(account_id):
+        secret = db.get_account_secret(account_id)
+        if not secret:
+            raise LoginError("账户不存在", status_code=404)
+        app, credential = secret["app"], secret["credential"]
+        if app not in ("newapi", "sub2api") or not db.relay_has_session(app, credential):
+            raise LoginError("请先使用账号密码登录中转站")
+        if initial and (credential.get("api_key") or "relay_keys" in credential or credential.get("key_sync_error")):
+            return credential
+        token = _LOGIN_PROXY.set(_login_proxy_for(app, secret["profile"]))
+        try:
+            _sync_keys(app, credential)
+        finally:
+            _LOGIN_PROXY.reset(token)
+            # Keep rotated refresh tokens even if a later page fails.
+            db.update_account(account_id, credential=credential)
+        return credential
 
 
 def _relay_cookie(response: httpx.Response) -> str:
@@ -1463,43 +1565,28 @@ def _relay_cookie(response: httpx.Response) -> str:
 def relay_login(app: str, base_url: str, username: str, password: str) -> dict[str, Any]:
     if app not in ("newapi", "sub2api"):
         raise LoginError("该应用不需要中转站登录")
-    if not (username or "").strip() or not password:
-        raise LoginError("请填写账号和密码")
     base = _normalize_relay_base(base_url)
+    username = _relay_username(app, username)
+    if not password.strip() or len(password) > 500:
+        raise LoginError("请输入密码（最多 500 个字符）", field="password")
     token = _LOGIN_PROXY.set(_login_proxy_for(app, {"base_url": base}))
     try:
         if app == "newapi":
             credential, profile, fallback = _login_newapi(base, username.strip(), password)
         else:
             credential, profile, fallback = _login_sub2api(base, username.strip(), password)
-        keys = _fetch_relay_keys(app, base, credential)
-        if keys:
-            existing_credential: dict[str, Any] = {}
-            if profile.get("uid"):
-                for existing in db.list_accounts():
-                    if (
-                        existing["app"] == app
-                        and str((existing.get("profile") or {}).get("uid") or "") == str(profile.get("uid"))
-                    ):
-                        existing_secret = db.get_account_secret(existing["id"])
-                        if existing_secret:
-                            existing_credential = existing_secret.get("credential") or {}
-                        break
-            valid_ids = {str(item["id"]) for item in keys}
-            bound = [
-                str(item) for item in (existing_credential.get("bound_key_ids") or [])
-                if str(item) in valid_ids
-            ]
-            if not bound:
-                bound = [keys[0]["id"]]
-            previous_active = str(existing_credential.get("active_key_id") or "")
-            active = previous_active if previous_active in bound else bound[0]
-            active_entry = next((item for item in keys if item["id"] == active), keys[0])
-            credential["relay_keys"] = keys
-            credential["bound_key_ids"] = bound
-            credential["active_key_id"] = active
-            credential["api_key"] = active_entry["key"]
-            credential["key_multiplier"] = active_entry.get("multiplier")
+        for existing in db.list_accounts():
+            if _same_account(existing, app, profile):
+                old = db.get_account_secret(existing["id"])
+                if old:
+                    for field in ("relay_keys", "bound_key_ids", "active_key_id", "api_key", "key_multiplier"):
+                        if field in old["credential"]:
+                            credential[field] = old["credential"][field]
+                break
+        try:
+            _sync_keys(app, credential)
+        except LoginError:
+            pass  # The login succeeded. Expose the sync error separately and allow retry.
         account, created = _store_account(app, credential, profile, fallback)
     finally:
         _LOGIN_PROXY.reset(token)
