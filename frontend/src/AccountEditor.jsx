@@ -1,44 +1,54 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Button, Checkbox, Col, Collapse, Flex, Form, Grid, Image, Input, Modal, Row, Segmented, Select, Spin, Tag, Typography,
+  Alert, App as AntApp, Button, Checkbox, Col, Collapse, Empty, Flex, Form, Grid, Image,
+  Input, Modal, Row, Segmented, Spin, Tag, Typography,
 } from 'antd';
-import { LoginOutlined, ExportOutlined } from '@ant-design/icons';
-import { AppIcon, AppLabel, appOptions } from './shared';
+import { ArrowLeftOutlined, ExportOutlined, LoginOutlined, SearchOutlined } from '@ant-design/icons';
+import { AppIcon, AppLabel } from './shared';
 import { api } from './api';
 
 const required = (message) => [{ required: true, whitespace: true, message }];
-const rule = (check) => ({ validator: async (_, value) => {
-  const message = check(value?.trim() || '');
-  if (message) throw new Error(message);
-} });
-const cleanEmail = (input) => input.replace(/[\u200b-\u200d\ufeff]/g, '').replace(/＠/g, '@').replace(/[。．]/g, '.');
-const domainPart = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
-function emailError(value) {
-  const [local, domain, extra] = value.split('@');
-  if (!domain || extra != null || !/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}$/i.test(local) ||
-    local.startsWith('.') || local.endsWith('.') || local.includes('..') || !domain.includes('.') ||
-    /\.\d+$/.test(domain) || !domain.split('.').every((part) => domainPart.test(part))) {
-    return '请输入有效的邮箱地址，例如 name@example.com';
-  }
-}
+const rule = (check) => ({
+  validator: (_, value) => {
+    const error = check(value);
+    return error ? Promise.reject(new Error(error)) : Promise.resolve();
+  },
+});
+
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+const CONTROL_RE = /[\x00-\x1f\x7f]/;
+const cleanEmail = (value) => (typeof value === 'string' ? value.replace(/[\s\u3000\u200b-\u200d\ufeff]+/g, '') : value);
+
 function siteError(value) {
-  const address = /^https?:\/\//i.test(value) ? value : `https://${value}`;
-  const host = address.split('/')[2];
-  const error = '请输入有效的站点地址，例如 https://example.com';
-  if (!host || host.includes('@') || host.endsWith(':') || /[\s\\?#\x00-\x1f\x7f]/.test(value) || value.length > 500) return error;
-  try {
-    const { hostname, port } = new URL(address);
-    if (port === '0' || (/^[\d.]+(:\d+)?$/.test(host) && hostname !== host.split(':')[0])) return error;
-    if (hostname !== 'localhost' && !hostname.startsWith('[') && (!hostname.includes('.') ||
-      !hostname.split('.').every((part) => domainPart.test(part)))) return error;
-  } catch { return error; }
+  const text = (value || '').trim();
+  if (!text) return null;
+  let parsed;
+  try { parsed = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`); } catch { return '站点地址格式无效'; }
+  if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname) return '请填写有效的 http:// 或 https:// 站点地址';
+  if (parsed.username || parsed.password) return '站点地址不能包含账号密码';
+  return null;
 }
+
 function keyError(value) {
-  const key = value.replace(/^Bearer\s+/i, '');
-  if (value && (!/^[!-~]{8,512}$/.test(key) || key.includes('*') || key.includes('...'))) {
-    return '请输入完整的 API Key，不能包含空格或遮挡符号';
-  }
+  const text = (value || '').trim();
+  if (!text) return null;
+  if (/\s/.test(text) || CONTROL_RE.test(text)) return 'API Key 不能包含空格或控制字符';
+  if (text.length > 512) return 'API Key 过长';
+  return null;
 }
+
+function emailError(value) {
+  const text = cleanEmail(value || '');
+  return text && !EMAIL_RE.test(text) ? '邮箱格式不正确' : null;
+}
+
+function loginModeMeta(loginMode) {
+  if (loginMode === 'qr') return { label: '一键扫码登录', category: 'oauth', color: 'blue' };
+  if (loginMode === 'callback') return { label: '一键回调登录', category: 'oauth', color: 'cyan' };
+  if (loginMode === 'relay') return { label: 'Key / 密码登录', category: 'relay', color: 'purple' };
+  return { label: 'Cookie / 凭据', category: 'manual', color: 'default' };
+}
+
 function SiteField() {
   return <Form.Item name="base_url" label="站点地址" validateFirst rules={[...required('请输入站点地址'), rule(siteError)]}>
     <Input placeholder="https://example.com" autoComplete="off" spellCheck={false} inputMode="url" />
@@ -68,8 +78,22 @@ function ProxyFields() {
 
 function ManualFields({ app, account }) {
   return <>
+    {!account && app.login_mode === 'manual' && (
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 14 }}
+        message={`${app.short} 暂未提供公开 OAuth 一键登录接口`}
+        description="请先在官网登录并复制浏览器会话 Cookie 或 AK/SK 凭据粘贴到下方。"
+        action={app.login_url ? (
+          <Button size="small" icon={<ExportOutlined aria-hidden />} href={app.login_url} target="_blank" rel="noopener noreferrer">
+            打开官网
+          </Button>
+        ) : null}
+      />
+    )}
     <Form.Item label="账户名称" name="name" rules={required('请输入账户名称')}>
-      <Input maxLength={60} autoComplete="off" />
+      <Input maxLength={60} autoComplete="off" placeholder={app.short} />
     </Form.Item>
     <Form.Item label="凭据" name="credential" rules={account ? [] : required('请输入凭据')}>
       <Input.TextArea autoSize={{ minRows: 3, maxRows: 6 }} autoComplete="off" spellCheck={false}
@@ -136,13 +160,23 @@ function manualPayload(values, account, app) {
   return body;
 }
 
+function defaultModeForApp(item) {
+  if (!item) return 'login';
+  if (item.login_mode === 'relay') return 'relay-key';
+  if (item.login_mode === 'manual') return 'manual';
+  return 'login';
+}
+
 export default function AccountEditor({ apps, account, initialApp, onClose, onSaved }) {
   const { message } = AntApp.useApp();
   const startingApp = apps.find((item) => item.id === (account?.app || (initialApp === 'all' ? apps[0]?.id : initialApp))) || apps[0];
+  const [step, setStep] = useState(() => (account ? 'configure' : 'pick'));
   const [appId, setAppId] = useState(startingApp?.id);
-  const [mode, setMode] = useState(() => account
+  const [mode, setMode] = useState(() => (account
     ? (startingApp?.login_mode === 'relay' ? 'relay-key' : 'manual')
-    : (startingApp?.login_mode === 'relay' ? 'relay-key' : startingApp?.login_mode === 'manual' ? 'manual' : 'login'));
+    : defaultModeForApp(startingApp)));
+  const [search, setSearch] = useState('');
+  const [category, setCategory] = useState('all');
   const [busy, setBusy] = useState(false);
   const [session, setSession] = useState(null);
   const [error, setError] = useState('');
@@ -154,6 +188,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
   const app = apps.find((item) => item.id === appId) || startingApp;
   const relay = app?.login_mode === 'relay';
   const manualOnly = app?.login_mode === 'manual';
+  const oauth = app?.login_mode === 'qr' || app?.login_mode === 'callback';
   const manual = mode === 'manual' || manualOnly;
   const relayKey = relay && mode === 'relay-key';
   const finished = useRef(false);
@@ -161,20 +196,59 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
   const savedRef = useRef(onSaved);
   savedRef.current = onSaved;
 
-  function chooseApp(id) {
-    if (id === appId) return;
+  const filteredApps = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return apps.filter((item) => {
+      const meta = loginModeMeta(item.login_mode);
+      if (category !== 'all' && meta.category !== category) return false;
+      if (!q) return true;
+      return `${item.name} ${item.short} ${item.id} ${item.region}`.toLowerCase().includes(q);
+    });
+  }, [apps, search, category]);
+
+  function pickApp(id) {
     const next = apps.find((item) => item.id === id);
+    if (!next) return;
     form.resetFields();
     setAppId(id);
-    setMode(next?.login_mode === 'relay' ? 'relay-key' : next?.login_mode === 'manual' ? 'manual' : 'login');
-    if (next?.default_base_url) form.setFieldValue('base_url', next.default_base_url);
+    setMode(defaultModeForApp(next));
     setSession(null);
     setError('');
+    setStep('configure');
+    requestAnimationFrame(() => {
+      form.setFieldsValue({
+        name: '',
+        base_url: next.default_base_url || '',
+        proxy_mode: 'default',
+        proxy_url: '',
+      });
+    });
+  }
+
+  function goBack() {
+    if (busy) return;
+    if (session) {
+      if (session.id) api(`/api/login/${session.id}/cancel`, { method: 'POST' }).catch(() => {});
+      setSession(null);
+      setError('');
+      return;
+    }
+    if (!account && step === 'configure') {
+      form.resetFields();
+      setError('');
+      setStep('pick');
+    }
+  }
+
+  function closeModal() {
+    if (busy) return;
+    if (session?.id) api(`/api/login/${session.id}/cancel`, { method: 'POST' }).catch(() => {});
+    onClose();
   }
 
   function switchMode(next) {
-    const { name, base_url } = form.getFieldsValue();
-    carried.current = { name, base_url };
+    const { name, base_url, proxy_mode, proxy_url } = form.getFieldsValue();
+    carried.current = { name, base_url: base_url || app?.default_base_url || '', proxy_mode: proxy_mode || 'default', proxy_url: proxy_url || '' };
     form.resetFields();
     setMode(next);
     setError('');
@@ -241,15 +315,6 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
     timer = setTimeout(poll, 1500);
     return () => { stopped = true; clearTimeout(timer); };
   }, [session?.id, session?.status]);
-
-  function cancel() {
-    if (busy) return;
-    if (!session) { onClose(); return; }
-    if (session.id) api(`/api/login/${session.id}/cancel`, { method: 'POST' }).catch(() => {});
-    setSession(null);
-    setError('');
-    form.resetFields();
-  }
 
   async function submit(values) {
     if (busy) return;
@@ -334,76 +399,151 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
     );
   }
 
+  const canGoBack = !account && (step === 'configure' || !!session);
+  const waiting = session?.status === 'pending';
   const primary = account ? '保存' : manual ? '添加账户' : relayKey ? '验证并添加' : relay ? '登录并导入' :
     session?.status === 'error' ? '重试' : session ? '导入' : '一键登录';
-  const waiting = session?.status === 'pending';
-  const manualToggle = !account && !manualOnly && (!relay || mode !== 'relay-password');
+
+  const modalTitle = canGoBack ? (
+    <Flex align="center" gap={8}>
+      <Button type="text" size="small" icon={<ArrowLeftOutlined aria-hidden />} disabled={busy}
+        aria-label={session ? '返回上一步' : '返回选择应用'} onClick={goBack}>
+        返回
+      </Button>
+      <AppLabel app={app} />
+    </Flex>
+  ) : account ? (
+    <Flex align="center" gap={8}>
+      <span>编辑账户</span>
+      <AppLabel app={app} size={20} />
+    </Flex>
+  ) : '选择要添加的应用';
+
   return (
-    <Modal open centered className="panel-modal" title={session ? <AppLabel app={app} /> : account ? '编辑账户' : '添加账户'}
-      width={session ? 420 : 620} onCancel={cancel} closable={!busy} maskClosable={!busy}
-      footer={
+    <Modal open centered className="panel-modal" title={modalTitle}
+      width={session ? 440 : step === 'pick' ? 720 : 580}
+      onCancel={closeModal} closable={!busy} maskClosable={!busy}
+      footer={step === 'pick' ? null : (
         <Flex align="center" justify="space-between" gap={8}>
-          {account || session ? <Button onClick={cancel} disabled={busy}>{session ? '返回' : '取消'}</Button> :
-            manualToggle ? <Button type="text" disabled={busy} onClick={() => switchMode(mode === 'manual'
-              ? (relay ? 'relay-key' : 'login') : 'manual')}>
-              {mode === 'manual' ? (relay ? '返回 API Key' : '返回登录') : (relay ? '使用 JSON 凭据' : '手动填写凭据')}
-            </Button> : <span />}
-          {(!waiting || session.mode === 'callback') && <Button type="primary" loading={busy} onClick={form.submit}
-            icon={primary === '一键登录' && sm ? <LoginOutlined aria-hidden /> : undefined}>{primary}</Button>}
+          <Button onClick={canGoBack ? goBack : closeModal} disabled={busy}>
+            {canGoBack ? '返回' : '取消'}
+          </Button>
+          {(!waiting || session.mode === 'callback') && (
+            <Button type="primary" loading={busy} onClick={form.submit}
+              icon={primary === '一键登录' && sm ? <LoginOutlined aria-hidden /> : undefined}>
+              {primary}
+            </Button>
+          )}
         </Flex>
-      }>
-      <Form layout="vertical" form={form}
-        initialValues={{
-          name: account?.name,
-          base_url: account?.profile?.base_url || startingApp?.default_base_url || '',
-          proxy_mode: account?.profile?.proxy_mode || 'default',
-          proxy_url: account?.profile?.proxy_url || '',
-        }}
-        onFinish={submit} scrollToFirstError={{ focus: true }} onValuesChange={() => setError('')}
-        disabled={busy} preserve={false} requiredMark={false} autoComplete="off">
-        {session ? waiting ? <>
-          <Flex vertical align="center" gap={12} className="authorization">
-            <Image preview={false} src={`/api/login/${session.id}/qr.svg`} alt="授权二维码" width={180} height={180} />
-            {session.user_code && (
-              <Typography.Text copyable={{ text: session.user_code }}>授权码：{session.user_code}</Typography.Text>
-            )}
-            <Button href={session.auth_url} target="_blank" rel="noopener noreferrer" icon={<ExportOutlined aria-hidden />}>打开授权页</Button>
-            <Flex align="center" gap={8} role="status"><Spin size="small" />等待授权</Flex>
+      )}>
+      {step === 'pick' ? (
+        <Flex vertical gap={12}>
+          <Flex gap={8} wrap align="center">
+            <Input
+              allowClear
+              prefix={<SearchOutlined aria-hidden />}
+              placeholder="搜索 29 个平台（如 WorkBuddy、MiniMax、ZCode、New API…）"
+              aria-label="搜索应用"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              style={{ flex: 1, minWidth: 200 }}
+            />
+            <Segmented
+              aria-label="按登录方式筛选应用"
+              value={category}
+              onChange={setCategory}
+              options={[
+                { value: 'all', label: `全部 (${apps.length})` },
+                { value: 'oauth', label: '一键登录' },
+                { value: 'relay', label: '中转站' },
+                { value: 'manual', label: 'Cookie/凭据' },
+              ]}
+            />
           </Flex>
-          {session.mode === 'callback' && <Form.Item name="callback_url" label="回调链接" tooltip={session.callback_hint}
-            rules={required('请粘贴回调链接')}><Input placeholder="http://127.0.0.1:17388/authorize?..." /></Form.Item>}
-        </> : <Alert type="error" message={session.message || '登录失败'} showIcon /> : <>
-          {account ? <Form.Item label="应用"><AppLabel app={app} /></Form.Item> : manual || relay ? (
-            <Form.Item>
-              <Select value={appId} aria-label="选择应用" options={appOptions(apps)} showSearch
-                filterOption={(input, option) => String(option?.value || '').toLowerCase().includes(input.toLowerCase())
-                  || apps.find((x) => x.id === option?.value)?.name.toLowerCase().includes(input.toLowerCase())}
-                virtual={false} onChange={chooseApp} />
-            </Form.Item>
-          ) :
-            <Row gutter={[8, 8]} role="group" aria-label="选择应用" className="app-picker">
-              {apps.map((item) => (
-                <Col key={item.id} xs={12} sm={8}>
-                  <Button block className="app-choice" aria-pressed={app.id === item.id}
-                    color={app.id === item.id ? 'primary' : 'default'} variant="outlined"
-                    onClick={() => chooseApp(item.id)}>
-                    <AppIcon app={item} size={sm ? 28 : 24} />
-                    <Flex component="span" vertical align="start" gap={2}>
-                      <span>{item.short}</span><span className="choice-region">{item.region}</span>
-                    </Flex>
-                  </Button>
-                </Col>
-              ))}
-            </Row>}
-          {relay && app.id !== 'voapi' && !account && !manual && <Form.Item label="添加方式">
-            <Segmented block aria-label="中转站添加方式" value={mode} onChange={switchMode}
-              options={[{ value: 'relay-key', label: '仅 API Key' }, { value: 'relay-password', label: '账号密码登录' }]} />
-          </Form.Item>}
-          {manual ? <ManualFields app={app} account={account} /> :
-            relay ? (relayKey ? <RelayKeyFields app={app} account={account} /> : <RelayFields app={app} />) : null}
-        </>}
-        {error && <Alert type="error" showIcon message={error} />}
-      </Form>
+          {filteredApps.length ? (
+            <Row gutter={[8, 8]} role="list" aria-label="选择应用" className="app-picker"
+              style={{ maxHeight: '58vh', overflowY: 'auto', paddingRight: 2 }}>
+              {filteredApps.map((item) => {
+                const meta = loginModeMeta(item.login_mode);
+                return (
+                  <Col key={item.id} xs={12} sm={8} role="listitem">
+                    <Button block className="app-choice"
+                      aria-label={`${item.name} ${item.region} ${meta.label}`}
+                      variant="outlined" color="default"
+                      onClick={() => pickApp(item.id)}>
+                      <AppIcon app={item} size={sm ? 28 : 24} />
+                      <Flex component="span" vertical align="start" gap={2} style={{ minWidth: 0, flex: 1 }}>
+                        <Typography.Text strong ellipsis style={{ maxWidth: '100%', fontSize: 13 }}>{item.short}</Typography.Text>
+                        <Flex component="span" align="center" gap={4} wrap>
+                          <span className="choice-region">{item.region}</span>
+                          <span className="choice-region" style={{ color: meta.category === 'oauth' ? '#1677ff' : undefined }}>
+                            · {meta.label}
+                          </span>
+                        </Flex>
+                      </Flex>
+                    </Button>
+                  </Col>
+                );
+              })}
+            </Row>
+          ) : (
+            <Empty description="没有匹配的应用" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          )}
+        </Flex>
+      ) : (
+        <Form layout="vertical" form={form}
+          initialValues={{
+            name: account?.name,
+            base_url: account?.profile?.base_url || app?.default_base_url || '',
+            proxy_mode: account?.profile?.proxy_mode || 'default',
+            proxy_url: account?.profile?.proxy_url || '',
+          }}
+          onFinish={submit} scrollToFirstError={{ focus: true }} onValuesChange={() => setError('')}
+          disabled={busy} preserve={false} requiredMark={false} autoComplete="off">
+          {session ? waiting ? <>
+            <Flex vertical align="center" gap={12} className="authorization">
+              <Image preview={false} src={`/api/login/${session.id}/qr.svg`} alt="授权二维码" width={180} height={180} />
+              {session.user_code && (
+                <Typography.Text copyable={{ text: session.user_code }}>授权码：{session.user_code}</Typography.Text>
+              )}
+              <Button href={session.auth_url} target="_blank" rel="noopener noreferrer" icon={<ExportOutlined aria-hidden />}>打开授权页</Button>
+              <Flex align="center" gap={8} role="status"><Spin size="small" />等待授权</Flex>
+            </Flex>
+            {session.mode === 'callback' && <Form.Item name="callback_url" label="回调链接" tooltip={session.callback_hint}
+              rules={required('请粘贴回调链接')}><Input placeholder="http://127.0.0.1:17388/authorize?..." /></Form.Item>}
+          </> : <Alert type="error" message={session.message || '登录失败'} showIcon /> : <>
+            {!account && oauth && (
+              <Form.Item label="添加方式">
+                <Segmented block aria-label="添加方式" value={mode} onChange={switchMode} options={[
+                  { value: 'login', label: app.login_mode === 'callback' ? '一键回调登录' : '一键扫码 / OAuth 登录' },
+                  { value: 'manual', label: '手动填写凭据' },
+                ]} />
+              </Form.Item>
+            )}
+            {!account && relay && (
+              <Form.Item label="添加方式">
+                <Segmented block aria-label="中转站添加方式" value={mode} onChange={switchMode} options={[
+                  { value: 'relay-key', label: '仅 API Key' },
+                  ...(app.id !== 'voapi' ? [{ value: 'relay-password', label: '账号密码登录' }] : []),
+                  { value: 'manual', label: 'JSON 凭据' },
+                ]} />
+              </Form.Item>
+            )}
+            {!account && oauth && mode === 'login' ? (
+              <Alert
+                type="info"
+                showIcon
+                message={`点击下方「一键登录」发起 ${app.short} 官方授权`}
+                description={app.login_mode === 'callback'
+                  ? '将生成官方授权链接与二维码，完成登录后粘贴回调地址即可自动导入账户。'
+                  : '将生成官方授权二维码（或设备授权码），扫码确认后自动轮询并导入账户。'}
+              />
+            ) : manual ? <ManualFields app={app} account={account} /> :
+              relay ? (relayKey ? <RelayKeyFields app={app} account={account} /> : <RelayFields app={app} />) : null}
+          </>}
+          {error && <Alert type="error" showIcon message={error} style={{ marginTop: 12 }} />}
+        </Form>
+      )}
     </Modal>
   );
 }

@@ -158,6 +158,7 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴 CodeArts 凭据 JSON（含 AK/SK/STS 与可选 oauth_context）或 AK|SK|STS",
         "device_id": False,
         "login_mode": "manual",
+        "login_url": "https://console.huaweicloud.com/",
     },
     "monkeycode": {
         "id": "monkeycode",
@@ -169,6 +170,7 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴 Cookie（含 monkeycode_ai_session）或 JSON",
         "device_id": False,
         "login_mode": "manual",
+        "login_url": "https://monkeycode-ai.com/",
     },
     "monkeycode_global": {
         "id": "monkeycode_global",
@@ -180,6 +182,7 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴 Cookie（含 monkeycode_ai_session）或 JSON",
         "device_id": False,
         "login_mode": "manual",
+        "login_url": "https://monkeycode-ai.net/",
     },
     "zcode": {
         "id": "zcode",
@@ -213,6 +216,7 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴百度智能云 Cookie（含 BDUSS 与 bce-user-info）或 JSON",
         "device_id": False,
         "login_mode": "manual",
+        "login_url": "https://console.bce.baidu.com/",
     },
     "meoo": {
         "id": "meoo",
@@ -224,6 +228,7 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴 meoo.com 网页会话 Cookie 或 JSON",
         "device_id": False,
         "login_mode": "manual",
+        "login_url": "https://www.meoo.com/",
     },
     "modelscope": {
         "id": "modelscope",
@@ -235,6 +240,7 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴 modelscope.cn 会话 Cookie 或 JSON",
         "device_id": False,
         "login_mode": "manual",
+        "login_url": "https://modelscope.cn/",
     },
     "newapi": {
         "id": "newapi",
