@@ -41,6 +41,9 @@ APP_ORDER = (
     "monkeycode_global",
     "zcode",
     "zcode_global",
+    "dumate",
+    "meoo",
+    "modelscope",
     "newapi",
     "veloera",
     "donehub",
@@ -192,6 +195,39 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴 Z.ai ZCode 凭据 JSON（含 token / access_token）或 JWT",
         "device_id": False,
         "login_mode": "qr",
+    },
+    "dumate": {
+        "id": "dumate",
+        "short": "百度搭子",
+        "name": "百度搭子（DuMate）",
+        "region": "CN",
+        "badge": "百",
+        "icon": "/static/icons/dumate.png",
+        "credential_placeholder": "粘贴百度智能云 Cookie（含 BDUSS 与 bce-user-info）或 JSON",
+        "device_id": False,
+        "login_mode": "manual",
+    },
+    "meoo": {
+        "id": "meoo",
+        "short": "秒悟 Meoo",
+        "name": "秒悟（Meoo）",
+        "region": "CN",
+        "badge": "悟",
+        "icon": "/static/icons/meoo.png",
+        "credential_placeholder": "粘贴 meoo.com 网页会话 Cookie 或 JSON",
+        "device_id": False,
+        "login_mode": "manual",
+    },
+    "modelscope": {
+        "id": "modelscope",
+        "short": "魔搭 ModelScope",
+        "name": "魔搭社区（ModelScope）",
+        "region": "CN",
+        "badge": "魔",
+        "icon": "/static/icons/modelscope.png",
+        "credential_placeholder": "粘贴 modelscope.cn 会话 Cookie 或 JSON",
+        "device_id": False,
+        "login_mode": "manual",
     },
     "newapi": {
         "id": "newapi",
@@ -624,6 +660,12 @@ def parse_credential(
         return _parse_monkeycode(text, advanced, "https://monkeycode-ai.net")
     if app in ("zcode", "zcode_global"):
         return _parse_zcode(text, advanced, is_global=(app == "zcode_global"))
+    if app == "dumate":
+        return _parse_dumate(text, advanced)
+    if app == "meoo":
+        return _parse_cookie_site(text, advanced, "秒悟 Meoo", "https://meoo.com")
+    if app == "modelscope":
+        return _parse_cookie_site(text, advanced, "魔搭 ModelScope", "https://modelscope.cn")
     if app in NEWAPI_FAMILY_APPS:
         return _parse_newapi(text, advanced)
     if app == "sub2api":
@@ -4141,6 +4183,239 @@ def _zcode_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[
 
 
 # ---------------------------------------------------------------------------
+# 百度搭子（DuMate）/ 秒悟（Meoo）/ 魔搭（ModelScope）
+# ---------------------------------------------------------------------------
+
+_WEB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/136.0.0.0 Safari/537.36"
+)
+
+
+def _extract_cookie_string(text: str, label: str) -> str:
+    raw = text.strip()
+    if raw.startswith("{") or raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            raise ValueError(f"{label} 凭据 JSON 格式错误") from None
+        if isinstance(parsed, list):
+            parts = [f"{c['name']}={c.get('value', '')}" for c in parsed if isinstance(c, dict) and c.get("name")]
+            cookie = "; ".join(parts)
+        elif isinstance(parsed, dict):
+            if isinstance(parsed.get("cookies"), list):
+                parts = [f"{c['name']}={c.get('value', '')}" for c in parsed["cookies"] if isinstance(c, dict) and c.get("name")]
+                cookie = "; ".join(parts)
+            else:
+                cookie = _clean_str(parsed.get("cookie") or parsed.get("Cookie")) or ""
+        else:
+            cookie = ""
+    else:
+        cookie = re.sub(r"^cookie\s*:\s*", "", raw, flags=re.I).strip()
+    if not cookie or "=" not in cookie:
+        raise ValueError(f"请提供有效的 {label} 会话 Cookie")
+    return cookie
+
+
+def _parse_cookie_site(
+    text: str, advanced: dict[str, str], label: str, origin: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    cookie = _extract_cookie_string(text, label)
+    credential: dict[str, Any] = {"cookie": cookie}
+    if advanced:
+        credential["headers"] = dict(advanced)
+    return credential, {"endpoint": origin}
+
+
+def _parse_dumate(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    cookie = _extract_cookie_string(text, "百度搭子 DuMate")
+    if "BDUSS=" not in cookie:
+        raise ValueError("百度搭子 Cookie 缺少 BDUSS 字段")
+    csrf = ""
+    m = re.search(r"(?:^|;\s*)bce-user-info=([^;]+)", cookie)
+    if m:
+        try:
+            from urllib.parse import unquote
+            info_raw = unquote(m.group(1)).strip().strip('"')
+            if info_raw.startswith("{"):
+                info_obj = json.loads(info_raw)
+                csrf = _clean_str(info_obj.get("csrftoken") or info_obj.get("csrfToken") or info_obj.get("token")) or ""
+            else:
+                csrf = info_raw
+        except Exception:
+            csrf = ""
+    credential: dict[str, Any] = {"cookie": cookie, "csrftoken": csrf}
+    if advanced:
+        credential["headers"] = dict(advanced)
+    return credential, {"endpoint": "https://console.bce.baidu.com"}
+
+
+def _dumate_headers(credential: dict[str, Any]) -> dict[str, str]:
+    headers = {
+        "User-Agent": _WEB_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://console.bce.baidu.com",
+        "Referer": "https://console.bce.baidu.com/",
+        "Cookie": str(credential.get("cookie") or ""),
+        **(credential.get("headers") or {}),
+    }
+    if credential.get("csrftoken"):
+        headers["csrftoken"] = str(credential["csrftoken"])
+    return headers
+
+
+def _dumate_check_resp(code: int, body: Any, text: str) -> dict[str, Any]:
+    if code in (401, 403) or (isinstance(text, str) and "<html" in text.lower() and not isinstance(body, dict)):
+        raise ProviderError("百度搭子会话已失效，请更新 Cookie", result="AUTH_EXPIRED", details={"http": code})
+    if code < 200 or code >= 300 or not isinstance(body, dict):
+        raise ProviderError(f"百度搭子接口异常（HTTP {code}）", result="ERROR", details={"http": code})
+    msg = str(body.get("message") or body.get("msg") or "")
+    if any(k in msg for k in ("过期", "登录", "未授权")):
+        raise ProviderError(f"百度搭子会话已失效：{msg}", result="AUTH_EXPIRED")
+    if body.get("success") is False or body.get("code") not in (None, 0, 200):
+        raise ProviderError(f"百度搭子返回失败：{msg or body.get('code')}", result="ERROR")
+    res = body.get("result") if isinstance(body.get("result"), dict) else body.get("data")
+    return res if isinstance(res, dict) else body
+
+
+def _dumate_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    headers = _dumate_headers(credential)
+    c1, b1, t1 = _http("GET", "https://console.bce.baidu.com/api/dumate/app/token/get", headers)
+    _dumate_check_resp(c1, b1, t1)
+    details: dict[str, Any] = {}
+    c2, b2, _ = _http("GET", "https://console.bce.baidu.com/api/dumate/points/quota_overview", headers)
+    if c2 == 200 and isinstance(b2, dict):
+        q = b2.get("result") if isinstance(b2.get("result"), dict) else b2.get("data")
+        if isinstance(q, dict):
+            for k in ("remaining", "available", "balance", "total", "points"):
+                if isinstance(q.get(k), (int, float)) and not isinstance(q.get(k), bool):
+                    details["total_reward_credits"] = q[k]
+                    break
+    return _outcome("success", "OK", "连接正常", details)
+
+
+def _dumate_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    headers = _dumate_headers(credential)
+    c, b, t = _http("POST", "https://console.bce.baidu.com/api/dumate/points/loginBonus", headers, json_body={})
+    res = _dumate_check_resp(c, b, t)
+    msg = str(b.get("message") or b.get("msg") or "") if isinstance(b, dict) else ""
+    bonus = res.get("points") or res.get("amount") or res.get("bonus")
+    details: dict[str, Any] = {}
+    if isinstance(bonus, (int, float)) and not isinstance(bonus, bool):
+        details["reward_credits"] = bonus
+    if "已领" in msg or "already" in msg.lower():
+        return _outcome("already", "ALREADY_CHECKED_IN", msg or "今日已领取登录积分", details)
+    return _outcome("success", "CLAIMED", f"签到成功（+{bonus} 积分）" if bonus else "每日登录积分已领取", details)
+
+
+_MEOO_AUTH_CODES = {"NEED_LOGIN", "LOGIN_INVALID", "LOGIN_REQUIRED", "NOT_LOGIN", "UNAUTHORIZED"}
+
+
+def _meoo_get(path: str, credential: dict[str, Any]) -> dict[str, Any]:
+    headers = {
+        "Cookie": str(credential.get("cookie") or ""),
+        "Referer": "https://meoo.com/",
+        "Origin": "https://meoo.com",
+        "Accept": "application/json, text/plain, */*",
+        "User-Agent": _WEB_UA,
+        **(credential.get("headers") or {}),
+    }
+    code, body, _ = _http("GET", f"https://meoo.com{path}", headers)
+    err_code = str((body or {}).get("errCode") or (body or {}).get("code") or "") if isinstance(body, dict) else ""
+    data_obj = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), dict) else {}
+    if code in (401, 403) or err_code in _MEOO_AUTH_CODES or data_obj.get("need_login") is True:
+        raise ProviderError("秒悟 Meoo 会话已失效，请重新获取 Cookie", result="AUTH_EXPIRED", details={"http": code})
+    if code < 200 or code >= 300 or not isinstance(body, dict) or body.get("success") is False:
+        raise ProviderError(f"秒悟 Meoo 接口异常（HTTP {code}）", result="ERROR", details={"http": code})
+    return data_obj if data_obj else body
+
+
+def _meoo_balance(credential: dict[str, Any]) -> tuple[float | int | None, str]:
+    ent = _meoo_get("/api/mc/entitlement/get", credential)
+    acct = ((ent.get("userPointInfo") or {}).get("account") or {}) if isinstance(ent.get("userPointInfo"), dict) else {}
+    bal = acct.get("availableBalance")
+    plan = str(ent.get("planCode") or "")
+    return (bal if isinstance(bal, (int, float)) and not isinstance(bal, bool) else None), plan
+
+
+def _meoo_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    _meoo_get("/api/v1/user/me", credential)
+    bal, plan = _meoo_balance(credential)
+    details: dict[str, Any] = {}
+    if bal is not None:
+        details["total_reward_credits"] = bal
+    if plan:
+        details["plan"] = plan
+    return _outcome("success", "OK", f"连接正常（余额 {bal} 积分）" if bal is not None else "连接正常", details)
+
+
+def _meoo_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    init_data = _meoo_get("/api/mc/entitlement/init", credential)
+    for wait_sec in (0.5, 1.0, 2.0):
+        if init_data.get("initialized") is not False:
+            break
+        time.sleep(wait_sec)
+        init_data = _meoo_get("/api/mc/entitlement/init", credential)
+    bal, _ = _meoo_balance(credential)
+    granted = init_data.get("dailyLoginGranted") is True
+    amount = init_data.get("dailyLoginGrantAmount")
+    details: dict[str, Any] = {}
+    if bal is not None:
+        details["total_reward_credits"] = bal
+    if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+        details["reward_credits"] = amount
+    if granted:
+        return _outcome("success", "CLAIMED", f"每日首登积分已领取（+{amount or 0} 积分）", details)
+    return _outcome("already", "ALREADY_CHECKED_IN", f"今日首登积分已领取（当前余额 {bal}）" if bal is not None else "今日首登积分已领取", details)
+
+
+def _modelscope_headers(credential: dict[str, Any]) -> dict[str, str]:
+    return {
+        "Accept": "application/json, text/plain, */*",
+        "Cookie": str(credential.get("cookie") or ""),
+        "Referer": "https://modelscope.cn/magicube/usage?tab=earn",
+        "User-Agent": _WEB_UA,
+        **(credential.get("headers") or {}),
+    }
+
+
+def _modelscope_balance(credential: dict[str, Any]) -> float | int | None:
+    headers = _modelscope_headers(credential)
+    c1, b1, _ = _http("GET", "https://modelscope.cn/api/v1/users/login/info", headers)
+    if c1 in (401, 403) or (isinstance(b1, dict) and b1.get("Success") is False):
+        raise ProviderError("魔搭 ModelScope 会话已失效，请更新 Cookie", result="AUTH_EXPIRED", details={"http": c1})
+    c2, b2, _ = _http("GET", "https://modelscope.cn/openapi/v1/magicubes/balance", headers)
+    if c2 in (401, 403):
+        raise ProviderError("魔搭 ModelScope 会话已失效，请更新 Cookie", result="AUTH_EXPIRED", details={"http": c2})
+    if c2 < 200 or c2 >= 300 or not isinstance(b2, dict):
+        raise ProviderError(f"魔搭魔粒余额接口异常（HTTP {c2}）", result="ERROR", details={"http": c2})
+    d = b2.get("data") if isinstance(b2.get("data"), dict) else b2
+    for key in ("total_balance", "totalBalance", "available_balance", "availableBalance", "balance"):
+        val = d.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return round(float(val), 2)
+    return None
+
+
+def _modelscope_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    bal = _modelscope_balance(credential)
+    details = {"total_reward_credits": bal} if bal is not None else {}
+    return _outcome("success", "OK", f"连接正常（魔粒余额 {bal}）" if bal is not None else "连接正常", details)
+
+
+def _modelscope_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    bal = _modelscope_balance(credential)
+    details = {"total_reward_credits": bal} if bal is not None else {}
+    return _outcome(
+        "success",
+        "CLAIMED",
+        f"登录态已刷新并同步每日魔粒（当前余额 {bal}）" if bal is not None else "登录态已刷新并同步每日魔粒",
+        details,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 调度入口
 # ---------------------------------------------------------------------------
 
@@ -4186,6 +4461,14 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
             return {"total_reward_credits": st.get("points") or st.get("reward")}
         if app in ("zcode", "zcode_global"):
             bal = _zcode_extract_balance(_zcode_get("/api/v1/zcode-plan/billing/balance", credential))
+            return {"total_reward_credits": bal} if bal is not None else {}
+        if app == "dumate":
+            return {"total_reward_credits": _dumate_test(credential, profile)["details"].get("total_reward_credits")}
+        if app == "meoo":
+            bal, _ = _meoo_balance(credential)
+            return {"total_reward_credits": bal} if bal is not None else {}
+        if app == "modelscope":
+            bal = _modelscope_balance(credential)
             return {"total_reward_credits": bal} if bal is not None else {}
         if app in RELAY_APPS:
             if not relay_has_session(app, credential):
@@ -4253,6 +4536,12 @@ def run_provider(
                 return _monkeycode_test(credential, profile)
             if app in ("zcode", "zcode_global"):
                 return _zcode_test(credential, profile)
+            if app == "dumate":
+                return _dumate_test(credential, profile)
+            if app == "meoo":
+                return _meoo_test(credential, profile)
+            if app == "modelscope":
+                return _modelscope_test(credential, profile)
             if app in NEWAPI_FAMILY_APPS:
                 return _newapi_test(credential, profile, app)
             if app == "sub2api":
@@ -4276,6 +4565,12 @@ def run_provider(
                 return _monkeycode_checkin(credential, profile)
             if app in ("zcode", "zcode_global"):
                 return _zcode_checkin(credential, profile)
+            if app == "dumate":
+                return _dumate_checkin(credential, profile)
+            if app == "meoo":
+                return _meoo_checkin(credential, profile)
+            if app == "modelscope":
+                return _modelscope_checkin(credential, profile)
             if app in NEWAPI_FAMILY_APPS:
                 return _newapi_checkin(credential, profile, app)
             if app == "sub2api":
