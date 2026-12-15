@@ -19,7 +19,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -34,6 +34,7 @@ APP_ORDER = (
     "qoder_global",
     "trae",
     "trae_global",
+    "minimax_code",
     "newapi",
     "sub2api",
 )
@@ -115,6 +116,17 @@ APPS: dict[str, dict[str, Any]] = {
         "credential_placeholder": "粘贴存储凭据 JSON 或 Token",
         "device_id": True,
         "login_mode": "callback",
+    },
+    "minimax_code": {
+        "id": "minimax_code",
+        "short": "MiniMax Code",
+        "name": "MiniMax Code（海螺）",
+        "region": "CN",
+        "badge": "M",
+        "icon": "/static/icons/minimax.svg",
+        "credential_placeholder": "粘贴 OAuth 凭据 JSON（含 refresh_token / access_token）",
+        "device_id": False,
+        "login_mode": "qr",
     },
     "newapi": {
         "id": "newapi",
@@ -492,6 +504,8 @@ def parse_credential(
             default_endpoint="https://grow-normal.trae.ai",
             region="global",
         )
+    if app == "minimax_code":
+        return _parse_minimax_code(text, advanced)
     if app == "newapi":
         return _parse_newapi(text, advanced)
     if app == "sub2api":
@@ -2997,6 +3011,232 @@ def trae_login_credential(
     return credential, profile
 
 
+def _parse_minimax_code(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    access_token = ""
+    refresh_token = ""
+    expires_raw: Any = None
+    raw_obj: dict[str, Any] = {}
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            raise ValueError("MiniMax Code 凭据 JSON 格式错误") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("MiniMax Code 凭据应为 JSON 对象")
+        raw_obj = parsed
+        access_token = (
+            _clean_str(parsed.get("access_token"))
+            or _clean_str(parsed.get("accessToken"))
+            or _clean_str(parsed.get("token"))
+            or ""
+        )
+        refresh_token = (
+            _clean_str(parsed.get("refresh_token"))
+            or _clean_str(parsed.get("refreshToken"))
+            or ""
+        )
+        expires_raw = parsed.get("expires_at") or parsed.get("expiresAt")
+    else:
+        token = re.sub(r"^Bearer\s+", "", text.strip(), flags=re.I)
+        access_token = token
+
+    if not access_token and not refresh_token:
+        raise ValueError("请提供 MiniMax Code 的 access_token 或 refresh_token")
+
+    exp_str, exp_ts = normalize_expiry(expires_raw)
+    jwt_claims: dict[str, Any] = {}
+    if access_token.count(".") == 2:
+        try:
+            payload_b64 = access_token.split(".")[1]
+            payload_b64 += "=" * (-len(payload_b64) % 4)
+            decoded = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+            if isinstance(decoded, dict):
+                jwt_claims = decoded
+                if exp_ts is None and decoded.get("exp"):
+                    exp_str, exp_ts = normalize_expiry(decoded.get("exp"))
+        except Exception:
+            pass
+
+    credential: dict[str, Any] = {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_at": int(exp_ts) if exp_ts else 0,
+    }
+    if advanced:
+        credential["headers"] = dict(advanced)
+
+    profile: dict[str, Any] = {}
+    uid = _clean_str(raw_obj.get("uid")) or _clean_str(jwt_claims.get("sub")) or _clean_str(jwt_claims.get("user_id"))
+    email = _clean_str(raw_obj.get("email")) or _clean_str(jwt_claims.get("email"))
+    nickname = _clean_str(raw_obj.get("nickname")) or _clean_str(jwt_claims.get("name"))
+    if uid:
+        profile["uid"] = uid
+    if email:
+        profile["email"] = email
+    if nickname:
+        profile["nickname"] = nickname
+    if exp_str:
+        profile["expires_at"] = exp_str
+    return credential, profile
+
+
+# ---------------------------------------------------------------------------
+# MiniMax Code（海螺）
+# ---------------------------------------------------------------------------
+
+_MINIMAX_ACCOUNT_BASE = "https://account.minimax.cn"
+_MINIMAX_SIGNIN_BASE = "https://agent.minimax.cn/minimax-cloud/api/v1/signin"
+_MINIMAX_OAUTH_FORM = {
+    "client_id": "mcode-public",
+    "scope": "agent.default",
+    "audience": "agent-backend",
+}
+
+
+def _minimax_ensure_token(credential: dict[str, Any]) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+    access_token = str(credential.get("access_token") or "").strip()
+    refresh_token = str(credential.get("refresh_token") or "").strip()
+    expires_at = float(credential.get("expires_at") or 0)
+    if expires_at > 10**12:
+        expires_at /= 1000.0
+    now = time.time()
+    if access_token and (expires_at <= 0 or expires_at - 120 > now):
+        return access_token, None, None
+    if not refresh_token:
+        if access_token:
+            return access_token, None, None
+        raise ProviderError("未配置有效令牌，请重新授权 MiniMax Code", result="AUTH_EXPIRED")
+
+    form = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        **_MINIMAX_OAUTH_FORM,
+    }
+    code, body, _text = _http(
+        "POST",
+        f"{_MINIMAX_ACCOUNT_BASE}/oauth2/token",
+        {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        content=urlencode(form).encode("utf-8"),
+    )
+    if code != 200 or not isinstance(body, dict) or not isinstance(body.get("access_token"), str):
+        err_msg = ""
+        if isinstance(body, dict):
+            err_msg = str(body.get("error_description") or body.get("error") or "")
+        raise ProviderError(
+            f"刷新 MiniMax 令牌失败：{err_msg or f'HTTP {code}'}",
+            result="AUTH_EXPIRED",
+            details={"http": code, "terminal": code in (400, 401)},
+        )
+    new_access = body["access_token"].strip()
+    new_refresh = str(body.get("refresh_token") or "").strip() or refresh_token
+    expires_in = int(body.get("expires_in") or 3600)
+    new_exp = int(time.time()) + expires_in
+    cred_patch = {
+        "access_token": new_access,
+        "refresh_token": new_refresh,
+        "expires_at": new_exp,
+    }
+    prof_patch = {"expires_at": _format_ts(new_exp)}
+    return new_access, cred_patch, prof_patch
+
+
+def _minimax_call(action: str, token: str, credential: dict[str, Any]) -> dict[str, Any]:
+    url = f"{_MINIMAX_SIGNIN_BASE}/{action}?timezone_id={quote('Asia/Shanghai', safe='')}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        **(credential.get("headers") or {}),
+    }
+    if action == "claim":
+        code, body, _text = _http("POST", url, headers, json_body={})
+    else:
+        code, body, _text = _http("GET", url, headers)
+    if code == 401:
+        raise ProviderError("MiniMax 令牌已失效，请重新授权", result="AUTH_EXPIRED", details={"http": 401})
+    if code == 429:
+        raise ProviderError("请求过于频繁，请稍后重试", result="RATE_LIMITED", details={"http": 429, "retryable": True})
+    if code != 200 or not isinstance(body, dict):
+        raise ProviderError(f"MiniMax 签到接口异常（HTTP {code}）", result="ERROR", details={"http": code})
+    base_resp = body.get("base_resp") if isinstance(body.get("base_resp"), dict) else {}
+    if base_resp.get("code") not in (None, 0):
+        raise ProviderError(
+            f"MiniMax 拒绝请求（{base_resp.get('code')}）：{base_resp.get('msg') or '未知错误'}",
+            result="ERROR",
+            details={"code": base_resp.get("code")},
+        )
+    data = body.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _minimax_summarize(data: dict[str, Any]) -> dict[str, Any]:
+    days = data.get("days") if isinstance(data.get("days"), list) else []
+    today = next((d for d in days if isinstance(d, dict) and d.get("is_today")), None)
+    st = today.get("status") if isinstance(today, dict) else None
+    claimed_total = sum(
+        int(d.get("points") or 0) + int(d.get("bonus_points") or 0)
+        for d in days
+        if isinstance(d, dict) and d.get("status") == 1
+    )
+    return {
+        "claimable": st == 2,
+        "day_no": today.get("day_no") if isinstance(today, dict) else None,
+        "today_status": st,
+        "today_points": today.get("points") if isinstance(today, dict) else None,
+        "bonus_points": today.get("bonus_points") if isinstance(today, dict) else None,
+        "expire_at_ms": today.get("expire_at_ms") if isinstance(today, dict) else None,
+        "total_reward_credits": claimed_total if days else None,
+    }
+
+
+def _minimax_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    token, cred_patch, prof_patch = _minimax_ensure_token(credential)
+    data = _minimax_call("status", token, credential)
+    summary = _minimax_summarize(data)
+    state = "今日可签" if summary["claimable"] else "今日已签"
+    pts = summary.get("today_points")
+    msg = f"连接正常 · {state}" + (f"（今日 {pts} 积分）" if pts is not None else "")
+    out = _outcome("success", "OK", msg, summary)
+    if cred_patch:
+        out["_credential_patch"] = cred_patch
+    if prof_patch:
+        out["_profile_patch"] = prof_patch
+    return out
+
+
+def _minimax_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    token, cred_patch, prof_patch = _minimax_ensure_token(credential)
+    status_data = _minimax_call("status", token, credential)
+    panel = _minimax_summarize(status_data)
+    if not panel["claimable"]:
+        pts = panel.get("today_points")
+        msg = "今日已签到" + (f"（+{pts} 积分）" if pts is not None else "")
+        out = _outcome("already", "ALREADY_CHECKED_IN", msg, panel)
+    else:
+        claim_data = _minimax_call("claim", token, credential)
+        claim_result = claim_data.get("claim_result")
+        pts = claim_data.get("points") if claim_data.get("points") is not None else panel.get("today_points")
+        day_no = claim_data.get("day_no") if claim_data.get("day_no") is not None else panel.get("day_no")
+        details = {
+            **panel,
+            "claim_result": claim_result,
+            "reward_credits": pts,
+            "day_no": day_no,
+            "expire_at_ms": claim_data.get("expire_at_ms") or panel.get("expire_at_ms"),
+        }
+        if claim_result == 1:
+            msg = f"签到成功，领取 +{pts} 积分" + (f"（第 {day_no} 天）" if day_no is not None else "")
+            out = _outcome("success", "CLAIMED", msg, details)
+        elif claim_result == 2:
+            out = _outcome("already", "ALREADY_CHECKED_IN", "今日已签到", details)
+        else:
+            raise ProviderError(f"MiniMax 签到返回未确认状态（claim_result={claim_result}）", result="ERROR", details=details)
+    if cred_patch:
+        out["_credential_patch"] = cred_patch
+    if prof_patch:
+        out["_profile_patch"] = prof_patch
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 调度入口
 # ---------------------------------------------------------------------------
@@ -3017,6 +3257,17 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
             return {"total_reward_credits": data.get("total_reward_credits")}
         if app in ("trae", "trae_global"):
             return {"credits": _trae_test(credential, profile)["details"].get("credits")}
+        if app == "minimax_code":
+            token, cred_patch, prof_patch = _minimax_ensure_token(credential)
+            if cred_patch:
+                from . import db as _db
+                _db.update_account(
+                    account["id"],
+                    credential={**credential, **cred_patch},
+                    profile={**profile, **(prof_patch or {})},
+                )
+            summary = _minimax_summarize(_minimax_call("status", token, credential))
+            return {"total_reward_credits": summary.get("total_reward_credits")}
         if app in ("newapi", "sub2api"):
             if not relay_has_session(app, credential):
                 return {}
@@ -3075,6 +3326,8 @@ def run_provider(
                 return _qoder_test(credential, profile)
             if app in ("trae", "trae_global"):
                 return _trae_test(credential, profile)
+            if app == "minimax_code":
+                return _minimax_test(credential, profile)
             if app == "newapi":
                 return _newapi_test(credential, profile)
             if app == "sub2api":
@@ -3090,6 +3343,8 @@ def run_provider(
                 return _qoder_checkin(credential, profile)
             if app in ("trae", "trae_global"):
                 return _trae_checkin(credential, profile)
+            if app == "minimax_code":
+                return _minimax_checkin(credential, profile)
             if app == "newapi":
                 return _newapi_checkin(credential, profile)
             if app == "sub2api":

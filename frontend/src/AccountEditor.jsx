@@ -327,6 +327,9 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
         {session ? waiting ? <>
           <Flex vertical align="center" gap={12} className="authorization">
             <Image preview={false} src={`/api/login/${session.id}/qr.svg`} alt="授权二维码" width={180} height={180} />
+            {session.user_code && (
+              <Typography.Text copyable={{ text: session.user_code }}>授权码：{session.user_code}</Typography.Text>
+            )}
             <Button href={session.auth_url} target="_blank" rel="noopener noreferrer" icon={<ExportOutlined aria-hidden />}>打开授权页</Button>
             <Flex align="center" gap={8} role="status"><Spin size="small" />等待授权</Flex>
           </Flex>

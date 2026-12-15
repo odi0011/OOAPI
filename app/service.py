@@ -228,6 +228,16 @@ def _run_with_risk(
                 timeout=timeout,
                 metrics=metrics,
             )
+            cred_patch = outcome.pop("_credential_patch", None)
+            prof_patch = outcome.pop("_profile_patch", None)
+            if isinstance(cred_patch, dict) or isinstance(prof_patch, dict):
+                next_cred = {**secret["credential"], **cred_patch} if isinstance(cred_patch, dict) else None
+                next_prof = {**secret["profile"], **prof_patch} if isinstance(prof_patch, dict) else None
+                db.update_account(secret["id"], credential=next_cred, profile=next_prof)
+                if next_cred is not None:
+                    secret["credential"] = next_cred
+                if next_prof is not None:
+                    secret["profile"] = next_prof
             break
         except providers.ProviderError as exc:
             last_error = exc

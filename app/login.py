@@ -127,6 +127,8 @@ def _public_session(session: dict[str, Any]) -> dict[str, Any]:
     }
     if session["auth_url"]:
         view["auth_url"] = session["auth_url"]
+    if session.get("user_code"):
+        view["user_code"] = session["user_code"]
     if session["status"] == "success":
         view["account"] = session["account"]
         view["updated"] = session["updated"]
@@ -900,6 +902,71 @@ def _trae_bind_device(
 # ---------------------------------------------------------------------------
 
 
+def _start_minimax_code() -> tuple[str, dict[str, Any]]:
+    resp = _request(
+        "POST",
+        "https://account.minimax.cn/oauth2/device/code",
+        data={
+            "client_id": "mcode-public",
+            "scope": "agent.default",
+            "audience": "agent-backend",
+        },
+        headers={"Accept": "application/json"},
+    )
+    body = _json_of(resp)
+    if resp.status_code != 200 or not isinstance(body, dict) or not body.get("device_code"):
+        raise LoginError("获取 MiniMax Code 设备授权码失败，请稍后重试")
+    auth_url = str(body.get("verification_uri_complete") or body.get("verification_uri") or "").strip()
+    if not auth_url:
+        raise LoginError("MiniMax Code 未返回授权链接")
+    return auth_url, {
+        "device_code": str(body["device_code"]),
+        "user_code": str(body.get("user_code") or "").strip(),
+    }
+
+
+def _poll_minimax_code(secret: dict[str, Any]) -> dict[str, Any] | None:
+    device_code = str(secret.get("device_code") or "")
+    if not device_code:
+        raise LoginError("授权会话缺少 device_code")
+    resp = _request(
+        "POST",
+        "https://account.minimax.cn/oauth2/token",
+        data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": device_code,
+            "client_id": "mcode-public",
+            "scope": "agent.default",
+            "audience": "agent-backend",
+        },
+        headers={"Accept": "application/json"},
+    )
+    body = _json_of(resp)
+    if resp.status_code == 200 and isinstance(body, dict) and isinstance(body.get("access_token"), str):
+        payload = json.dumps(
+            {
+                "access_token": body["access_token"],
+                "refresh_token": body.get("refresh_token") or "",
+                "expires_at": int(time.time()) + int(body.get("expires_in") or 3600),
+            }
+        )
+        credential, profile = providers.parse_credential("minimax_code", payload)
+        return {
+            "credential": credential,
+            "profile": profile,
+            "fallback_name": "MiniMax Code 用户",
+        }
+    err = str(body.get("error") or "") if isinstance(body, dict) else ""
+    if err in ("authorization_pending", "slow_down"):
+        return None
+    if err == "expired_token":
+        raise LoginError("MiniMax 授权码已过期，请重新发起")
+    if err == "access_denied":
+        raise LoginError("已拒绝 MiniMax 授权")
+    desc = str(body.get("error_description") or err or f"HTTP {resp.status_code}") if isinstance(body, dict) else f"HTTP {resp.status_code}"
+    raise LoginError(f"MiniMax 授权失败：{desc}")
+
+
 def start_login(app: str) -> dict[str, Any]:
     token = _with_login_proxy(app)
     try:
@@ -912,6 +979,9 @@ def start_login(app: str) -> dict[str, Any]:
         elif app in ("trae", "trae_global"):
             auth_url, secret = _start_trae(app == "trae_global")
             mode = "callback"
+        elif app == "minimax_code":
+            auth_url, secret = _start_minimax_code()
+            mode = "qr"
         else:
             raise LoginError("不支持的应用")
     finally:
@@ -924,6 +994,7 @@ def start_login(app: str) -> dict[str, Any]:
         "status": "pending",
         "mode": mode,
         "auth_url": auth_url,
+        "user_code": secret.get("user_code") or "",
         "secret": secret,
         "created_at": now,
         "expires_at": now + SESSION_SECONDS,
@@ -971,6 +1042,9 @@ def poll_login(login_id: str) -> dict[str, Any]:
         if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
             result = _poll_workbuddy(app, secret)
             fallback_name = "WorkBuddy 用户"
+        elif app == "minimax_code":
+            result = _poll_minimax_code(secret)
+            fallback_name = "MiniMax Code 用户"
         else:
             result = _poll_qoder(app == "qoder_global", secret)
             fallback_name = "Qoder 用户"
