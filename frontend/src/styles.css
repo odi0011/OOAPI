@@ -10,7 +10,7 @@
 body { background: var(--pale); -webkit-font-smoothing: antialiased; }
 ::selection { background: #dbe6ff; }
 .shell { min-height: 100vh; min-height: 100dvh; }
-.dashboard { width: 100%; padding: 22px 24px 124px; }
+.dashboard { width: 80%; margin-inline-start: 20%; padding: 22px 24px 124px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .panel-actions.ant-float-btn { inset-inline-end: 22px; inset-block-end: max(22px, env(safe-area-inset-bottom)); width: 46px; height: 46px; }
 .app-filter-menu { max-width: calc(100vw - 24px); }
@@ -28,7 +28,7 @@ body { background: var(--pale); -webkit-font-smoothing: antialiased; }
 
 /* Account card */
 .account-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 414px), 1fr));
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr));
   gap: 18px; grid-auto-rows: 1fr; align-items: stretch;
 }
 .account-grid > * { min-width: 0; }
@@ -266,7 +266,7 @@ body { background: var(--pale); -webkit-font-smoothing: antialiased; }
   .account-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 767px) {
-  .dashboard { padding: 14px; height: calc(100dvh - 64px - env(safe-area-inset-bottom)); flex: none; overflow-y: auto; }
+  .dashboard { width: 100%; margin-inline-start: 0; padding: 14px; height: calc(100dvh - 64px - env(safe-area-inset-bottom)); flex: none; overflow-y: auto; }
   .account-grid { gap: 14px; }
   .account-grid .add-account.ant-btn { min-height: 268px; }
   .panel-actions.ant-float-btn { inset-inline-end: 14px; inset-block-end: calc(10px + env(safe-area-inset-bottom)); width: 44px; height: 44px; }
