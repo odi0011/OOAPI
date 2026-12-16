@@ -171,6 +171,9 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
         details["response"] = response
         return {"status": "success", "result": "OK", "message": response, "details": details}
     except chat.ChatError as exc:
+        if exc.details.get('terminal'):
+            status = 'info' if exc.result in ('BUSY', 'COOLDOWN') else 'failed'
+            raise providers.ProviderError(exc.message, status=status, result=exc.result, details={**details, **exc.details}) from None
         if "HTTP 429" in exc.message:
             raise providers.ProviderError(exc.message, result="RATE_LIMITED", details=details) from None
         if any(marker in exc.message for marker in ("HTTP 5", "ConnectError", "Timeout", "ProxyError")):
@@ -391,7 +394,7 @@ def run_account_job(
                 "RATE_LIMITED",
                 "RISK_REJECTED",
             )
-            if risk_flag and cooldown_sec > 0:
+            if risk_flag and cooldown_sec > 0 and not details.get('cooldown_until'):
                 reason = str(details.get("cooldown_reason") or raw_message[:120])
                 until = time.time() + cooldown_sec
                 db.set_cooldown(account_id, until, reason)

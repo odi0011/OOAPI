@@ -90,6 +90,9 @@ def tick() -> None:
             if not due(rule, now):
                 continue
             aid = account["id"]
+            if (kind == 'test' and rule.get('test_type') == 'model' and account['app'] in ('qoder', 'qoder_global')
+                    and db.model_backoff(aid)):
+                continue
             if kind == "checkin" and rule.get("skip_checked") and (db.get_account(aid) or {}).get("checked_today"):
                 continue
             if db.claim_schedule_mark(aid, kind, day, slot):

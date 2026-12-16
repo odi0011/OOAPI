@@ -590,6 +590,8 @@ def _chat_sse(account_id: int, body: ChatBody):
         started = time.monotonic()
         requests = 0
         error = ""
+        failure = 'ERROR'
+        error_details = {}
         try:
             if relay_compact:
                 events = chat.compact_probe(account_id, model, prompt, body.protocol)
@@ -617,11 +619,14 @@ def _chat_sse(account_id: int, body: ChatBody):
                 raise chat.ChatError("模型未返回内容")
         except chat.ChatError as exc:
             error = exc.message
+            failure, error_details = exc.result, exc.details
         except Exception as exc:
             logging.getLogger("signin_panel.chat").exception("chat failed")
             error = f"模型测试失败（{type(exc).__name__}）"
         duration_ms = int((time.monotonic() - started) * 1000)
         status = "failed" if error else "success"
+        if failure in ('BUSY', 'COOLDOWN'):
+            status = 'info'
         tokens = usage.get("tokens") if type(usage.get("tokens")) is int else 0
         credits = usage.get("credits") if type(usage.get("credits")) in (int, float) else None
         metrics = {"requests": requests, "latency_ms": duration_ms}
@@ -629,7 +634,7 @@ def _chat_sse(account_id: int, body: ChatBody):
             metrics["tokens"] = tokens
         if credits is not None:
             metrics["credits"] = credits
-        details = {"model": model, "mode": body.mode, "endpoint": endpoint, "prompt": prompt,
+        details = {**error_details, "model": model, "mode": body.mode, "endpoint": endpoint, "prompt": prompt,
                    "response": response_text, "description": prompt[:200], "error": error, "metrics": metrics}
         kind = "compact" if compact else "chat" if requests else "test"
         if kind == "chat":
@@ -641,7 +646,7 @@ def _chat_sse(account_id: int, body: ChatBody):
         else:
             result = {"model": model, "prompt": prompt, "response": response_text, "status": status,
                       "error": error, "duration_ms": duration_ms, "tokens": tokens, "credits": credits}
-        run = db.insert_run(account_id, kind, "manual", status, "ERROR" if error else "OK",
+        run = db.insert_run(account_id, kind, "manual", status, failure if error else "OK",
                             error or response_text, details, duration_ms)
         yield "data: " + json_lib.dumps({"type": "error" if error else "done", "message": error,
                                          "chat": result, "run": run}, ensure_ascii=False) + "\n\n"

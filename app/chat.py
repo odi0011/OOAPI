@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes, padding as sym_padding, seria
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import db, login, providers, relay_http, relay_keys as relay_util
+from . import db, login, providers, qoder_limits, relay_http, relay_keys as relay_util
 
 APP_DIR = Path(__file__).resolve().parent
 QODER_BASEPROMPT = APP_DIR / "qoder_baseprompt.json"
@@ -42,6 +42,7 @@ TRAE_CATALOG_CN = APP_DIR / "trae_catalog_cn.json"
 TRAE_CATALOG_INTL = APP_DIR / "trae_catalog_intl.json"
 
 _models_lock = threading.Lock()
+_qoder_busy: set[int] = set()
 _models_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
 _relay_routes_cache: dict[int, tuple[float, dict[str, list[str]], tuple[tuple[str, Any], ...]]] = {}
 MODELS_TTL = 600
@@ -58,10 +59,13 @@ def job_transport(proxy: str | None, timeout: float):
 
 
 class ChatError(Exception):
-    def __init__(self, message: str, *, field: str | None = None) -> None:
+    def __init__(self, message: str, *, field: str | None = None, result: str = 'ERROR',
+                 details: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.message = message
         self.field = field
+        self.result = result
+        self.details = details or {}
 
 
 def _clean(value: Any) -> str:
@@ -635,12 +639,14 @@ def _stream_openai_sse(
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
     total = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
-    credits = usage.get("credits") or usage.get("credit")
+    credits = usage.get('credits', usage.get('credit'))
     yield {
         "type": "usage",
         "tokens": total,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
+        'cache_read_tokens': usage['prompt_tokens_details'].get('cached_tokens', 0)
+        if isinstance(usage.get('prompt_tokens_details'), dict) else 0,
         "credits": credits,
     }
 
@@ -796,6 +802,12 @@ def _qoder_cosy(
     return QoderCosy(uid, nickname, token, refresh)
 
 
+def _qoder_check(payload: Any, status: int, retry_after: str | None = None) -> None:
+    notice = qoder_limits.classify(payload, status, retry_after)
+    if notice:
+        raise ChatError(notice.message, result=notice.result, details=notice.details)
+
+
 def _qoder_models(
     app: str, credential: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -813,16 +825,17 @@ def _qoder_models(
         except httpx.HTTPError as exc:
             last_error = f"{type(exc).__name__}"
             continue
-        if resp.status_code >= 400:
-            last_error = f"HTTP {resp.status_code}：{resp.text[:200]}"
-            if resp.status_code in (401, 402, 403, 429):
-                break
+        if 400 <= resp.status_code < 500:
+            _qoder_check(resp.text, resp.status_code, resp.headers.get('Retry-After'))
+        if not resp.is_success:
+            last_error = f"HTTP {resp.status_code}"
             continue
         try:
             payload = resp.json()
         except ValueError:
             last_error = "模型清单不是 JSON"
             continue
+        _qoder_check(payload, resp.status_code)
         rows = payload.get("chat") if isinstance(payload, dict) else None
         models = []
         if isinstance(rows, list):
@@ -878,8 +891,6 @@ def _qoder_build_chat_body(
         if message["role"] == "user" and message["content"]:
             prompt = message["content"]
             break
-    temple_messages = template.get("messages") or []
-    template_system = temple_messages[0] if temple_messages and isinstance(temple_messages[0], dict) else None
     if system_text is not None:
         final_messages = [{"role": "system", "content": system_text}, *norm]
     else:
@@ -943,26 +954,12 @@ def _qoder_chat_stream(
 ) -> Iterator[dict[str, Any]]:
     global_region = _qoder_is_global(credential, profile)
     cosy = _qoder_cosy(app, credential, profile)
-    meta = {
-        "key": model,
-        "display_name": model,
-        "is_vl": False,
-        "is_reasoning": False,
-        "max_input_tokens": 180000,
-    }
-    try:
-        for item in _qoder_models(app, credential, profile, settings):
-            if item.get("id") == model:
-                meta = {
-                    "key": model,
-                    "display_name": item.get("name") or model,
-                    "is_vl": False,
-                    "is_reasoning": bool(item.get("is_reasoning")),
-                    "max_input_tokens": int(item.get("context_length") or 180000),
-                }
-                break
-    except ChatError:
-        pass
+    account_id = profile.get('_account_id')
+    with _models_lock:
+        cached = _models_cache.get(account_id)
+    # A known model does not require an extra catalog request for each probe.
+    meta = next((m for m in cached[1] if m.get('id') == model), {}) if cached else {}
+    meta = {**meta, 'max_input_tokens': meta.get('context_length') or 180000}
     body_obj = _qoder_build_chat_body(model, meta, messages)
     raw_json = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":"))
     encoded = _qoder_encode(raw_json.encode("utf-8"))
@@ -972,28 +969,25 @@ def _qoder_chat_stream(
     usage: dict[str, Any] = {}
     sent_reasoning = ""
     last_error = ""
-    for host in _qoder_gateway_hosts(global_region):
+    # Only fail over on pre-connect errors. Never replay an accepted generation.
+    for host in _qoder_gateway_hosts(global_region)[:2]:
         url = host + "/algo/api/v2/service/pro/sse/agent_chat_generation?Encode=1"
         try:
             with _client(180, proxy) as client:
                 yield {"type": "request"}
                 with client.stream("POST", url, headers=headers, content=encoded) as resp:
-                    if resp.status_code >= 400:
-                        raw = resp.read().decode("utf-8", "replace")
-                        if resp.status_code == 401:
-                            raise ChatError("Qoder 登录态已失效（HTTP 401），请重新登录")
-                        raise ChatError(
-                            f"Qoder 上游返回 HTTP {resp.status_code}：{raw[:240]}"
-                        )
-                    if resp.is_success:
-                        yield {"type": "connected"}
+                    retry_after = resp.headers.get('Retry-After')
+                    if not resp.is_success:
+                        _qoder_check(resp.read().decode('utf-8', 'replace'), resp.status_code, retry_after)
+                        raise ChatError(f'Qoder 返回 HTTP {resp.status_code}', details={'terminal': True})
+                    yield {"type": "connected"}
+                    error_event = False
                     for line in resp.iter_lines():
                         if not line:
                             continue
                         text = line.strip()
                         if text.startswith("event:"):
-                            if text[6:].strip().startswith("error"):
-                                raise ChatError("Qoder 上游返回错误事件")
+                            error_event = text[6:].strip().startswith('error')
                             continue
                         if not text or text.startswith(":"):
                             continue
@@ -1009,39 +1003,23 @@ def _qoder_chat_stream(
                             continue
                         if not isinstance(outer, dict):
                             continue
-                        if "statusCodeValue" in outer and outer.get("statusCodeValue") not in (200, "200", None):
-                            detail = outer.get("body")
-                            detail_text = str(detail)
-                            if '"code":"112"' in detail_text or '"code":112' in detail_text or "pricingUrl" in detail_text:
-                                raise ChatError(
-                                    "当前 Qoder 账号没有可用模型权益/订阅（上游 code 112），请确认账号套餐状态后重试"
-                                )
-                            if "10605" in detail_text or "isQueued" in detail_text:
-                                raise ChatError(
-                                    "Qoder 上游队列限流（code 10605 / p4 排队中），请稍后重试或切换其他模型"
-                                )
-                            raise ChatError(
-                                f"Qoder 上游错误（{outer.get('statusCodeValue')}）：{detail_text[:200]}"
-                            )
-                        inner_raw = outer.get("body")
+                        inner_raw = outer.get('body', outer)
                         if inner_raw is None:
-                            if outer.get("success") is False:
-                                raise ChatError(
-                                    f"Qoder 上游错误：{outer.get('message') or outer.get('msg') or text[:160]}"
-                                )
+                            _qoder_check(outer, 200, retry_after)
                             continue
                         if inner_raw == "[DONE]":
                             break
                         try:
                             inner = json.loads(inner_raw) if isinstance(inner_raw, str) else inner_raw
                         except ValueError:
+                            _qoder_check(outer, 200, retry_after)
                             continue
                         if not isinstance(inner, dict):
                             continue
-                        if inner.get("error"):
-                            err = inner.get("error")
-                            msg = err.get("message") if isinstance(err, dict) else str(err)
-                            raise ChatError(f"Qoder 错误：{msg}")
+                        if error_event or outer.get('statusCodeValue') not in (None, 200, '200') or not inner.get('choices') or inner.get('error'):
+                            _qoder_check({**outer, 'body': inner}, 200, retry_after)
+                            if error_event or outer.get('statusCodeValue') not in (None, 200, '200'):
+                                raise ChatError('Qoder 上游返回错误事件', details={'terminal': True})
                         if isinstance(inner.get("usage"), dict):
                             usage = inner["usage"]
                         for choice in inner.get("choices") or []:
@@ -1065,21 +1043,20 @@ def _qoder_chat_stream(
                             content = delta.get("content")
                             if isinstance(content, str) and content:
                                 yield {"type": "delta", "text": content}
+                    if error_event:
+                        raise ChatError('Qoder 上游返回错误事件', details={'terminal': True})
             break
-        except httpx.HTTPError as exc:
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             last_error = f"{type(exc).__name__}"
             continue
-        except ChatError as exc:
-            if "登录态" in exc.message or "HTTP 4" in exc.message:
-                raise
-            last_error = exc.message
-            continue
+        except httpx.HTTPError as exc:
+            raise ChatError(f'Qoder 对话中断（{type(exc).__name__}）', result='NETWORK', details={'terminal': True}) from None
     else:
-        raise ChatError(f"Qoder 对话请求失败：{last_error or '连接失败'}")
+        raise ChatError(f'Qoder 连接失败（{last_error}）', result='NETWORK', details={'terminal': True})
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
     total = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
-    credits = usage.get("credits") or usage.get("credit") or usage.get("original_credits")
+    credits = usage.get('credits', usage.get('credit', usage.get('original_credits')))
     yield {
         "type": "usage",
         "tokens": total,
@@ -1851,6 +1828,40 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
     return models
 
 
+def _guarded_qoder(secret: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any],
+                   model: str, messages: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    aid, app = secret['id'], secret['app']
+    with _models_lock:
+        if aid in _qoder_busy:
+            raise ChatError('Qoder 已有对话进行中，请稍后再试', result='BUSY', details={'terminal': True})
+        _qoder_busy.add(aid)
+    try:
+        hold = db.model_backoff(aid)
+        if hold:
+            left = max(1, int(hold['until_ts'] - time.time()))
+            raise ChatError(f"{hold['reason']}；对话冷却剩余 {left} 秒", result='COOLDOWN',
+                            details={'terminal': True, 'cooldown_until': hold['until_ts']})
+        try:
+            received = False
+            for event in _qoder_chat_stream(app, secret['credential'], profile, settings, model, messages):
+                received |= event['type'] == 'delta' and bool(event.get('text'))
+                yield event
+            if not received:
+                raise ChatError('Qoder 未返回对话内容', details={'terminal': True})
+            db.clear_model_backoff(aid)
+        except ChatError as exc:
+            risk = db.resolve_risk(settings, app)
+            risk.update(db.effective_rule(settings, secret, 'test').get('risk') or {})
+            until = db.defer_model(aid, exc.result, exc.message, risk['cooldown_sec'], exc.details.get('retry_after_sec', 0))
+            if until:
+                end = time.strftime('%m-%d %H:%M', time.gmtime(until + 8 * 3600))
+                exc.details.update(cooldown_until=until, recovery=f'已暂停模型请求至 {end}（北京时间），签到不受影响')
+            raise
+    finally:
+        with _models_lock:
+            _qoder_busy.discard(aid)
+
+
 def chat_stream_for_account_messages(
     account_id: int, model: str, messages: list[dict[str, Any]]
 ) -> Iterator[dict[str, Any]]:
@@ -1864,7 +1875,7 @@ def chat_stream_for_account_messages(
     if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
         yield from _wb_chat_stream(app, credential, profile, settings, model, messages)
     elif app in ("qoder", "qoder_global"):
-        yield from _qoder_chat_stream(app, credential, profile, settings, model, messages)
+        yield from _guarded_qoder(secret, profile, settings, model, messages)
     elif app in ("trae", "trae_global"):
         yield from _trae_chat_stream(app, credential, profile, settings, model, messages)
     elif app in ("zcode", "zcode_global"):

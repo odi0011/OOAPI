@@ -731,6 +731,14 @@ def init_db() -> None:
                 FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS model_backoff (
+                account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                result TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                until_ts REAL NOT NULL,
+                failures INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS chats (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 account_id INTEGER NOT NULL,
@@ -979,6 +987,8 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
     except sqlite3.Error:
         chat_row = None
     account["latest_chat"] = row_to_chat(chat_row) if chat_row else None
+    if row['app'] in ('qoder', 'qoder_global'):
+        account['model_backoff'] = model_backoff(row['id'], conn=conn)
     return account
 
 
@@ -1073,6 +1083,8 @@ def update_account(
     values.append(account_id)
     with db() as conn:
         conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", values)
+        if credential is not None:
+            conn.execute("DELETE FROM model_backoff WHERE account_id=? AND result IN ('AUTH_EXPIRED','NO_ENTITLEMENT','FORBIDDEN')", (account_id,))
 
 
 def delete_account(account_id: int) -> bool:
@@ -1180,6 +1192,42 @@ def cleanup_marks(keep_days: int = 7) -> None:
             "DELETE FROM schedule_marks WHERE day < date('now', ?)",
             (f"-{int(keep_days)} days",),
         )
+
+
+def model_backoff(account_id: int, *, conn: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+    if conn is None:
+        with db() as current:
+            return model_backoff(account_id, conn=current)
+    row = conn.execute("SELECT result,reason,until_ts FROM model_backoff WHERE account_id=? AND until_ts>?",
+                       (account_id, time.time())).fetchone()
+    return dict(row) if row else None
+
+
+def defer_model(account_id: int, result: str, reason: str, configured: float, retry_after: int) -> float | None:
+    from .qoder_limits import delay
+
+    with db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute('SELECT * FROM model_backoff WHERE account_id=?', (account_id,)).fetchone()
+        now = time.time()
+        failures = 1
+        if row and row['result'] == result and row['until_ts'] > now - 86400:
+            failures += row['failures']
+        seconds = delay(result, failures, configured, retry_after)
+        if not seconds:
+            return None
+        until = max(now + seconds, row['until_ts'] if row else 0)
+        conn.execute('''INSERT INTO model_backoff(account_id,result,reason,until_ts,failures)
+                        SELECT id,?,?,?,? FROM accounts WHERE id=?
+                        ON CONFLICT(account_id) DO UPDATE SET result=excluded.result, reason=excluded.reason,
+                        until_ts=excluded.until_ts, failures=excluded.failures''',
+                     (result, reason[:180], until, failures, account_id))
+        return until
+
+
+def clear_model_backoff(account_id: int) -> None:
+    with db() as conn:
+        conn.execute('DELETE FROM model_backoff WHERE account_id=? AND until_ts<=?', (account_id, time.time()))
 
 
 def set_cooldown(account_id: int, until_ts: float, reason: str) -> None:
