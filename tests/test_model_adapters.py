@@ -1,4 +1,6 @@
+import asyncio
 import json
+import secrets
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +9,8 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from app import auth, db, gateway_db, gateway_protocols, main, model_registry as registry, platform_db, pricing
+from app import (auth, chat, db, gateway_api, gateway_db, gateway_protocols, gateway_router, main,
+                 model_registry as registry, platform_db, pricing)
 
 
 class ModelAdaptersTest(unittest.TestCase):
@@ -79,8 +82,44 @@ class ModelAdaptersTest(unittest.TestCase):
         self.assertEqual(body['choices'][0]['message']['content'], '')
         res = gateway_protocols.format_openai_responses('id', 'deepseek-flash', '', {'prompt_tokens': 1}, tool_calls=list(calls.values()))
         self.assertEqual(res['output'][0]['type'], 'function_call')
+        self.assertEqual(res['output'][0]['call_id'], 'call_1')
         self.assertIn('function_call', gateway_protocols.stream_end_chunks('openai_responses', 'id', 'deepseek-flash', '', {'prompt_tokens': 1}, 0, tool_calls=list(calls.values()))[0] + ''.join(gateway_protocols.stream_end_chunks('openai_responses', 'id', 'deepseek-flash', '', {}, 0, tool_calls=list(calls.values()))))
         self.assertIn('"tool_use"', ''.join(gateway_protocols.stream_end_chunks('claude', 'id', 'deepseek-flash', '', {}, 0, tool_calls=list(calls.values()))))
+        calls2 = {}
+        gateway_protocols.merge_tool_deltas(calls2, [{'index': 0, 'function': {'name': 'lookup', 'arguments': '{'}}])
+        self.assertTrue(calls2[0]['id'].startswith('call_'))
+
+    def test_tool_choice_normalization_and_wb_mapping(self):
+        self.assertEqual(gateway_protocols.normalize_tool_choice('required'), 'required')
+        self.assertEqual(gateway_protocols.normalize_tool_choice({'type': 'function', 'name': 'lookup'}),
+                         {'type': 'function', 'function': {'name': 'lookup'}})
+        with self.assertRaises(ValueError):
+            gateway_protocols.normalize_tool_choice({'type': 'function'})
+        with self.assertRaises(ValueError):
+            gateway_protocols.normalize_tool_choice('unknown')
+        req = gateway_protocols.parse_openai_responses({
+            'model': 'deepseek-flash', 'input': 'hi',
+            'tools': [{'type': 'function', 'name': 'lookup', 'parameters': {}}],
+            'tool_choice': {'type': 'function', 'name': 'lookup'},
+        })
+        self.assertEqual(req.tool_choice, {'type': 'function', 'function': {'name': 'lookup'}})
+        claude = gateway_protocols.parse_claude_messages({
+            'model': 'deepseek-flash', 'max_tokens': 32, 'messages': [{'role': 'user', 'content': 'hi'}],
+            'tools': [{'name': 'lookup', 'input_schema': {}}], 'tool_choice': {'type': 'tool', 'name': 'lookup'},
+        })
+        self.assertEqual(claude.tool_choice, {'type': 'function', 'function': {'name': 'lookup'}})
+        self.assertEqual(gateway_protocols.parse_claude_messages({
+            'model': 'deepseek-flash', 'max_tokens': 32, 'messages': [{'role': 'user', 'content': 'hi'}],
+            'tool_choice': {'type': 'any'},
+        }).tool_choice, 'required')
+        tools = [{'type': 'function', 'function': {'name': 'lookup'}}, {'type': 'function', 'function': {'name': 'other'}}]
+        opts = chat._wb_chat_options({'tools': tools, 'tool_choice': {'type': 'function', 'function': {'name': 'lookup'}}})
+        self.assertEqual(opts['tool_choice'], 'required')
+        self.assertEqual([t['function']['name'] for t in opts['tools']], ['lookup'])
+        self.assertEqual(tools[0]['function']['name'], 'lookup')
+        self.assertNotIn('tool_choice', chat._wb_chat_options({'tool_choice': {'type': 'function'}}))
+        self.assertEqual(gateway_protocols.format_openai_chat(
+            'id', 'deepseek-flash', 'ok', {'prompt_tokens': 1}, reasoning_content='think')['choices'][0]['message']['reasoning_content'], 'think')
 
 
 class WalletSocketTest(unittest.TestCase):
@@ -109,3 +148,97 @@ class WalletSocketTest(unittest.TestCase):
                     self.assertEqual(closed.exception.code, 4401)
                 finally:
                     client.close()
+
+
+class GatewayToolsRoundtripTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name)
+        self.enterContext(patch.multiple(db, DATA_DIR=path, DB_PATH=path / 'panel.db'))
+        self.enterContext(patch.object(gateway_router, 'health_tracker', gateway_router.HealthTracker()))
+        db.init_db()
+        gateway_db.ensure_tables()
+        platform_db.ensure_tables()
+        db.save_settings({'auth': {'registration_enabled': True, 'require_email_verification': False}})
+        self.password = secrets.token_urlsafe(18)
+        self.admin = auth.register_user('tool-admin', self.password)
+        self.uid = auth.register_user('tool-user', self.password)['id']
+        self.aid = db.create_account('codebuddy_ai', 'demo', {}, {})
+        self.gid = gateway_db.create_group({'name': 'tools', 'members': [
+            {'account_id': self.aid, 'model_routes': {'deepseek-flash': 'deepseek-v4.1-flash'}},
+        ]})['id']
+        platform_db.adjust_user_balance(self.uid, 5)
+        self.key, self.raw = gateway_db.create_gateway_key(self.uid, {'group_id': self.gid, 'name': 'tools'})
+        self.key['group_strategy'] = 'smart'
+
+    def info(self, model='deepseek-flash'):
+        return gateway_router.validate_gateway_request(self.raw, client_ip='127.0.0.1', model=model)
+
+    @staticmethod
+    async def upstream(aid, req):
+        yield {'type': 'reasoning', 'text': 'thinking '}
+        yield {'type': 'tool_calls', 'calls': [{'index': 0, 'id': 'call_1', 'type': 'function',
+                                                'function': {'name': 'lookup', 'arguments': '{"code":'}}]}
+        yield {'type': 'tool_calls', 'calls': [{'index': 0, 'function': {'arguments': '"xyz"}'}}]}
+        yield {'type': 'usage', 'usage': {'prompt_tokens': 10, 'completion_tokens': 5}}
+
+    def run_request(self, req):
+        req.extra = {}
+        async def run():
+            with patch.object(gateway_api, '_stream_ide_bridge', self.upstream):
+                response = await gateway_api._execute_nonstream(req, self.info(), '127.0.0.1')
+                return response.status_code, json.loads(response.body)
+        return asyncio.run(run())
+
+    def test_openai_responses_and_claude_tool_roundtrip(self):
+        chat_req = gateway_protocols.parse_openai_chat({
+            'model': 'deepseek-flash', 'messages': [{'role': 'user', 'content': 'lookup xyz'}],
+            'tools': [{'type': 'function', 'function': {'name': 'lookup', 'parameters': {}}}],
+            'tool_choice': {'type': 'function', 'function': {'name': 'lookup'}},
+        })
+        status, body = self.run_request(chat_req)
+        self.assertEqual(status, 200)
+        message = body['choices'][0]['message']
+        self.assertEqual(body['choices'][0]['finish_reason'], 'tool_calls')
+        self.assertEqual(message['reasoning_content'], 'thinking ')
+        self.assertEqual(message['tool_calls'][0]['id'], 'call_1')
+        self.assertEqual(message['tool_calls'][0]['function']['arguments'], '{"code":"xyz"}')
+
+        responses_req = gateway_protocols.parse_openai_responses({
+            'model': 'deepseek-flash', 'input': 'lookup xyz',
+            'tools': [{'type': 'function', 'name': 'lookup', 'parameters': {}}],
+            'tool_choice': {'type': 'function', 'name': 'lookup'},
+        })
+        status, body = self.run_request(responses_req)
+        self.assertEqual(status, 200)
+        self.assertEqual(body['output'][0]['type'], 'function_call')
+        self.assertEqual(body['output'][0]['call_id'], 'call_1')
+
+        claude_req = gateway_protocols.parse_claude_messages({
+            'model': 'deepseek-flash', 'max_tokens': 64,
+            'messages': [{'role': 'user', 'content': 'lookup xyz'}],
+            'tools': [{'name': 'lookup', 'input_schema': {}}],
+            'tool_choice': {'type': 'tool', 'name': 'lookup'},
+        })
+        status, body = self.run_request(claude_req)
+        self.assertEqual(status, 200)
+        self.assertEqual(body['stop_reason'], 'tool_use')
+        self.assertEqual(body['content'][0]['type'], 'tool_use')
+        self.assertEqual(body['content'][0]['name'], 'lookup')
+
+    def test_stream_reasoning_and_tools(self):
+        req = gateway_protocols.parse_openai_chat({
+            'model': 'deepseek-flash', 'messages': [{'role': 'user', 'content': 'lookup xyz'}],
+            'stream': True, 'tools': [{'type': 'function', 'function': {'name': 'lookup', 'parameters': {}}}],
+        })
+        req.extra = {'reasoning_effort': 'low'}
+        async def run():
+            with patch.object(gateway_api, '_stream_ide_bridge', self.upstream):
+                response = await gateway_api._execute_stream(req, self.info(), '127.0.0.1')
+                return ''.join([part async for part in response.body_iterator])
+        content = asyncio.run(run())
+        self.assertIn('"reasoning_content": "thinking "', content)
+        self.assertIn('"tool_calls"', content)
+        self.assertIn('"finish_reason": "tool_calls"', content)
+        self.assertIn('[DONE]', content)

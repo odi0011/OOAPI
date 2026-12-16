@@ -536,6 +536,32 @@ def _wb_models(
     return models
 
 
+def _wb_chat_options(options: dict[str, Any] | None) -> dict[str, Any]:
+    opts = dict(options or {})
+    choice = opts.get('tool_choice')
+    if isinstance(choice, dict) and choice.get('type') == 'function':
+        fn = choice.get('function') if isinstance(choice.get('function'), dict) else {}
+        name = fn.get('name') or choice.get('name')
+        if isinstance(name, str) and name.strip():
+            name = name.strip()
+            tools = opts.get('tools')
+            if isinstance(tools, list):
+                selected = [t for t in tools if isinstance(t, dict)
+                            and isinstance(t.get('function'), dict)
+                            and t['function'].get('name') == name]
+                if selected:
+                    opts['tools'] = selected
+            opts['tool_choice'] = 'required'
+        else:
+            opts.pop('tool_choice', None)
+    elif isinstance(choice, str):
+        if choice not in ('auto', 'none', 'required'):
+            opts.pop('tool_choice', None)
+    elif choice is not None:
+        opts.pop('tool_choice', None)
+    return opts
+
+
 def _wb_chat_stream(
     app: str,
     credential: dict[str, Any],
@@ -555,19 +581,20 @@ def _wb_chat_stream(
         normalized.append({**turn, 'role': role, 'content': message.get('content') or ''})
     if global_region and (not normalized or normalized[0].get("role") != "system"):
         normalized.insert(0, {"role": "system", "content": "You are a helpful assistant."})
+    opts = _wb_chat_options(options)
     payload = {
         "model": model,
         "messages": normalized,
         "stream": True,
         "max_tokens": 512,
-        **(options or {}),
+        **opts,
     }
     headers = _wb_chat_headers(app, credential, accept="text/event-stream")
     if not global_region:
         headers["User-Agent"] = "WorkBuddy/5.5.6 WorkBuddy/5.5.6"
     url = _wb_chat_base(app, credential) + "/v2/chat/completions"
     proxy = _proxy_for(app, profile)
-    yield from _stream_openai_sse(url, headers, payload, proxy, on_reasoning=bool(options))
+    yield from _stream_openai_sse(url, headers, payload, proxy, on_reasoning=True)
 
 
 def _stream_openai_sse(

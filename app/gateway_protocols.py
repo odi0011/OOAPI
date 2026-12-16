@@ -88,9 +88,9 @@ def merge_tool_deltas(calls: dict[int, dict], fragments: list[dict]) -> None:
         index = fragment.get('index', pos)
         if type(index) is not int or index < 0:
             continue
-        call = calls.setdefault(index, {'type': 'function', 'function': {'name': '', 'arguments': ''}})
+        call = calls.setdefault(index, {'id': f'call_{uuid.uuid4().hex[:24]}', 'type': 'function', 'function': {'name': '', 'arguments': ''}})
         if fragment.get('id'):
-            call['id'] = fragment['id']
+            call['id'] = str(fragment['id'])
         fn = fragment.get('function') or {}
         if fn.get('name') and not call['function']['name']:
             call['function']['name'] = str(fn['name'])
@@ -115,6 +115,26 @@ def _extract_text(content: Any) -> str:
 # ---------------------------------------------------------------------------
 # Inbound Parsers（四端请求 -> 统一内部格式）
 # ---------------------------------------------------------------------------
+
+
+def normalize_tool_choice(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if value not in ('auto', 'none', 'required'):
+            raise ValueError('tool_choice 仅支持 auto、none、required 或指定函数')
+        return value
+    if isinstance(value, dict):
+        kind = value.get('type')
+        if kind == 'function':
+            fn = value.get('function') if isinstance(value.get('function'), dict) else {}
+            name = fn.get('name') or value.get('name')
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError('tool_choice 缺少函数名')
+            return {'type': 'function', 'function': {'name': name.strip()}}
+        if kind in ('auto', 'none', 'required'):
+            return kind
+    raise ValueError('tool_choice 仅支持 auto、none、required 或指定函数')
 
 
 def parse_openai_chat(body: dict[str, Any]) -> CanonicalRequest:
@@ -205,7 +225,7 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
         tools=[{'type': 'function', 'function': {k: v for k, v in t.items() if k != 'type'}}
                if t.get('type') == 'function' and 'function' not in t else t
                for t in body.get('tools') or [] if isinstance(t, dict)] or None,
-        tool_choice=body.get('tool_choice'),
+        tool_choice=normalize_tool_choice(body.get('tool_choice')),
     )
 
 
@@ -318,6 +338,25 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
                         },
                     }
                 )
+    raw_choice = body.get('tool_choice')
+    tool_choice: Any = None
+    if raw_choice is not None:
+        if not isinstance(raw_choice, dict):
+            raise ValueError('Claude tool_choice 应为对象')
+        kind = raw_choice.get('type')
+        if kind == 'auto':
+            tool_choice = 'auto'
+        elif kind == 'any':
+            tool_choice = 'required'
+        elif kind == 'none':
+            tool_choice = 'none'
+        elif kind == 'tool':
+            name = str(raw_choice.get('name') or '').strip()
+            if not name:
+                raise ValueError('Claude tool_choice 缺少函数名')
+            tool_choice = {'type': 'function', 'function': {'name': name}}
+        else:
+            raise ValueError('不支持的 Claude tool_choice 类型')
     stop = body.get("stop_sequences")
     return CanonicalRequest(
         protocol="claude",
@@ -329,6 +368,7 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
         max_tokens=body.get("max_tokens"),
         stop=list(stop) if isinstance(stop, list) else None,
         tools=tools or None,
+        tool_choice=tool_choice,
     )
 
 
@@ -437,8 +477,11 @@ def format_openai_chat(
     *,
     tool_calls: list[dict[str, Any]] | None = None,
     finish_reason: str = "stop",
+    reasoning_content: str = "",
 ) -> dict[str, Any]:
     msg: dict[str, Any] = {"role": "assistant", "content": text}
+    if reasoning_content:
+        msg["reasoning_content"] = reasoning_content
     if tool_calls:
         msg["tool_calls"] = tool_calls
     return {
@@ -661,6 +704,18 @@ def stream_delta_chunk(protocol: str, req_id: str, model: str, delta_text: str) 
             "created": int(time.time()),
             "model": model,
             "choices": [{"index": 0, "delta": {"content": delta_text}, "finish_reason": None}],
+        }
+    )
+
+
+def stream_reasoning_chunk(req_id: str, model: str, text: str) -> str:
+    return sse_data(
+        {
+            "id": req_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "delta": {"reasoning_content": text}, "finish_reason": None}],
         }
     )
 

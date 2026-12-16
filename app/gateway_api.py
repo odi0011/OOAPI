@@ -40,7 +40,7 @@ async def _call_relay_nonstream(
     req: proto.CanonicalRequest,
     settings: dict[str, Any],
     timeout_sec: float,
-) -> tuple[str, list[dict[str, Any]] | None, str, dict[str, int]]:
+) -> tuple[str, list[dict[str, Any]] | None, str, dict[str, int], str]:
     candidates = chat.relay_route_candidates(secret["id"], req.model)
     if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
@@ -81,7 +81,8 @@ async def _call_relay_nonstream(
         text = str(msg.get("content") or "")
         tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else None
         finish = str((choices[0].get("finish_reason") or "stop")) if choices else "stop"
-        return text, tool_calls, finish, _extract_usage(data.get("usage"))
+        reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        return text, tool_calls, finish, _extract_usage(data.get("usage")), reasoning
     if last_err is not None:
         raise last_err
     raise router.GatewayError("上游中转站没有可用调度渠道", status_code=502, code="upstream_no_key")
@@ -138,6 +139,9 @@ async def _stream_relay(
                         if fragment.get('tool_calls'):
                             emitted = True
                             yield {'type': 'tool_calls', 'calls': fragment['tool_calls']}
+                        reasoning = fragment.get('reasoning_content') or fragment.get('reasoning')
+                        if isinstance(reasoning, str) and reasoning:
+                            yield {'type': 'reasoning', 'text': reasoning}
                         delta = fragment.get("content")
                         if delta:
                             emitted = True
@@ -169,6 +173,8 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
                     loop.call_soon_threadsafe(queue.put_nowait, {"type": "delta", "text": str(ev["text"])})
                 elif ev.get('type') == 'tool_calls':
                     loop.call_soon_threadsafe(queue.put_nowait, ev)
+                elif ev.get('type') == 'reasoning' and ev.get('text'):
+                    loop.call_soon_threadsafe(queue.put_nowait, {'type': 'reasoning', 'text': str(ev['text'])})
                 elif ev.get("type") == "usage":
                     loop.call_soon_threadsafe(queue.put_nowait, {"type": "usage", "usage": _extract_usage(ev),
                                                                "credits": ev.get('credits')})
@@ -262,13 +268,15 @@ async def _execute_nonstream(
         pending = False
         native = _upstream_request(req, member)
         credits = None
+        reasoning = ''
         try:
             _reserve(req, key_info, aid, req_id, upstream_model=native.model)
             pending = True
             if secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api":
-                text, tool_calls, finish, usage = await _call_relay_nonstream(secret, native, settings, timeout_sec)
+                text, tool_calls, finish, usage, reasoning = await _call_relay_nonstream(secret, native, settings, timeout_sec)
             else:
                 chunks: list[str] = []
+                reasoning_parts: list[str] = []
                 calls = {}
                 usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
                 async for ev in _stream_ide_bridge(aid, native):
@@ -276,10 +284,13 @@ async def _execute_nonstream(
                         chunks.append(ev["text"])
                     elif ev['type'] == 'tool_calls':
                         proto.merge_tool_deltas(calls, ev['calls'])
+                    elif ev['type'] == 'reasoning':
+                        reasoning_parts.append(ev['text'])
                     elif ev["type"] == "usage":
                         usage = ev["usage"]
                         credits = ev.get('credits')
                 text, tool_calls = ''.join(chunks), list(calls.values())
+                reasoning = ''.join(reasoning_parts)
                 finish = 'tool_calls' if tool_calls else 'stop'
 
             if not text.strip() and not tool_calls:
@@ -289,7 +300,7 @@ async def _execute_nonstream(
             if usage["prompt_tokens"] == 0:
                 usage["prompt_tokens"] = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
             if usage["completion_tokens"] == 0:
-                usage["completion_tokens"] = proto.estimate_tokens(text + (json.dumps(tool_calls) if tool_calls else ''))
+                usage["completion_tokens"] = proto.estimate_tokens(reasoning + text + (json.dumps(tool_calls) if tool_calls else ''))
 
             bill = pricing.calculate_request_billing(
                 key_info["group_id"], aid, req.model,
@@ -328,7 +339,8 @@ async def _execute_nonstream(
             elif req.protocol == "plain":
                 body = proto.format_plain_response(req_id, req.model, text, usage, cost_od)
             else:
-                body = proto.format_openai_chat(req_id, req.model, text, usage, tool_calls=tool_calls, finish_reason=finish)
+                body = proto.format_openai_chat(req_id, req.model, text, usage, tool_calls=tool_calls, finish_reason=finish,
+                                                reasoning_content=reasoning if req.protocol == 'openai' else '')
             return JSONResponse(body, headers={"X-ODAI-Cost-OD": f"{cost_od:.8f}", "X-ODAI-Protocol": req.protocol})
         except gateway_db.SettlementError as exc:
             return JSONResponse(proto.format_protocol_error(req.protocol, str(exc), status_code=exc.status_code),
@@ -395,6 +407,7 @@ async def _execute_stream(
             native = _upstream_request(req, member)
             credits = None
             chunks: list[str] = []
+            reasoning_parts: list[str] = []
             usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
             try:
                 reserved_tokens = _reserve(req, key_info, aid, req_id, upstream_model=native.model)
@@ -408,6 +421,19 @@ async def _execute_stream(
                     if ev["type"] == "usage":
                         usage = ev["usage"]
                         credits = ev.get('credits')
+                        continue
+                    if ev['type'] == 'reasoning':
+                        reasoning_parts.append(ev['text'])
+                        if req.protocol == 'openai':
+                            chars += len(ev['text'])
+                            if chars > reserved_tokens * 3:
+                                reserved_tokens = _reserve(req, key_info, aid, req_id, chars // 3 + 256, upstream_model=native.model)
+                            if not started:
+                                started = True
+                                ttft_ms = int((time.monotonic() - t0) * 1000)
+                                for s in proto.stream_start_chunks(req.protocol, req_id, req.model):
+                                    yield s
+                            yield proto.stream_reasoning_chunk(req_id, req.model, ev['text'])
                         continue
                     if ev['type'] in ('tool_calls', 'delta'):
                         chars += len(ev['text']) if ev['type'] == 'delta' else len(json.dumps(ev['calls']))
@@ -434,7 +460,8 @@ async def _execute_stream(
                 if usage["prompt_tokens"] == 0:
                     usage["prompt_tokens"] = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
                 if usage["completion_tokens"] == 0:
-                    usage["completion_tokens"] = proto.estimate_tokens(full_text + (json.dumps(list(calls.values())) if calls else ''))
+                    usage["completion_tokens"] = proto.estimate_tokens(
+                        ''.join(reasoning_parts) + full_text + (json.dumps(list(calls.values())) if calls else ''))
                 bill = pricing.calculate_request_billing(
                     key_info["group_id"], aid, req.model,
                     key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, upstream_model=native.model, **usage,
