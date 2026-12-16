@@ -108,25 +108,41 @@ def catalog(app: str, rows: list[dict[str, Any]], routes: dict[str, str] | None 
     return out
 
 
-def directory(accounts: list[dict[str, Any]], cached: dict[int, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+def directory(accounts: list[dict[str, Any]], cached: dict[int, list[dict[str, Any]]],
+              routes: dict[int, dict[str, str]] | None = None) -> list[dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
+    routes = routes or {}
+
+    def add(account: dict[str, Any], public: str, native: str, meta: dict[str, Any] | None) -> None:
+        meta = meta or {}
+        entry = out.setdefault(public, {
+            'model_id': public, 'vendor': vendor(public) or account['app'],
+            'capability': capability(public), 'aliases': [],
+        })
+        if any(a['account_id'] == account['id'] and a['native_id'] == native for a in entry['aliases']):
+            return
+        entry['aliases'].append({
+            'account_id': account['id'], 'account_name': account['name'], 'app': account['app'],
+            'native_id': native, 'display_name': meta.get('name') or native,
+            'multiplier': meta.get('multiplier'), 'capability': capability(public, account['app']),
+        })
+
     for account in accounts:
-        for row in cached.get(int(account['id']), []):
-            if not isinstance(row, dict) or not row.get('id'):
-                continue
-            native = str(row['id']).strip()
-            if is_tier(native):
+        aid = int(account['id'])
+        rows = [row for row in cached.get(aid, []) if isinstance(row, dict) and row.get('id')]
+        by_native = {str(row['id']).strip(): row for row in rows if str(row['id']).strip()}
+        route_map = routes.get(aid) or {}
+        routed = {str(native).strip() for native in route_map.values() if str(native).strip()}
+        for native, row in by_native.items():
+            if is_tier(native) or native in routed:
                 continue
             public = canonical(native, account['app'], str(row.get('name') or ''))
-            entry = out.setdefault(public, {
-                'model_id': public, 'vendor': vendor(public) or account['app'],
-                'capability': capability(public), 'aliases': [],
-            })
-            entry['aliases'].append({
-                'account_id': account['id'], 'account_name': account['name'], 'app': account['app'],
-                'native_id': native, 'display_name': row.get('name') or native,
-                'multiplier': row.get('multiplier'), 'capability': capability(public, account['app']),
-            })
+            add(account, public, native, row)
+        for public_key, native in route_map.items():
+            native = str(native or '').strip()
+            if not native or is_tier(native):
+                continue
+            add(account, canonical(str(public_key)), native, by_native.get(native))
     for entry in out.values():
         entry['aliases'].sort(key=lambda a: (a['app'], a['account_id'], a['native_id']))
     return sorted(out.values(), key=lambda e: (e['vendor'], e['model_id']))

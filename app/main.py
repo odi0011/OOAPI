@@ -1398,12 +1398,34 @@ def api_list_pricing(
 
 @app.get('/api/pricing/adapters')
 def api_pricing_adapters(
+    refresh: bool = Query(default=False),
     _user: dict[str, Any] = Depends(auth.require_permission('settings:manage')),
 ) -> dict[str, Any]:
+    all_accounts = db.list_accounts()
+    accounts = [{k: a[k] for k in ('id', 'name', 'app')} for a in all_accounts]
+    if refresh and accounts:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _load(aid: int) -> None:
+            try:
+                chat.fetch_models_for_account(aid, force=True)
+            except Exception:
+                pass
+
+        with ThreadPoolExecutor(max_workers=min(6, len(accounts))) as pool:
+            list(pool.map(_load, [a['id'] for a in accounts]))
+    account_ids = {a['id'] for a in accounts}
     with chat._models_lock:
-        cached = {aid: list(row[1]) for aid, row in chat._models_cache.items()}
-    accounts = [{k: a[k] for k in ('id', 'name', 'app')} for a in db.list_accounts()]
-    return {'items': model_registry.directory(accounts, cached)}
+        cached = {aid: list(row[1]) for aid, row in chat._models_cache.items() if aid in account_ids}
+    # Route mappings stay visible even right after a restart, before any directory warm-up.
+    routes: dict[int, dict[str, str]] = {}
+    for group in gateway_db.list_groups(is_superadmin=True):
+        for member in group.get('members') or []:
+            aid = member.get('account_id')
+            mapping = member.get('model_routes') or {}
+            if aid and mapping:
+                routes.setdefault(int(aid), {}).update(mapping)
+    return {'items': model_registry.directory(accounts, cached, routes)}
 
 
 @app.post("/api/pricing/sync")

@@ -43,6 +43,10 @@ class ModelAdaptersTest(unittest.TestCase):
         flash = next(x for x in self.check if x['model_id'] == 'deepseek-flash')
         self.assertEqual(flash['capability']['levels'], ['low', 'high', 'max'])
         self.assertEqual({a['native_id'] for a in flash['aliases']}, {'deepseek-v4.1-flash', 'deepseek-v4-flash'})
+        custom = registry.directory([{'id': 1, 'name': 'dd', 'app': 'workbuddy'}], {},
+                                    {1: {'deepseek-flash': 'native-flash', 'my-public': 'native-x'}})
+        self.assertEqual({x['model_id'] for x in custom}, {'deepseek-flash', 'my-public'})
+        self.assertEqual(next(x for x in custom if x['model_id'] == 'my-public')['aliases'][0]['native_id'], 'native-x')
 
     def test_thinking_levels(self):
         self.assertEqual(registry.reasoning_options('deepseek-flash', {'reasoning_effort': 'medium'}),
@@ -157,6 +161,7 @@ class GatewayToolsRoundtripTest(unittest.TestCase):
         path = Path(tmp.name)
         self.enterContext(patch.multiple(db, DATA_DIR=path, DB_PATH=path / 'panel.db'))
         self.enterContext(patch.object(gateway_router, 'health_tracker', gateway_router.HealthTracker()))
+        self.enterContext(patch.object(chat, '_models_cache', {}))
         db.init_db()
         gateway_db.ensure_tables()
         platform_db.ensure_tables()
@@ -226,6 +231,27 @@ class GatewayToolsRoundtripTest(unittest.TestCase):
         self.assertEqual(body['stop_reason'], 'tool_use')
         self.assertEqual(body['content'][0]['type'], 'tool_use')
         self.assertEqual(body['content'][0]['name'], 'lookup')
+
+    def test_adapters_include_routes_without_cache(self):
+        token = auth.create_session(self.admin['id'])
+        client = TestClient(main.app)
+        try:
+            client.cookies.set(auth.COOKIE_NAME, token)
+            res = client.get('/api/pricing/adapters')
+            self.assertEqual(res.status_code, 200)
+            items = {x['model_id']: x for x in res.json()['items']}
+            item = items['deepseek-flash']
+            self.assertEqual(item['capability']['levels'], ['low', 'high', 'max'])
+            self.assertTrue(any(a['account_id'] == self.aid and a['native_id'] == 'deepseek-v4.1-flash'
+                                for a in item['aliases']))
+            with patch.object(chat, 'fetch_models_for_account', side_effect=chat.ChatError('offline')) as fetch:
+                res = client.get('/api/pricing/adapters?refresh=true')
+                self.assertEqual(res.status_code, 200)
+                self.assertTrue(fetch.called)
+                self.assertIn('deepseek-flash', {x['model_id'] for x in res.json()['items']})
+        finally:
+            client.close()
+            auth.delete_session(token)
 
     def test_reasoning_only_response_is_not_empty(self):
         async def reasoning_only(aid, req):
