@@ -268,8 +268,16 @@ def api_update_user(
     return {"user": updated}
 
 
+CHAT_SUPPORTED_APPS: set[str] = {
+    "workbuddy", "workbuddy_ai", "codebuddy_ai",
+    "qoder", "qoder_global",
+    "trae", "trae_global",
+    *db.RELAY_APPS,
+}
+
+
 def _apps_meta() -> list[dict[str, Any]]:
-    return [providers.APPS[app_id] for app_id in providers.APP_ORDER]
+    return [{**providers.APPS[app_id], "chat_supported": app_id in CHAT_SUPPORTED_APPS} for app_id in providers.APP_ORDER]
 
 
 def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -912,10 +920,14 @@ def api_login_start(
         raise HTTPException(status_code=400, detail="不支持的应用")
     if providers.APPS[app_id].get("login_mode") == "relay":
         raise HTTPException(status_code=400, detail="中转站请使用 API Key 添加或账号密码登录")
+    if providers.APPS[app_id].get("login_mode") == "manual":
+        raise HTTPException(status_code=400, detail="该平台暂未提供一键登录，请使用手动凭据导入")
     try:
         return {"login": login.start_login(app_id)}
     except login.LoginError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"连接上游授权服务失败（{type(exc).__name__}）") from None
 
 
 @app.post("/api/login/relay")

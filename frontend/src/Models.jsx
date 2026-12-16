@@ -5,10 +5,14 @@ import { api } from './api';
 import { factorClass, fmtFactor } from './shared';
 import { modelIcon } from './modelIcons';
 
-export function useModels(accounts) {
+export function useModels(accounts, appById) {
   const [catalogs, setCatalogs] = useState({});
   const requests = useRef(new Map());
   const balances = useRef(new Map());
+  const accountsRef = useRef(accounts);
+  accountsRef.current = accounts;
+  const appByIdRef = useRef(appById);
+  appByIdRef.current = appById;
   const loadBalance = useCallback(async (id, force = false) => {
     if (balances.current.has(id)) {
       if (!force) return;
@@ -28,6 +32,13 @@ export function useModels(accounts) {
     finally { if (balances.current.get(id) === controller) balances.current.delete(id); }
   }, []);
   const load = useCallback(async (id, force = false, keyChanged = false) => {
+    const acc = accountsRef.current?.find((a) => a.id === id);
+    const appMeta = acc && appByIdRef.current?.get(acc.app);
+    loadBalance(id, force);
+    if (appMeta?.chat_supported === false) {
+      setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], loading: false, models: [], error: '' } }));
+      return;
+    }
     if (requests.current.has(id)) {
       if (!force) return;
       requests.current.get(id).abort();
@@ -36,7 +47,6 @@ export function useModels(accounts) {
     requests.current.set(id, controller);
     const update = (changes) => setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], ...changes } }));
     update({ loading: true, error: '', ...(keyChanged && { models: [], selected: undefined, balance: null, key_multiplier: null }) });
-    loadBalance(id, force);
     try {
       const result = await api(`/api/accounts/${id}/models${force ? '?refresh=true' : ''}`, { signal: controller.signal });
       if (!controller.signal.aborted) update({ models: result.models, selected: result.selected, loading: false });
@@ -125,6 +135,9 @@ export function ModelRow(props) {
     document.fonts?.ready?.then(check).catch(() => {});
     return () => { observer?.disconnect(); window.removeEventListener('resize', check); };
   }, [models, icons, app?.id, account.key_bound]);
+  if (app.chat_supported === false) return <Flex className="model-line" align="center">
+    <Typography.Text type="secondary" style={{ fontSize: 12 }}>仅签到与积分查询（无对话模型接口）</Typography.Text>
+  </Flex>;
   if (app.login_mode === 'relay' && !account.key_bound) return <Flex className="model-line" align="center">
     {onManageKeys ? <Button type="link" size="small" onClick={onManageKeys}>管理 API Key</Button> :
       <Typography.Text type="secondary">未绑定 API Key</Typography.Text>}

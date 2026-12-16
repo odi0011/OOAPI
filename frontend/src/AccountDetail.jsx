@@ -160,7 +160,10 @@ export default function AccountDetail(props) {
   const overview = <Flex vertical gap={18}>
     <AccountFacts detailed {...{ account, app, catalog }} />
     {canUpdate && app.login_mode === 'relay' && <RelayKeyManager {...{ account, app, onRefresh, onReload, stream }} />}
-    {(app.login_mode !== 'relay' || account.key_bound) && <ModelList app={app} catalog={catalog} icons={settings.model_icons}
+    {app.chat_supported === false ? (
+      <Alert type="info" showIcon message="签到与积分账户"
+        description="当前授权仅支持每日签到、状态探测与余额查询，上游未开放模型对话接口。" />
+    ) : (app.login_mode !== 'relay' || account.key_bound) && <ModelList app={app} catalog={catalog} icons={settings.model_icons}
       onReload={() => onReload()} onTest={canExecute ? onTest : null} />}
     {account.cooldown_until * 1000 > Date.now() && <Alert type="warning" showIcon
       message={`冷却至 ${fmtClock(account.cooldown_until)} · ${account.cooldown_reason}`} />}
@@ -183,9 +186,11 @@ export default function AccountDetail(props) {
         <Button onClick={onClose}>取消</Button>
         <Button type="primary" loading={saving} onClick={() => update('save')}>保存配置</Button>
       </> : canExecute ? <>
-        <Button icon={<ThunderboltOutlined aria-hidden />} onClick={() => onTest()}
+        <Button icon={<ThunderboltOutlined aria-hidden />}
+          onClick={() => (app.chat_supported === false ? onRun(account, 'test') : onTest())}
+          loading={app.chat_supported === false && stream?.kind === 'test'}
           disabled={stream?.kind === 'checkin' || (app.login_mode === 'relay' && !account.key_bound)}>
-          {stream?.kind === 'test' ? '查看测试' : '测试连接'}
+          {app.chat_supported === false ? '探测状态' : (stream?.kind === 'test' ? '查看测试' : '测试连接')}
         </Button>
         {account.checkin_supported !== false && <Button type="primary" icon={<CheckCircleOutlined aria-hidden />} onClick={() => onRun(account, 'checkin')}
           loading={stream?.kind === 'checkin'} disabled={stream?.kind === 'test'}>签到</Button>}

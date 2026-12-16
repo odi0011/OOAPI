@@ -128,7 +128,7 @@ export default function ODAIApp() {
   const apps = data?.apps || [];
   const appById = useMemo(() => new Map(apps.map((app) => [app.id, app])), [apps]);
   const runsById = useMemo(() => new Map(status?.accounts.map((a) => [a.id, a])), [status]);
-  const { catalogs, load, loadBalance, remember } = useModels(accounts);
+  const { catalogs, load, loadBalance, remember } = useModels(accounts, appById);
   const detail = accounts.find((a) => a.id === panel?.id);
   const selected = accounts.some((a) => a.app === filter) ? filter : 'all';
   const shown = accounts.filter((account) => {

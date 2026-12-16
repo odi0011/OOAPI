@@ -253,11 +253,14 @@ def _request(
     *,
     headers: dict[str, str] | None = None,
     json_body: Any = None,
+    data: Any = None,
     timeout: float = 15.0,
 ) -> httpx.Response:
     kwargs: dict[str, Any] = {}
     if json_body is not None:
         kwargs["json"] = json_body
+    if data is not None:
+        kwargs["data"] = data
     client_kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(timeout, connect=min(8.0, timeout)),
         "follow_redirects": True,
