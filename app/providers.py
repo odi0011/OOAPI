@@ -1934,7 +1934,7 @@ def _qoder_quota_usage(
     for key in ("userQuota", "addOnQuota", "bonusQuota", "trialQuota"):
         bucket = body.get(key)
         if isinstance(bucket, dict):
-            rem = _num(bucket.get("remaining"))
+            rem = _amount_or_none(bucket.get("remaining"))
             if rem is not None:
                 total_remaining += rem
                 found = True
