@@ -263,10 +263,10 @@ export function PricingSettings() {
 
   useEffect(() => { load(); }, [load]);
 
-  const loadAdapters = useCallback(async () => {
+  const loadAdapters = useCallback(async (refresh = false) => {
     setAdapters((prev) => ({ ...prev, loading: true }));
     try {
-      const res = await api('/api/pricing/adapters');
+      const res = await api(`/api/pricing/adapters${refresh ? '?refresh=true' : ''}`);
       setAdapters({ items: res.items || [], loading: false });
     } catch (err) {
       message.error(err.message);
@@ -344,7 +344,7 @@ export function PricingSettings() {
         <Segmented size="small" value={view} onChange={setView} options={[
           { value: 'library', label: '模型定价库' }, { value: 'adapters', label: '模型自动适配' },
         ]} />
-        {view === 'adapters' && <Button size="small" icon={<SyncOutlined />} loading={adapters.loading} onClick={loadAdapters}>刷新适配目录</Button>}
+        {view === 'adapters' && <Button size="small" icon={<SyncOutlined />} loading={adapters.loading} onClick={() => loadAdapters(true)}>刷新适配目录</Button>}
       </Flex>
       {view === 'adapters' ? (
         <Flex vertical gap={10}>
@@ -357,7 +357,7 @@ export function PricingSettings() {
             dataSource={adapters.items}
             pagination={{ pageSize: 12, showSizeChanger: false }}
             scroll={{ x: 'max-content' }}
-            locale={{ emptyText: '暂无已缓存模型，请先在「可用账户」页面加载账户模型' }}
+            locale={{ emptyText: '暂无渠道模型目录，可点击「刷新适配目录」从账户拉取' }}
             columns={[
               { title: '统一模型 ID', dataIndex: 'model_id', render: (v) => <Typography.Text code>{v}</Typography.Text> },
               { title: '厂商', dataIndex: 'vendor', width: 100 },
