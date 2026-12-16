@@ -1013,6 +1013,10 @@ def _qoder_chat_stream(
                                 raise ChatError(
                                     "当前 Qoder 账号没有可用模型权益/订阅（上游 code 112），请确认账号套餐状态后重试"
                                 )
+                            if "10605" in detail_text or "isQueued" in detail_text:
+                                raise ChatError(
+                                    "Qoder 上游队列限流（code 10605 / p4 排队中），请稍后重试或切换其他模型"
+                                )
                             raise ChatError(
                                 f"Qoder 上游错误（{outer.get('statusCodeValue')}）：{detail_text[:200]}"
                             )

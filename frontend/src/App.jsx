@@ -346,23 +346,35 @@ export default function ODAIApp() {
     );
   };
 
+  const pageTitles = {
+    accounts: '可用账户',
+    profile: '个人中心',
+    keys: 'KEY 管理',
+    logs: '日志记录',
+    redeem: 'OD币兑换',
+    'admin-settings': '系统设置',
+    'admin-groups': '分组管理',
+    'admin-users': '用户管理',
+    'admin-logs': '全局日志记录',
+    'admin-redeem': '兑换码管理',
+  };
+
   return (
-    <Layout className="shell" style={{ minHeight: '100vh' }}>
+    <Layout className="shell">
       {user && (
         <Layout.Sider
+          className="app-sider"
           theme="light"
-          width="20%"
+          width={220}
           breakpoint="lg"
           collapsedWidth="0"
-          style={{
-            minWidth: 210,
-            maxWidth: 260,
-            borderRight: `1px solid ${antToken.colorBorderSecondary}`,
-          }}
         >
-          <Flex align="center" justify="space-between" style={{ padding: '16px 20px 12px' }}>
-            <Typography.Title level={4} style={{ margin: 0, letterSpacing: 0.5 }}>ODAI</Typography.Title>
-            <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+          <Flex align="center" justify="space-between" style={{ padding: '14px 16px 10px', borderBottom: `1px solid ${antToken.colorBorderSecondary}` }}>
+            <Flex vertical style={{ lineHeight: 1.15 }}>
+              <Typography.Text strong style={{ fontSize: 16, letterSpacing: 0.6 }}>ODAI</Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>API Console</Typography.Text>
+            </Flex>
+            <Tag color="gold" bordered={false} style={{ marginInlineEnd: 0, fontWeight: 500 }}>
               {Number(user.balance_od || 0).toFixed(2)} OD
             </Tag>
           </Flex>
@@ -371,35 +383,26 @@ export default function ODAIApp() {
             selectedKeys={[activePage]}
             items={menuItems}
             onClick={({ key }) => setActivePage(key)}
-            style={{ borderInlineEnd: 0 }}
           />
         </Layout.Sider>
       )}
 
-      <Layout>
+      <Layout style={{ minWidth: 0, background: 'transparent' }}>
         {user && (
-          <Layout.Header
-            style={{
-              background: antToken.colorBgContainer,
-              borderBottom: `1px solid ${antToken.colorBorderSecondary}`,
-              padding: '0 24px',
-              height: 56,
-              lineHeight: '56px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'flex-end',
-            }}
-          >
+          <Layout.Header className="app-header">
+            <Typography.Text strong style={{ fontSize: 15 }}>
+              {pageTitles[activePage] || 'ODAI'}
+            </Typography.Text>
             <Button
               type="text"
               size="small"
               aria-label="进入个人中心"
               onClick={() => setActivePage('profile')}
-              style={{ height: 'auto', padding: '4px 8px' }}
+              style={{ height: 'auto', padding: '4px 8px', borderRadius: 8 }}
             >
               <Flex align="center" gap={8}>
-                <Avatar size={28} alt={user.username} src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
-                <Typography.Text strong>{user.username}</Typography.Text>
+                <Avatar size={26} alt={user.username} src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
+                <Typography.Text strong style={{ fontSize: 13 }}>{user.username}</Typography.Text>
                 <Tag color={isSuperadmin ? 'gold' : 'blue'} bordered={false} style={{ marginInlineEnd: 0 }}>
                   {isSuperadmin ? '超级管理员' : '普通用户'}
                 </Tag>
@@ -408,7 +411,7 @@ export default function ODAIApp() {
           </Layout.Header>
         )}
 
-        <Layout.Content className="dashboard" aria-label="ODAI 控制台" style={{ maxWidth: '100%', padding: 20 }}>
+        <Layout.Content className="dashboard" aria-label="ODAI 控制台">
           <h1 className="sr-only">ODAI</h1>
           <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
           {renderMainContent()}

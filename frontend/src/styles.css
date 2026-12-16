@@ -12,7 +12,21 @@ html, body, * { scrollbar-width: none !important; -ms-overflow-style: none !impo
 body { background: var(--pale); -webkit-font-smoothing: antialiased; }
 ::selection { background: #dbe6ff; }
 .shell { min-height: 100vh; min-height: 100dvh; }
-.dashboard { width: 80%; margin-inline-start: 20%; padding: 22px 24px 124px; }
+.dashboard { width: 100%; margin-inline-start: 0; padding: 20px 24px 48px; min-width: 0; }
+.app-sider.ant-layout-sider {
+  position: sticky; top: 0; height: 100vh; height: 100dvh; overflow-y: auto;
+  border-inline-end: 1px solid #e6ebf2; background: #ffffff;
+}
+.app-sider .ant-menu-inline { border-inline-end: 0 !important; padding: 4px 8px 16px; }
+.app-sider .ant-menu-item { border-radius: 8px; margin-block: 3px; height: 38px; line-height: 38px; }
+.app-sider .ant-menu-item-group-title { font-size: 11px; font-weight: 600; letter-spacing: 0.4px; color: #8c99ad; padding: 10px 12px 4px; }
+.app-header.ant-layout-header {
+  position: sticky; top: 0; z-index: 20;
+  height: 52px; line-height: 52px; padding: 0 24px;
+  background: rgba(255, 255, 255, 0.9); backdrop-filter: blur(8px);
+  border-bottom: 1px solid #e6ebf2;
+  display: flex; align-items: center; justify-content: space-between;
+}
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .panel-actions.ant-float-btn { inset-inline-end: 22px; inset-block-end: max(22px, env(safe-area-inset-bottom)); width: 46px; height: 46px; }
 .app-filter-menu { max-width: calc(100vw - 24px); }
@@ -324,7 +338,7 @@ body { background: var(--pale); -webkit-font-smoothing: antialiased; }
   .account-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 767px) {
-  .dashboard { width: 100%; margin-inline-start: 0; padding: 14px; height: calc(100dvh - 64px - env(safe-area-inset-bottom)); flex: none; overflow-y: auto; }
+  .dashboard { width: 100%; margin-inline-start: 0; padding: 14px; }
   .account-grid { gap: 14px; }
   .account-grid .add-account.ant-btn { min-height: 268px; }
   .panel-actions.ant-float-btn { inset-inline-end: 14px; inset-block-end: calc(10px + env(safe-area-inset-bottom)); width: 44px; height: 44px; }
