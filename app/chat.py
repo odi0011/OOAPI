@@ -874,7 +874,13 @@ def _qoder_build_chat_body(
     if system_text is not None:
         final_messages = [{"role": "system", "content": system_text}, *norm]
     else:
-        final_messages = [*(template_system and [template_system] or []), *norm]
+        # The bundled template system message is the full Qoder CLI agent prompt
+        # (~12KB, instructs TodoWrite/tool usage). With `tools: []` the agentic
+        # models leak raw <tool_call>/special-token markup into plain content and
+        # burn ~2.4k prompt tokens per call, so plain chat falls back to a minimal
+        # assistant prompt; callers can still override with their own system turn.
+        fallback = {"role": "system", "content": "You are a helpful assistant."}
+        final_messages = [fallback, *norm]
     request_id = str(uuid.uuid4())
     display_name = _clean(meta.get("display_name")) or _clean(meta.get("name")) or model_key
     model_config = {
