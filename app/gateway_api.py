@@ -293,7 +293,7 @@ async def _execute_nonstream(
                 reasoning = ''.join(reasoning_parts)
                 finish = 'tool_calls' if tool_calls else 'stop'
 
-            if not text.strip() and not tool_calls:
+            if not text.strip() and not tool_calls and not reasoning.strip():
                 raise router.GatewayError('上游未返回内容', status_code=502, code='upstream_empty')
 
             latency_ms = int((time.monotonic() - t0) * 1000)
@@ -454,7 +454,7 @@ async def _execute_stream(
                             yield proto.stream_delta_chunk(req.protocol, req_id, req.model, ev["text"])
 
                 full_text = "".join(chunks)
-                if not full_text.strip() and not calls:
+                if not full_text.strip() and not calls and not ''.join(reasoning_parts).strip():
                     raise router.GatewayError('上游未返回内容', status_code=502, code='upstream_empty')
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 if usage["prompt_tokens"] == 0:

@@ -227,6 +227,25 @@ class GatewayToolsRoundtripTest(unittest.TestCase):
         self.assertEqual(body['content'][0]['type'], 'tool_use')
         self.assertEqual(body['content'][0]['name'], 'lookup')
 
+    def test_reasoning_only_response_is_not_empty(self):
+        async def reasoning_only(aid, req):
+            yield {'type': 'reasoning', 'text': 'only thought'}
+            yield {'type': 'usage', 'usage': {'prompt_tokens': 4, 'completion_tokens': 3}}
+        req = gateway_protocols.parse_openai_chat({'model': 'deepseek-flash', 'messages': [{'role': 'user', 'content': 'think'}], 'max_tokens': 8})
+        async def run():
+            with patch.object(gateway_api, '_stream_ide_bridge', reasoning_only):
+                response = await gateway_api._execute_nonstream(req, self.info(), '127.0.0.1')
+                body = json.loads(response.body)
+                req.stream = True
+                streamed = await gateway_api._execute_stream(req, self.info(), '127.0.0.1')
+                content = ''.join([part async for part in streamed.body_iterator])
+                return response.status_code, body, content
+        status, body, content = asyncio.run(run())
+        self.assertEqual(status, 200)
+        self.assertEqual(body['choices'][0]['message']['reasoning_content'], 'only thought')
+        self.assertIn('only thought', content)
+        self.assertIn('[DONE]', content)
+
     def test_stream_reasoning_and_tools(self):
         req = gateway_protocols.parse_openai_chat({
             'model': 'deepseek-flash', 'messages': [{'role': 'user', 'content': 'lookup xyz'}],
