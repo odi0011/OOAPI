@@ -906,6 +906,12 @@ def _trae_bind_device(
 
 
 def _start_minimax_code() -> tuple[str, dict[str, Any]]:
+    code_verifier = secrets.token_urlsafe(48)
+    code_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
     resp = _request(
         "POST",
         "https://account.minimax.cn/oauth2/device/code",
@@ -913,18 +919,22 @@ def _start_minimax_code() -> tuple[str, dict[str, Any]]:
             "client_id": "mcode-public",
             "scope": "agent.default",
             "audience": "agent-backend",
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
         },
         headers={"Accept": "application/json"},
     )
     body = _json_of(resp)
     if resp.status_code != 200 or not isinstance(body, dict) or not body.get("device_code"):
-        raise LoginError("获取 MiniMax Code 设备授权码失败，请稍后重试")
+        desc = str(body.get("error_description") or body.get("error") or "") if isinstance(body, dict) else ""
+        raise LoginError(f"获取 MiniMax Code 设备授权码失败{f'：{desc}' if desc else '，请稍后重试'}")
     auth_url = str(body.get("verification_uri_complete") or body.get("verification_uri") or "").strip()
     if not auth_url:
         raise LoginError("MiniMax Code 未返回授权链接")
     return auth_url, {
         "device_code": str(body["device_code"]),
         "user_code": str(body.get("user_code") or "").strip(),
+        "code_verifier": code_verifier,
     }
 
 
@@ -932,16 +942,20 @@ def _poll_minimax_code(secret: dict[str, Any]) -> dict[str, Any] | None:
     device_code = str(secret.get("device_code") or "")
     if not device_code:
         raise LoginError("授权会话缺少 device_code")
+    payload_data: dict[str, str] = {
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+        "device_code": device_code,
+        "client_id": "mcode-public",
+        "scope": "agent.default",
+        "audience": "agent-backend",
+    }
+    code_verifier = str(secret.get("code_verifier") or "")
+    if code_verifier:
+        payload_data["code_verifier"] = code_verifier
     resp = _request(
         "POST",
         "https://account.minimax.cn/oauth2/token",
-        data={
-            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            "device_code": device_code,
-            "client_id": "mcode-public",
-            "scope": "agent.default",
-            "audience": "agent-backend",
-        },
+        data=payload_data,
         headers={"Accept": "application/json"},
     )
     body = _json_of(resp)
