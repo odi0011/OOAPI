@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, App as AntApp, Avatar, Button, Card, Empty, Flex, FloatButton, Layout, Modal, Result, Skeleton, Spin, Tag, Tooltip,
 } from 'antd';
@@ -9,12 +9,13 @@ import { AccountCard, Tools } from './Dashboard';
 import { useModels } from './Models';
 import AuthView from './AuthView';
 import AvatarPicker from './AvatarPicker';
+import ErrorBoundary, { lazyWithRetry } from './ErrorBoundary';
 
-const AccountDetail = lazy(() => import('./AccountDetail'));
-const ConnectionTest = lazy(() => import('./ConnectionTest'));
-const AccountEditor = lazy(() => import('./AccountEditor'));
-const Settings = lazy(() => import('./Settings'));
-const UserKeysModal = lazy(() => import('./UserKeysModal'));
+const AccountDetail = lazyWithRetry(() => import('./AccountDetail'));
+const ConnectionTest = lazyWithRetry(() => import('./ConnectionTest'));
+const AccountEditor = lazyWithRetry(() => import('./AccountEditor'));
+const Settings = lazyWithRetry(() => import('./Settings'));
+const UserKeysModal = lazyWithRetry(() => import('./UserKeysModal'));
 
 function hasPermission(user, perm) {
   if (!user) return false;
@@ -342,30 +343,32 @@ export default function ODAIApp() {
           disabled={savingAvatar}
         />
       </Modal>
-      <Suspense fallback={<Spin fullscreen delay={150} />}>
-        {panel?.type === 'editor' && (panel.id ? canUpdate : canCreate) && <AccountEditor apps={apps} account={detail} initialApp={selected}
-          proxies={data?.settings?.proxies || []}
-          onBack={panel.fromDetail && detail ? () => openAccount(detail, 'overview') : null}
-          onClose={close} onSaved={saved} />}
-        {panel?.type === 'detail' && detail && canManageAccount && <AccountDetail key={detail.id} account={detail}
-          app={appById.get(detail.app)} initialTab={panel.tab} stream={streams[detail.id]} settings={data.settings}
-          catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
-          canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute}
-          onClose={close} onEdit={() => setPanel({ type: 'editor', id: detail.id, fromDetail: true })} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
-        {panel?.type === 'test' && detail && canExecute && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
-          prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
-          icons={data.settings.model_icons} initialModel={panel.model || detail.rules?.test?.model}
-          catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
-          onManageKeys={canUpdate ? () => openAccount(detail, 'overview') : null}
-          onReset={() => openAccount(detail, 'test')} onStart={(options) => run(detail, 'test', options)} />}
-        {panel?.type === 'settings' && canManageSettings && <Settings data={data} catalogs={catalogs} onClose={close}
-          user={user} canManageUsers={canManageUsers}
-          tools={<Tools data={data} selected={selected} onFilter={setFilter} query={query} onQuery={setQuery}
-            batch={batch} onBatch={runAll} refreshing={refreshing} onClose={close}
-            onRefresh={() => { refresh(true); accounts.forEach((a) => load(a.id, true)); }} />}
-          onSaved={() => { close(); refresh(); loadAuth(); }} />}
-        {keysModal && user && canManageKeys && <UserKeysModal open={keysModal} onClose={() => setKeysModal(false)} />}
-      </Suspense>
+      <ErrorBoundary modal onReset={() => { close(); setKeysModal(false); }}>
+        <Suspense fallback={<Spin fullscreen delay={150} />}>
+          {panel?.type === 'editor' && (panel.id ? canUpdate : canCreate) && <AccountEditor apps={apps} account={detail} initialApp={selected}
+            proxies={data?.settings?.proxies || []}
+            onBack={panel.fromDetail && detail ? () => openAccount(detail, 'overview') : null}
+            onClose={close} onSaved={saved} />}
+          {panel?.type === 'detail' && detail && appById.get(detail.app) && data?.settings && canManageAccount && <AccountDetail key={detail.id} account={detail}
+            app={appById.get(detail.app)} initialTab={panel.tab} stream={streams[detail.id]} settings={data.settings}
+            catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
+            canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute}
+            onClose={close} onEdit={() => setPanel({ type: 'editor', id: detail.id, fromDetail: true })} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
+          {panel?.type === 'test' && detail && appById.get(detail.app) && data?.settings && canExecute && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
+            prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
+            icons={data.settings.model_icons} initialModel={panel.model || detail.rules?.test?.model}
+            catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
+            onManageKeys={canUpdate ? () => openAccount(detail, 'overview') : null}
+            onReset={() => openAccount(detail, 'test')} onStart={(options) => run(detail, 'test', options)} />}
+          {panel?.type === 'settings' && data && canManageSettings && <Settings data={data} catalogs={catalogs} onClose={close}
+            user={user} canManageUsers={canManageUsers}
+            tools={<Tools data={data} selected={selected} onFilter={setFilter} query={query} onQuery={setQuery}
+              batch={batch} onBatch={runAll} refreshing={refreshing} onClose={close}
+              onRefresh={() => { refresh(true); accounts.forEach((a) => load(a.id, true)); }} />}
+            onSaved={() => { close(); refresh(); loadAuth(); }} />}
+          {keysModal && user && canManageKeys && <UserKeysModal open={keysModal} onClose={() => setKeysModal(false)} />}
+        </Suspense>
+      </ErrorBoundary>
     </Layout>
   );
 }

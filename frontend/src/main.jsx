@@ -4,6 +4,7 @@ import { App as AntApp, ConfigProvider } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import 'antd/dist/reset.css';
 import ODAIApp from './App.jsx';
+import ErrorBoundary from './ErrorBoundary.jsx';
 import './styles.css';
 
 const theme = {
@@ -30,7 +31,9 @@ createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <ConfigProvider locale={zhCN} theme={theme} button={{ autoInsertSpace: false }}>
       <AntApp message={{ getContainer: () => document.getElementById('feedback') }}>
-        <ODAIApp />
+        <ErrorBoundary>
+          <ODAIApp />
+        </ErrorBoundary>
       </AntApp>
     </ConfigProvider>
   </React.StrictMode>
