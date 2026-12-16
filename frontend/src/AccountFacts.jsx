@@ -53,7 +53,7 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
   const multiKey = relay && boundCount > 1;
   const serverFactors = Array.isArray(account.key_multipliers) ? account.key_multipliers.filter(numeric) : [];
   const keyFactors = serverFactors.length ? serverFactors : (() => {
-    const values = boundKeys.map((item) => Number(item.multiplier)).filter(Number.isFinite);
+    const values = boundKeys.map((item) => item.multiplier).filter(numeric);
     const fallback = catalog?.key_multiplier ?? account.key_multiplier;
     if (!values.length && fallback != null && Number.isFinite(Number(fallback))) values.push(Number(fallback));
     return [...new Set(values)].sort((a, b) => a - b);
@@ -74,7 +74,7 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
       ['账号', identity],
       ['凭据', credentialNode],
       relay ? ['Key 倍率', keyValue] : ['到期时间', profile.expires_at || '—'],
-      [balanceLabel, balanceValue],
+      [balanceLabel, <Flex wrap gap={6}>{balanceValue}{catalog?.balanceWarning && <Text type="warning">{catalog.balanceWarning}</Text>}</Flex>],
       ...(relay ? [['站点', profile.site || profile.base_url || '—']] : []),
       ['网络', account.proxy ? <ProxyTag proxy={account.proxy} /> : (account.proxy_route || '直连')],
       ['下次测试', account.next_tasks?.test?.display || '—'],
@@ -88,12 +88,12 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
       label: '凭据',
       node: relay && !multiKey && credential.startsWith('尾号 ')
         ? <Tooltip title={credentialValue}><Text ellipsis><span className="hint-prefix">尾号 </span>{credential.slice(3)}</Text></Tooltip>
-        : <Tooltip title={credentialValue}><Text ellipsis>{credentialValue}</Text></Tooltip>,
+        : <Text ellipsis={{ tooltip: credentialValue }}>{credentialValue}</Text>,
     },
     relay
       ? { label: 'Key 倍率', node: keyValue }
       : { label: '到期时间', node: <Tooltip title={profile.expires_at || '—'}><Text ellipsis>{profile.expires_at || '—'}</Text></Tooltip> },
-    { label: balanceLabel, node: <Tooltip title={balanceValue}><Text ellipsis>{balanceValue}</Text></Tooltip> },
+    { label: balanceLabel, node: <Tooltip title={catalog?.balanceWarning || balanceValue}><Text ellipsis>{balanceValue}</Text></Tooltip> },
   ];
 
   return <Flex vertical className="account-facts" gap={9}>

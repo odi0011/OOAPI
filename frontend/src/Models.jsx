@@ -23,12 +23,16 @@ export function useModels(accounts, appById) {
     try {
       const balance = await api(`/api/accounts/${id}/balance${force ? '?refresh=true' : ''}`, { signal: controller.signal });
       if (!controller.signal.aborted) {
-        const patch = {};
+        const patch = { balanceWarning: balance.warning || '' };
         if (Object.values(balance.values || {}).some((n) => n != null)) patch.balance = balance;
         if (balance.key_multiplier != null) patch.key_multiplier = balance.key_multiplier;
-        if (Object.keys(patch).length) setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
+        setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
       }
-    } catch { /* The most recent run still provides account figures when the balance service is unavailable. */ }
+    } catch {
+      if (!controller.signal.aborted) setCatalogs((prev) => ({ ...prev, [id]: {
+        ...prev[id], balanceWarning: '余额刷新失败，请稍后重试',
+      } }));
+    }
     finally { if (balances.current.get(id) === controller) balances.current.delete(id); }
   }, []);
   const load = useCallback(async (id, force = false, keyChanged = false) => {

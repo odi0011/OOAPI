@@ -4777,14 +4777,14 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
             st = _monkeycode_status(credential)
             return {"total_reward_credits": st.get("points") or st.get("reward")}
         if app in ("zcode", "zcode_global"):
-            out: dict[str, Any] = {}
-            try:
-                current = _zcode_get("/api/v1/zcode-plan/billing/current", credential)
-                plans = current.get("plans") if isinstance(current.get("plans"), list) else []
-                out["plan_count"] = len(plans)
-            except ProviderError:
-                pass
-            return out if bal is not None else {}
+            current = _zcode_get("/api/v1/zcode-plan/billing/current", credential)
+            out = {}
+            if isinstance(current.get("plans"), list):
+                out["plan_count"] = len(current["plans"])
+            remaining = _zcode_extract_balance(current)
+            if remaining is not None:
+                out["credits_total"] = remaining
+            return out
         if app == "dumate":
             val = _dumate_test(credential, profile)["details"].get("total_reward_credits")
             return {"total_reward_credits": val} if val is not None else {}

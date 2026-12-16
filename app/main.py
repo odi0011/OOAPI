@@ -439,20 +439,29 @@ def api_balance(
             return cached[1]
     proxies = db.resolve_proxies(db.load_settings(), account["app"], account["profile"])
     values: dict[str, Any] = {}
+    warning = ""
     if account["app"] in db.RELAY_APPS and account["credential"].get("api_key"):
         try:
             values = chat.probe_account_key(account_id).get("values") or {}
-        except chat.ChatError:
-            values = {}
-        except Exception:
-            logging.getLogger("signin_panel.balance").exception("probe relay key balance failed")
-            values = {}
+        except Exception as exc:
+            logging.getLogger("signin_panel.balance").warning(
+                "relay balance probe failed account=%s type=%s", account_id, type(exc).__name__
+            )
+            warning = "余额暂时无法获取，请稍后重试"
     if not values:
         try:
             values = providers.read_balance(account, proxies[0] if proxies else None)
-        except providers.ProviderError:
-            values = {}
+        except providers.ProviderError as exc:
+            warning = ("登录已失效，请重新授权" if exc.result in ("AUTH_EXPIRED", "AUTH_REJECTED")
+                       else "余额暂时无法获取，请稍后重试")
+        except Exception as exc:
+            logging.getLogger("signin_panel.balance").warning(
+                "balance probe failed account=%s type=%s", account_id, type(exc).__name__
+            )
+            warning = "余额暂时无法获取，请稍后重试"
     result = {"values": values, "updated_at": db.now_str()}
+    if warning and not any(v is not None for v in values.values()):
+        result["warning"] = warning
     if account["app"] in db.RELAY_APPS:
         result["key_multiplier"] = (db.get_account(account_id) or {}).get("key_multiplier")
     if any(v is not None for v in values.values()):
