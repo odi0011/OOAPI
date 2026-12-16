@@ -41,6 +41,7 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
             weight      INTEGER NOT NULL DEFAULT 100,
             priority    INTEGER NOT NULL DEFAULT 0,
             enabled     INTEGER NOT NULL DEFAULT 1,
+            model_routes TEXT NOT NULL DEFAULT '{}',
             PRIMARY KEY (group_id, account_id)
         );
         CREATE INDEX IF NOT EXISTS idx_group_members_account ON account_group_members(account_id);
@@ -125,6 +126,8 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_gw_logs_user_time ON gateway_usage_logs(user_id, created_at DESC);
         """
     )
+    if 'model_routes' not in {r['name'] for r in conn.execute('PRAGMA table_info(account_group_members)')}:
+        conn.execute("ALTER TABLE account_group_members ADD COLUMN model_routes TEXT NOT NULL DEFAULT '{}'")
     key_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_keys)")}
     if "model_price_prefs" not in key_cols:
         conn.execute("ALTER TABLE gateway_keys ADD COLUMN model_price_prefs TEXT NOT NULL DEFAULT '{}'")
@@ -285,10 +288,11 @@ def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
             "weight": m["weight"],
             "priority": m["priority"],
             "enabled": bool(m["enabled"]),
+            "model_routes": json.loads(m['model_routes']),
         }
         for m in conn.execute(
             """
-            SELECT m.account_id, a.name AS account_name, a.app, m.weight, m.priority, m.enabled
+            SELECT m.account_id, a.name AS account_name, a.app, m.weight, m.priority, m.enabled, m.model_routes
             FROM account_group_members m
             JOIN accounts a ON a.id = m.account_id
             WHERE m.group_id = ?
@@ -377,15 +381,26 @@ def _replace_group_relations(
     allowed_user_ids: list[int] | None,
 ) -> None:
     if members is not None:
+        current = {r['account_id']: r['model_routes'] for r in conn.execute(
+            'SELECT account_id,model_routes FROM account_group_members WHERE group_id=?', (group_id,))}
         conn.execute("DELETE FROM account_group_members WHERE group_id = ?", (group_id,))
         for m in members:
             aid = int(m["account_id"])
             weight = max(1, min(1000, int(m.get("weight", 100))))
             priority = max(-100, min(100, int(m.get("priority", 0))))
             enabled = 1 if m.get("enabled", True) else 0
+            routes = current.get(aid, '{}')
+            if 'model_routes' in m:
+                mapping = m['model_routes']
+                if not isinstance(mapping, dict) or len(mapping) > 500 or any(
+                    not isinstance(x, str) or not x.strip() or len(x) > 160
+                    for pair in mapping.items() for x in pair
+                ):
+                    raise ValueError('分组模型映射无效')
+                routes = json.dumps({k.strip().lower(): v.strip() for k, v in mapping.items()})
             conn.execute(
-                "INSERT OR REPLACE INTO account_group_members(group_id, account_id, weight, priority, enabled) VALUES(?,?,?,?,?)",
-                (group_id, aid, weight, priority, enabled),
+                "INSERT OR REPLACE INTO account_group_members(group_id, account_id, weight, priority, enabled, model_routes) VALUES(?,?,?,?,?,?)",
+                (group_id, aid, weight, priority, enabled, routes),
             )
     if allowed_user_ids is not None:
         conn.execute("DELETE FROM group_user_access WHERE group_id = ?", (group_id,))

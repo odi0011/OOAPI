@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from dataclasses import replace
 from typing import Any, AsyncIterator
 
 import httpx
@@ -22,8 +23,10 @@ def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
     pt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
     ct = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
     details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
-    cr = int(u.get("cache_read_input_tokens") or details.get("cached_tokens") or 0)
-    cw = int(u.get("cache_creation_input_tokens") or 0)
+    cr = int(u.get("cache_read_input_tokens") or u.get('cache_read_tokens') or details.get("cached_tokens") or 0)
+    cw = int(u.get("cache_creation_input_tokens") or u.get('cache_write_tokens') or 0)
+    if 'prompt_tokens' not in u and 'cache_read_input_tokens' in u:
+        pt += cr  # Anthropic reports non-cached input separately.
     return {"prompt_tokens": pt, "completion_tokens": ct, "cache_read_tokens": cr, "cache_write_tokens": cw}
 
 
@@ -66,7 +69,13 @@ async def _call_relay_nonstream(
             detail = chat._redact_upstream(resp.text[:240], headers)
             last_err = router.GatewayError(f"上游返回错误（HTTP {resp.status_code}）：{detail}", status_code=resp.status_code, code="upstream_error")
             continue
-        data = resp.json()
+        try:
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError
+        except ValueError:
+            last_err = router.GatewayError('上游返回格式异常', status_code=502, code='upstream_retryable')
+            continue
         choices = data.get("choices") or []
         msg = (choices[0].get("message") or {}) if choices else {}
         text = str(msg.get("content") or "")
@@ -152,7 +161,8 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
                 if ev.get("type") == "delta" and ev.get("text"):
                     loop.call_soon_threadsafe(queue.put_nowait, {"type": "delta", "text": str(ev["text"])})
                 elif ev.get("type") == "usage":
-                    loop.call_soon_threadsafe(queue.put_nowait, {"type": "usage", "usage": _extract_usage(ev)})
+                    loop.call_soon_threadsafe(queue.put_nowait, {"type": "usage", "usage": _extract_usage(ev),
+                                                               "credits": ev.get('credits')})
         except Exception as exc:
             loop.call_soon_threadsafe(queue.put_nowait, exc)
         finally:
@@ -165,13 +175,21 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
             if item is None:
                 break
             if isinstance(item, Exception):
+                if isinstance(item, chat.ChatError) and item.result in ('COOLDOWN', 'BUSY', 'QUEUED', 'RATE_LIMITED'):
+                    raise router.GatewayError(item.message, status_code=429, code='upstream_throttled')
                 raise router.GatewayError(str(item), status_code=502, code="upstream_retryable")
             yield item
     finally:
         await fut
 
 
-def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request_id: str, output: int = 0) -> int:
+def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> proto.CanonicalRequest:
+    routes = member.get('model_routes') or {}
+    return replace(req, model=routes[req.model.lower()]) if routes else req
+
+
+def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request_id: str, output: int = 0,
+             *, upstream_model: str | None = None) -> int:
     # Reserve the next output block, then settle with the upstream's actual usage.
     if not output:
         limit = req.max_tokens
@@ -182,7 +200,7 @@ def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request
     if req.tools:
         prompt += proto.estimate_tokens(json.dumps(req.tools, ensure_ascii=False))
     quote = pricing.calculate_request_billing(key["group_id"], aid, req.model, key_prefs=key.get("model_price_prefs"),
-                                              prompt_tokens=prompt, completion_tokens=output)
+                                              prompt_tokens=prompt, completion_tokens=output, upstream_model=upstream_model)
     gateway_db.reserve_charge(request_id, key, quote["sale_cost_od"])
     return output
 
@@ -212,20 +230,26 @@ async def _execute_nonstream(
             continue
         t0 = time.monotonic()
         pending = False
+        native = _upstream_request(req, member)
+        credits = None
         try:
-            _reserve(req, key_info, aid, req_id)
+            _reserve(req, key_info, aid, req_id, upstream_model=native.model)
             pending = True
             if secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api":
-                text, tool_calls, finish, usage = await _call_relay_nonstream(secret, req, settings, timeout_sec)
+                text, tool_calls, finish, usage = await _call_relay_nonstream(secret, native, settings, timeout_sec)
             else:
                 chunks: list[str] = []
                 usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
-                async for ev in _stream_ide_bridge(aid, req):
+                async for ev in _stream_ide_bridge(aid, native):
                     if ev["type"] == "delta":
                         chunks.append(ev["text"])
                     elif ev["type"] == "usage":
                         usage = ev["usage"]
+                        credits = ev.get('credits')
                 text, tool_calls, finish = "".join(chunks), None, "stop"
+
+            if not text.strip() and not tool_calls:
+                raise router.GatewayError('上游未返回内容', status_code=502, code='upstream_empty')
 
             latency_ms = int((time.monotonic() - t0) * 1000)
             if usage["prompt_tokens"] == 0:
@@ -235,7 +259,7 @@ async def _execute_nonstream(
 
             bill = pricing.calculate_request_billing(
                 key_info["group_id"], aid, req.model,
-                key_prefs=key_info.get("model_price_prefs"), **usage,
+                key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, upstream_model=native.model, **usage,
             )
             cost_od = bill["sale_cost_od"]
             router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=latency_ms)
@@ -334,24 +358,27 @@ async def _execute_stream(
             started = False
             pending = False
             chars = 0
+            native = _upstream_request(req, member)
+            credits = None
             chunks: list[str] = []
             usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
             try:
-                reserved_tokens = _reserve(req, key_info, aid, req_id)
+                reserved_tokens = _reserve(req, key_info, aid, req_id, upstream_model=native.model)
                 pending = True
                 stream_iter = (
-                    _stream_relay(secret, req, settings, timeout_sec)
+                    _stream_relay(secret, native, settings, timeout_sec)
                     if secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api"
-                    else _stream_ide_bridge(aid, req)
+                    else _stream_ide_bridge(aid, native)
                 )
                 async for ev in stream_iter:
                     if ev["type"] == "usage":
                         usage = ev["usage"]
+                        credits = ev.get('credits')
                         continue
                     if ev["type"] == "delta":
                         chars += len(ev["text"])
                         if chars > reserved_tokens * 3:
-                            reserved_tokens = _reserve(req, key_info, aid, req_id, chars // 3 + 256)
+                            reserved_tokens = _reserve(req, key_info, aid, req_id, chars // 3 + 256, upstream_model=native.model)
                         if not started:
                             started = True
                             ttft_ms = int((time.monotonic() - t0) * 1000)
@@ -361,9 +388,8 @@ async def _execute_stream(
                         yield proto.stream_delta_chunk(req.protocol, req_id, req.model, ev["text"])
 
                 full_text = "".join(chunks)
-                if not started:
-                    for s in proto.stream_start_chunks(req.protocol, req_id, req.model):
-                        yield s
+                if not full_text.strip():
+                    raise router.GatewayError('上游未返回内容', status_code=502, code='upstream_empty')
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 if usage["prompt_tokens"] == 0:
                     usage["prompt_tokens"] = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
@@ -371,7 +397,7 @@ async def _execute_stream(
                     usage["completion_tokens"] = proto.estimate_tokens(full_text)
                 bill = pricing.calculate_request_billing(
                     key_info["group_id"], aid, req.model,
-                    key_prefs=key_info.get("model_price_prefs"), **usage,
+                    key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, upstream_model=native.model, **usage,
                 )
                 cost_od = bill["sale_cost_od"]
                 router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=ttft_ms or latency_ms)
@@ -440,10 +466,13 @@ async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
     for member in (group or {}).get("members") or []:
         if not member["enabled"]:
             continue
-        try:
-            models = await asyncio.to_thread(chat.fetch_models_for_account, member["account_id"])
-        except Exception:
-            continue
+        if member.get('model_routes'):
+            models = [{'id': name} for name in member['model_routes']]
+        else:
+            try:
+                models = await asyncio.to_thread(chat.fetch_models_for_account, member["account_id"])
+            except Exception:
+                continue
         for m in models:
             mid = str(m.get("id") or "").strip()
             if not mid or mid in seen:

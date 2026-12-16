@@ -232,9 +232,12 @@ def _calc_tokens_od(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
 ) -> Decimal:
-    in_cost = Decimal(max(0, int(prompt_tokens))) * _dec(rates.get("input_per_m")) / _ONE_MILLION
+    # The gateway normalizes prompt tokens to include cache hits.
+    input_rate = _dec(rates.get('input_per_m'))
+    cached = min(max(0, int(cache_read_tokens)), max(0, int(prompt_tokens)))
+    in_cost = Decimal(max(0, int(prompt_tokens) - cached)) * input_rate / _ONE_MILLION
     out_cost = Decimal(max(0, int(completion_tokens))) * _dec(rates.get("output_per_m")) / _ONE_MILLION
-    cr_cost = Decimal(max(0, int(cache_read_tokens))) * _dec(rates.get("cache_read_per_m")) / _ONE_MILLION
+    cr_cost = Decimal(cached) * _dec(rates.get('cache_read_per_m', input_rate)) / _ONE_MILLION
     cw_cost = Decimal(max(0, int(cache_write_tokens))) * _dec(rates.get("cache_write_per_m")) / _ONE_MILLION
     return (in_cost + out_cost + cr_cost + cw_cost).quantize(Decimal("0.00000001"))
 
@@ -388,6 +391,16 @@ def _account_cached_models_map(account_id: int) -> dict[str, dict[str, Any]]:
     return out
 
 
+def member_catalog(member: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Project the account catalog onto the group's stable public model IDs."""
+    cached = _account_cached_models_map(member['account_id'])
+    routes = member.get('model_routes')
+    if not routes:
+        return cached
+    return {public: {**cached.get(native, {}), 'id': public, 'name': public}
+            for public, native in routes.items()}
+
+
 def compute_optimal_unified_price(
     group_id: int,
     model_id: str,
@@ -405,7 +418,7 @@ def compute_optimal_unified_price(
     quotes: list[tuple[int, dict[str, Any]]] = []
     for m in members:
         aid = int(m["account_id"])
-        cmap = _account_cached_models_map(aid)
+        cmap = member_catalog(m)
         if cmap and model_id not in cmap and model_id.lower() not in {k.lower() for k in cmap}:
             continue
         meta = cmap.get(model_id) or next((v for k, v in cmap.items() if k.lower() == model_id.lower()), None)
@@ -468,7 +481,7 @@ def compute_group_model_catalog(
     model_members: dict[str, list[tuple[dict[str, Any], dict[str, Any] | None]]] = {}
     for m in members:
         aid = int(m["account_id"])
-        cmap = _account_cached_models_map(aid)
+        cmap = member_catalog(m)
         for mid, meta in cmap.items():
             if not router.model_matches_rules(mid, allowed):
                 continue
@@ -476,7 +489,9 @@ def compute_group_model_catalog(
     # 确保已配置统一计价或显式白名单的模型也在目录中可见
     for mid in list(unified_map.keys()) + [x for x in allowed if "*" not in x]:
         if mid not in model_members and router.model_matches_rules(mid, allowed):
-            model_members[mid] = [(m, None) for m in members]
+            possible = [(m, None) for m in members if not m.get('model_routes') or mid.lower() in m['model_routes']]
+            if possible:
+                model_members[mid] = possible
 
     catalog: list[dict[str, Any]] = []
     for mid in sorted(model_members.keys(), key=str.lower):
@@ -557,6 +572,8 @@ def calculate_request_billing(
     model_id: str,
     *,
     key_prefs: dict[str, int] | None = None,
+    upstream_credits: float | None = None,
+    upstream_model: str | None = None,
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     cache_read_tokens: int = 0,
@@ -564,7 +581,8 @@ def calculate_request_billing(
 ) -> dict[str, Any]:
     """一次真实网关请求结算：同时精确计算【用户销售扣费】、【上游真实成本】与【毛利】。"""
     cmap = _account_cached_models_map(account_id)
-    meta = cmap.get(model_id) or next((v for k, v in cmap.items() if k.lower() == model_id.lower()), None)
+    native_id = upstream_model or model_id
+    meta = cmap.get(native_id) or next((v for k, v in cmap.items() if k.lower() == native_id.lower()), None)
     mult = meta.get("multiplier") if isinstance(meta, dict) else None
     acct_q = compute_account_model_pricing(account_id, model_id, credit_multiplier=mult)
     upstream_cost = _calc_tokens_od(
@@ -575,8 +593,13 @@ def calculate_request_billing(
         cache_write_tokens=cache_write_tokens,
     )
 
+    # A positive upstream credit meter already includes the actual model multiplier.
+    # Rounded zero values on short requests still need the amortized estimate.
+    if acct_q['mode'] == 'cost' and _dec(upstream_credits) > 0 and acct_q['unit_credit_cost_od'] > 0:
+        upstream_cost = (_dec(upstream_credits) * _dec(acct_q['unit_credit_cost_od'])).quantize(Decimal('0.00000001'))
+
     unified_map = platform_db.list_group_unified_prices(group_id)
-    u_row = unified_map.get(model_id)
+    u_row = unified_map.get(model_id) or unified_map.get(model_id.lower())
     if u_row and u_row.get("enabled"):
         sale_rates = {
             "input_per_m": u_row["sale_input_per_m"],

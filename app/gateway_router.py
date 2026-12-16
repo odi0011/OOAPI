@@ -255,15 +255,16 @@ def select_candidates(
     strat = (strategy or group["strategy"] or gw.get("default_strategy") or "smart").lower()
     max_attempts = int(gw.get("max_failover_attempts") or 3)
 
-    members = [m for m in group["members"] if m["enabled"]]
+    target_model = (model or '').strip().lower()
+    members = [m for m in group['members'] if m['enabled'] and (not m.get('model_routes') or not target_model
+               or target_model in m['model_routes'])]
     if not members:
         raise GatewayError("该分组尚未绑定任何可用上游账户", status_code=503, code="no_group_members")
 
-    target_model = (model or "").strip().lower()
     raw_model = (model or "").strip()
 
     unified_map = platform_db.list_group_unified_prices(group_id) if raw_model else {}
-    u_row = unified_map.get(raw_model)
+    u_row = unified_map.get(raw_model) or unified_map.get(target_model)
     is_unified = bool(u_row and u_row.get("enabled"))
     preferred_aid = None
     if not is_unified and raw_model and key_prefs:
@@ -275,7 +276,7 @@ def select_candidates(
     if raw_model:
         for m in members:
             aid = int(m["account_id"])
-            cmap = pricing._account_cached_models_map(aid)
+            cmap = pricing.member_catalog(m)
             meta = cmap.get(raw_model) or next((v for k, v in cmap.items() if k.lower() == target_model), None)
             mult = meta.get("multiplier") if isinstance(meta, dict) else None
             q = pricing.compute_account_model_pricing(aid, raw_model, billing=billings.get(aid), credit_multiplier=mult)
@@ -294,16 +295,20 @@ def select_candidates(
     healthy: list[tuple[dict[str, Any], AccountHealth, int]] = []
     cooling: list[tuple[dict[str, Any], AccountHealth, int]] = []
     for m in members:
+        if m['app'] in ('qoder', 'qoder_global') and db.model_backoff(m['account_id']):
+            continue
         h = health_tracker.get(m["account_id"])
-        tier = _affinity_tier(m["account_id"])
+        tier = 0 if m.get('model_routes') else _affinity_tier(m["account_id"])
         if h.open_until > now:
             cooling.append((m, h, tier))
         else:
             healthy.append((m, h, tier))
 
-    pool = healthy if healthy else sorted(cooling, key=lambda pair: (pair[2], pair[1].open_until))
-    if target_model and any(p[2] < 2 for p in pool):
-        pool = [p for p in pool if p[2] < 2]
+    pool = [p for p in healthy if p[2] < 2]
+    if not pool:
+        if healthy and not cooling:
+            raise GatewayError('分组内没有支持该模型的账户', status_code=404, code='model_not_found')
+        raise GatewayError('支持该模型的账户正在冷却，请稍后再试', status_code=503, code='group_cooling')
 
     def _pref_rank(aid: int) -> int:
         return 0 if (preferred_aid is not None and int(aid) == int(preferred_aid)) else 1
@@ -327,12 +332,12 @@ def select_candidates(
         # 1) 若 Key 设定了首选价且非统一计价，首选账户置顶；
         # 2) 若开启分组统一计价（价格统一但底层各账户成本不统一），后台优先路由给真实成本最低且健康的账户；
         # 3) 否则默认优先路由给对外销售价最低的最优解账户。
-        def _smart_key(pair: tuple[dict[str, Any], AccountHealth, int]) -> tuple[int, int, float, int, float]:
+        def _smart_key(pair: tuple[dict[str, Any], AccountHealth, int]) -> tuple[bool, int, int, float, int, float]:
             m, h, tier = pair
             aid = int(m["account_id"])
             price_metric = cost_by_aid.get(aid, 0.0) if is_unified else sale_by_aid.get(aid, 0.0)
             score = (m["weight"] * h.success_rate) / (1.0 + h.ewma_ms / 1500.0)
-            return (_pref_rank(aid), tier, round(price_metric, 4), -m["priority"], -score)
+            return (bool(h.consecutive_errors), _pref_rank(aid), tier, round(price_metric, 6), -m["priority"], -score)
 
         pool.sort(key=_smart_key)
 
