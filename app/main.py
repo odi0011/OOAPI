@@ -304,7 +304,18 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
     can_edit_accounts = bool(user and auth.has_permission(user, "accounts:update"))
     for account in accounts:
         profile = account.get("profile") or {}
+        proxy_item = db.find_proxy(settings, profile.get("proxy_id"))
         account["proxy_route"] = db.proxy_label(settings, profile)
+        if proxy_item:
+            account["proxy"] = {
+                "id": proxy_item["id"],
+                "region": proxy_item["region"],
+                "port": proxy_item.get("port"),
+                "note": proxy_item.get("note") or "",
+                **({"url": proxy_item["url"]} if can_edit_accounts else {}),
+            }
+        else:
+            account["proxy"] = None
         if not can_edit_accounts:
             profile.pop("proxy_url", None)
             profile.pop("proxy_id", None)

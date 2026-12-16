@@ -1921,6 +1921,28 @@ def _qoder_campaigns(
     return body, campaigns
 
 
+def _qoder_quota_usage(
+    credential: dict[str, Any], profile: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    base = _qoder_base(credential)
+    headers = _qoder_headers(credential, profile)
+    code, body, _ = _http("GET", base + "/api/v2/quota/usage", headers)
+    if code != 200 or not isinstance(body, dict):
+        return None
+    total_remaining = 0.0
+    found = False
+    for key in ("userQuota", "addOnQuota", "bonusQuota", "trialQuota"):
+        bucket = body.get(key)
+        if isinstance(bucket, dict):
+            rem = _num(bucket.get("remaining"))
+            if rem is not None:
+                total_remaining += rem
+                found = True
+    if not found:
+        return None
+    return {"credits_total": round(total_remaining, 2)}
+
+
 def _qoder_daily_status(
     credential: dict[str, Any], profile: dict[str, Any] | None = None
 ) -> dict[str, Any] | None:
@@ -4667,8 +4689,14 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
             data = _wb_global_resource_summary(credential, app) or {}
             return {"credits_total": data.get("credits_total")}
         if app in ("qoder", "qoder_global"):
-            data = _qoder_daily_status(credential, profile) or {}
-            return {"total_reward_credits": data.get("total_reward_credits")}
+            out: dict[str, Any] = {}
+            quota = _qoder_quota_usage(credential, profile) or {}
+            if quota.get("credits_total") is not None:
+                out["credits_total"] = quota["credits_total"]
+            daily = _qoder_daily_status(credential, profile) or {}
+            if daily.get("total_reward_credits") is not None:
+                out["total_reward_credits"] = daily["total_reward_credits"]
+            return out
         if app in ("trae", "trae_global"):
             return {"credits": _trae_test(credential, profile)["details"].get("credits")}
         if app == "minimax_code":

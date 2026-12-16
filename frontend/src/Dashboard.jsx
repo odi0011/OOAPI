@@ -5,6 +5,7 @@ import {
   InfoCircleFilled, ReloadOutlined, SearchOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
 import { AppIcon, AppLabel, fmtClock, fmtTime, Region, runState } from './shared';
+import { ProxyTag } from './proxyTags';
 import StatusBars from './StatusBars';
 import AccountFacts from './AccountFacts';
 import { ModelRow } from './Models';
@@ -58,18 +59,25 @@ function CheckinTag({ account, today, stream }) {
 }
 
 export function AccountCard({ account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
+  const latestRun = row?.runs?.length ? row.runs[row.runs.length - 1] : null;
+  const failedPulse = !stream && latestRun?.status === 'failed';
   const identityContent = (
     <Flex component="span" align="center" gap={10} className="identity-inner">
       <AppIcon app={app} size={40} />
       <Flex component="span" vertical align="start" className="identity-text">
         <Text className="account-name" strong ellipsis={{ tooltip: account.name }}>{account.name}</Text>
-        <Flex component="span" align="center" gap={6} className="service-name">
-          <Text type="secondary" ellipsis>{app.short}</Text><Region app={app} />
+        <Flex component="span" align="center" gap={5} className="service-name" wrap>
+          <Text type="secondary" ellipsis>{app.short}</Text>
+          <Region app={app} />
+          {account.proxy && (
+            <ProxyTag proxy={account.proxy} style={{ fontSize: 11, lineHeight: '18px', paddingInline: 6 }} />
+          )}
         </Flex>
       </Flex>
     </Flex>
   );
-  return <Card role="region" aria-label={`${account.name} · ${app.short}`} className={`account-card${stream ? ' streaming' : ''}`}>
+  return <Card role="region" aria-label={`${account.name} · ${app.short}`}
+    className={`account-card${stream ? ' streaming' : ''}${failedPulse ? ' is-failed-pulse' : ''}`}>
     <Flex vertical className="card-stack">
       <Flex align="center" className="card-title">
         {canManageAccount ? (

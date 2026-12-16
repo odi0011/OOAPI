@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Alert, App as AntApp, Button, Collapse, Flex, Form, Modal, Popconfirm, Segmented, Skeleton, Space, Tabs, Typography,
+  Alert, App as AntApp, Button, Collapse, Flex, Form, Modal, Popconfirm, Segmented, Skeleton, Space, Tabs, Tooltip, Typography,
 } from 'antd';
 import { CheckCircleOutlined, DeleteOutlined, EditOutlined, SyncOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { api } from './api';
@@ -169,14 +169,34 @@ export default function AccountDetail(props) {
       message={`冷却至 ${fmtClock(account.cooldown_until)} · ${account.cooldown_reason}`} />}
   </Flex>;
   return <Modal open centered className="panel-modal account-detail" width={680} onCancel={onClose}
-    title={<Flex gap={10} align="center" className="modal-identity"><AppIcon app={app} size={34} />
+    title={<Flex gap={8} align="center" className="modal-identity" style={{ paddingRight: 28 }}>
+      <AppIcon app={app} size={34} />
       <Typography.Text strong ellipsis={{ tooltip: account.name }}>{account.name}</Typography.Text>
-      <Typography.Text type="secondary" ellipsis>{app.short}</Typography.Text><Region app={app} /></Flex>}
+      <Typography.Text type="secondary" ellipsis>{app.short}</Typography.Text>
+      <Region app={app} />
+      {canUpdate && (
+        <Tooltip title="编辑账户">
+          <Button shape="circle" size="small" onClick={onEdit} disabled={saving || !!stream}
+            aria-label="编辑账户" icon={<EditOutlined aria-hidden />} />
+        </Tooltip>
+      )}
+      {canDelete && (
+        <Popconfirm title={`删除「${account.name}」？`} onConfirm={() => update('delete')} okText="删除" okButtonProps={{ danger: true }}>
+          <Tooltip title="删除账户">
+            <Button shape="circle" size="small" danger disabled={saving || !!stream}
+              aria-label="删除账户" icon={<DeleteOutlined aria-hidden />} />
+          </Tooltip>
+        </Popconfirm>
+      )}
+    </Flex>}
     footer={<Flex gap={8} justify="end" wrap>
       {canUpdate && (dirty || availableKinds.includes(tab)) ? <>
         <Button onClick={onClose}>取消</Button>
         <Button type="primary" loading={saving} onClick={() => update('save')}>保存配置</Button>
-      </> : (canExecute || canUpdate || canDelete) ? <>
+      </> : (canExecute || (canUpdate && (account.app.startsWith('trae') || account.cooldown_until))) ? <>
+        {canUpdate && (account.app.startsWith('trae') || account.cooldown_until) && <Popconfirm title={`${resetLabel}？`} onConfirm={() => update('reset')}>
+          <Button disabled={saving || !!stream}>{resetLabel}</Button>
+        </Popconfirm>}
         {canExecute && <Button icon={<ThunderboltOutlined aria-hidden />}
           onClick={() => (app.chat_supported === false ? onRun(account, 'test') : onTest())}
           loading={app.chat_supported === false && stream?.kind === 'test'}
@@ -185,13 +205,6 @@ export default function AccountDetail(props) {
         </Button>}
         {canExecute && account.checkin_supported !== false && <Button type="primary" icon={<CheckCircleOutlined aria-hidden />} onClick={() => onRun(account, 'checkin')}
           loading={stream?.kind === 'checkin'} disabled={stream?.kind === 'test'}>签到</Button>}
-        {canUpdate && <Button onClick={onEdit} disabled={saving || !!stream} icon={<EditOutlined aria-hidden />}>编辑</Button>}
-        {canUpdate && (account.app.startsWith('trae') || account.cooldown_until) && <Popconfirm title={`${resetLabel}？`} onConfirm={() => update('reset')}>
-          <Button disabled={saving || !!stream}>{resetLabel}</Button>
-        </Popconfirm>}
-        {canDelete && <Popconfirm title={`删除「${account.name}」？`} onConfirm={() => update('delete')} okText="删除" okButtonProps={{ danger: true }}>
-          <Button danger disabled={saving || !!stream} icon={<DeleteOutlined aria-hidden />}>删除</Button>
-        </Popconfirm>}
       </> : <Button onClick={onClose}>关闭</Button>}
     </Flex>}>
     {stream && <Alert type="info" message={stream.text || stream.status} />}

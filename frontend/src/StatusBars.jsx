@@ -12,9 +12,7 @@ const resultText = (run) => (run.status === 'failed' && run.message) || run.resp
 function RunTip({ run }) {
   if (!run) return <Typography.Text type="secondary">无记录</Typography.Text>;
   return <Flex vertical gap={8} className="run-tip">
-    <Flex align="center" gap={7} className={`run-tip-result is-${run.status}`}>
-      <span className="run-tip-result-label">结果</span>
-      <Badge status={colors[run.status]} />
+    <Flex align="center" className={`run-tip-result is-${run.status}`}>
       <span className="run-tip-result-text">{resultText(run)}</span>
     </Flex>
     <Flex vertical gap={4} className="run-tip-meta">

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Descriptions, Flex, Tooltip, Typography } from 'antd';
 import { factorClass, fmtFactor } from './shared';
+import { ProxyTag } from './proxyTags';
 
 const { Text } = Typography;
 const amount = (value, precision = 6) => value == null ? '—' : Number(value).toLocaleString('zh-CN', { maximumFractionDigits: precision });
@@ -75,7 +76,7 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
       relay ? ['Key 倍率', keyValue] : ['到期时间', profile.expires_at || '—'],
       [balanceLabel, balanceValue],
       ...(relay ? [['站点', profile.site || profile.base_url || '—']] : []),
-      ['网络', account.proxy_route],
+      ['网络', account.proxy ? <ProxyTag proxy={account.proxy} /> : (account.proxy_route || '直连')],
       ['下次测试', account.next_tasks?.test?.display || '—'],
       ...(account.checkin_supported !== false ? [['下次签到', account.next_tasks?.checkin?.display || '—']] : []),
     ];
