@@ -1,21 +1,23 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Alert, Button, Card, Form, Input, InputNumber, Modal, Popconfirm, Radio,
-  Select, Space, Switch, Table, Tag, Tooltip, Typography, message,
+  Alert, App, Button, Card, Form, Input, InputNumber, Modal, Popconfirm, Radio,
+  Select, Space, Switch, Table, Tag, Tooltip, Typography,
 } from 'antd';
 import {
-  CopyOutlined, DeleteOutlined, DollarOutlined, KeyOutlined, PlusOutlined,
+  CopyOutlined, DeleteOutlined, DollarOutlined, PlusOutlined,
   ReloadOutlined, SettingOutlined,
 } from '@ant-design/icons';
 import { api } from './api';
+import { fmtOD } from './shared';
 
 const { Text } = Typography;
 
 export function KeysPage({ isSuperadmin = false }) {
+  const { message } = App.useApp();
   const [keys, setKeys] = useState([]);
   const [groups, setGroups] = useState([]);
   const [gwInfo, setGwInfo] = useState({});
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -33,14 +35,14 @@ export function KeysPage({ isSuperadmin = false }) {
     try {
       const [kRes, gRes] = await Promise.all([api('/api/my/keys'), api('/api/my/groups')]);
       setKeys(kRes.keys || []);
-      setGroups(gRes.groups || []);
+      setGroups((gRes.groups || []).filter((group) => group.enabled !== false));
       setGwInfo(gRes.gateway || {});
     } catch (err) {
       message.error(err.message);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [message]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -138,32 +140,24 @@ export function KeysPage({ isSuperadmin = false }) {
           onClose={() => setNewRawKey('')}
           message="新 API Key 已生成（明文仅展示一次，请立即保存）"
           description={
-            <Space>
-              <Text code copyable={{ icon: <CopyOutlined /> }}>{newRawKey}</Text>
-            </Space>
+            <Text code style={{ overflowWrap: 'anywhere' }} copyable={{ icon: <CopyOutlined /> }}>{newRawKey}</Text>
           }
         />
       )}
 
+      {!loading && !groups.length && <Alert type="info" showIcon
+        message={isSuperadmin ? '请先在「分组管理」创建并启用分组，再创建 API Key。' : '暂无可用分组，请联系管理员分配分组。'} />}
       <Card
         size="small"
-        title={<Space><KeyOutlined /><span>我的 API Key 管理</span></Space>}
+        title="我的 API Key"
         extra={
           <Space>
             <Button
               size="small"
               type="primary"
-              icon={<PlusOutlined />}
+              icon={<PlusOutlined aria-hidden />}
               disabled={groups.length === 0}
-              onClick={() => {
-                form.setFieldsValue({
-                  name: '',
-                  group_id: groups[0]?.id,
-                  quota_od: 0,
-                  rpm_limit: 0,
-                });
-                setCreateOpen(true);
-              }}
+              onClick={() => setCreateOpen(true)}
             >
               创建 API Key
             </Button>
@@ -182,7 +176,7 @@ export function KeysPage({ isSuperadmin = false }) {
           pagination={{ pageSize: 15, showSizeChanger: false }}
           columns={[
             { title: '名称', dataIndex: 'name', width: 150 },
-            { title: 'Key 前缀', dataIndex: 'key_prefix', width: 150, render: (v) => <Text code>{v}...</Text> },
+            { title: 'Key 前缀', dataIndex: 'key_prefix', render: (v) => <Text code style={{ whiteSpace: 'nowrap' }}>{v}</Text> },
             {
               title: '所属分组',
               dataIndex: 'group_id',
@@ -194,7 +188,7 @@ export function KeysPage({ isSuperadmin = false }) {
               width: 165,
               render: (_, r) => (
                 <Text>
-                  {Number(r.used_od || 0).toFixed(4)} / {r.quota_od > 0 ? Number(r.quota_od).toFixed(2) : '不限'}
+                  {fmtOD(r.used_od)} / {r.quota_limit_od == null ? '不限' : fmtOD(r.quota_limit_od)}
                 </Text>
               ),
             },
@@ -210,7 +204,7 @@ export function KeysPage({ isSuperadmin = false }) {
               title: '启用',
               dataIndex: 'enabled',
               width: 70,
-              render: (v, r) => <Switch size="small" checked={Boolean(v)} onChange={(c) => toggleKey(r, c)} />,
+              render: (v, r) => <Switch aria-label={`启用 ${r.name}`} size="small" checked={Boolean(v)} onChange={(c) => toggleKey(r, c)} />,
             },
             { title: '最近使用', dataIndex: 'last_used_at', width: 155, render: (v) => v || '未使用' },
             {
@@ -224,7 +218,7 @@ export function KeysPage({ isSuperadmin = false }) {
                     </Button>
                   </Tooltip>
                   <Popconfirm title="确认删除此 API Key？" onConfirm={() => deleteKey(r.id)}>
-                    <Button size="small" danger type="text" icon={<DeleteOutlined />} />
+                    <Button size="small" aria-label={`删除 ${r.name}`} danger type="text" icon={<DeleteOutlined aria-hidden />} />
                   </Popconfirm>
                 </Space>
               ),
@@ -241,18 +235,19 @@ export function KeysPage({ isSuperadmin = false }) {
         confirmLoading={creating}
         destroyOnHidden
       >
-        <Form form={form} layout="vertical" onFinish={handleCreate}>
-          <Form.Item label="Key 名称" name="name" rules={[{ required: true, message: '请输入名称' }]}>
+        <Form form={form} layout="vertical" onFinish={handleCreate} clearOnDestroy
+          initialValues={{ group_id: groups[0]?.id, quota_limit_od: 0, rpm_limit: 0 }}>
+          <Form.Item label="Key 名称" name="name" rules={[{ required: true, whitespace: true, message: '请输入名称' }]}>
             <Input placeholder="例如：开发机 / Cursor" maxLength={60} />
           </Form.Item>
-          <Form.Item label="绑定分组" name="group_id" rules={[{ required: true, message: '请选择分组' }]}>
+          <Form.Item label="绑定分组" name="group_id">
             <Select options={groups.map((g) => ({ value: g.id, label: g.name }))} />
           </Form.Item>
-          <Form.Item label="OD币额度上限（0 表示不限，受个人账户余额约束）" name="quota_od">
-            <InputNumber min={0} step={5} style={{ width: '100%' }} />
+          <Form.Item label="OD币额度上限（0 表示不限，受个人账户余额约束）" name="quota_limit_od">
+            <InputNumber min={0} max={1000000000} step={5} precision={6} style={{ width: '100%' }} />
           </Form.Item>
           <Form.Item label="每分钟请求限制 RPM（0 表示不限）" name="rpm_limit">
-            <InputNumber min={0} precision={0} style={{ width: '100%' }} />
+            <InputNumber min={0} max={100000} precision={0} style={{ width: '100%' }} />
           </Form.Item>
         </Form>
       </Modal>

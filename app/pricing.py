@@ -421,9 +421,13 @@ def compute_optimal_unified_price(
     total_w = Decimal(sum(w for w, _ in quotes))
     factor = Decimal("1") + max(Decimal("0"), _dec(target_markup_pct, "20")) / Decimal("100")
     result: dict[str, float] = {}
+    weighted_rates: dict[str, float] = {}
+    max_rates: dict[str, float] = {}
     for field in ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m"):
         weighted_cost = sum(Decimal(w) * _dec(q["cost"][field]) for w, q in quotes) / total_w
         max_cost = max(_dec(q["cost"][field]) for _, q in quotes)
+        weighted_rates[field] = _r6(weighted_cost)
+        max_rates[field] = _r6(max_cost)
         # 既按加权成本加价，又守住最高成本节点的 1.05x 回本底线
         sale = max(weighted_cost * factor, max_cost * Decimal("1.05"))
         result[f"sale_{field}"] = _r6(sale)
@@ -433,6 +437,8 @@ def compute_optimal_unified_price(
         "member_count": len(quotes),
         "min_composite_cost": min(q["composite_cost"] for _, q in quotes),
         "max_composite_cost": max(q["composite_cost"] for _, q in quotes),
+        "weighted_cost": weighted_rates,
+        "max_cost": max_rates,
         **result,
     }
 

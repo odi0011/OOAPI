@@ -154,7 +154,7 @@ def _clean_opt_od(value: Any, label: str) -> float | None:
         raise ValueError(f"{label}必须是数字")
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{label}必须是数字") from None
     if num != num or num < 0 or num > 1_000_000_000:
         raise ValueError(f"{label}必须大于等于 0")
@@ -168,11 +168,19 @@ def _clean_opt_rpm(value: Any) -> int | None:
         raise ValueError("RPM 限流必须是整数")
     try:
         num = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("RPM 限流必须是整数") from None
-    if num < 1 or num > 100000:
-        raise ValueError("RPM 限流应在 1–100000 之间")
-    return num
+    if num < 0 or num > 100000 or num != float(value):
+        raise ValueError("RPM 限流应为 0–100000 的整数，0 表示不限")
+    return num or None
+
+
+def _key_quota(payload: dict[str, Any]) -> float | None:
+    value = payload.get("quota_limit_od", payload.get("quota_od"))
+    quota = _clean_opt_od(value, "总额度限制（OD币）")
+    if quota == 0 and float(value) > 0:
+        raise ValueError("额度至少为 0.000001 OD币")
+    return quota or None
 
 
 def normalize_ip_rules(rules: list[str] | str | None) -> list[str]:
@@ -539,7 +547,7 @@ def create_gateway_key(user_id: int, payload: dict[str, Any], *, is_superadmin: 
         raise ValueError("Key 名称不能为空")
     ips = normalize_ip_rules(payload.get("allowed_ips"))
     models = normalize_model_list(payload.get("allowed_models"))
-    quota = _clean_opt_od(payload.get("quota_limit_od"), "总额度限制（OD币）")
+    quota = _key_quota(payload)
     daily = _clean_opt_od(payload.get("daily_limit_od"), "日限额（OD币）")
     weekly = _clean_opt_od(payload.get("weekly_limit_od"), "周限额（OD币）")
     rpm = _clean_opt_rpm(payload.get("rpm_limit"))
@@ -636,7 +644,7 @@ def update_gateway_key(key_id: int, payload: dict[str, Any], *, user_id: int | N
             if "allowed_models" in payload
             else row["allowed_models"]
         )
-        quota = _clean_opt_od(payload["quota_limit_od"], "总额度限制（OD币）") if "quota_limit_od" in payload else row["quota_limit_od"]
+        quota = _key_quota(payload) if "quota_limit_od" in payload or "quota_od" in payload else row["quota_limit_od"]
         daily = _clean_opt_od(payload["daily_limit_od"], "日限额（OD币）") if "daily_limit_od" in payload else row["daily_limit_od"]
         weekly = _clean_opt_od(payload["weekly_limit_od"], "周限额（OD币）") if "weekly_limit_od" in payload else row["weekly_limit_od"]
         rpm = _clean_opt_rpm(payload["rpm_limit"]) if "rpm_limit" in payload else row["rpm_limit"]

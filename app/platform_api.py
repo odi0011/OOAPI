@@ -348,7 +348,12 @@ def api_preview_group_unified_price(
     mid = str(body.get("model_id") or "").strip()
     if not mid:
         raise HTTPException(status_code=400, detail="请指定模型 ID")
-    markup = float(body.get("target_markup_pct") if body.get("target_markup_pct") is not None else 20.0)
+    try:
+        markup = float(body.get("target_markup_pct") if body.get("target_markup_pct") is not None else 20.0)
+        if not 0 <= markup <= 1000:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="目标加价率应在 0–1000 之间") from None
     try:
         return pricing.compute_optimal_unified_price(group_id, mid, target_markup_pct=markup)
     except ValueError as exc:

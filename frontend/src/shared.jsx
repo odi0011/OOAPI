@@ -3,6 +3,10 @@ import { Avatar, Badge, Flex, Tag, Tooltip, Typography } from 'antd';
 
 export const DEFAULT_PROMPT = 'ciallo~';
 
+export function fmtOD(value) {
+  return Number(value ?? 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 8 });
+}
+
 export function fmtTime(value) {
   return value?.slice(0, 16) || '—';
 }

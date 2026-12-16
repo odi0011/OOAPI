@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Alert, Button, Card, Col, InputNumber, Modal, Popconfirm, Row, Select,
-  Space, Table, Tabs, Tag, Typography, message,
+  Alert, App, Button, Card, Col, Form, Grid, InputNumber, Modal, Popconfirm, Row, Select,
+  Space, Spin, Table, Tabs, Tag, Typography,
 } from 'antd';
 import { CalculatorOutlined, DeleteOutlined, DollarOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons';
 import { api } from './api';
@@ -10,6 +10,9 @@ import { GatewaySettings, GroupSettings, PricingSettings } from './GatewayAdmin'
 const { Text } = Typography;
 
 function UnifiedPricingPanel() {
+  const { message } = App.useApp();
+  const previewId = useRef(0);
+  const catalogId = useRef(0);
   const [groups, setGroups] = useState([]);
   const [groupId, setGroupId] = useState(null);
   const [models, setModels] = useState([]);
@@ -24,80 +27,65 @@ function UnifiedPricingPanel() {
   const loadGroups = useCallback(async () => {
     try {
       const res = await api('/api/groups');
-      const list = res.groups || [];
+      const list = (res.groups || []).filter((g) => g.enabled);
       setGroups(list);
-      if (list.length > 0 && !groupId) setGroupId(list[0].id);
+      setGroupId((id) => list.some((g) => g.id === id) ? id : list[0]?.id);
     } catch (err) {
       message.error(err.message);
     }
-  }, [groupId]);
+  }, [message]);
 
   const loadModels = useCallback(async (gid) => {
     if (!gid) return;
+    const id = ++catalogId.current;
     setLoading(true);
     try {
       const res = await api(`/api/groups/${gid}/model-pricing`);
-      setModels(res.models || []);
+      if (id === catalogId.current) setModels(res.models || []);
     } catch (err) {
-      message.error(err.message);
+      if (id === catalogId.current) message.error(err.message);
     } finally {
-      setLoading(false);
+      if (id === catalogId.current) setLoading(false);
     }
-  }, []);
+  }, [message]);
 
   useEffect(() => { loadGroups(); }, [loadGroups]);
-  useEffect(() => { if (groupId) loadModels(groupId); }, [groupId, loadModels]);
+  useEffect(() => { setModels([]); loadModels(groupId); }, [groupId, loadModels]);
 
-  const openUnifiedModal = async (record) => {
-    setEditModel(record);
-    setMarkupPct(20);
+  const previewPrice = async (record, markup, keepCurrent = false) => {
+    const requestId = ++previewId.current;
     setCalculating(true);
     try {
       const calc = await api(`/api/admin/groups/${groupId}/unified-price/preview`, {
         method: 'POST',
-        body: { model_id: record.model_id, target_markup_pct: 20 },
+        body: { model_id: record.model_id, target_markup_pct: markup },
       });
+      if (requestId !== previewId.current) return;
+      const current = keepCurrent && record.unified ? record.effective_sale : null;
       setDraft({
-        sale_input_per_m: record.unified ? record.effective_sale?.input_per_m : calc.sale_input_per_m,
-        sale_output_per_m: record.unified ? record.effective_sale?.output_per_m : calc.sale_output_per_m,
-        sale_cache_read_per_m: record.unified ? record.effective_sale?.cache_read_per_m : calc.sale_cache_read_per_m,
-        sale_cache_write_per_m: record.unified ? record.effective_sale?.cache_write_per_m : calc.sale_cache_write_per_m,
+        sale_input_per_m: current?.input_per_m ?? calc.sale_input_per_m,
+        sale_output_per_m: current?.output_per_m ?? calc.sale_output_per_m,
+        sale_cache_read_per_m: current?.cache_read_per_m ?? calc.sale_cache_read_per_m,
+        sale_cache_write_per_m: current?.cache_write_per_m ?? calc.sale_cache_write_per_m,
         weighted_cost: calc.weighted_cost,
         max_cost: calc.max_cost,
       });
     } catch (err) {
-      message.error(err.message);
-      setDraft(null);
+      if (requestId === previewId.current) message.error(err.message);
     } finally {
-      setCalculating(false);
+      if (requestId === previewId.current) setCalculating(false);
     }
   };
 
-  const recalcOptimal = async () => {
-    if (!editModel || !groupId) return;
-    setCalculating(true);
-    try {
-      const calc = await api(`/api/admin/groups/${groupId}/unified-price/preview`, {
-        method: 'POST',
-        body: { model_id: editModel.model_id, target_markup_pct: markupPct },
-      });
-      setDraft({
-        sale_input_per_m: calc.sale_input_per_m,
-        sale_output_per_m: calc.sale_output_per_m,
-        sale_cache_read_per_m: calc.sale_cache_read_per_m,
-        sale_cache_write_per_m: calc.sale_cache_write_per_m,
-        weighted_cost: calc.weighted_cost,
-        max_cost: calc.max_cost,
-      });
-    } catch (err) {
-      message.error(err.message);
-    } finally {
-      setCalculating(false);
-    }
+  const openUnifiedModal = (record) => {
+    setEditModel(record);
+    setDraft(null);
+    setMarkupPct(20);
+    previewPrice(record, 20, true);
   };
 
   const saveUnified = async () => {
-    if (!editModel || !groupId || !draft) return;
+    if (!editModel || !groupId || !draft || calculating || saving) return;
     setSaving(true);
     try {
       await api(`/api/admin/groups/${groupId}/unified-price/${encodeURIComponent(editModel.model_id)}`, {
@@ -134,12 +122,13 @@ function UnifiedPricingPanel() {
       <Space wrap>
         <span>选择分组：</span>
         <Select
-          style={{ width: 240 }}
+          aria-label="选择分组"
+          style={{ width: 'min(240px, 70vw)' }}
           value={groupId}
           onChange={setGroupId}
           options={groups.map((g) => ({ value: g.id, label: `${g.name} (${(g.members || []).length} 账户)` }))}
         />
-        <Button size="small" icon={<ReloadOutlined />} onClick={() => loadModels(groupId)} loading={loading}>
+        <Button size="small" disabled={!groupId} icon={<ReloadOutlined aria-hidden />} onClick={() => loadModels(groupId)} loading={loading}>
           刷新模型计价
         </Button>
       </Space>
@@ -176,7 +165,7 @@ function UnifiedPricingPanel() {
                 </Button>
                 {r.unified && (
                   <Popconfirm title="取消该模型统一计价？" onConfirm={() => removeUnified(r.model_id)}>
-                    <Button size="small" danger type="text" icon={<DeleteOutlined />} />
+                    <Button size="small" danger type="text" aria-label={`取消 ${r.model_id} 统一计价`} icon={<DeleteOutlined aria-hidden />} />
                   </Popconfirm>
                 )}
               </Space>
@@ -190,48 +179,50 @@ function UnifiedPricingPanel() {
         title={`分组统一计价 · ${editModel?.model_id || ''}`}
         onCancel={() => setEditModel(null)}
         footer={
-          <Space>
-            <Button icon={<CalculatorOutlined />} loading={calculating} onClick={recalcOptimal}>
+          <Space wrap>
+            <Button icon={<CalculatorOutlined />} disabled={saving} loading={calculating} onClick={() => previewPrice(editModel, markupPct)}>
               一键测算最优统一价
             </Button>
             <Button onClick={() => setEditModel(null)}>取消</Button>
-            <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={saveUnified}>
+            <Button type="primary" icon={<SaveOutlined />} disabled={calculating || !draft} loading={saving} onClick={saveUnified}>
               保存并启用统一计价
             </Button>
           </Space>
         }
         destroyOnHidden
       >
+        {!draft && (calculating ? <Spin /> : <Alert type="warning" message="预览暂不可用，请重新测算" />)}
         {draft && (
           <Space direction="vertical" size={12} style={{ width: '100%' }}>
             <Alert
               type="warning"
               showIcon
-              message={`回本参考（成员最高成本）：入 ${draft.max_cost?.input_per_m} / 出 ${draft.max_cost?.output_per_m}；加权成本：入 ${draft.weighted_cost?.input_per_m} / 出 ${draft.weighted_cost?.output_per_m}`}
+              message={`成员最高成本　输入 ${draft.max_cost?.input_per_m ?? '—'} / 输出 ${draft.max_cost?.output_per_m ?? '—'}`}
+              description={`加权成本　输入 ${draft.weighted_cost?.input_per_m ?? '—'} / 输出 ${draft.weighted_cost?.output_per_m ?? '—'} OD币/1M`}
             />
             <Space>
               <span>目标加价率 (%)：</span>
-              <InputNumber min={5} max={500} step={5} value={markupPct} onChange={(v) => setMarkupPct(Number(v || 20))} />
+              <InputNumber aria-label="目标加价率 (%)" min={5} max={500} step={5} value={markupPct} onChange={(v) => setMarkupPct(Number(v || 20))} />
             </Space>
             <Row gutter={[12, 12]}>
               <Col span={12}>
                 <Text type="secondary">统一销售价 · 输入 (OD币/1M)</Text>
-                <InputNumber min={0} step={0.1} style={{ width: '100%' }} value={draft.sale_input_per_m}
+                <InputNumber aria-label="统一销售价 · 输入" min={0} step={0.1} style={{ width: '100%' }} value={draft.sale_input_per_m}
                   onChange={(v) => setDraft({ ...draft, sale_input_per_m: Number(v || 0) })} />
               </Col>
               <Col span={12}>
                 <Text type="secondary">统一销售价 · 输出 (OD币/1M)</Text>
-                <InputNumber min={0} step={0.1} style={{ width: '100%' }} value={draft.sale_output_per_m}
+                <InputNumber aria-label="统一销售价 · 输出" min={0} step={0.1} style={{ width: '100%' }} value={draft.sale_output_per_m}
                   onChange={(v) => setDraft({ ...draft, sale_output_per_m: Number(v || 0) })} />
               </Col>
               <Col span={12}>
                 <Text type="secondary">统一销售价 · 缓存读 (OD币/1M)</Text>
-                <InputNumber min={0} step={0.05} style={{ width: '100%' }} value={draft.sale_cache_read_per_m}
+                <InputNumber aria-label="统一销售价 · 缓存读" min={0} step={0.05} style={{ width: '100%' }} value={draft.sale_cache_read_per_m}
                   onChange={(v) => setDraft({ ...draft, sale_cache_read_per_m: Number(v || 0) })} />
               </Col>
               <Col span={12}>
                 <Text type="secondary">统一销售价 · 缓存写 (OD币/1M)</Text>
-                <InputNumber min={0} step={0.05} style={{ width: '100%' }} value={draft.sale_cache_write_per_m}
+                <InputNumber aria-label="统一销售价 · 缓存写" min={0} step={0.05} style={{ width: '100%' }} value={draft.sale_cache_write_per_m}
                   onChange={(v) => setDraft({ ...draft, sale_cache_write_per_m: Number(v || 0) })} />
               </Col>
             </Row>
@@ -242,17 +233,36 @@ function UnifiedPricingPanel() {
   );
 }
 
-export function AdminGroupsPage({ accounts = [] }) {
+export function AdminGroupsPage({ accounts = [], gateway, onSaved }) {
+  const { message } = App.useApp();
+  const { md } = Grid.useBreakpoint();
+  const [tab, setTab] = useState('groups');
+  const [saving, setSaving] = useState(false);
+  async function saveGateway(values) {
+    setSaving(true);
+    try {
+      await api('/api/settings', { method: 'PUT', body: { gateway: values.gateway } });
+      message.success('网关配置已保存');
+      await onSaved?.();
+    } catch (err) { message.error(err.message); }
+    finally { setSaving(false); }
+  }
+  const sections = [
+    { key: 'groups', label: '账户分组与权限', children: <GroupSettings accounts={accounts} /> },
+    { key: 'unified', label: '分组模型统一计价', destroyOnHidden: true, children: <UnifiedPricingPanel /> },
+    { key: 'pricing', label: '官方标准定价库', children: <PricingSettings /> },
+    { key: 'gateway', label: '统一网关配置', children: gateway ? (
+      <Form layout="vertical" initialValues={{ gateway }} onFinish={saveGateway} disabled={saving}>
+        <GatewaySettings />
+        <Button type="primary" htmlType="submit" loading={saving}>保存网关配置</Button>
+      </Form>
+    ) : <Spin /> },
+  ];
   return (
-    <Card size="small" title="分组与定价管理（超管）">
-      <Tabs
-        items={[
-          { key: 'groups', label: '账户分组与权限', children: <GroupSettings accounts={accounts} /> },
-          { key: 'unified', label: '分组模型统一计价', children: <UnifiedPricingPanel /> },
-          { key: 'pricing', label: '官方标准定价库', children: <PricingSettings /> },
-          { key: 'gateway', label: '统一网关配置', children: <GatewaySettings /> },
-        ]}
-      />
+    <Card size="small" title="分组与定价管理">
+      {!md && <Select className="settings-nav" aria-label="分组管理分类" value={tab} onChange={setTab}
+        options={sections.map(({ key, label }) => ({ value: key, label }))} />}
+      <Tabs activeKey={tab} onChange={setTab} items={sections} renderTabBar={md ? undefined : () => null} />
     </Card>
   );
 }

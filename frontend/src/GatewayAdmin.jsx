@@ -4,6 +4,7 @@ import {
 } from 'antd';
 import { DeleteOutlined, EditOutlined, PlusOutlined, SyncOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { fmtOD } from './shared';
 
 const STRATEGY_OPTIONS = [
   { value: 'smart', label: '智能综合（健康分+延迟+权重）' },
@@ -79,7 +80,10 @@ export function GroupSettings({ accounts }) {
         weekly_limit_od: vals.weekly_limit_od ?? null,
         rpm_limit: vals.rpm_limit ?? null,
         allowed_models: vals.allowed_models || '',
-        members: (vals.account_ids || []).map((id) => ({ account_id: id, weight: 100, priority: 0, enabled: true })),
+        members: (vals.account_ids || []).map((id) => {
+          const member = editing?.members?.find((item) => item.account_id === id);
+          return { account_id: id, weight: member?.weight ?? 100, priority: member?.priority ?? 0, enabled: member?.enabled ?? true };
+        }),
         allowed_user_ids: vals.visibility === 'exclusive' ? (vals.allowed_user_ids || []) : [],
         enabled: vals.enabled !== false,
       };
@@ -124,6 +128,7 @@ export function GroupSettings({ accounts }) {
         rowKey="id"
         loading={loading}
         dataSource={groups}
+        scroll={{ x: 'max-content' }}
         pagination={false}
         columns={[
           {
@@ -146,7 +151,7 @@ export function GroupSettings({ accounts }) {
           },
           {
             title: '今日已耗',
-            render: (_, g) => `${Number(g.spend?.daily_od || 0).toFixed(4)} OD币`,
+            render: (_, g) => `${fmtOD(g.spend?.daily_od)} OD币`,
           },
           {
             title: '操作',
@@ -326,6 +331,7 @@ export function PricingSettings() {
             allowClear
             size="small"
             placeholder="搜索模型 ID 或厂商"
+            aria-label="搜索模型 ID 或厂商"
             style={{ width: 200 }}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -360,6 +366,7 @@ export function PricingSettings() {
         rowKey="model_id"
         loading={loading}
         dataSource={data.items}
+        scroll={{ x: 620 }}
         pagination={{ pageSize: 10, showSizeChanger: false }}
         columns={[
           {
@@ -427,7 +434,7 @@ export function PricingSettings() {
 
 export function GatewaySettings() {
   return (
-    <Flex vertical gap={12}>
+    <Flex vertical gap={12} className="gateway-form">
       <Form.Item name={['gateway', 'enabled']} label="启用统一四端 API 网关" valuePropName="checked">
         <Switch />
       </Form.Item>
