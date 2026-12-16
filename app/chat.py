@@ -543,6 +543,7 @@ def _wb_chat_stream(
     settings: dict[str, Any],
     model: str,
     messages: list[dict[str, Any]],
+    options: dict[str, Any] | None = None,
 ) -> Iterator[dict[str, Any]]:
     global_region = app != "workbuddy"
     normalized: list[dict[str, Any]] = []
@@ -550,7 +551,8 @@ def _wb_chat_stream(
         role = str(message.get("role") or "user")
         if role == "developer":
             role = "system"
-        normalized.append({"role": role, "content": message.get("content") or ""})
+        turn = {k: message[k] for k in ('name', 'tool_calls', 'tool_call_id', 'reasoning_content') if k in message}
+        normalized.append({**turn, 'role': role, 'content': message.get('content') or ''})
     if global_region and (not normalized or normalized[0].get("role") != "system"):
         normalized.insert(0, {"role": "system", "content": "You are a helpful assistant."})
     payload = {
@@ -558,13 +560,14 @@ def _wb_chat_stream(
         "messages": normalized,
         "stream": True,
         "max_tokens": 512,
+        **(options or {}),
     }
     headers = _wb_chat_headers(app, credential, accept="text/event-stream")
     if not global_region:
         headers["User-Agent"] = "WorkBuddy/5.5.6 WorkBuddy/5.5.6"
     url = _wb_chat_base(app, credential) + "/v2/chat/completions"
     proxy = _proxy_for(app, profile)
-    yield from _stream_openai_sse(url, headers, payload, proxy)
+    yield from _stream_openai_sse(url, headers, payload, proxy, on_reasoning=bool(options))
 
 
 def _stream_openai_sse(
@@ -587,7 +590,9 @@ def _stream_openai_sse(
                     if resp.status_code == 401:
                         raise ChatError("登录态已失效（HTTP 401），请重新登录")
                     if resp.status_code == 429:
-                        raise ChatError(f"请求被限流（HTTP 429）：{raw[:160]}")
+                        raise ChatError('请求被限流（HTTP 429）', result='RATE_LIMITED')
+                    if resp.status_code == 400 and ('11148' in raw or 'tool calls and tool results do not match' in raw):
+                        raise ChatError('工具调用与返回结果不匹配（11148），请核对工具调用 ID', result='INVALID_TOOLS', details={'terminal': True})
                     raise ChatError(f"上游返回 HTTP {resp.status_code}：{raw[:240]}")
                 if resp.is_success:
                     yield {"type": "connected"}
@@ -621,6 +626,8 @@ def _stream_openai_sse(
                         delta = choice.get("delta") or {}
                         if not isinstance(delta, dict):
                             continue
+                        if delta.get('tool_calls'):
+                            yield {'type': 'tool_calls', 'calls': delta['tool_calls']}
                         if on_reasoning:
                             frag = delta.get("reasoning_content") or delta.get("reasoning")
                             if isinstance(frag, str) and frag:
@@ -1629,17 +1636,16 @@ def _relay_chat_stream(
     settings: dict[str, Any],
     model: str,
     messages: list[dict[str, Any]],
+    options: dict[str, Any] | None = None,
 ) -> Iterator[dict[str, Any]]:
     account_id = profile.get("_account_id")
     candidates = _relay_model_candidates(app, credential, profile, settings, model, account_id)
     payload = {
         "model": model,
-        "messages": [
-            {"role": str(m.get("role") or "user"), "content": m.get("content") or ""}
-            for m in messages
-        ],
+        "messages": messages,
         "stream": True,
         "max_tokens": 512,
+        **(options or {}),
     }
     proxy = _proxy_for(app, profile)
     last_error: ChatError | None = None
@@ -1651,7 +1657,7 @@ def _relay_chat_stream(
             for event in _stream_openai_sse(
                 base + "/v1/chat/completions", headers, payload, proxy, on_reasoning=True, relay=True
             ):
-                if event.get("type") in ("delta", "reasoning"):
+                if event.get("type") in ("delta", "reasoning", "tool_calls"):
                     emitted = True
                 yield event
             return
@@ -1866,7 +1872,7 @@ def _guarded_qoder(secret: dict[str, Any], profile: dict[str, Any], settings: di
 
 
 def chat_stream_for_account_messages(
-    account_id: int, model: str, messages: list[dict[str, Any]]
+    account_id: int, model: str, messages: list[dict[str, Any]], *, options: dict[str, Any] | None = None
 ) -> Iterator[dict[str, Any]]:
     secret = db.get_account_secret(account_id)
     if secret is None:
@@ -1876,7 +1882,7 @@ def chat_stream_for_account_messages(
     profile = {**(secret.get("profile") or {}), "_account_id": account_id}
     settings = db.load_settings()
     if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
-        yield from _wb_chat_stream(app, credential, profile, settings, model, messages)
+        yield from _wb_chat_stream(app, credential, profile, settings, model, messages, options)
     elif app in ("qoder", "qoder_global"):
         yield from _guarded_qoder(secret, profile, settings, model, messages)
     elif app in ("trae", "trae_global"):
@@ -1886,7 +1892,7 @@ def chat_stream_for_account_messages(
     elif app in _EXTRA_CHAT_APPS:
         yield from _extra_chat_stream(app, credential, profile, model, messages)
     elif app in db.RELAY_APPS:
-        yield from _relay_chat_stream(app, credential, profile, settings, model, messages)
+        yield from _relay_chat_stream(app, credential, profile, settings, model, messages, options)
     else:
         raise ChatError("该应用暂不支持模型对话")
 

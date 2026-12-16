@@ -9,7 +9,7 @@ import sqlite3
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
-from . import db
+from . import db, model_registry as registry
 
 _SIX = Decimal("0.000001")
 _EIGHT = Decimal("0.00000001")
@@ -133,6 +133,21 @@ def ensure_tables() -> None:
                                          GROUP BY code_id, user_id HAVING COUNT(*) > 1 LIMIT 1""").fetchone()
             if not duplicates:
                 conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_redeem_once ON redeem_logs(code_id,user_id)")
+        # Consolidate legacy provider-specific public prices by latest update.
+        rows = conn.execute("SELECT * FROM group_unified_prices ORDER BY updated_at, rowid").fetchall()
+        keep = {}
+        for row in rows:
+            keep[(int(row['group_id']), registry.canonical(row['model_id']))] = row
+        if any(registry.canonical(row['model_id']) != row['model_id'] for row in rows):
+            for row in rows:
+                conn.execute("DELETE FROM group_unified_prices WHERE group_id=? AND model_id=?",
+                             (row['group_id'], row['model_id']))
+            for (group_id, mid), row in keep.items():
+                conn.execute("""INSERT INTO group_unified_prices(group_id,model_id,enabled,sale_input_per_m,
+                    sale_output_per_m,sale_cache_read_per_m,sale_cache_write_per_m,auto_computed,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?)""", (group_id, mid, row['enabled'], row['sale_input_per_m'],
+                    row['sale_output_per_m'], row['sale_cache_read_per_m'], row['sale_cache_write_per_m'],
+                    row['auto_computed'], row['updated_at']))
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +319,8 @@ def adjust_user_balance(
         details={"target_user": uname, "delta_od": _r8(delta), "before_od": _r8(before), "after_od": _r8(after), "reason": reason},
         ip=ip,
     )
+    from . import wallet_hub
+    wallet_hub.notify(user_id)
     return {"user_id": user_id, "username": uname, "balance_before": _r8(before), "balance_after": _r8(after)}
 
 
@@ -505,6 +522,8 @@ def redeem_code_for_user(
         details={"amount_od": _r6(amount), "balance_before": _r8(before), "balance_after": _r8(after)},
         ip=ip,
     )
+    from . import wallet_hub
+    wallet_hub.notify(user_id)
     return {
         "code": code_clean,
         "amount_od": _r6(amount),
@@ -677,13 +696,13 @@ def list_group_unified_prices(group_id: int) -> dict[str, dict[str, Any]]:
     with db.db() as conn:
         init_platform_tables(conn)
         rows = conn.execute(
-            "SELECT * FROM group_unified_prices WHERE group_id = ?",
+            "SELECT * FROM group_unified_prices WHERE group_id = ? ORDER BY updated_at, rowid",
             (group_id,),
         ).fetchall()
     return {
-        str(r["model_id"]): {
+        registry.canonical(r["model_id"]): {
             "group_id": int(r["group_id"]),
-            "model_id": r["model_id"],
+            "model_id": registry.canonical(r["model_id"]),
             "enabled": bool(r["enabled"]),
             "sale_input_per_m": _r6(_d(r["sale_input_per_m"])),
             "sale_output_per_m": _r6(_d(r["sale_output_per_m"])),
@@ -697,7 +716,7 @@ def list_group_unified_prices(group_id: int) -> dict[str, dict[str, Any]]:
 
 
 def upsert_group_unified_price(group_id: int, model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    mid = str(model_id or "").strip()[:160]
+    mid = registry.canonical(str(model_id or ''))[:160]
     if not mid:
         raise ValueError("模型 ID 不能为空")
     enabled = int(bool(payload.get("enabled", True)))
@@ -742,8 +761,9 @@ def upsert_group_unified_price(group_id: int, model_id: str, payload: dict[str, 
 def delete_group_unified_price(group_id: int, model_id: str) -> bool:
     with db.db() as conn:
         init_platform_tables(conn)
+        conn.create_function('canonical_model', 1, registry.canonical)
         cur = conn.execute(
-            "DELETE FROM group_unified_prices WHERE group_id = ? AND model_id = ?",
-            (group_id, model_id),
+            "DELETE FROM group_unified_prices WHERE group_id = ? AND canonical_model(model_id) = ?",
+            (group_id, registry.canonical(model_id)),
         )
         return cur.rowcount > 0

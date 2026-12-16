@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from . import db, gateway_db, relay_http
+from . import db, gateway_db, model_registry as registry, relay_http
 
 
 class GatewayError(Exception):
@@ -63,11 +63,11 @@ def ip_matches_rules(client_ip: str, rules: list[str]) -> bool:
 def model_matches_rules(model: str, rules: list[str]) -> bool:
     if not rules:
         return True
-    target = (model or "").strip().lower()
+    target = registry.canonical(model or '').lower()
     if not target:
         return False
     for rule in rules:
-        r = rule.strip().lower()
+        r = (registry.canonical(rule) if '*' not in rule else rule.strip()).lower()
         if not r:
             continue
         if r == "*" or r == target:
@@ -255,13 +255,13 @@ def select_candidates(
     strat = (strategy or group["strategy"] or gw.get("default_strategy") or "smart").lower()
     max_attempts = int(gw.get("max_failover_attempts") or 3)
 
-    target_model = (model or '').strip().lower()
+    raw_model = registry.canonical(model or '')
+    target_model = raw_model.lower()
     members = [m for m in group['members'] if m['enabled'] and (not m.get('model_routes') or not target_model
                or target_model in m['model_routes'])]
     if not members:
         raise GatewayError("该分组尚未绑定任何可用上游账户", status_code=503, code="no_group_members")
 
-    raw_model = (model or "").strip()
 
     unified_map = platform_db.list_group_unified_prices(group_id) if raw_model else {}
     u_row = unified_map.get(raw_model) or unified_map.get(target_model)
@@ -278,6 +278,8 @@ def select_candidates(
             aid = int(m["account_id"])
             cmap = pricing.member_catalog(m)
             meta = cmap.get(raw_model) or next((v for k, v in cmap.items() if k.lower() == target_model), None)
+            if meta:
+                m['upstream_model'] = meta['_native']
             mult = meta.get("multiplier") if isinstance(meta, dict) else None
             q = pricing.compute_account_model_pricing(aid, raw_model, billing=billings.get(aid), credit_multiplier=mult)
             cost_by_aid[aid] = q["composite_cost"]
@@ -298,7 +300,7 @@ def select_candidates(
         if m['app'] in ('qoder', 'qoder_global') and db.model_backoff(m['account_id']):
             continue
         h = health_tracker.get(m["account_id"])
-        tier = 0 if m.get('model_routes') else _affinity_tier(m["account_id"])
+        tier = 0 if m.get('upstream_model') else _affinity_tier(m["account_id"])
         if h.open_until > now:
             cooling.append((m, h, tier))
         else:

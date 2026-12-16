@@ -13,7 +13,7 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, pricing
+from . import chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
 
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
@@ -134,7 +134,11 @@ async def _stream_relay(
                         yield {"type": "usage", "usage": _extract_usage(chunk["usage"])}
                     choices = chunk.get("choices") or []
                     if choices:
-                        delta = (choices[0].get("delta") or {}).get("content")
+                        fragment = choices[0].get('delta') or {}
+                        if fragment.get('tool_calls'):
+                            emitted = True
+                            yield {'type': 'tool_calls', 'calls': fragment['tool_calls']}
+                        delta = fragment.get("content")
                         if delta:
                             emitted = True
                             yield {"type": "delta", "text": str(delta)}
@@ -157,9 +161,14 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
 
     def _worker() -> None:
         try:
-            for ev in chat.chat_stream_for_account_messages(account_id, req.model, req.messages):
+            options = req.to_openai_body(force_stream=True)
+            for field in ('messages', 'stream', 'model', 'stream_options'):
+                options.pop(field, None)
+            for ev in chat.chat_stream_for_account_messages(account_id, req.model, req.messages, options=options):
                 if ev.get("type") == "delta" and ev.get("text"):
                     loop.call_soon_threadsafe(queue.put_nowait, {"type": "delta", "text": str(ev["text"])})
+                elif ev.get('type') == 'tool_calls':
+                    loop.call_soon_threadsafe(queue.put_nowait, ev)
                 elif ev.get("type") == "usage":
                     loop.call_soon_threadsafe(queue.put_nowait, {"type": "usage", "usage": _extract_usage(ev),
                                                                "credits": ev.get('credits')})
@@ -175,6 +184,8 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
             if item is None:
                 break
             if isinstance(item, Exception):
+                if isinstance(item, chat.ChatError) and item.result == 'INVALID_TOOLS':
+                    raise router.GatewayError(item.message, status_code=400, code='invalid_tools')
                 if isinstance(item, chat.ChatError) and item.result in ('COOLDOWN', 'BUSY', 'QUEUED', 'RATE_LIMITED'):
                     raise router.GatewayError(item.message, status_code=429, code='upstream_throttled')
                 raise router.GatewayError(str(item), status_code=502, code="upstream_retryable")
@@ -184,8 +195,30 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
 
 
 def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> proto.CanonicalRequest:
-    routes = member.get('model_routes') or {}
-    return replace(req, model=routes[req.model.lower()]) if routes else req
+    native = member.get('upstream_model') or (member.get('model_routes') or {}).get(req.model.lower())
+    return replace(req, model=native) if native else req
+
+
+async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[dict]:
+    group = gateway_db.get_group(key['group_id'])
+    if not group or not group['enabled']:
+        raise router.GatewayError('账户分组不可用', status_code=503)
+    # Resolve opaque IDs from the native directory even for the first request
+    # after a restart. Explicit routes never depend on a directory refresh.
+    missing = [m['account_id'] for m in group['members'] if m['enabled'] and not m.get('model_routes')
+               and chat.cached_model_ids(m['account_id']) is None]
+    if missing:
+        await asyncio.gather(*(asyncio.to_thread(chat.fetch_models_for_account, aid) for aid in missing),
+                             return_exceptions=True)
+    members = await asyncio.to_thread(router.select_candidates, key['group_id'], model=req.model,
+                                      strategy=key['group_strategy'], key_prefs=key.get('model_price_prefs'))
+    tools = req.tools or any(turn.get('tool_calls') or turn.get('role') == 'tool' for turn in req.messages)
+    if tools or req.extra:
+        # Only pass structured options to adapters which actually forward them.
+        members = [m for m in members if m['app'] in (*db.RELAY_APPS, 'workbuddy', 'workbuddy_ai', 'codebuddy_ai')]
+        if not members:
+            raise router.GatewayError('当前可用渠道不支持指定工具或思考参数', status_code=400, code='unsupported_options')
+    return members
 
 
 def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request_id: str, output: int = 0,
@@ -216,10 +249,7 @@ async def _execute_nonstream(
     cb_thresh = int(gw.get("circuit_breaker_threshold") or 3)
     cb_cool = int(gw.get("circuit_breaker_cooldown_sec") or 60)
 
-    candidates = router.select_candidates(
-        key_info["group_id"], model=req.model, strategy=key_info["group_strategy"],
-        key_prefs=key_info.get("model_price_prefs"),
-    )
+    candidates = await _candidates(req, key_info)
     last_err: Exception | None = None
     req_id = proto.new_req_id()
 
@@ -239,14 +269,18 @@ async def _execute_nonstream(
                 text, tool_calls, finish, usage = await _call_relay_nonstream(secret, native, settings, timeout_sec)
             else:
                 chunks: list[str] = []
+                calls = {}
                 usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
                 async for ev in _stream_ide_bridge(aid, native):
                     if ev["type"] == "delta":
                         chunks.append(ev["text"])
+                    elif ev['type'] == 'tool_calls':
+                        proto.merge_tool_deltas(calls, ev['calls'])
                     elif ev["type"] == "usage":
                         usage = ev["usage"]
                         credits = ev.get('credits')
-                text, tool_calls, finish = "".join(chunks), None, "stop"
+                text, tool_calls = ''.join(chunks), list(calls.values())
+                finish = 'tool_calls' if tool_calls else 'stop'
 
             if not text.strip() and not tool_calls:
                 raise router.GatewayError('上游未返回内容', status_code=502, code='upstream_empty')
@@ -254,8 +288,8 @@ async def _execute_nonstream(
             latency_ms = int((time.monotonic() - t0) * 1000)
             if usage["prompt_tokens"] == 0:
                 usage["prompt_tokens"] = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
-            if usage["completion_tokens"] == 0 and text:
-                usage["completion_tokens"] = proto.estimate_tokens(text)
+            if usage["completion_tokens"] == 0:
+                usage["completion_tokens"] = proto.estimate_tokens(text + (json.dumps(tool_calls) if tool_calls else ''))
 
             bill = pricing.calculate_request_billing(
                 key_info["group_id"], aid, req.model,
@@ -288,7 +322,7 @@ async def _execute_nonstream(
             elif req.protocol == "gemini":
                 body = proto.format_gemini_response(req.model, text, usage, finish_reason=finish)
             elif req.protocol == "openai_responses":
-                body = proto.format_openai_responses(req_id, req.model, text, usage)
+                body = proto.format_openai_responses(req_id, req.model, text, usage, tool_calls=tool_calls)
             elif req.protocol == "openai_responses_compact":
                 body = proto.format_openai_responses_compact(req_id, req.model, text, usage)
             elif req.protocol == "plain":
@@ -301,6 +335,8 @@ async def _execute_nonstream(
                                 status_code=exc.status_code)
         except (router.GatewayError, httpx.HTTPError) as exc:
             last_err = exc
+            if isinstance(exc, router.GatewayError) and exc.code == 'invalid_tools':
+                break
             router.health_tracker.record_failure(aid, threshold=cb_thresh, cooldown_sec=cb_cool)
             if isinstance(exc, router.GatewayError) and exc.code == "upstream_error" and 400 <= exc.status_code < 500 and exc.status_code != 429:
                 break
@@ -336,10 +372,7 @@ async def _execute_stream(
     timeout_sec = float(gw.get("request_timeout_sec") or 120.0)
     cb_thresh = int(gw.get("circuit_breaker_threshold") or 3)
     cb_cool = int(gw.get("circuit_breaker_cooldown_sec") or 60)
-    candidates = router.select_candidates(
-        key_info["group_id"], model=req.model, strategy=key_info["group_strategy"],
-        key_prefs=key_info.get("model_price_prefs"),
-    )
+    candidates = await _candidates(req, key_info)
     req_id = proto.new_req_id()
 
     def _sse_err(err_msg: str, status_code: int) -> str:
@@ -358,6 +391,7 @@ async def _execute_stream(
             started = False
             pending = False
             chars = 0
+            calls = {}
             native = _upstream_request(req, member)
             credits = None
             chunks: list[str] = []
@@ -375,8 +409,8 @@ async def _execute_stream(
                         usage = ev["usage"]
                         credits = ev.get('credits')
                         continue
-                    if ev["type"] == "delta":
-                        chars += len(ev["text"])
+                    if ev['type'] in ('tool_calls', 'delta'):
+                        chars += len(ev['text']) if ev['type'] == 'delta' else len(json.dumps(ev['calls']))
                         if chars > reserved_tokens * 3:
                             reserved_tokens = _reserve(req, key_info, aid, req_id, chars // 3 + 256, upstream_model=native.model)
                         if not started:
@@ -384,17 +418,23 @@ async def _execute_stream(
                             ttft_ms = int((time.monotonic() - t0) * 1000)
                             for s in proto.stream_start_chunks(req.protocol, req_id, req.model):
                                 yield s
-                        chunks.append(ev["text"])
-                        yield proto.stream_delta_chunk(req.protocol, req_id, req.model, ev["text"])
+                        if ev['type'] == 'tool_calls':
+                            proto.merge_tool_deltas(calls, ev['calls'])
+                            if req.protocol == 'openai':
+                                yield proto.sse_data({'id': req_id, 'object': 'chat.completion.chunk', 'created': int(time.time()),
+                                    'model': req.model, 'choices': [{'index': 0, 'delta': {'tool_calls': ev['calls']}, 'finish_reason': None}]})
+                        else:
+                            chunks.append(ev["text"])
+                            yield proto.stream_delta_chunk(req.protocol, req_id, req.model, ev["text"])
 
                 full_text = "".join(chunks)
-                if not full_text.strip():
+                if not full_text.strip() and not calls:
                     raise router.GatewayError('上游未返回内容', status_code=502, code='upstream_empty')
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 if usage["prompt_tokens"] == 0:
                     usage["prompt_tokens"] = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
-                if usage["completion_tokens"] == 0 and full_text:
-                    usage["completion_tokens"] = proto.estimate_tokens(full_text)
+                if usage["completion_tokens"] == 0:
+                    usage["completion_tokens"] = proto.estimate_tokens(full_text + (json.dumps(list(calls.values())) if calls else ''))
                 bill = pricing.calculate_request_billing(
                     key_info["group_id"], aid, req.model,
                     key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, upstream_model=native.model, **usage,
@@ -421,7 +461,8 @@ async def _execute_stream(
                     **usage,
                 )
                 pending = False
-                for end_chunk in proto.stream_end_chunks(req.protocol, req_id, req.model, full_text, usage, cost_od):
+                for end_chunk in proto.stream_end_chunks(req.protocol, req_id, req.model, full_text, usage, cost_od,
+                                                        tool_calls=list(calls.values())):
                     yield end_chunk
                 return
             except gateway_db.SettlementError as exc:
@@ -429,6 +470,8 @@ async def _execute_stream(
                 return
             except (router.GatewayError, httpx.HTTPError) as exc:
                 last_err = exc
+                if isinstance(exc, router.GatewayError) and exc.code == 'invalid_tools':
+                    break
                 router.health_tracker.record_failure(aid, threshold=cb_thresh, cooldown_sec=cb_cool)
                 if started:
                     err_msg = exc.message if isinstance(exc, router.GatewayError) else str(exc)
@@ -467,14 +510,14 @@ async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
         if not member["enabled"]:
             continue
         if member.get('model_routes'):
-            models = [{'id': name} for name in member['model_routes']]
+            models = pricing.member_catalog(member)
         else:
             try:
-                models = await asyncio.to_thread(chat.fetch_models_for_account, member["account_id"])
+                rows = await asyncio.to_thread(chat.fetch_models_for_account, member["account_id"])
+                models = registry.catalog(member['app'], rows)
             except Exception:
                 continue
-        for m in models:
-            mid = str(m.get("id") or "").strip()
+        for mid in models:
             if not mid or mid in seen:
                 continue
             if not router.model_matches_rules(mid, key_info["group_allowed_models"]):
@@ -482,7 +525,7 @@ async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
             if not router.model_matches_rules(mid, key_info["allowed_models"]):
                 continue
             seen.add(mid)
-            items.append({"id": mid, "object": "model", "created": int(time.time()), "owned_by": "odai"})
+            items.append({"id": mid, "object": "model", "created": int(time.time()), "owned_by": registry.vendor(mid) or 'odai'})
     return JSONResponse({"object": "list", "data": items})
 
 
@@ -544,6 +587,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                         status_code=404,
                     )
                 canonical = proto.parse_gemini_generate(gm.group(1), body, stream=(gm.group(2) == "streamGenerateContent"))
+            canonical.model = registry.canonical(canonical.model)
+            proto.validate_tools(canonical.messages)
+            canonical.extra = registry.reasoning_options(canonical.model, body)
         except ValueError as exc:
             raise router.GatewayError(str(exc), status_code=400, code="invalid_request") from None
 

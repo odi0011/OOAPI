@@ -11,7 +11,7 @@ import time
 from datetime import timedelta
 from typing import Any
 
-from . import db
+from . import db, model_registry as registry
 
 VALID_VISIBILITY = ("public", "exclusive")
 VALID_STRATEGIES = ("smart", "weighted_rr", "lowest_latency", "priority")
@@ -223,6 +223,8 @@ def normalize_model_list(models: list[str] | str | None) -> list[str]:
     items = [s.strip() for s in models.replace(",", "\n").splitlines()] if isinstance(models, str) else [str(s).strip() for s in models]
     out: list[str] = []
     for item in items:
+        if '*' not in item:
+            item = registry.canonical(item)
         if item and item not in out:
             out.append(item[:128])
     if len(out) > 500:
@@ -288,7 +290,7 @@ def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
             "weight": m["weight"],
             "priority": m["priority"],
             "enabled": bool(m["enabled"]),
-            "model_routes": json.loads(m['model_routes']),
+            "model_routes": registry.public_routes(json.loads(m['model_routes'])),
         }
         for m in conn.execute(
             """
@@ -317,7 +319,7 @@ def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
         "daily_limit_od": row["daily_limit_od"],
         "weekly_limit_od": row["weekly_limit_od"],
         "rpm_limit": row["rpm_limit"],
-        "allowed_models": _parse_json_list(row["allowed_models"]),
+        "allowed_models": normalize_model_list(_parse_json_list(row["allowed_models"])),
         "strategy": row["strategy"],
         "enabled": bool(row["enabled"]),
         "members": members,
@@ -518,7 +520,7 @@ def _parse_price_prefs(raw: str | None) -> dict[str, int]:
         if isinstance(parsed, dict):
             out: dict[str, int] = {}
             for k, v in parsed.items():
-                mk = str(k or "").strip()[:160]
+                mk = registry.canonical(str(k or "").strip()[:160])
                 if not mk:
                     continue
                 if isinstance(v, dict):
@@ -547,7 +549,7 @@ def _serialize_key(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
         "name": row["name"],
         "key_prefix": row["key_prefix"],
         "allowed_ips": _parse_json_list(row["allowed_ips"]),
-        "allowed_models": _parse_json_list(row["allowed_models"]),
+        "allowed_models": normalize_model_list(_parse_json_list(row["allowed_models"])),
         "model_price_prefs": _parse_price_prefs(row["model_price_prefs"] if "model_price_prefs" in keys else "{}"),
         "quota_limit_od": row["quota_limit_od"],
         "daily_limit_od": row["daily_limit_od"],
@@ -618,7 +620,10 @@ def create_gateway_key(user_id: int, payload: dict[str, Any], *, is_superadmin: 
             """,
             (int(cur.lastrowid),),
         ).fetchone()
-        return _serialize_key(conn, row), raw_key
+        result = _serialize_key(conn, row)
+    from . import wallet_hub
+    wallet_hub.notify(user_id)
+    return result, raw_key
 
 
 def list_gateway_keys(*, user_id: int | None = None) -> list[dict[str, Any]]:
@@ -706,11 +711,16 @@ def update_gateway_key(key_id: int, payload: dict[str, Any], *, user_id: int | N
 def delete_gateway_key(key_id: int, *, user_id: int | None = None) -> bool:
     with db.db() as conn:
         init_gateway_tables(conn)
+        owner = conn.execute("SELECT user_id FROM gateway_keys WHERE id = ?", (key_id,)).fetchone()
         if user_id is None:
             cur = conn.execute("DELETE FROM gateway_keys WHERE id = ?", (key_id,))
         else:
             cur = conn.execute("DELETE FROM gateway_keys WHERE id = ? AND user_id = ?", (key_id, user_id))
-        return cur.rowcount > 0
+        deleted = cur.rowcount > 0
+    if deleted and owner:
+        from . import wallet_hub
+        wallet_hub.notify(owner['user_id'])
+    return deleted
 
 
 def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
@@ -755,11 +765,11 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
             "group_daily_limit_od": row["group_daily_limit_od"],
             "group_weekly_limit_od": row["group_weekly_limit_od"],
             "group_rpm_limit": row["group_rpm_limit"],
-            "group_allowed_models": _parse_json_list(row["group_allowed_models"]),
+            "group_allowed_models": normalize_model_list(_parse_json_list(row["group_allowed_models"])),
             "group_strategy": row["group_strategy"],
             "name": row["name"],
             "allowed_ips": _parse_json_list(row["allowed_ips"]),
-            "allowed_models": _parse_json_list(row["allowed_models"]),
+            "allowed_models": normalize_model_list(_parse_json_list(row["allowed_models"])),
             "model_price_prefs": _parse_price_prefs(row["model_price_prefs"] if "model_price_prefs" in keys else "{}"),
             "quota_limit_od": row["quota_limit_od"],
             "daily_limit_od": row["daily_limit_od"],
@@ -826,7 +836,7 @@ def get_model_price_row(model_id: str) -> dict[str, Any] | None:
 
 
 def upsert_model_price_override(model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    mid = model_id.strip()[:160]
+    mid = registry.canonical(model_id)[:160]
     if not mid:
         raise ValueError("模型 ID 不能为空")
     inp = _clean_opt_od(payload.get("input_per_m", 0), "输入单价（OD币/1M）") or 0.0
@@ -835,7 +845,7 @@ def upsert_model_price_override(model_id: str, payload: dict[str, Any]) -> dict[
     cw = _clean_opt_od(payload.get("cache_write_per_m", 0), "缓存写入单价") or 0.0
     ctx = max(0, int(payload.get("context_window") or 0))
     max_out = max(0, int(payload.get("max_output") or 0))
-    provider = str(payload.get("provider") or "custom").strip()[:64]
+    provider = str(registry.vendor(mid) or payload.get("provider") or "custom").strip()[:64]
     now = db.now_str()
     with db.db() as conn:
         init_gateway_tables(conn)
@@ -1075,6 +1085,9 @@ def record_usage(
                 (cost_val, user_id),
             )
         usage_id = int(cur.lastrowid)
+    if cost_val > 0 and user_id:
+        from . import wallet_hub
+        wallet_hub.notify(user_id)
     if rejected:
         raise rejected
     return usage_id

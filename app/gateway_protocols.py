@@ -45,6 +45,7 @@ class CanonicalRequest:
             body["tools"] = self.tools
         if self.tool_choice is not None:
             body["tool_choice"] = self.tool_choice
+        body.update(self.extra)
         return body
 
 
@@ -56,6 +57,45 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, len(text) // 3)
+
+
+def validate_tools(messages: list[dict[str, Any]]) -> None:
+    pending = set()
+    for turn in messages:
+        if not isinstance(turn, dict):
+            raise ValueError('消息应为对象')
+        if turn.get('role') == 'tool':
+            key = turn.get('tool_call_id')
+            if not isinstance(key, str) or key not in pending:
+                raise ValueError('工具结果缺少匹配的 tool_call_id')
+            pending.remove(key)
+            continue
+        if pending:
+            raise ValueError('工具调用缺少对应结果')
+        for call in turn.get('tool_calls') or []:
+            key = call.get('id') if isinstance(call, dict) else None
+            if turn.get('role') != 'assistant' or not isinstance(key, str) or not key or key in pending:
+                raise ValueError('工具调用 ID 无效或重复')
+            pending.add(key)
+    if pending:
+        raise ValueError('工具调用缺少对应结果')
+
+
+def merge_tool_deltas(calls: dict[int, dict], fragments: list[dict]) -> None:
+    for pos, fragment in enumerate(fragments):
+        if not isinstance(fragment, dict):
+            continue
+        index = fragment.get('index', pos)
+        if type(index) is not int or index < 0:
+            continue
+        call = calls.setdefault(index, {'type': 'function', 'function': {'name': '', 'arguments': ''}})
+        if fragment.get('id'):
+            call['id'] = fragment['id']
+        fn = fragment.get('function') or {}
+        if fn.get('name') and not call['function']['name']:
+            call['function']['name'] = str(fn['name'])
+        if fn.get('arguments'):
+            call['function']['arguments'] += str(fn['arguments'])
 
 
 def _extract_text(content: Any) -> str:
@@ -136,6 +176,15 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
             if isinstance(item, str):
                 messages.append({"role": "user", "content": item})
             elif isinstance(item, dict):
+                if item.get('type') == 'function_call':
+                    if not messages or not messages[-1].get('tool_calls'):
+                        messages.append({'role': 'assistant', 'content': '', 'tool_calls': []})
+                    messages[-1]['tool_calls'].append({'type': 'function', 'id': item.get('call_id'),
+                        'function': {'name': item.get('name'), 'arguments': item.get('arguments') or '{}'}})
+                    continue
+                if item.get('type') == 'function_call_output':
+                    messages.append({'role': 'tool', 'tool_call_id': item.get('call_id'), 'content': _extract_text(item.get('output'))})
+                    continue
                 if item.get("type") == "compaction":
                     restored = _decode_compaction_item(item)
                     if restored:
@@ -153,8 +202,10 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
         temperature=body.get("temperature"),
         top_p=body.get("top_p"),
         max_tokens=body.get("max_output_tokens") or body.get("max_tokens"),
-        tools=body.get("tools") if isinstance(body.get("tools"), list) else None,
-        tool_choice=body.get("tool_choice"),
+        tools=[{'type': 'function', 'function': {k: v for k, v in t.items() if k != 'type'}}
+               if t.get('type') == 'function' and 'function' not in t else t
+               for t in body.get('tools') or [] if isinstance(t, dict)] or None,
+        tool_choice=body.get('tool_choice'),
     )
 
 
@@ -404,14 +455,14 @@ def format_openai_chat(
     }
 
 
-def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str, int]) -> dict[str, Any]:
+def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str, int], *, tool_calls=None) -> dict[str, Any]:
     return {
         "id": req_id.replace("chatcmpl", "resp"),
         "object": "response",
         "created_at": int(time.time()),
         "status": "completed",
         "model": model,
-        "output": [
+        "output": ([
             {
                 "type": "message",
                 "id": f"msg_{uuid.uuid4().hex[:16]}",
@@ -419,7 +470,7 @@ def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str,
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": text, "annotations": []}],
             }
-        ],
+        ] if text else []) + [response_call(call) for call in tool_calls or []],
         "output_text": text,
         "usage": {
             "input_tokens": usage.get("prompt_tokens", 0),
@@ -614,15 +665,27 @@ def stream_delta_chunk(protocol: str, req_id: str, model: str, delta_text: str) 
     )
 
 
-def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, usage: dict[str, int], cost_od: float) -> list[str]:
+def response_call(call: dict) -> dict:
+    return {'type': 'function_call', 'id': 'fc_' + call['id'], 'call_id': call['id'], 'status': 'completed', **call['function']}
+
+
+def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, usage: dict[str, int], cost_od: float,
+                      *, tool_calls: list[dict] | None = None) -> list[str]:
     if protocol == "claude":
-        return [
-            sse_event("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        blocks = [sse_event('content_block_stop', {'type': 'content_block_stop', 'index': 0})]
+        for i, call in enumerate(tool_calls or [], start=1):
+            fn = call['function']
+            blocks += [sse_event('content_block_start', {'type': 'content_block_start', 'index': i,
+                       'content_block': {'type': 'tool_use', 'id': call['id'], 'name': fn['name'], 'input': {}}}),
+                       sse_event('content_block_delta', {'type': 'content_block_delta', 'index': i,
+                       'delta': {'type': 'input_json_delta', 'partial_json': fn['arguments']}}),
+                       sse_event('content_block_stop', {'type': 'content_block_stop', 'index': i})]
+        return blocks + [
             sse_event(
                 "message_delta",
                 {
                     "type": "message_delta",
-                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "delta": {"stop_reason": "tool_use" if tool_calls else "end_turn", "stop_sequence": None},
                     "usage": {"output_tokens": usage.get("completion_tokens", 0)},
                 },
             ),
@@ -643,10 +706,18 @@ def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, us
             )
         ]
     if protocol == "openai_responses":
-        return [
+        events = []
+        for i, call in enumerate(tool_calls or [], start=int(bool(full_text))):
+            item = response_call(call)
+            events += [sse_event('response.output_item.added', {'type': 'response.output_item.added', 'output_index': i,
+                       'item': {**item, 'status': 'in_progress', 'arguments': ''}}),
+                       sse_event('response.function_call_arguments.delta', {'type': 'response.function_call_arguments.delta',
+                       'item_id': item['id'], 'output_index': i, 'delta': item['arguments']}),
+                       sse_event('response.output_item.done', {'type': 'response.output_item.done', 'output_index': i, 'item': item})]
+        return events + [
             sse_event(
                 "response.completed",
-                {"type": "response.completed", "response": format_openai_responses(req_id, model, full_text, usage)},
+                {"type": "response.completed", "response": format_openai_responses(req_id, model, full_text, usage, tool_calls=tool_calls)},
             )
         ]
     if protocol == "plain":
@@ -658,7 +729,7 @@ def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, us
                 "object": "chat.completion.chunk",
                 "created": int(time.time()),
                 "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tool_calls else "stop"}],
                 "usage": {
                     "prompt_tokens": usage.get("prompt_tokens", 0),
                     "completion_tokens": usage.get("completion_tokens", 0),

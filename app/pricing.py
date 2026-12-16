@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from . import db, gateway_db, platform_db
+from . import db, gateway_db, model_registry as registry, platform_db
 
 LITELLM_PRICING_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -152,7 +152,12 @@ def sync_official_prices(source: str | None = None) -> dict[str, Any]:
     if not merged:
         raise RuntimeError(f"同步官方模型定价失败（{'; '.join(errors) or '无可用数据'}）")
 
-    result = gateway_db.bulk_upsert_official_prices(list(merged.values()))
+    normalized = {}
+    for native, row in merged.items():
+        mid = registry.canonical(native)
+        if mid not in normalized or mid == native:
+            normalized[mid] = {**row, 'model_id': mid, 'provider': registry.vendor(mid) or row['provider']}
+    result = gateway_db.bulk_upsert_official_prices(list(normalized.values()))
     gw["last_price_sync_at"] = db.now_str()
     gw["last_price_sync_count"] = result["synced"]
     settings["gateway"] = gw
@@ -168,7 +173,7 @@ def sync_official_prices(source: str | None = None) -> dict[str, Any]:
 
 def resolve_model_price(model_id: str) -> dict[str, Any]:
     """解析模型单价（OD币/1M tokens）：精确匹配 -> 去厂商前缀 -> 去日期后缀 -> 全局兜底价。"""
-    raw = (model_id or "").strip()
+    raw = registry.canonical(model_id or '')
     candidates: list[str] = []
     if raw:
         candidates.append(raw)
@@ -298,11 +303,14 @@ def compute_account_model_pricing(
     credit_multiplier: float | None = None,
 ) -> dict[str, Any]:
     """计算某账户下某模型的【成本价】与【自动最优销售价】（OD币 / 1M tokens）。"""
+    native_id = model_id
+    model_id = registry.canonical(model_id)
     cfg = billing if billing is not None else platform_db.get_account_billing(account_id)
     mode = str(cfg.get("mode") or "standard").lower()
     market = resolve_model_price(model_id)
     overrides = cfg.get("model_overrides") if isinstance(cfg.get("model_overrides"), dict) else {}
-    ov = overrides.get(model_id) or overrides.get(model_id.lower()) or {}
+    ov = overrides.get(model_id) or overrides.get(model_id.lower()) or overrides.get(native_id) or next(
+        (v for k, v in overrides.items() if registry.canonical(k) == model_id), {})
 
     markup_pct = _dec(ov.get("sale_markup_pct", cfg.get("sale_markup_pct", 20.0)), "20")
     cap_market = bool(cfg.get("auto_optimal_cap_market", True))
@@ -394,11 +402,7 @@ def _account_cached_models_map(account_id: int) -> dict[str, dict[str, Any]]:
 def member_catalog(member: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Project the account catalog onto the group's stable public model IDs."""
     cached = _account_cached_models_map(member['account_id'])
-    routes = member.get('model_routes')
-    if not routes:
-        return cached
-    return {public: {**cached.get(native, {}), 'id': public, 'name': public}
-            for public, native in routes.items()}
+    return registry.catalog(member['app'], list(cached.values()), member.get('model_routes'))
 
 
 def compute_optimal_unified_price(
@@ -410,6 +414,7 @@ def compute_optimal_unified_price(
     """为分组内某模型自动计算统一计价的最优销售价：
     结合各成员账户权重计算加权成本，并确保不低于最高成本成员的 1.05× 回本保护底线。
     """
+    model_id = registry.canonical(model_id)
     group = gateway_db.get_group(group_id)
     if not group:
         raise ValueError("分组不存在")
@@ -426,10 +431,7 @@ def compute_optimal_unified_price(
         q = compute_account_model_pricing(aid, model_id, billing=billings.get(aid), credit_multiplier=mult)
         quotes.append((max(1, int(m.get("weight") or 100)), q))
     if not quotes:
-        # 分组内暂无缓存命中的账户，用首个成员或标准价计算
-        fallback_aid = int(members[0]["account_id"]) if members else 0
-        q = compute_account_model_pricing(fallback_aid, model_id, billing=billings.get(fallback_aid))
-        quotes.append((100, q))
+        raise ValueError('该分组没有支持此模型的可用账户')
 
     total_w = Decimal(sum(w for w, _ in quotes))
     factor = Decimal("1") + max(Decimal("0"), _dec(target_markup_pct, "20")) / Decimal("100")
@@ -580,6 +582,7 @@ def calculate_request_billing(
     cache_write_tokens: int = 0,
 ) -> dict[str, Any]:
     """一次真实网关请求结算：同时精确计算【用户销售扣费】、【上游真实成本】与【毛利】。"""
+    model_id = registry.canonical(model_id)
     cmap = _account_cached_models_map(account_id)
     native_id = upstream_model or model_id
     meta = cmap.get(native_id) or next((v for k, v in cmap.items() if k.lower() == native_id.lower()), None)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json as json_lib
 import logging
 import secrets
@@ -14,12 +15,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, chat, db, gateway_api, gateway_db, gateway_router, login, platform_api, platform_db, pricing, providers, scheduler, service
+from . import auth, chat, db, gateway_api, gateway_db, gateway_router, login, model_registry, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +40,7 @@ async def lifespan(_app: FastAPI):
     gateway_db.ensure_tables()
     platform_db.ensure_tables()
     auth.ensure_env_superadmin()
+    wallet_hub.bind_loop(asyncio.get_running_loop())
     scheduler.start_scheduler()
     try:
         yield
@@ -46,18 +48,21 @@ async def lifespan(_app: FastAPI):
         scheduler.stop_scheduler()
 
 
-def _check_console_origin(request: Request) -> None:
-    if request.method in {"GET", "HEAD", "OPTIONS"} or not request.url.path.startswith("/api/"):
-        return
+def _cross_origin(request: Request) -> bool:
     origin = request.headers.get("origin")
-    if request.headers.get("sec-fetch-site") == "cross-site" or (
+    return request.headers.get("sec-fetch-site") == "cross-site" or bool(
         origin and origin.rstrip("/").lower() != f"{request.url.scheme}://{request.url.netloc}".lower()
-    ):
-        raise HTTPException(status_code=403, detail="请从当前控制台发起操作")
+    )
 
 
-app = FastAPI(title="ODAI", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
-              dependencies=[Depends(_check_console_origin)])
+app = FastAPI(title="ODAI", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def check_console_origin(request: Request, call_next):
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/") and _cross_origin(request):
+        return JSONResponse({"detail": "请从当前控制台发起操作"}, status_code=403)
+    return await call_next(request)
 
 
 class AccountCreate(BaseModel):
@@ -1391,6 +1396,16 @@ def api_list_pricing(
     return data
 
 
+@app.get('/api/pricing/adapters')
+def api_pricing_adapters(
+    _user: dict[str, Any] = Depends(auth.require_permission('settings:manage')),
+) -> dict[str, Any]:
+    with chat._models_lock:
+        cached = {aid: list(row[1]) for aid, row in chat._models_cache.items()}
+    accounts = [{k: a[k] for k in ('id', 'name', 'app')} for a in db.list_accounts()]
+    return {'items': model_registry.directory(accounts, cached)}
+
+
 @app.post("/api/pricing/sync")
 def api_sync_pricing(
     body: dict[str, Any] = Body(default={}),
@@ -1428,6 +1443,57 @@ def api_delete_price(
 
 
 app.include_router(platform_api.router)
+
+
+@app.websocket('/api/ws/wallet')
+async def wallet_socket(websocket: WebSocket) -> None:
+    from urllib.parse import urlsplit
+    origin = websocket.headers.get('origin')
+    if origin and urlsplit(origin).netloc.lower() != websocket.headers.get('host', '').lower():
+        await websocket.close(code=4403)
+        return
+    token = websocket.cookies.get(auth.COOKIE_NAME)
+    user = await asyncio.to_thread(auth.get_user_by_token, token)
+    if not user:
+        await websocket.close(code=4401)
+        return
+    await websocket.accept()
+    wallet_hub.bind_loop(asyncio.get_running_loop())
+    uid = int(user['id'])
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2)
+    wallet_hub.register(uid, queue)
+    try:
+        initial = await asyncio.to_thread(wallet_hub.snapshot, uid)
+        await websocket.send_json({'type': 'wallet', **initial, 'ts': int(time.time())})
+
+        async def reader() -> None:
+            while True:
+                await websocket.receive_text()
+
+        async def writer() -> None:
+            while True:
+                try:
+                    data = await asyncio.wait_for(queue.get(), timeout=20)
+                except asyncio.TimeoutError:
+                    active = await asyncio.to_thread(auth.get_user_by_token, token)
+                    if not active or int(active['id']) != uid:
+                        await websocket.close(code=4401)
+                        return
+                    data = {'type': 'heartbeat', 'ts': int(time.time())}
+                await websocket.send_json(data)
+
+        read_task, write_task = asyncio.create_task(reader()), asyncio.create_task(writer())
+        done, pending = await asyncio.wait({read_task, write_task}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            try:
+                task.result()
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+    finally:
+        wallet_hub.unregister(uid, queue)
 
 
 @app.get("/api/gateway/logs")
