@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Button, Card, Flex, Input, Segmented, Space, Table, Tabs, Tag, Typography, message,
+  App, Button, Card, Flex, Input, Segmented, Table, Tabs, Tag, Typography,
 } from 'antd';
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { fmtOD } from './shared';
 
 const { Text } = Typography;
 
@@ -27,6 +28,7 @@ const MODE_LABELS = {
 };
 
 export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
+  const { message } = App.useApp();
   const [category, setCategory] = useState('all');
   const [q, setQ] = useState('');
   const [loading, setLoading] = useState(false);
@@ -50,7 +52,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     } finally {
       setLoading(false);
     }
-  }, [isAdminView, category, q]);
+  }, [isAdminView, category, q, message]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -73,14 +75,14 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       title: '销售扣费 (OD币)',
       dataIndex: 'cost_od',
       width: 130,
-      render: (v) => <Text strong>{Number(v || 0).toFixed(6)}</Text>,
+      render: (v) => <Text strong>{fmtOD(v)}</Text>,
     },
     ...(showSensitive ? [
       {
         title: '上游成本 (OD币)',
         dataIndex: 'upstream_cost_od',
         width: 130,
-        render: (v) => <Text type="secondary">{Number(v || 0).toFixed(6)}</Text>,
+        render: (v) => <Text type="secondary">{fmtOD(v)}</Text>,
       },
       {
         title: '毛利 (OD币)',
@@ -88,7 +90,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
         width: 120,
         render: (v) => {
           const n = Number(v || 0);
-          return <Text type={n >= 0 ? 'success' : 'danger'}>{n >= 0 ? '+' : ''}{n.toFixed(6)}</Text>;
+          return <Text type={n >= 0 ? 'success' : 'danger'}>{n >= 0 ? '+' : ''}{fmtOD(n)}</Text>;
         },
       },
       { title: '上游账户', dataIndex: 'account_name', width: 120, ellipsis: true, render: (v, r) => v || (r.account_id ? `#${r.account_id}` : '-') },
@@ -141,13 +143,14 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     <Card
       size="small"
       title={isAdminView ? '全局日志记录（全站用户 · 含成本与毛利）' : '我的日志记录'}
-      extra={
-        <Space wrap>
+    >
+      <Flex wrap gap={8} style={{ marginBottom: 12 }}>
           <Input
             size="small"
             allowClear
             prefix={<SearchOutlined />}
             placeholder="搜索动作或摘要"
+            aria-label="搜索动作或摘要"
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onPressEnter={load}
@@ -156,11 +159,11 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
           <Button size="small" icon={<ReloadOutlined />} onClick={load} loading={loading}>
             刷新
           </Button>
-        </Space>
-      }
-    >
+      </Flex>
       <Flex justify="space-between" align="center" wrap="wrap" gap={12} style={{ marginBottom: 12 }}>
         <Segmented
+          aria-label="日志分类"
+          className="log-categories"
           size="small"
           value={category}
           onChange={(val) => {

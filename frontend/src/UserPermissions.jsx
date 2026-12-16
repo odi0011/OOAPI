@@ -5,8 +5,9 @@ import {
 } from 'antd';
 import { UserOutlined, WalletOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { fmtOD } from './shared';
 
-export default function UserPermissions({ currentUserId, asPage = false }) {
+export default function UserPermissions({ currentUserId, asPage = false, onBalanceChanged }) {
   const { message } = AntApp.useApp();
   const [users, setUsers] = useState([]);
   const [meta, setMeta] = useState([]);
@@ -56,7 +57,8 @@ export default function UserPermissions({ currentUserId, asPage = false }) {
         body: { delta_od: Number(balDelta || 0), reason: balReason },
       });
       setUsers((prev) => prev.map((u) => (u.id === balUser.id ? { ...u, balance_od: res.balance_after } : u)));
-      message.success(`已调整 ${balUser.username} 余额至 ${Number(res.balance_after).toFixed(4)} OD币`);
+      if (balUser.id === currentUserId) onBalanceChanged?.(res.balance_after);
+      message.success(`已调整 ${balUser.username} 余额至 ${fmtOD(res.balance_after)} OD币`);
       setBalUser(null);
       setBalReason('');
     } catch (err) {
@@ -76,7 +78,7 @@ export default function UserPermissions({ currentUserId, asPage = false }) {
       width: 170,
       render: (name, row) => (
         <Flex align="center" gap={8}>
-          <Avatar size={28} alt={name} src={row.avatar || undefined} icon={<UserOutlined aria-hidden />} />
+          <Avatar size={28} alt="" src={row.avatar || undefined} icon={<UserOutlined aria-hidden />} />
           <Flex vertical style={{ minWidth: 0 }}>
             <Flex align="center" gap={6} wrap>
               <Typography.Text strong ellipsis>{name}</Typography.Text>
@@ -94,7 +96,7 @@ export default function UserPermissions({ currentUserId, asPage = false }) {
       width: 150,
       render: (v, row) => (
         <Space size={6}>
-          <Tag color="gold">{Number(v || 0).toFixed(4)}</Tag>
+          <Tag color="gold">{fmtOD(v)}</Tag>
           <Button
             size="small"
             type="link"
@@ -179,10 +181,10 @@ export default function UserPermissions({ currentUserId, asPage = false }) {
       >
         <Space direction="vertical" style={{ width: '100%' }} size={12}>
           <Typography.Text type="secondary">
-            当前余额：{Number(balUser?.balance_od || 0).toFixed(4)} OD币（正数为充值，负数为扣减）
+            当前余额：{fmtOD(balUser?.balance_od)} OD币（正数为充值，负数为扣减）
           </Typography.Text>
-          <InputNumber value={balDelta} onChange={(v) => setBalDelta(v)} step={5} style={{ width: '100%' }} addonAfter="OD币" />
-          <Input placeholder="调账原因备注（选填）" value={balReason} onChange={(e) => setBalReason(e.target.value)} maxLength={120} />
+          <InputNumber aria-label="调账金额" value={balDelta} onChange={(v) => setBalDelta(v)} step={5} style={{ width: '100%' }} addonAfter="OD币" />
+          <Input aria-label="调账原因备注" placeholder="调账原因备注（选填）" value={balReason} onChange={(e) => setBalReason(e.target.value)} maxLength={120} />
         </Space>
       </Modal>
     </Flex>

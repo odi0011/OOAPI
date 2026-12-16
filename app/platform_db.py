@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import sqlite3
 from decimal import Decimal, ROUND_HALF_UP
@@ -42,6 +43,10 @@ def _d(val: Any, default: str = "0") -> Decimal:
 
 def _r6(val: Decimal) -> float:
     return float(val.quantize(_SIX, rounding=ROUND_HALF_UP))
+
+
+def _r8(val: Decimal) -> float:
+    return float(val.quantize(_EIGHT, rounding=ROUND_HALF_UP))
 
 
 def init_platform_tables(conn: sqlite3.Connection) -> None:
@@ -122,6 +127,12 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
 def ensure_tables() -> None:
     with db.db() as conn:
         init_platform_tables(conn)
+        # Retain old records, even if a previous version already recorded duplicates.
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='uq_redeem_once'").fetchone():
+            duplicates = conn.execute("""SELECT 1 FROM redeem_logs WHERE code_id IS NOT NULL
+                                         GROUP BY code_id, user_id HAVING COUNT(*) > 1 LIMIT 1""").fetchone()
+            if not duplicates:
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_redeem_once ON redeem_logs(code_id,user_id)")
 
 
 # ---------------------------------------------------------------------------
@@ -232,12 +243,26 @@ def list_audit_logs(
 # ---------------------------------------------------------------------------
 
 
+def user_totals(user_id: int) -> dict[str, Any]:
+    """Lifetime totals include historical charges even after the key was deleted."""
+    with db.db() as conn:
+        row = conn.execute("""
+            SELECT balance_od,
+                   (SELECT COALESCE(SUM(amount_od), 0) FROM redeem_logs WHERE user_id = u.id) AS redeemed,
+                   (SELECT COALESCE(SUM(cost_od), 0) FROM gateway_usage_logs WHERE user_id = u.id) AS spent,
+                   (SELECT COUNT(*) FROM gateway_keys WHERE user_id = u.id) AS key_count
+              FROM users u WHERE u.id = ?
+        """, (user_id,)).fetchone()
+    return {"balance_od": _r8(_d(row["balance_od"])), "total_redeemed_od": _r6(_d(row["redeemed"])),
+            "total_spent_od": _r8(_d(row["spent"])), "key_count": row["key_count"]}
+
+
 def get_user_balance(user_id: int) -> float:
     with db.db() as conn:
         row = conn.execute("SELECT balance_od FROM users WHERE id = ?", (user_id,)).fetchone()
         if not row:
             return 0.0
-        return _r6(_d(row["balance_od"]))
+        return _r8(_d(row["balance_od"]))
 
 
 def adjust_user_balance(
@@ -250,10 +275,11 @@ def adjust_user_balance(
     ip: str = "",
 ) -> dict[str, Any]:
     delta = _d(delta_od)
-    if delta == 0:
-        raise ValueError("变动金额不能为 0")
+    if not Decimal('0.00000001') <= abs(delta) <= Decimal('1000000000'):
+        raise ValueError("变动金额绝对值应在 0.00000001–1000000000 之间")
     now = db.now_str()
     with db.db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT id, username, balance_od FROM users WHERE id = ?", (user_id,)).fetchone()
         if not row:
             raise ValueError("用户不存在")
@@ -263,7 +289,7 @@ def adjust_user_balance(
             after = Decimal("0")
         conn.execute(
             "UPDATE users SET balance_od = ?, updated_at = ? WHERE id = ?",
-            (_r6(after), now, user_id),
+            (_r8(after), now, user_id),
         )
         uname = row["username"]
     log_audit(
@@ -273,12 +299,12 @@ def adjust_user_balance(
         action="balance_adjust",
         target_type="user",
         target_id=user_id,
-        summary=f"调整用户 {uname} OD币余额 {float(delta):+.6g}（{float(before):.4f} → {float(after):.4f}）"
+        summary=f"调整用户 {uname} OD币余额 {_r8(delta):+}（{_r8(before)} → {_r8(after)}）"
         + (f"：{reason}" if reason else ""),
-        details={"target_user": uname, "delta_od": _r6(delta), "before_od": _r6(before), "after_od": _r6(after), "reason": reason},
+        details={"target_user": uname, "delta_od": _r8(delta), "before_od": _r8(before), "after_od": _r8(after), "reason": reason},
         ip=ip,
     )
-    return {"user_id": user_id, "username": uname, "balance_before": _r6(before), "balance_after": _r6(after)}
+    return {"user_id": user_id, "username": uname, "balance_before": _r8(before), "balance_after": _r8(after)}
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +314,7 @@ def adjust_user_balance(
 
 def _gen_redeem_code(prefix: str = "OD") -> str:
     p = "".join(ch for ch in (prefix or "OD").upper() if ch.isalnum())[:8] or "OD"
-    segs = [secrets.token_hex(2).upper() for _ in range(3)]
+    segs = [secrets.token_hex(4).upper() for _ in range(4)]
     return f"{p}-{'-'.join(segs)}"
 
 
@@ -301,15 +327,17 @@ def create_redeem_codes(
 ) -> list[dict[str, Any]]:
     name = str(payload.get("name") or "").strip()[:80]
     amount = _d(payload.get("amount_od"))
-    if amount <= 0 or amount > Decimal("10000000"):
-        raise ValueError("兑换面额（OD币）必须大于 0")
+    if amount < Decimal('0.000001') or amount > Decimal("10000000"):
+        raise ValueError("兑换面额应在 0.000001–10000000 OD币之间")
     max_uses = int(payload.get("max_uses") or 1)
     if max_uses < 1 or max_uses > 100000:
         raise ValueError("单码可用次数应在 1–100000 之间")
     count = int(payload.get("count") or 1)
     if count < 1 or count > 100:
         raise ValueError("单次批量生成数量应在 1–100 之间")
-    custom_code = str(payload.get("code") or "").strip().upper()[:48]
+    custom_code = str(payload.get("code") or "").strip().upper()
+    if custom_code and not re.fullmatch(r"[A-Z0-9_-]{12,48}", custom_code):
+        raise ValueError("自定义兑换码需为 12–48 位字母、数字、横线或下划线")
     if custom_code and count > 1:
         raise ValueError("自定义兑换码时生成数量必须为 1")
     prefix = str(payload.get("prefix") or "OD").strip()
@@ -343,9 +371,9 @@ def create_redeem_codes(
         category="redeem",
         action="redeem_code_create",
         target_type="redeem_code",
-        target_id=created[0]["code"] if len(created) == 1 else f"batch:{len(created)}",
+        target_id=created[0]["id"] if len(created) == 1 else f"batch:{len(created)}",
         summary=f"生成 {len(created)} 个兑换码（面额 {_r6(amount):g} OD币，单码可用 {max_uses} 次）",
-        details={"count": len(created), "amount_od": _r6(amount), "max_uses": max_uses, "codes": [c["code"] for c in created[:10]]},
+        details={"count": len(created), "amount_od": _r6(amount), "max_uses": max_uses},
         ip=ip,
     )
     return created
@@ -413,9 +441,10 @@ def redeem_code_for_user(
     code_clean = str(code_str or "").strip().upper()
     if not code_clean:
         raise ValueError("请输入兑换码")
-    now = db.now_str()
     with db.db() as conn:
         init_platform_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        now = db.now_str()
         row = conn.execute("SELECT * FROM redeem_codes WHERE code = ?", (code_clean,)).fetchone()
         if not row:
             raise ValueError("兑换码不存在，请核对后重试")
@@ -453,7 +482,7 @@ def redeem_code_for_user(
         after = before + amount
         conn.execute(
             "UPDATE users SET balance_od = ?, updated_at = ? WHERE id = ?",
-            (_r6(after), now, user_id),
+            (_r8(after), now, user_id),
         )
         conn.execute(
             """
@@ -462,7 +491,7 @@ def redeem_code_for_user(
                 balance_before, balance_after, ip, created_at
             ) VALUES(?,?,?,?,?,?,?,?,?)
             """,
-            (int(row["id"]), code_clean, user_id, uname, _r6(amount), _r6(before), _r6(after), ip[:64], now),
+            (int(row["id"]), code_clean, user_id, uname, _r6(amount), _r8(before), _r8(after), ip[:64], now),
         )
 
     log_audit(
@@ -471,16 +500,16 @@ def redeem_code_for_user(
         category="redeem",
         action="redeem_code_use",
         target_type="redeem_code",
-        target_id=code_clean,
-        summary=f"使用兑换码 {code_clean} 成功入账 +{_r6(amount):g} OD币（余额 {_r6(after):.4f}）",
-        details={"code": code_clean, "amount_od": _r6(amount), "balance_before": _r6(before), "balance_after": _r6(after)},
+        target_id=row["id"],
+        summary=f"兑换成功，入账 +{_r6(amount):g} OD币（余额 {_r8(after)}）",
+        details={"amount_od": _r6(amount), "balance_before": _r8(before), "balance_after": _r8(after)},
         ip=ip,
     )
     return {
         "code": code_clean,
         "amount_od": _r6(amount),
-        "balance_before": _r6(before),
-        "balance_after": _r6(after),
+        "balance_before": _r8(before),
+        "balance_after": _r8(after),
         "redeemed_at": now,
     }
 
@@ -506,8 +535,8 @@ def list_redeem_logs(*, user_id: int | None = None, limit: int = 100) -> list[di
             "user_id": int(r["user_id"]),
             "username": r["username"],
             "amount_od": _r6(_d(r["amount_od"])),
-            "balance_before": _r6(_d(r["balance_before"])),
-            "balance_after": _r6(_d(r["balance_after"])),
+            "balance_before": _r8(_d(r["balance_before"])),
+            "balance_after": _r8(_d(r["balance_after"])),
             "ip": r["ip"],
             "created_at": r["created_at"],
         }

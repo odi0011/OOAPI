@@ -171,6 +171,22 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
         await fut
 
 
+def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request_id: str, output: int = 0) -> int:
+    # Reserve the next output block, then settle with the upstream's actual usage.
+    if not output:
+        limit = req.max_tokens
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise gateway_db.SettlementError(400, "输出 Token 上限应为正整数")
+        output = min(limit or 512, 512)
+    prompt = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
+    if req.tools:
+        prompt += proto.estimate_tokens(json.dumps(req.tools, ensure_ascii=False))
+    quote = pricing.calculate_request_billing(key["group_id"], aid, req.model, key_prefs=key.get("model_price_prefs"),
+                                              prompt_tokens=prompt, completion_tokens=output)
+    gateway_db.reserve_charge(request_id, key, quote["sale_cost_od"])
+    return output
+
+
 async def _execute_nonstream(
     req: proto.CanonicalRequest,
     key_info: dict[str, Any],
@@ -195,7 +211,10 @@ async def _execute_nonstream(
         if not secret:
             continue
         t0 = time.monotonic()
+        pending = False
         try:
+            _reserve(req, key_info, aid, req_id)
+            pending = True
             if secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api":
                 text, tool_calls, finish, usage = await _call_relay_nonstream(secret, req, settings, timeout_sec)
             else:
@@ -221,6 +240,7 @@ async def _execute_nonstream(
             cost_od = bill["sale_cost_od"]
             router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=latency_ms)
             gateway_db.record_usage(
+                request_id=req_id,
                 key_id=key_info["id"],
                 user_id=key_info["user_id"],
                 group_id=key_info["group_id"],
@@ -238,6 +258,7 @@ async def _execute_nonstream(
                 client_ip=client_ip,
                 **usage,
             )
+            pending = False
             if req.protocol == "claude":
                 body = proto.format_claude_message(req_id, req.model, text, usage, tool_calls=tool_calls, finish_reason=finish)
             elif req.protocol == "gemini":
@@ -251,11 +272,17 @@ async def _execute_nonstream(
             else:
                 body = proto.format_openai_chat(req_id, req.model, text, usage, tool_calls=tool_calls, finish_reason=finish)
             return JSONResponse(body, headers={"X-ODAI-Cost-OD": f"{cost_od:.8f}", "X-ODAI-Protocol": req.protocol})
+        except gateway_db.SettlementError as exc:
+            return JSONResponse(proto.format_protocol_error(req.protocol, str(exc), status_code=exc.status_code),
+                                status_code=exc.status_code)
         except (router.GatewayError, httpx.HTTPError) as exc:
             last_err = exc
             router.health_tracker.record_failure(aid, threshold=cb_thresh, cooldown_sec=cb_cool)
             if isinstance(exc, router.GatewayError) and exc.code == "upstream_error" and 400 <= exc.status_code < 500 and exc.status_code != 429:
                 break
+        finally:
+            if pending:
+                gateway_db.release_charge(req_id)
 
     msg = last_err.message if isinstance(last_err, router.GatewayError) else f"所有上游节点请求失败（{type(last_err).__name__ if last_err else 'Unknown'}）"
     status = last_err.status_code if isinstance(last_err, router.GatewayError) else 502
@@ -305,9 +332,13 @@ async def _execute_stream(
             t0 = time.monotonic()
             ttft_ms = 0
             started = False
+            pending = False
+            chars = 0
             chunks: list[str] = []
             usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
             try:
+                reserved_tokens = _reserve(req, key_info, aid, req_id)
+                pending = True
                 stream_iter = (
                     _stream_relay(secret, req, settings, timeout_sec)
                     if secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api"
@@ -318,6 +349,9 @@ async def _execute_stream(
                         usage = ev["usage"]
                         continue
                     if ev["type"] == "delta":
+                        chars += len(ev["text"])
+                        if chars > reserved_tokens * 3:
+                            reserved_tokens = _reserve(req, key_info, aid, req_id, chars // 3 + 256)
                         if not started:
                             started = True
                             ttft_ms = int((time.monotonic() - t0) * 1000)
@@ -342,6 +376,7 @@ async def _execute_stream(
                 cost_od = bill["sale_cost_od"]
                 router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=ttft_ms or latency_ms)
                 gateway_db.record_usage(
+                    request_id=req_id,
                     key_id=key_info["id"],
                     user_id=key_info["user_id"],
                     group_id=key_info["group_id"],
@@ -359,8 +394,12 @@ async def _execute_stream(
                     client_ip=client_ip,
                     **usage,
                 )
+                pending = False
                 for end_chunk in proto.stream_end_chunks(req.protocol, req_id, req.model, full_text, usage, cost_od):
                     yield end_chunk
+                return
+            except gateway_db.SettlementError as exc:
+                yield _sse_err(str(exc), exc.status_code)
                 return
             except (router.GatewayError, httpx.HTTPError) as exc:
                 last_err = exc
@@ -374,6 +413,9 @@ async def _execute_stream(
                     )
                     yield _sse_err(err_msg, 502)
                     return
+            finally:
+                if pending:
+                    gateway_db.release_charge(req_id)
 
         msg = last_err.message if isinstance(last_err, router.GatewayError) else "所有上游节点流式请求失败"
         status = last_err.status_code if isinstance(last_err, router.GatewayError) else 502

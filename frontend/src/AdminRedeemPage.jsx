@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Button, Card, Col, Form, Input, InputNumber, Modal, Popconfirm, Row, Space,
-  Switch, Table, Tabs, Tag, Typography, message,
+  App, Button, Card, Col, Form, Input, InputNumber, Modal, Popconfirm, Row, Space,
+  Switch, Table, Tabs, Tag, Typography,
 } from 'antd';
 import { DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { fmtOD } from './shared';
 
 const { Text } = Typography;
 
 export function AdminRedeemPage() {
+  const { message } = App.useApp();
   const [codes, setCodes] = useState([]);
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -27,7 +29,7 @@ export function AdminRedeemPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [message]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -72,10 +74,7 @@ export function AdminRedeemPage() {
       title="兑换码管理（超管）"
       extra={
         <Space>
-          <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => {
-            form.setFieldsValue({ amount_od: 10, max_uses: 1, count: 1, prefix: 'OD', note: '', expires_at: '' });
-            setCreateOpen(true);
-          }}>
+          <Button size="small" type="primary" icon={<PlusOutlined aria-hidden />} onClick={() => setCreateOpen(true)}>
             生成兑换码
           </Button>
           <Button size="small" icon={<ReloadOutlined />} onClick={load} loading={loading}>
@@ -99,7 +98,7 @@ export function AdminRedeemPage() {
                 pagination={{ pageSize: 15, showSizeChanger: false }}
                 columns={[
                   { title: '兑换码', dataIndex: 'code', render: (v) => <Text code copyable>{v}</Text> },
-                  { title: '面额 (OD币)', dataIndex: 'amount_od', render: (v) => <Tag color="gold">{Number(v).toFixed(4)}</Tag> },
+                  { title: '面额 (OD币)', dataIndex: 'amount_od', render: (v) => <Tag color="gold">{fmtOD(v)}</Tag> },
                   {
                     title: '使用进度',
                     render: (_, r) => (
@@ -111,7 +110,7 @@ export function AdminRedeemPage() {
                   {
                     title: '启用',
                     dataIndex: 'enabled',
-                    render: (v, r) => <Switch size="small" checked={Boolean(v)} onChange={(checked) => toggleEnabled(r, checked)} />,
+                    render: (v, r) => <Switch aria-label={`启用兑换码 ${r.id}`} size="small" checked={Boolean(v)} onChange={(checked) => toggleEnabled(r, checked)} />,
                   },
                   { title: '过期时间', dataIndex: 'expires_at', render: (v) => v || '永不过期' },
                   { title: '备注', dataIndex: 'note', ellipsis: true, render: (v) => v || '-' },
@@ -121,7 +120,7 @@ export function AdminRedeemPage() {
                     width: 80,
                     render: (_, r) => (
                       <Popconfirm title="确认删除该兑换码？" onConfirm={() => handleDelete(r.id)}>
-                        <Button size="small" danger type="text" icon={<DeleteOutlined />} />
+                        <Button size="small" danger type="text" aria-label={`删除兑换码 ${r.id}`} icon={<DeleteOutlined aria-hidden />} />
                       </Popconfirm>
                     ),
                   },
@@ -144,9 +143,9 @@ export function AdminRedeemPage() {
                   { title: '时间', dataIndex: 'created_at', width: 165 },
                   { title: '用户', dataIndex: 'username', width: 120 },
                   { title: '兑换码', dataIndex: 'code', render: (v) => <Text code>{v}</Text> },
-                  { title: '面额', dataIndex: 'amount_od', render: (v) => <Tag color="gold">+{Number(v).toFixed(4)}</Tag> },
-                  { title: '兑换前', dataIndex: 'balance_before', render: (v) => Number(v || 0).toFixed(4) },
-                  { title: '兑换后', dataIndex: 'balance_after', render: (v) => <Text strong>{Number(v || 0).toFixed(4)}</Text> },
+                  { title: '面额', dataIndex: 'amount_od', render: (v) => <Tag color="gold">+{fmtOD(v)}</Tag> },
+                  { title: '兑换前', dataIndex: 'balance_before', render: fmtOD },
+                  { title: '兑换后', dataIndex: 'balance_after', render: (v) => <Text strong>{fmtOD(v)}</Text> },
                   { title: 'IP', dataIndex: 'ip', render: (v) => v || '-' },
                 ]}
               />
@@ -163,11 +162,12 @@ export function AdminRedeemPage() {
         confirmLoading={creating}
         destroyOnHidden
       >
-        <Form form={form} layout="vertical" onFinish={handleCreate}>
+        <Form form={form} layout="vertical" onFinish={handleCreate} clearOnDestroy
+          initialValues={{ amount_od: 10, max_uses: 1, count: 1, prefix: 'OD' }}>
           <Row gutter={12}>
             <Col span={12}>
               <Form.Item label="单次面额 (OD币)" name="amount_od" rules={[{ required: true }]}>
-                <InputNumber min={0.0001} step={1} style={{ width: '100%' }} />
+                <InputNumber min={0.000001} max={10000000} precision={6} step={1} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col span={12}>
@@ -184,12 +184,13 @@ export function AdminRedeemPage() {
             </Col>
             <Col span={12}>
               <Form.Item label="自定义前缀（批量）" name="prefix">
-                <Input placeholder="OD" maxLength={12} />
+                <Input placeholder="OD" maxLength={8} />
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item label="自定义完整兑换码（仅生成 1 张时有效，留空自动随机）" name="code">
-            <Input placeholder="留空自动生成随机安全码" />
+          <Form.Item label="自定义完整兑换码（仅生成 1 张时有效，留空自动随机）" name="code"
+            rules={[{ pattern: /^[a-zA-Z0-9_-]{12,48}$/, message: '请输入 12–48 位字母、数字、横线或下划线' }]}>
+            <Input placeholder="留空自动生成" maxLength={48} />
           </Form.Item>
           <Form.Item label="过期时间（留空永不过期，格式 YYYY-MM-DD HH:MM:SS）" name="expires_at">
             <Input placeholder="例如 2027-01-01 00:00:00" />

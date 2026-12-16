@@ -7,6 +7,7 @@ import ipaddress
 import json
 import secrets
 import sqlite3
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -73,6 +74,16 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_gateway_keys_user ON gateway_keys(user_id);
         CREATE INDEX IF NOT EXISTS idx_gateway_keys_group ON gateway_keys(group_id);
+
+        CREATE TABLE IF NOT EXISTS gateway_charge_holds (
+            request_id TEXT PRIMARY KEY,
+            key_id INTEGER NOT NULL REFERENCES gateway_keys(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            group_id INTEGER NOT NULL REFERENCES account_groups(id) ON DELETE CASCADE,
+            amount_od REAL NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_charge_holds_expiry ON gateway_charge_holds(expires_at);
 
         CREATE TABLE IF NOT EXISTS model_prices (
             model_id          TEXT    PRIMARY KEY,
@@ -236,9 +247,9 @@ def get_group_spend(conn: sqlite3.Connection, group_id: int) -> dict[str, float]
         (day_start, week_start, group_id),
     ).fetchone()
     return {
-        "daily_od": round(float(row["daily_od"] or 0), 6),
-        "weekly_od": round(float(row["weekly_od"] or 0), 6),
-        "total_od": round(float(row["total_od"] or 0), 6),
+        "daily_od": round(float(row["daily_od"] or 0), 8),
+        "weekly_od": round(float(row["weekly_od"] or 0), 8),
+        "total_od": round(float(row["total_od"] or 0), 8),
     }
 
 
@@ -254,8 +265,8 @@ def get_key_spend(conn: sqlite3.Connection, key_id: int) -> dict[str, float]:
         (day_start, week_start, key_id),
     ).fetchone()
     return {
-        "daily_od": round(float(row["daily_od"] or 0), 6),
-        "weekly_od": round(float(row["weekly_od"] or 0), 6),
+        "daily_od": round(float(row["daily_od"] or 0), 8),
+        "weekly_od": round(float(row["weekly_od"] or 0), 8),
     }
 
 
@@ -526,7 +537,7 @@ def _serialize_key(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
         "quota_limit_od": row["quota_limit_od"],
         "daily_limit_od": row["daily_limit_od"],
         "weekly_limit_od": row["weekly_limit_od"],
-        "used_od": round(float(row["used_od"] or 0), 6),
+        "used_od": round(float(row["used_od"] or 0), 8),
         "daily_used_od": spend["daily_od"],
         "weekly_used_od": spend["weekly_od"],
         "rpm_limit": row["rpm_limit"],
@@ -721,7 +732,7 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
             "user_id": row["user_id"],
             "username": row["username"],
             "user_role": row["user_role"] if "user_role" in keys else "viewer",
-            "user_balance_od": round(float(row["user_balance_od"] or 0), 6) if "user_balance_od" in keys else 0.0,
+            "user_balance_od": round(float(row["user_balance_od"] or 0), 8),
             "user_disabled": not bool(row["user_enabled"]),
             "group_id": row["group_id"],
             "group_name": row["group_name"],
@@ -738,7 +749,7 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
             "quota_limit_od": row["quota_limit_od"],
             "daily_limit_od": row["daily_limit_od"],
             "weekly_limit_od": row["weekly_limit_od"],
-            "used_od": round(float(row["used_od"] or 0), 6),
+            "used_od": round(float(row["used_od"] or 0), 8),
             "daily_used_od": key_spend["daily_od"],
             "weekly_used_od": key_spend["weekly_od"],
             "group_daily_used_od": group_spend["daily_od"],
@@ -906,8 +917,65 @@ def bulk_upsert_official_prices(rows: list[dict[str, Any]]) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+class SettlementError(Exception):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _check_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group_id: int, cost: float) -> None:
+    """Run after acquiring the write lock, never hold the lock across network I/O."""
+    row = conn.execute("""
+        SELECT k.quota_limit_od, k.used_od, k.daily_limit_od, k.weekly_limit_od,
+               g.daily_limit_od AS group_daily, g.weekly_limit_od AS group_weekly, u.role, u.balance_od
+        FROM gateway_keys k JOIN users u ON u.id=k.user_id JOIN account_groups g ON g.id=k.group_id
+        WHERE k.id=? AND k.user_id=? AND k.group_id=?
+    """, (key_id, user_id, group_id)).fetchone()
+    if not row:
+        raise SettlementError(403, "API Key 或分组已变更，请重试")
+    holds = conn.execute("""
+        SELECT COALESCE(SUM(amount_od) FILTER (WHERE user_id=?), 0) AS user_od,
+               COALESCE(SUM(amount_od) FILTER (WHERE key_id=?), 0) AS key_od,
+               COALESCE(SUM(amount_od) FILTER (WHERE group_id=?), 0) AS group_od
+        FROM gateway_charge_holds WHERE expires_at > ?
+    """, (user_id, key_id, group_id, int(time.time()))).fetchone()
+    if row["role"] != "superadmin" and round(cost + holds["user_od"], 8) > round(row["balance_od"], 8):
+        raise SettlementError(402, "账户 OD币余额不足，本次请求未扣费")
+    if row["quota_limit_od"] is not None and round(row["used_od"] + holds["key_od"] + cost, 8) > row["quota_limit_od"]:
+        raise SettlementError(429, "本次请求超出 API Key 总额度，未扣费")
+    for name, daily, weekly, spend, item_id, pending in (
+        ("API Key", row["daily_limit_od"], row["weekly_limit_od"], get_key_spend, key_id, holds["key_od"]),
+        ("分组", row["group_daily"], row["group_weekly"], get_group_spend, group_id, holds["group_od"]),
+    ):
+        if daily is None and weekly is None:
+            continue
+        used = spend(conn, item_id)
+        if daily is not None and round(used["daily_od"] + pending + cost, 8) > daily:
+            raise SettlementError(429, f"本次请求超出{name}日限额，未扣费")
+        if weekly is not None and round(used["weekly_od"] + pending + cost, 8) > weekly:
+            raise SettlementError(429, f"本次请求超出{name}周限额，未扣费")
+
+
+def reserve_charge(request_id: str, key: dict[str, Any], amount: float) -> None:
+    """Reserve estimated usage across workers. Expire abandoned holds after a crash."""
+    now = int(time.time())
+    with db.db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM gateway_charge_holds WHERE expires_at <= ?", (now,))
+        conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
+        _check_charge(conn, key["id"], key["user_id"], key["group_id"], amount)
+        conn.execute("""INSERT INTO gateway_charge_holds(request_id,key_id,user_id,group_id,amount_od,expires_at)
+                        VALUES (?,?,?,?,?,?)""", (request_id, key["id"], key["user_id"], key["group_id"], amount, now + 1200))
+
+
+def release_charge(request_id: str) -> None:
+    with db.db() as conn:
+        conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
+
+
 def record_usage(
     *,
+    request_id: str | None = None,
     key_id: int | None,
     user_id: int | None,
     group_id: int | None,
@@ -929,12 +997,23 @@ def record_usage(
     error: str = "",
     client_ip: str = "",
 ) -> int:
-    now = db.now_str()
     cost_val = round(max(0.0, float(cost_od)), 8)
     up_cost_val = round(max(0.0, float(upstream_cost_od)), 8)
     profit_val = round(float(profit_od if profit_od is not None else (cost_val - up_cost_val)), 8)
+    rejected = None
     with db.db() as conn:
-        init_gateway_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        now = db.now_str()
+        if request_id:
+            conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
+        if cost_val > 0:
+            try:
+                _check_charge(conn, key_id, user_id, group_id, cost_val)
+            except SettlementError as exc:
+                # Preserve the actual upstream cost, without claiming an unpaid sale.
+                rejected = exc
+                cost_val, profit_val = 0.0, -up_cost_val
+                status_code, error = exc.status_code, str(exc)
         cur = conn.execute(
             """
             INSERT INTO gateway_usage_logs(
@@ -942,7 +1021,9 @@ def record_usage(
                 prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
                 cost_od, upstream_cost_od, profit_od, pricing_source, billing_mode,
                 latency_ms, ttft_ms, status_code, error, client_ip, created_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES((SELECT id FROM gateway_keys WHERE id=?), (SELECT id FROM users WHERE id=?),
+                     (SELECT id FROM account_groups WHERE id=?), (SELECT id FROM accounts WHERE id=?),
+                     ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 key_id,
@@ -970,15 +1051,18 @@ def record_usage(
         )
         if key_id is not None:
             conn.execute(
-                "UPDATE gateway_keys SET used_od = used_od + ?, last_used_at = ? WHERE id = ?",
+                "UPDATE gateway_keys SET used_od = ROUND(used_od + ?, 8), last_used_at = ? WHERE id = ?",
                 (cost_val, now, key_id),
             )
         if user_id is not None and cost_val > 0:
             conn.execute(
-                "UPDATE users SET balance_od = MAX(0, ROUND(balance_od - ?, 6)) WHERE id = ?",
+                "UPDATE users SET balance_od = MAX(0, ROUND(balance_od - ?, 8)) WHERE id = ?",
                 (cost_val, user_id),
             )
-        return int(cur.lastrowid)
+        usage_id = int(cur.lastrowid)
+    if rejected:
+        raise rejected
+    return usage_id
 
 
 def list_usage_logs(

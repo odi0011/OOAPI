@@ -36,17 +36,11 @@ def api_me_summary(
     is_admin = user["role"] == "superadmin"
     uid = user["id"]
     groups = gateway_db.list_groups(user_id=uid, is_superadmin=is_admin)
-    keys = gateway_db.list_gateway_keys(user_id=uid)
-    redeem_logs = platform_db.list_redeem_logs(user_id=uid, limit=20)
-    total_redeemed = round(sum(float(x.get("amount_od") or 0) for x in redeem_logs), 6)
-    total_spent = round(sum(float(k.get("used_od") or 0) for k in keys), 6)
+    totals = platform_db.user_totals(uid)
     gw = db.load_settings().get("gateway") or {}
     return {
         "user": user,
-        "balance_od": platform_db.get_user_balance(uid),
-        "total_redeemed_od": total_redeemed,
-        "total_spent_od": total_spent,
-        "key_count": len(keys),
+        **totals,
         "groups": groups,
         "permissions_meta": auth.PERMISSION_META,
         "currency_name": gw.get("currency_name") or "OD币",
@@ -122,6 +116,7 @@ def api_redeem_code(
     body: dict[str, Any] = Body(...),
     user: dict[str, Any] = Depends(auth.get_current_user),
 ) -> dict[str, Any]:
+    auth.limit_attempts(request, 'redeem', str(user['id']))
     try:
         res = platform_db.redeem_code_for_user(
             str(body.get("code") or ""),
@@ -186,8 +181,8 @@ def api_admin_update_redeem_code(
         category="mutate",
         action="redeem_code_update",
         target_type="redeem_code",
-        target_id=updated["code"],
-        summary=f"修改兑换码 {updated['code']}（启用={updated['enabled']}）",
+        target_id=code_id,
+        summary=f"修改兑换码 #{code_id}（启用={updated['enabled']}）",
         ip=_req_ip(request),
     )
     return {"code": updated}
