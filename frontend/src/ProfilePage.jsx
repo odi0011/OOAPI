@@ -1,19 +1,28 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  App, Avatar, Button, Card, Col, Descriptions, Divider, Flex, Form, Input,
-  Row, Space, Spin, Statistic, Tag, Typography,
+  App, Avatar, Badge, Button, Card, Col, Divider, Flex, Form, Input, Row, Space, Spin, Tag, Typography,
 } from 'antd';
 import {
-  KeyOutlined, LogoutOutlined, SafetyOutlined, SaveOutlined,
-  UserOutlined, WalletOutlined,
+  KeyOutlined, LogoutOutlined, SaveOutlined, UserOutlined, WalletOutlined,
 } from '@ant-design/icons';
 import { api } from './api';
 import { fmtOD } from './shared';
+import { AnimatedNumber } from './wallet';
 import AvatarPicker from './AvatarPicker';
 
 const { Title, Text } = Typography;
 
-export function ProfilePage({ user, avatarLibrary = [], avatarCount = 6, onUserUpdated, onLogout, onNavigate, canManageKeys }) {
+function Metric({ label, value, hint, formatter = fmtOD }) {
+  return (
+    <Card size="small" className="profile-metric" bordered={false}>
+      <Text type="secondary" className="profile-metric-label">{label}</Text>
+      <div className="profile-metric-value"><AnimatedNumber value={value} formatter={formatter} /></div>
+      {hint && <Text type="secondary" className="profile-metric-hint">{hint}</Text>}
+    </Card>
+  );
+}
+
+export function ProfilePage({ user, avatarLibrary = [], avatarCount = 6, onUserUpdated, onLogout, onNavigate, canManageKeys, wallet }) {
   const { message } = App.useApp();
   const [loading, setLoading] = useState(true);
   const [summary, setSummary] = useState(null);
@@ -73,78 +82,106 @@ export function ProfilePage({ user, avatarLibrary = [], avatarCount = 6, onUserU
   }
 
   const u = summary?.user || user || {};
-  const currency = summary?.currency_name || 'OD币';
-  const permMeta = Object.fromEntries((summary?.permissions_meta || []).map((item) => [item.key, item.label]));
-  const groups = (summary?.groups || []).filter((group) => group.enabled !== false);
+  const live = wallet?.totals;
+  const currency = live?.currency_name || summary?.currency_name || 'OD币';
+  const balance = live?.balance_od ?? summary?.balance_od ?? u.balance_od ?? 0;
+  const redeemed = live?.total_redeemed_od ?? summary?.total_redeemed_od ?? 0;
+  const spent = live?.total_spent_od ?? summary?.total_spent_od ?? 0;
+  const keyCount = live?.key_count ?? summary?.key_count ?? 0;
+  const prefix = summary?.gateway?.api_prefix || '/v1';
+  const integrated = Boolean(wallet?.connected);
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Flex justify="space-between" align="center" wrap="wrap" gap={12}>
-        <Flex align="center" gap={12} style={{ minWidth: 0 }}>
-          <Avatar style={{ flex: 'none' }} size={48} alt="" src={u.avatar || undefined} icon={!u.avatar ? <UserOutlined aria-hidden /> : undefined} />
-          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+    <Flex vertical gap={16} className="profile-page">
+      <Card className="profile-hero" bordered={false}>
+        <div className="profile-hero-orb orb-a" aria-hidden="true" />
+        <div className="profile-hero-orb orb-b" aria-hidden="true" />
+        <Flex className="profile-hero-main" justify="space-between" align="center" wrap="wrap" gap={20}>
+          <Flex align="center" gap={16} style={{ minWidth: 0 }}>
+            <div className="profile-avatar-wrap">
+              <Avatar size={66} alt="" src={u.avatar || undefined} icon={!u.avatar ? <UserOutlined aria-hidden /> : undefined} />
+              <span className={`profile-presence${integrated ? ' is-live' : ''}`} aria-hidden="true" />
+            </div>
+            <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+              <Text className="profile-eyebrow">ODAI · PERSONAL CONSOLE</Text>
+              <Flex align="center" gap={8} wrap>
+                <Title level={2} className="profile-username">{u.username}</Title>
+                <Tag color={u.role === 'superadmin' ? 'gold' : 'blue'} bordered={false}>
+                  {u.role === 'superadmin' ? '超级管理员' : '普通用户'}
+                </Tag>
+              </Flex>
+              <Text className="profile-meta">{u.email || '未绑定邮箱'} · 注册于 {u.created_at || '—'}</Text>
+            </div>
+          </Flex>
+
+          <div className="profile-wallet">
             <Flex align="center" gap={8} wrap>
-              <Title level={2} style={{ margin: 0, fontSize: 20 }}>{u.username}</Title>
-              <Tag color={u.role === 'superadmin' ? 'gold' : 'blue'}>
-                {u.role === 'superadmin' ? '超级管理员' : '普通用户'}
-              </Tag>
+              <span className="profile-wallet-icon" aria-hidden="true"><WalletOutlined /></span>
+              <Text className="profile-wallet-label">实时余额</Text>
+              <Badge status={integrated ? 'success' : 'default'}
+                text={<span className="profile-sync">{integrated ? '实时同步中' : '正在连接同步'}</span>} />
             </Flex>
-            <Text type="secondary">{u.email || '未绑定邮箱'} · 注册于 {u.created_at || '-'}</Text>
+            <div className="profile-wallet-value">
+              <AnimatedNumber value={Number(balance || 0)} formatter={fmtOD} />
+              <span>{currency}</span>
+            </div>
+            <Space wrap className="profile-actions">
+              <Button type="primary" icon={<WalletOutlined aria-hidden />} onClick={() => onNavigate?.('redeem')}>
+                去兑换 {currency}
+              </Button>
+              {canManageKeys && <Button icon={<KeyOutlined aria-hidden />} onClick={() => onNavigate?.('keys')}>
+                管理 API Key
+              </Button>}
+              <Button danger icon={<LogoutOutlined aria-hidden />} onClick={onLogout}>退出登录</Button>
+            </Space>
           </div>
         </Flex>
-        <Space wrap>
-          <Button icon={<WalletOutlined />} type="primary" onClick={() => onNavigate?.('redeem')}>
-            去兑换 {currency}
-          </Button>
-          {canManageKeys && <Button icon={<KeyOutlined />} onClick={() => onNavigate?.('keys')}>
-            API Key 管理
-          </Button>}
-          <Button danger icon={<LogoutOutlined />} onClick={onLogout}>
-            退出登录
-          </Button>
-        </Space>
-      </Flex>
+      </Card>
 
-      <Row gutter={[12, 12]} className="profile-stats">
-        {[['当前余额', 'balance_od'], ['累计兑换', 'total_redeemed_od'], ['累计消费', 'total_spent_od']].map(([title, key]) => (
-          <Col key={key} xs={12} md={6}>
-            <Card size="small">
-              <Statistic title={`${title} (${currency})`} value={summary?.[key]} formatter={fmtOD} />
-            </Card>
-          </Col>
-        ))}
-        <Col xs={12} md={6}>
-          <Card size="small">
-            <Statistic title="名下 API Key" value={summary?.key_count || 0} suffix="个" />
+      <Row gutter={[14, 14]} className="profile-stats">
+        <Col xs={12} lg={6}>
+          <Metric label={`累计兑换 (${currency})`} value={redeemed} hint="包含全部历史兑换" />
+        </Col>
+        <Col xs={12} lg={6}>
+          <Metric label={`累计消费 (${currency})`} value={spent} hint="包含已删除 Key 的消费" />
+        </Col>
+        <Col xs={12} lg={6}>
+          <Metric label="名下 API Key" value={keyCount} formatter={(v) => `${Math.round(v).toLocaleString('zh-CN')} 个`} hint="实时更新数量" />
+        </Col>
+        <Col xs={12} lg={6}>
+          <Card size="small" className="profile-metric profile-gateway" bordered={false}>
+            <Text type="secondary" className="profile-metric-label">统一网关入口</Text>
+            <div className="profile-prefix"><Text code copyable>{prefix}</Text></div>
+            <Text type="secondary" className="profile-metric-hint">OpenAI / Claude / Gemini 适配</Text>
           </Card>
         </Col>
       </Row>
 
-      <Row gutter={[16, 16]}>
-        <Col xs={24} lg={14}>
-          <Card title="修改个人信息" size="small">
-            <Form form={form} layout="vertical" onFinish={handleSaveProfile}>
+      <Card title="基本资料与账号安全" size="small" className="profile-form-card">
+        <Form form={form} layout="vertical" onFinish={handleSaveProfile}>
+          <Row gutter={[18, 4]} align="top">
+            <Col xs={24} md={9}>
               <Form.Item>
-                <AvatarPicker library={avatarLibrary} count={avatarCount} value={selectedAvatar} onChange={setSelectedAvatar} disabled={saving} />
+                <AvatarPicker library={avatarLibrary} count={avatarCount} value={selectedAvatar}
+                  onChange={setSelectedAvatar} disabled={saving} />
               </Form.Item>
+            </Col>
+            <Col xs={24} md={15}>
               <Row gutter={12}>
                 <Col xs={24} sm={12}>
-                  <Form.Item
-                    label="用户名"
-                    name="username"
+                  <Form.Item label="用户名" name="username"
                     rules={[{ required: true, message: '请输入用户名' },
-                      { pattern: /^[A-Za-z0-9_.-]{3,32}$/, message: '需为 3–32 位字母、数字、点、横线或下划线' }]}
-                  >
-                    <Input placeholder="3–32 位字母/数字/点/横线/下划线" />
+                      { pattern: /^[A-Za-z0-9_.-]{3,32}$/, message: '需为 3–32 位字母、数字、点、横线或下划线' }]}>
+                    <Input placeholder="3–32 位字母/数字/点/横线/下划线" autoComplete="username" />
                   </Form.Item>
                 </Col>
                 <Col xs={24} sm={12}>
                   <Form.Item label="绑定邮箱" name="email" rules={[{ type: 'email', max: 200, message: '请输入有效的邮箱地址' }]}>
-                    <Input placeholder="name@example.com（可留空）" />
+                    <Input placeholder="name@example.com（可留空）" autoComplete="email" />
                   </Form.Item>
                 </Col>
               </Row>
-              <Divider orientation="left" plain style={{ marginTop: 4 }}>修改密码（留空则不修改）</Divider>
+              <Divider orientation="left" plain className="profile-divider">修改密码（留空则不修改）</Divider>
               <Row gutter={12}>
                 <Col xs={24} sm={8}>
                   <Form.Item label="原密码" name="current_password" dependencies={['new_password']}
@@ -165,48 +202,13 @@ export function ProfilePage({ user, avatarLibrary = [], avatarCount = 6, onUserU
                   </Form.Item>
                 </Col>
               </Row>
-              <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
-                保存个人信息
-              </Button>
-            </Form>
-          </Card>
-        </Col>
-
-        <Col xs={24} lg={10}>
-          <Card title={<Space><SafetyOutlined /><span>分组与权限</span></Space>} size="small">
-            <Descriptions column={1} size="small" bordered>
-              <Descriptions.Item label="账户角色">
-                <Tag color={u.role === 'superadmin' ? 'gold' : 'blue'}>
-                  {u.role === 'superadmin' ? '超级管理员' : '普通用户'}
-                </Tag>
-              </Descriptions.Item>
-              <Descriptions.Item label="功能权限">
-                <Flex wrap="wrap" gap={4}>
-                  {(u.permissions || []).map((p) => (
-                    <Tag key={p}>{permMeta[p] || p}</Tag>
-                  ))}
-                </Flex>
-              </Descriptions.Item>
-              <Descriptions.Item label="可用分组">
-                {groups.length === 0 ? (
-                  <Text type="secondary">暂未分配可用分组，请联系管理员</Text>
-                ) : (
-                  <Flex wrap="wrap" gap={6}>
-                    {groups.map((g) => (
-                      <Tag key={g.id} color="processing">
-                        {g.name}（{g.member_count ?? g.members?.length ?? 0} 个账户）
-                      </Tag>
-                    ))}
-                  </Flex>
-                )}
-              </Descriptions.Item>
-              <Descriptions.Item label="统一网关前缀">
-                <Text code>{summary?.gateway?.api_prefix || '/v1'}</Text>
-              </Descriptions.Item>
-            </Descriptions>
-          </Card>
-        </Col>
-      </Row>
-    </Space>
+            </Col>
+          </Row>
+          <Button type="primary" htmlType="submit" icon={<SaveOutlined aria-hidden />} loading={saving}>
+            保存个人信息
+          </Button>
+        </Form>
+      </Card>
+    </Flex>
   );
 }

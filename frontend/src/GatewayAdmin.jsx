@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Alert, App as AntApp, Button, Checkbox, Flex, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Typography,
+  Alert, App as AntApp, Button, Checkbox, Flex, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tag, Tooltip, Typography,
 } from 'antd';
 import { DeleteOutlined, EditOutlined, PlusOutlined, SyncOutlined } from '@ant-design/icons';
 import { api } from './api';
@@ -244,6 +244,8 @@ export function PricingSettings() {
   const [editing, setEditing] = useState(null);
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
+  const [view, setView] = useState('library');
+  const [adapters, setAdapters] = useState({ items: [], loading: true });
 
   const load = useCallback(async (q = search, ov = overridesOnly) => {
     setLoading(true);
@@ -260,6 +262,19 @@ export function PricingSettings() {
   }, [message, overridesOnly, search]);
 
   useEffect(() => { load(); }, [load]);
+
+  const loadAdapters = useCallback(async () => {
+    setAdapters((prev) => ({ ...prev, loading: true }));
+    try {
+      const res = await api('/api/pricing/adapters');
+      setAdapters({ items: res.items || [], loading: false });
+    } catch (err) {
+      message.error(err.message);
+      setAdapters({ items: [], loading: false });
+    }
+  }, [message]);
+
+  useEffect(() => { if (view === 'adapters') loadAdapters(); }, [view, loadAdapters]);
 
   async function syncOfficial() {
     setSyncing(true);
@@ -325,6 +340,59 @@ export function PricingSettings() {
         showIcon
         message={`统一货币：1 OD币 = 1 USD（单位：OD币 / 1M Tokens） · 共 ${data.total} 条定价${data.last_price_sync_at ? ` · 上次官方同步：${data.last_price_sync_at}` : ''}`}
       />
+      <Flex justify="space-between" align="center" wrap gap={8}>
+        <Segmented size="small" value={view} onChange={setView} options={[
+          { value: 'library', label: '模型定价库' }, { value: 'adapters', label: '模型自动适配' },
+        ]} />
+        {view === 'adapters' && <Button size="small" icon={<SyncOutlined />} loading={adapters.loading} onClick={loadAdapters}>刷新适配目录</Button>}
+      </Flex>
+      {view === 'adapters' ? (
+        <Flex vertical gap={10}>
+          <Alert type="info" showIcon message="自动适配在网关内部生效"
+            description="不同账户的模型 ID 会自动归一到统一模型，并按最低已知倍率选择渠道。Key 目录只暴露统一 ID，上游原名和渠道映射只在后台展示。" />
+          <Table
+            size="small"
+            rowKey="model_id"
+            loading={adapters.loading}
+            dataSource={adapters.items}
+            pagination={{ pageSize: 12, showSizeChanger: false }}
+            scroll={{ x: 'max-content' }}
+            locale={{ emptyText: '暂无已缓存模型，请先在「可用账户」页面加载账户模型' }}
+            columns={[
+              { title: '统一模型 ID', dataIndex: 'model_id', render: (v) => <Typography.Text code>{v}</Typography.Text> },
+              { title: '厂商', dataIndex: 'vendor', width: 100 },
+              {
+                title: '思考模式',
+                width: 190,
+                render: (_, r) => {
+                  const cap = r.capability || {};
+                  return <Flex wrap gap={4}>
+                    {(cap.levels || []).map((level) => <Tag key={level} bordered={false}>{level}</Tag>)}
+                    {cap.switch === false && <Tag color="default" bordered={false}>不可关闭</Tag>}
+                    {cap.source && <Tooltip title="查看官方文档"><a href={cap.source} target="_blank" rel="noreferrer">文档</a></Tooltip>}
+                  </Flex>;
+                },
+              },
+              { title: '渠道数', width: 80, render: (_, r) => `${new Set((r.aliases || []).map((a) => a.account_id)).size} 个账户` },
+              {
+                title: '上游原始 ID（自动映射）',
+                render: (_, r) => (
+                  <Flex vertical gap={4}>
+                    {(r.aliases || []).slice(0, 4).map((a) => (
+                      <Flex key={`${a.account_id}-${a.native_id}`} gap={5} align="center" wrap>
+                        <Tag color="processing" bordered={false}>{a.account_name}</Tag>
+                        <Typography.Text type="secondary">{a.native_id}</Typography.Text>
+                        {a.multiplier != null && <Tag bordered={false}>{a.multiplier}×</Tag>}
+                      </Flex>
+                    ))}
+                    {(r.aliases || []).length > 4 && <Typography.Text type="secondary">还有 {r.aliases.length - 4} 个渠道映射</Typography.Text>}
+                  </Flex>
+                ),
+              },
+            ]}
+          />
+        </Flex>
+      ) : <>
       <Flex justify="space-between" align="center" wrap gap={8}>
         <Space wrap>
           <Input.Search
@@ -397,6 +465,8 @@ export function PricingSettings() {
           },
         ]}
       />
+      </>
+      }
       <Modal
         open={Boolean(editing)}
         centered

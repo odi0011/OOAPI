@@ -4,10 +4,11 @@ import {
 } from 'antd';
 import {
   AppstoreOutlined, AuditOutlined, ClusterOutlined, GiftOutlined, KeyOutlined,
-  MenuFoldOutlined, MenuOutlined, MenuUnfoldOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined, WalletOutlined,
+  MenuFoldOutlined, MenuOutlined, MenuUnfoldOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined, WalletFilled,
 } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { DEFAULT_PROMPT, fmtOD } from './shared';
+import { AnimatedNumber, useWalletLive } from './wallet';
 import { AccountCard, Tools } from './Dashboard';
 import { useModels } from './Models';
 import AuthView from './AuthView';
@@ -51,12 +52,13 @@ function hasPermission(user, perm) {
   return Array.isArray(user.permissions) && user.permissions.includes(perm);
 }
 
-function useDashboard(enabled) {
+function useDashboard(enabled, active) {
   const [data, setData] = useState(null);
   const [status, setStatus] = useState(null);
   const [error, setError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const current = useRef(null);
+  const wasActive = useRef(active);
 
   const refresh = useCallback(async (manual = false) => {
     if (!enabled) return;
@@ -85,19 +87,29 @@ function useDashboard(enabled) {
       setData(null);
       setStatus(null);
       setError('');
+      current.current?.abort();
+      current.current = null;
       return undefined;
     }
     refresh();
+    return () => {
+      current.current?.abort();
+      current.current = null;
+    };
+  }, [enabled, refresh]);
+
+  useEffect(() => {
+    if (enabled && active && !wasActive.current) refresh();
+    wasActive.current = active;
+    if (!enabled || !active) return undefined;
     const update = () => { if (!document.hidden && !current.current) refresh(); };
     const timer = setInterval(update, 10000);
     document.addEventListener('visibilitychange', update);
     return () => {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', update);
-      current.current?.abort();
-      current.current = null;
     };
-  }, [enabled, refresh]);
+  }, [enabled, active, refresh]);
   return { data, status, error, refresh, refreshing };
 }
 
@@ -149,7 +161,11 @@ export default function ODAIApp() {
   const canManageKeys = hasPermission(user, 'keys:manage');
   const canManageAccount = canUpdate || canDelete || canExecute;
 
-  const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead));
+  const updateBalance = useCallback((bal) => setAuth((prev) => prev.user && prev.user.balance_od !== bal
+    ? { ...prev, user: { ...prev.user, balance_od: bal } } : prev), []);
+  const walletLive = useWalletLive(user?.id, updateBalance, handleUnauthorized);
+  const dashboardActive = ['accounts', 'admin-settings', 'admin-groups'].includes(activePage);
+  const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead), dashboardActive);
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
   const [panel, setPanel] = useState(null);
@@ -287,11 +303,10 @@ export default function ODAIApp() {
   const ToggleIcon = desktop ? (collapsed ? MenuUnfoldOutlined : MenuFoldOutlined) : MenuOutlined;
   const role = isSuperadmin ? '超级管理员' : '普通用户';
   const balance = Number(user?.balance_od || 0);
-  const updateBalance = useCallback((bal) => setAuth((prev) => prev.user && prev.user.balance_od !== bal
-    ? { ...prev, user: { ...prev.user, balance_od: bal } } : prev), []);
-  const shortBalance = balance >= 10000 && !sm
-    ? balance.toLocaleString('zh-CN', { notation: 'compact', maximumFractionDigits: 2 })
-    : balance > 0 && balance < 0.0001 ? '<0.0001' : balance.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+  const headerBalance = (value) => {
+    if (!sm && Math.abs(value) >= 10000) return value.toLocaleString('zh-CN', { notation: 'compact', maximumFractionDigits: 2 });
+    return value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  };
 
   const renderAccountsView = () => {
     if (!canRead) {
@@ -344,7 +359,7 @@ export default function ODAIApp() {
               avatarCount={auth.authConfig?.avatar_choice_count || 6}
               onUserUpdated={(updated) => setAuth((prev) => ({ ...prev, user: updated }))}
               onLogout={logout}
-              canManageKeys={canManageKeys} onNavigate={navigate}
+              canManageKeys={canManageKeys} onNavigate={navigate} wallet={walletLive}
             />
           )}
           {activePage === 'keys' && canManageKeys && <KeysPage isSuperadmin={isSuperadmin} />}
@@ -387,9 +402,15 @@ export default function ODAIApp() {
             <h1 ref={pageTitle} tabIndex={-1}>{pageTitles[activePage]}</h1>
           </Flex>
           <Flex align="center" className="header-account" gap={sm ? 14 : 8}>
-            <Tooltip getPopupContainer={headerContainer} title={`账户余额 ${fmtOD(balance)} OD币`}>
-              <Button type="text" className="wallet-link" aria-label={`${shortBalance} OD，前往兑换`} icon={<WalletOutlined aria-hidden />} onClick={() => navigate('redeem')}>
-                {shortBalance} OD
+            <Tooltip getPopupContainer={headerContainer} title={`账户余额 ${fmtOD(balance)} OD · 点击前往兑换`}>
+              <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
+                <span className="wallet-orb" aria-hidden="true"><WalletFilled /></span>
+                <span className="wallet-copy">
+                  <span className="wallet-caption">OD币余额</span>
+                  <span className="wallet-amount"><AnimatedNumber value={balance} formatter={headerBalance} /><small>OD</small></span>
+                </span>
+                <span className="sr-only">前往兑换</span>
+                <span className={`wallet-live${walletLive.connected ? ' is-live' : ''}`} aria-hidden="true" />
               </Button>
             </Tooltip>
             {sm && <Divider type="vertical" />}
@@ -412,8 +433,8 @@ export default function ODAIApp() {
             {menu}
           </Layout.Sider>
         ) : (
-          <Drawer title={brand} open={drawerOpen} placement="left" width="min(280px, 86vw)" styles={{ body: { padding: 0 } }}
-            onClose={() => setDrawerOpen(false)}>{menu}</Drawer>
+          <Drawer title={brand} open={drawerOpen} placement="left" width="min(280px, 86vw)" rootClassName="console-drawer"
+            styles={{ body: { padding: 0, background: '#0d1730' } }} onClose={() => setDrawerOpen(false)}>{menu}</Drawer>
         ))}
         <Layout.Content className="dashboard" aria-label="ODAI 控制台">
           {!user && <h1 className="sr-only">ODAI</h1>}
