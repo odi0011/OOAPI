@@ -1,5 +1,6 @@
 import React from 'react';
-import { Select, Tag, Tooltip, Typography } from 'antd';
+import { Button, Select, Tag, Tooltip, Typography } from 'antd';
+import { CloseOutlined } from '@ant-design/icons';
 
 export const REGION_PRESETS = [
   '美国', '香港', '日本', '新加坡', '台湾', '韩国', '英国', '德国', '荷兰', '加拿大', '法国', '本地',
@@ -50,13 +51,10 @@ export function formatProxyLabel(proxy) {
 export function ProxyTag({ proxy, closable = false, onClose, onClick, style }) {
   if (!proxy) return null;
   const label = formatProxyLabel(proxy);
-  const tip = [proxy.url, proxy.note].filter(Boolean).join(' · ');
+  const tip = [proxy.note, onClick && '点击修改'].filter(Boolean).join(' · ');
   const tag = (
     <Tag
       color={regionColor(proxy.region)}
-      closable={closable}
-      onClose={onClose}
-      onClick={onClick}
       style={{
         marginInlineEnd: 0,
         cursor: onClick ? 'pointer' : undefined,
@@ -64,15 +62,19 @@ export function ProxyTag({ proxy, closable = false, onClose, onClick, style }) {
         ...style,
       }}
     >
-      {label}
+      {onClick ? <Button size="small" type="link" style={{ paddingInline: 0, color: 'inherit' }}
+        aria-label={`${label} 修改代理`} onClick={onClick}>{label}</Button> : label}
+      {closable && <Button size="small" type="text" aria-label={`移除 ${label}`} onClick={onClose}
+        icon={<CloseOutlined aria-hidden />} />}
     </Tag>
   );
   return tip ? <Tooltip title={tip}>{tag}</Tooltip> : tag;
 }
 
-export function ProxySelect({ proxies = [], value, onChange, disabled, placeholder = '不选即直连' }) {
+export function ProxySelect({ proxies = [], value, onChange, disabled, placeholder = '不选即直连', ...field }) {
   return (
     <Select
+      {...field}
       allowClear
       disabled={disabled}
       value={value || undefined}
@@ -91,7 +93,7 @@ export function ProxySelect({ proxies = [], value, onChange, disabled, placehold
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <ProxyTag proxy={proxy} />
             <Typography.Text type="secondary" ellipsis style={{ fontSize: 12, maxWidth: 220 }}>
-              {proxy.note || proxy.url}
+              {proxy.note}
             </Typography.Text>
           </div>
         );

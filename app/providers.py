@@ -25,6 +25,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from . import relay_http
 from .db import NEWAPI_FAMILY_APPS, RELAY_APPS, TZ
 
 APP_ORDER = (
@@ -626,6 +627,7 @@ def _http(
     json_body: Any = _UNSET,
     content: bytes | None = None,
     timeout: float | None = None,
+    relay: bool = False,
 ) -> tuple[int, Any, str]:
     if timeout is None:
         timeout = _REQUEST_TIMEOUT.get() or 20.0
@@ -650,9 +652,11 @@ def _http(
     try:
         client_kwargs: dict[str, Any] = {
             "timeout": httpx.Timeout(timeout, connect=min(8.0, timeout)),
-            "follow_redirects": True,
+            "follow_redirects": not relay,
             "trust_env": False,
         }
+        if relay:
+            client_kwargs["event_hooks"] = relay_http.request_hooks(proxy)
         if proxy:
             client_kwargs["proxy"] = proxy
         with httpx.Client(**client_kwargs) as client:
@@ -1249,12 +1253,13 @@ def _parse_relay_base(data: dict[str, Any]) -> str:
         host = parsed.hostname.encode("idna").decode("ascii")
         if ":" in host or re.fullmatch(r"[\d.]+", host):
             ipaddress.ip_address(host)
-        elif host != "localhost" and ("." not in host or not all(
+        elif ("." not in host or not all(
             re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in host.split(".")
         )):
             raise ValueError
     except (UnicodeError, ValueError):
         raise ValueError("请输入有效的站点地址，例如 https://example.com") from None
+    relay_http.public_address(host)
     return re.sub(r"/v1$", "", raw.rstrip("/"), flags=re.I)
 
 
@@ -2607,7 +2612,7 @@ def _relay_key_headers(credential: dict[str, Any]) -> dict[str, str]:
 
 def _relay_key_test(credential: dict[str, Any]) -> dict[str, Any]:
     base = _relay_base(credential)
-    code, body, text = _http("GET", base + "/v1/models", _relay_key_headers(credential))
+    code, body, text = _http("GET", base + "/v1/models", _relay_key_headers(credential), relay=True)
     if code in (401, 403):
         raise ProviderError(
             f"API Key 无效或已被拒绝（HTTP {code}）",
@@ -2731,7 +2736,7 @@ def _newapi_parse(body: Any) -> tuple[bool, str, dict[str, Any]]:
 
 def _newapi_self(credential: dict[str, Any], app: str = "newapi") -> dict[str, Any]:
     base = _relay_base(credential)
-    code, body, text = _http("GET", base + "/api/user/self", _newapi_headers(credential, app))
+    code, body, text = _http("GET", base + "/api/user/self", _newapi_headers(credential, app), relay=True)
     if code == 401:
         raise ProviderError(
             "New API 登录态已失效（HTTP 401），请重新登录站点",
@@ -2761,7 +2766,7 @@ def _newapi_checkin_status(credential: dict[str, Any], app: str = "newapi") -> d
     base = _relay_base(credential)
     spec = _relay_variant_spec(app)
     path = spec["checkin_paths"][0]
-    code, body, text = _http("GET", base + path, _newapi_headers(credential, app))
+    code, body, text = _http("GET", base + path, _newapi_headers(credential, app), relay=True)
     if code == 401:
         raise ProviderError(
             "New API 登录态已失效（HTTP 401），请重新登录站点",
@@ -2859,7 +2864,7 @@ def _newapi_checkin(credential: dict[str, Any], profile: dict[str, Any], app: st
     base = _relay_base(credential)
     code, body, text = 404, None, ""
     for path in spec["checkin_paths"]:
-        code, body, text = _http("POST", base + path, _newapi_headers(credential, app), json_body={})
+        code, body, text = _http("POST", base + path, _newapi_headers(credential, app), json_body={}, relay=True)
         if code not in (404, 405):
             break
     if code in (404, 405):
@@ -2940,7 +2945,7 @@ def _sub2api_request(
     kwargs: dict[str, Any] = {}
     if json_body is not None:
         kwargs["json_body"] = json_body
-    return _http(method, base + path, _sub2api_headers(credential), **kwargs)
+    return _http(method, base + path, _sub2api_headers(credential), relay=True, **kwargs)
 
 
 def _sub2api_me(credential: dict[str, Any]) -> dict[str, Any]:
@@ -4661,7 +4666,7 @@ def _voapi_headers(credential: dict[str, Any]) -> dict[str, str]:
 
 def _voapi_user_info(credential: dict[str, Any]) -> dict[str, Any]:
     base = _relay_base(credential)
-    code, body, text = _http("GET", base + "/api/user/info", _voapi_headers(credential))
+    code, body, text = _http("GET", base + "/api/user/info", _voapi_headers(credential), relay=True)
     if code == 401 or (isinstance(body, dict) and body.get("code") == 2):
         raise ProviderError("VoAPI v2 会话已失效，请更新令牌", result="AUTH_REJECTED", details={"http": code})
     if code != 200 or not isinstance(body, dict) or body.get("code") not in (None, 0):
@@ -4703,7 +4708,7 @@ def _voapi_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str
 def _voapi_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
     base = _relay_base(credential)
     headers = _voapi_headers(credential)
-    code, body, text = _http("POST", base + "/api/check_in", headers, json_body={})
+    code, body, text = _http("POST", base + "/api/check_in", headers, json_body={}, relay=True)
     if code == 401 or (isinstance(body, dict) and body.get("code") == 2):
         raise ProviderError("VoAPI v2 会话已失效，请更新令牌", result="AUTH_REJECTED", details={"http": code})
     if code in (404, 405):
@@ -4807,7 +4812,7 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
                 unit = profile.get("quota_per_unit")
                 if not unit:
                     try:
-                        code, status, _ = _http("GET", _relay_base(credential) + "/api/status", {"Accept": "application/json"})
+                        code, status, _ = _http("GET", _relay_base(credential) + "/api/status", {"Accept": "application/json"}, relay=True)
                         if code == 200 and isinstance(status, dict):
                             data = status.get("data") if isinstance(status.get("data"), dict) else status
                             unit = data.get("quota_per_unit")

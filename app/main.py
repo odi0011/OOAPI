@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -645,6 +646,8 @@ def api_create_account(
     body: AccountCreate,
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
 ) -> dict[str, Any]:
+    if (body.proxy_url or body.proxy_mode == 'custom') and not auth.has_permission(_user, 'settings:manage'):
+        raise _input_error("请选择已配置的代理节点", "proxy_id")
     app_id = body.app.strip()
     if app_id not in providers.APPS:
         raise HTTPException(status_code=400, detail="不支持的应用")
@@ -692,6 +695,8 @@ def api_update_account(
     body: AccountPatch,
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
 ) -> dict[str, Any]:
+    if (body.proxy_url or body.proxy_mode == 'custom') and not auth.has_permission(_user, 'settings:manage'):
+        raise _input_error("请选择已配置的代理节点", "proxy_id")
     existing = db.get_account_secret(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="账户不存在")
@@ -721,7 +726,7 @@ def api_update_account(
         # 更新凭据时保留未重新填写的设备号、版本和自定义请求头
         old_headers = old_credential.get("headers") or {}
         new_headers = credential.get("headers") or {}
-        if old_headers:
+        if old_headers and old_credential.get('base_url') == credential.get('base_url'):
             credential["headers"] = {**old_headers, **new_headers}
         if app_id == "trae":
             if not credential.get("device_id") and old_credential.get("device_id"):

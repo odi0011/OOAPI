@@ -41,7 +41,7 @@ async def _call_relay_nonstream(
     candidates = chat.relay_route_candidates(secret["id"], req.model)
     if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
-    client = router.get_async_client(_account_proxy(secret, settings), timeout_sec)
+    client = router.get_async_client(_account_proxy(secret, settings), timeout_sec, candidates[0]["base_url"])
     last_err: Exception | None = None
     for cand in candidates:
         headers = {
@@ -57,6 +57,8 @@ async def _call_relay_nonstream(
         except httpx.HTTPError as exc:
             last_err = router.GatewayError(f"上游连接失败（{type(exc).__name__}）", status_code=502, code="upstream_retryable")
             continue
+        if resp.is_redirect:
+            raise router.GatewayError("中转站返回重定向，请核对站点地址", status_code=502)
         if resp.status_code in (429, 500, 502, 503, 504):
             last_err = router.GatewayError(f"上游临时不可用（HTTP {resp.status_code}）", status_code=resp.status_code, code="upstream_retryable")
             continue
@@ -85,7 +87,7 @@ async def _stream_relay(
     candidates = chat.relay_route_candidates(secret["id"], req.model)
     if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
-    client = router.get_async_client(_account_proxy(secret, settings), timeout_sec)
+    client = router.get_async_client(_account_proxy(secret, settings), timeout_sec, candidates[0]["base_url"])
     last_err: Exception | None = None
     for cand in candidates:
         headers = {
@@ -99,6 +101,8 @@ async def _stream_relay(
         try:
             async with client.stream("POST", cand["base_url"] + "/v1/chat/completions", headers=headers,
                                      json=req.to_openai_body(force_stream=True)) as resp:
+                if resp.is_redirect:
+                    raise router.GatewayError("中转站返回重定向，请核对站点地址", status_code=502)
                 if resp.status_code in (429, 500, 502, 503, 504):
                     body = chat._redact_upstream((await resp.aread()).decode("utf-8", errors="ignore"), headers)
                     raise router.GatewayError(f"上游临时不可用（HTTP {resp.status_code}）：{body[:200]}",

@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes, padding as sym_padding, seria
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import db, login, providers, relay_keys as relay_util
+from . import db, login, providers, relay_http, relay_keys as relay_util
 
 APP_DIR = Path(__file__).resolve().parent
 QODER_BASEPROMPT = APP_DIR / "qoder_baseprompt.json"
@@ -210,7 +210,7 @@ def probe_relay_key_meta(
     merged: dict[str, Any] = {
         "values": {}, "multiplier": None, "group": None, "quota_per_unit": None, "ratios": {},
     }
-    with _client(4.0, proxy) as client:
+    with _client(4.0, proxy, relay=True) as client:
         for path in paths:
             try:
                 resp = client.get(base_url + path, headers=headers)
@@ -284,7 +284,7 @@ def validate_relay_key(
     headers = _relay_headers(credential)
     headers["Authorization"] = "Bearer " + key
     try:
-        with _client(20.0, proxy) as client:
+        with _client(20.0, proxy, relay=True) as client:
             resp = client.get(base + "/v1/models", headers=headers)
     except httpx.HTTPError as exc:
         raise ChatError(f"连接站点失败（{type(exc).__name__}）", field="base_url") from None
@@ -336,7 +336,7 @@ def probe_account_key(account_id: int) -> dict[str, Any]:
     return meta
 
 
-def _client(timeout: float = 60.0, proxy: str | None = None) -> httpx.Client:
+def _client(timeout: float = 60.0, proxy: str | None = None, *, relay: bool = False) -> httpx.Client:
     transport = _job_transport.get()
     if transport is not None:
         proxy, timeout = transport
@@ -347,6 +347,8 @@ def _client(timeout: float = 60.0, proxy: str | None = None) -> httpx.Client:
     }
     if proxy:
         kwargs["proxy"] = proxy
+    if relay:
+        kwargs["event_hooks"] = relay_http.request_hooks(proxy)
     return httpx.Client(**kwargs)
 
 
@@ -565,10 +567,11 @@ def _stream_openai_sse(
     proxy: str | None,
     *,
     on_reasoning: bool = False,
+    relay: bool = False,
 ) -> Iterator[dict[str, Any]]:
     usage: dict[str, Any] = {}
     reasoning_sent = ""
-    with _client(120, proxy) as client:
+    with _client(120, proxy, relay=relay) as client:
         try:
             yield {"type": "request"}
             with client.stream("POST", url, headers=headers, json=payload) as resp:
@@ -1443,7 +1446,7 @@ def _cached_relay_routes(account_id: int, candidates: list[dict[str, Any]]) -> d
 
 def _fetch_relay_key_models(base: str, headers: dict[str, str], proxy: str | None) -> list[dict[str, Any]]:
     try:
-        with _client(30, proxy) as client:
+        with _client(30, proxy, relay=True) as client:
             resp = client.get(base + "/v1/models", headers=headers)
     except httpx.HTTPError as exc:
         raise ChatError(f"获取模型清单失败（{type(exc).__name__}）") from None
@@ -1596,7 +1599,7 @@ def compact_probe(account_id: int, model: str, prompt: str, protocol: str | None
         usage: dict[str, Any] = {}
         try:
             yield {"type": "request"}
-            with _client(90, proxy) as client:
+            with _client(90, proxy, relay=True) as client:
                 with client.stream("POST", base + path, headers=headers, json=payload) as resp:
                     if resp.status_code in (404, 405, 501):
                         raise ChatError(f"当前站点或分组未提供 {path}（HTTP {resp.status_code}）")
@@ -1666,7 +1669,7 @@ def _relay_chat_stream(
         emitted = False
         try:
             for event in _stream_openai_sse(
-                base + "/v1/chat/completions", headers, payload, proxy, on_reasoning=True
+                base + "/v1/chat/completions", headers, payload, proxy, on_reasoning=True, relay=True
             ):
                 if event.get("type") in ("delta", "reasoning"):
                     emitted = True

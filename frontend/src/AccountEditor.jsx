@@ -17,31 +17,37 @@ const rule = (check) => ({
   },
 });
 
-const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+const EMAIL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const CONTROL_RE = /[\x00-\x1f\x7f]/;
-const cleanEmail = (value) => (typeof value === 'string' ? value.replace(/[\s\u3000\u200b-\u200d\ufeff]+/g, '') : value);
+const cleanEmail = (value) => value?.replace(/[\u200b-\u200d\ufeff]/g, '').replace(/＠/g, '@').replace(/[。．]/g, '.');
 
 function siteError(value) {
   const text = (value || '').trim();
   if (!text) return null;
+  if (text.length > 500 || CONTROL_RE.test(text) || /[\s\\?#]/.test(text) || (/\:\/\//.test(text) && !/^https?:\/\//i.test(text))) return '站点地址格式无效';
   let parsed;
   try { parsed = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`); } catch { return '站点地址格式无效'; }
   if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname) return '请填写有效的 http:// 或 https:// 站点地址';
   if (parsed.username || parsed.password) return '站点地址不能包含账号密码';
+  if (parsed.port === '0' || !parsed.hostname.includes('.') && !parsed.hostname.startsWith('[') ||
+      /^(?:localhost\.?$|.*\.localhost\.?$|0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|\[(?:::1\]|f[cd]|fe[89ab]))/i.test(parsed.hostname)) {
+    return '请填写公网中转站地址';
+  }
   return null;
 }
 
 function keyError(value) {
-  const text = (value || '').trim();
+  const text = (value || '').trim().replace(/^Bearer\s+/i, '');
   if (!text) return null;
   if (/\s/.test(text) || CONTROL_RE.test(text)) return 'API Key 不能包含空格或控制字符';
   if (text.length > 512) return 'API Key 过长';
+  if (!/^[!-~]{8,512}$/.test(text) || text.includes('*') || text.includes('...')) return '请输入完整的 API Key';
   return null;
 }
 
 function emailError(value) {
-  const text = cleanEmail(value || '');
-  return text && !EMAIL_RE.test(text) ? '邮箱格式不正确' : null;
+  const text = cleanEmail(value || '').trim();
+  return text && (!EMAIL_RE.test(text) || /^\.|\.\.|\.@|\.\d+$/.test(text)) ? '邮箱格式不正确' : null;
 }
 
 function loginModeMeta(loginMode) {
@@ -72,7 +78,7 @@ function ProxyField({ proxies = [], app, isNew = false }) {
       />
     )}
     <Form.Item label="代理节点" name="proxy_id" tooltip="从「设置 → 代理设置」维护的代理池中选择；留空即直连">
-      <ProxySelect proxies={proxies} />
+      <ProxySelect proxies={proxies} aria-label="代理节点" />
     </Form.Item>
   </>;
 }
@@ -433,7 +439,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
             <Input
               allowClear
               prefix={<SearchOutlined aria-hidden />}
-              placeholder="搜索 29 个平台（如 WorkBuddy、MiniMax、ZCode、New API…）"
+              placeholder={`搜索 ${apps.length} 个平台`}
               aria-label="搜索应用"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -458,7 +464,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
                 return (
                   <Col key={item.id} xs={12} sm={8} role="listitem">
                     <Button block className="app-choice"
-                      aria-label={`${item.name} ${item.region} ${meta.label}`}
+                      title={item.name}
                       variant="outlined" color="default"
                       onClick={() => pickApp(item.id)}>
                       <AppIcon app={item} size={sm ? 28 : 24} />
@@ -466,7 +472,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
                         <Typography.Text strong ellipsis style={{ maxWidth: '100%', fontSize: 13 }}>{item.short}</Typography.Text>
                         <Flex component="span" align="center" gap={4} wrap>
                           <span className="choice-region">{item.region}</span>
-                          <span className="choice-region" style={{ color: meta.category === 'oauth' ? '#1677ff' : undefined }}>
+                          <span className="choice-region" style={{ color: meta.category === 'oauth' ? '#2855c5' : undefined }}>
                             · {meta.label}
                           </span>
                         </Flex>

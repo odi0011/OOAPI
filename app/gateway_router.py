@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from . import db, gateway_db
+from . import db, gateway_db, relay_http
 
 
 class GatewayError(Exception):
@@ -351,11 +351,12 @@ def select_candidates(
 # ---------------------------------------------------------------------------
 
 _pool_lock = threading.Lock()
-_async_clients: dict[str, httpx.AsyncClient] = {}
+_async_clients: dict[tuple, httpx.AsyncClient] = {}
 
 
-def get_async_client(proxy: str | None = None, timeout_sec: float = 120.0) -> httpx.AsyncClient:
-    key = proxy or "__direct__"
+def get_async_client(proxy: str | None, timeout_sec: float, base_url: str) -> httpx.AsyncClient:
+    # Never reuse a pinned TLS connection for a different hostname at the same IP.
+    key = (proxy, timeout_sec, httpx.URL(base_url).netloc)
     with _pool_lock:
         client = _async_clients.get(key)
         if client is not None and not client.is_closed:
@@ -366,7 +367,9 @@ def get_async_client(proxy: str | None = None, timeout_sec: float = 120.0) -> ht
             proxy=proxy or None,
             limits=limits,
             timeout=timeout,
-            follow_redirects=True,
+            follow_redirects=False,
+            trust_env=False,
+            event_hooks=relay_http.request_hooks(proxy, asynchronous=True),
         )
         _async_clients[key] = client
         return client

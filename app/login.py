@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from . import db, providers, relay_keys as relay_util
+from . import db, providers, relay_http, relay_keys as relay_util
 
 SESSION_SECONDS = 600
 TERMINAL_KEEP_SECONDS = 900
@@ -255,6 +255,7 @@ def _request(
     json_body: Any = None,
     data: Any = None,
     timeout: float = 15.0,
+    relay: bool = False,
 ) -> httpx.Response:
     kwargs: dict[str, Any] = {}
     if json_body is not None:
@@ -263,10 +264,12 @@ def _request(
         kwargs["data"] = data
     client_kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(timeout, connect=min(8.0, timeout)),
-        "follow_redirects": True,
+        "follow_redirects": not relay,
         "trust_env": False,
     }
     proxy = _LOGIN_PROXY.get()
+    if relay:
+        client_kwargs["event_hooks"] = relay_http.request_hooks(proxy)
     if proxy:
         client_kwargs["proxy"] = proxy
     hdrs = dict(headers or {})
@@ -1333,7 +1336,7 @@ def _relay_success(body: Any, response: httpx.Response) -> bool:
 
 
 def _newapi_encrypt_password(password: str, base_url: str, headers: dict[str, str]) -> dict[str, Any]:
-    key_resp = _request("GET", base_url + "/api/user/login/encryption-key", headers=headers)
+    key_resp = _request("GET", base_url + "/api/user/login/encryption-key", headers=headers, relay=True)
     key_body = _json_of(key_resp)
     data = key_body.get("data") if isinstance(key_body, dict) else None
     if not isinstance(data, dict):
@@ -1392,7 +1395,7 @@ def _login_newapi(base_url: str, username: str, password: str) -> tuple[dict[str
         "User-Agent": RELAY_UA,
     }
     try:
-        status_resp = _request("GET", base_url + "/api/status", headers=headers)
+        status_resp = _request("GET", base_url + "/api/status", headers=headers, relay=True)
     except httpx.HTTPError as exc:
         raise LoginError(f"无法连接站点（{type(exc).__name__}）", status_code=502) from None
     status_body, _ = _relay_json(status_resp)
@@ -1413,7 +1416,7 @@ def _login_newapi(base_url: str, username: str, password: str) -> tuple[dict[str
     else:
         payload["password"] = password
     try:
-        login_resp = _request("POST", base_url + "/api/user/login", headers=headers, json_body=payload)
+        login_resp = _request("POST", base_url + "/api/user/login", headers=headers, json_body=payload, relay=True)
     except httpx.HTTPError as exc:
         raise LoginError(f"登录请求失败（{type(exc).__name__}）", status_code=502) from None
     body, message = _relay_json(login_resp)
@@ -1473,6 +1476,7 @@ def _login_sub2api(base_url: str, username: str, password: str) -> tuple[dict[st
         response = _request(
             "POST",
             base_url + "/api/v1/auth/login",
+            relay=True,
             headers=headers,
             json_body={"email": username, "password": password},
         )
@@ -1572,7 +1576,7 @@ def _active_key(item: dict[str, Any]) -> bool:
 
 
 def _refresh_sub2api(base: str, credential: dict[str, Any]) -> None:
-    response = _request("POST", base + "/api/v1/auth/refresh", headers={"User-Agent": RELAY_UA},
+    response = _request("POST", base + "/api/v1/auth/refresh", headers={"User-Agent": RELAY_UA}, relay=True,
                         json_body={"refresh_token": credential["refresh_token"]})
     body = _json_of(response)
     data = body.get("data") if _relay_success(body, response) else None
@@ -1597,7 +1601,7 @@ def _fetch_relay_keys(app: str, base_url: str, credential: dict[str, Any]) -> li
         nonlocal refreshed
 
         def send():
-            return _request("GET" if payload is None else "POST", base_url + path, headers=headers, json_body=payload)
+            return _request("GET" if payload is None else "POST", base_url + path, headers=headers, json_body=payload, relay=True)
 
         try:
             resp = send()
