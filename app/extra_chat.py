@@ -248,8 +248,8 @@ def minimax_models(
         "User-Agent": _WEB_UA,
         **(credential.get("headers") or {}),
     }
-    seen: dict[str, dict[str, Any]] = {m["id"]: dict(m) for m in _MINIMAX_BUILTIN_MODELS}
-    order: list[str] = [m["id"] for m in _MINIMAX_BUILTIN_MODELS]
+    live_models: list[dict[str, Any]] = []
+    builtin_by_id = {m["id"]: m for m in _MINIMAX_BUILTIN_MODELS}
     try:
         with _client(20.0, proxy) as client:
             resp = client.get(f"{_MINIMAX_LLM_BASE}/models", headers=headers)
@@ -265,20 +265,18 @@ def minimax_models(
                     mid = str(item.get("id") or "").strip()
                     if not mid:
                         continue
-                    entry = {
+                    base = builtin_by_id.get(mid, {})
+                    live_models.append({
                         "id": mid,
                         "name": str(item.get("display_name") or item.get("name") or mid).strip(),
-                        "context_length": item.get("context_length") or seen.get(mid, {}).get("context_length"),
+                        "context_length": item.get("context_length") or base.get("context_length"),
                         "is_reasoning": True,
-                    }
-                    if mid not in seen:
-                        order.insert(0, mid)
-                    seen[mid] = entry
+                    })
     except ExtraChatError:
         raise
     except Exception:
         pass
-    return [seen[k] for k in order if k in seen]
+    return live_models if live_models else [dict(m) for m in _MINIMAX_BUILTIN_MODELS]
 
 
 def minimax_chat_stream(
