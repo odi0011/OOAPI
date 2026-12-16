@@ -5,7 +5,7 @@ import { api } from './api';
 import { factorClass, fmtFactor } from './shared';
 import { modelIcon } from './modelIcons';
 
-export function useModels(accounts, appById) {
+export function useModels(accounts, appById, active = true) {
   const [catalogs, setCatalogs] = useState({});
   const requests = useRef(new Map());
   const balances = useRef(new Map());
@@ -67,7 +67,7 @@ export function useModels(accounts, appById) {
   }, [loadBalance]);
   const ids = accounts.map(({ id }) => id).join(',');
   useEffect(() => {
-    if (!ids) return;
+    if (!active || !ids) return undefined;
     let fetched = 0;
     const fetchAll = () => {
       if (document.hidden) return;
@@ -86,7 +86,7 @@ export function useModels(accounts, appById) {
       balances.current.forEach((r) => r.abort());
       balances.current.clear();
     };
-  }, [ids, load]);
+  }, [ids, load, active]);
   const remember = (id, selected) => setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], selected } }));
   return { catalogs, load, loadBalance, remember };
 }
