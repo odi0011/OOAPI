@@ -110,12 +110,12 @@ function initialRules(account, settings) {
 export default function AccountDetail(props) {
   const {
     account, app, settings, catalog, onReload, initialTab, onClose, onRun, onTest, stream, onRefresh, onEdit,
-    canUpdate = true, canDelete = true, canExecute = true,
+    canUpdate = true, canDelete = true, canExecute = true, canBill = false,
   } = props;
   const { message } = AntApp.useApp();
   const [form] = Form.useForm();
   const availableKinds = canUpdate ? (account.checkin_supported === false ? ['test'] : kinds) : [];
-  const [initial] = useState(() => initialRules(account, settings));
+  const [initial] = useState(() => canUpdate ? initialRules(account, settings) : {});
   const [tab, setTab] = useState(() => (account.checkin_supported === false && initialTab === 'checkin'
     ? 'overview' : initialTab || 'overview'));
   const [runs, setRuns] = useState(null);
@@ -176,7 +176,7 @@ export default function AccountDetail(props) {
       <Typography.Text strong ellipsis={{ tooltip: account.name }}>{account.name}</Typography.Text>
       <Typography.Text type="secondary" ellipsis>{app.short}</Typography.Text>
       <Region app={app} />
-      {canUpdate && (
+      {canBill && (
         <Tooltip title="计费规则（成本/销售价）">
           <Button shape="circle" size="small" onClick={() => setBillingOpen(true)} disabled={saving || !!stream}
             aria-label="计费规则" icon={<DollarOutlined aria-hidden />} />
@@ -221,9 +221,9 @@ export default function AccountDetail(props) {
         { key: 'overview', label: '账户详情', children: overview },
         ...availableKinds.map((kind) => ({ key: kind, label: titles[kind], children: <AccountRule {...{ kind, account, settings, catalog }} /> })),
         { key: 'history', label: '运行记录', children: error ? <Alert type="error" message={error} action={<Button onClick={() => setRetry(retry + 1)}>重试</Button>} /> :
-          runs ? <RunHistory runs={runs} /> : <Skeleton active /> },
+          runs ? <RunHistory runs={runs} /> : <Skeleton title={false} active /> },
       ]} />
     </Form>
-    <AccountBillingModal account={account} open={billingOpen} onClose={() => setBillingOpen(false)} />
+    {canBill && <AccountBillingModal account={account} open={billingOpen} onClose={() => setBillingOpen(false)} />}
   </Modal>;
 }

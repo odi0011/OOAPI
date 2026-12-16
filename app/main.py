@@ -46,7 +46,18 @@ async def lifespan(_app: FastAPI):
         scheduler.stop_scheduler()
 
 
-app = FastAPI(title="签到面板", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+def _check_console_origin(request: Request) -> None:
+    if request.method in {"GET", "HEAD", "OPTIONS"} or not request.url.path.startswith("/api/"):
+        return
+    origin = request.headers.get("origin")
+    if request.headers.get("sec-fetch-site") == "cross-site" or (
+        origin and origin.rstrip("/").lower() != f"{request.url.scheme}://{request.url.netloc}".lower()
+    ):
+        raise HTTPException(status_code=403, detail="请从当前控制台发起操作")
+
+
+app = FastAPI(title="ODAI", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
+              dependencies=[Depends(_check_console_origin)])
 
 
 class AccountCreate(BaseModel):
@@ -208,7 +219,8 @@ def api_auth_me(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/auth/send-code")
-def api_auth_send_code(body: SendCodeBody) -> dict[str, Any]:
+def api_auth_send_code(body: SendCodeBody, request: Request) -> dict[str, Any]:
+    auth.limit_attempts(request, 'send-code', body.email)
     try:
         auth.send_register_code(body.email)
     except ValueError as exc:
@@ -218,6 +230,7 @@ def api_auth_send_code(body: SendCodeBody) -> dict[str, Any]:
 
 @app.post("/api/auth/register")
 def api_auth_register(body: RegisterBody, request: Request, response: Response) -> dict[str, Any]:
+    auth.limit_attempts(request, 'register', body.username)
     try:
         user = auth.register_user(
             body.username,
@@ -229,7 +242,7 @@ def api_auth_register(body: RegisterBody, request: Request, response: Response) 
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     token = auth.create_session(user["id"])
-    auth.set_session_cookie(response, token)
+    auth.set_session_cookie(response, token, secure=request.url.scheme == 'https')
     platform_db.log_audit(
         user_id=user["id"], username=user["username"], category="auth", action="register",
         target_type="user", target_id=user["id"], summary=f"新用户 {user['username']} 注册成功",
@@ -242,6 +255,7 @@ def api_auth_register(body: RegisterBody, request: Request, response: Response) 
 def api_auth_profile(
     body: ProfilePatchBody,
     request: Request,
+    response: Response,
     user: dict[str, Any] = Depends(auth.get_current_user),
 ) -> dict[str, Any]:
     try:
@@ -260,6 +274,7 @@ def api_auth_profile(
     changed = [k for k in ("avatar", "username", "email") if getattr(body, k) is not None]
     if body.new_password:
         changed.append("password")
+        auth.set_session_cookie(response, auth.create_session(updated["id"]), secure=request.url.scheme == 'https')
     platform_db.log_audit(
         user_id=updated["id"], username=updated["username"], category="mutate", action="profile_update",
         target_type="user", target_id=updated["id"], summary=f"更新个人资料（{', '.join(changed) or '无变更'}）",
@@ -270,12 +285,13 @@ def api_auth_profile(
 
 @app.post("/api/auth/login")
 def api_auth_login(body: AuthCredentials, request: Request, response: Response) -> dict[str, Any]:
+    auth.limit_attempts(request, 'login', body.username)
     try:
         user = auth.authenticate(body.username, body.password)
     except ValueError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from None
     token = auth.create_session(user["id"])
-    auth.set_session_cookie(response, token)
+    auth.set_session_cookie(response, token, secure=request.url.scheme == 'https')
     platform_db.log_audit(
         user_id=user["id"], username=user["username"], category="auth", action="login",
         target_type="user", target_id=user["id"], summary=f"用户 {user['username']} 登录系统",
@@ -309,6 +325,8 @@ def api_update_user(
     body: UserPatchBody,
     _user: dict[str, Any] = Depends(auth.require_permission("users:manage")),
 ) -> dict[str, Any]:
+    if _user["role"] != "superadmin":
+        raise HTTPException(status_code=403, detail="仅超级管理员可修改用户权限")
     try:
         updated = auth.update_user(
             user_id,
@@ -347,6 +365,7 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
     today = db.today_str()
     failed_today = 0
     can_edit_accounts = bool(user and auth.has_permission(user, "accounts:update"))
+    can_manage_settings = bool(user and auth.has_permission(user, "settings:manage"))
     for account in accounts:
         profile = account.get("profile") or {}
         proxy_item = db.find_proxy(settings, profile.get("proxy_id"))
@@ -357,12 +376,10 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
                 "region": proxy_item["region"],
                 "port": proxy_item.get("port"),
                 "note": proxy_item.get("note") or "",
-                **({"url": proxy_item["url"]} if can_edit_accounts else {}),
             }
         else:
             account["proxy"] = None
         if not can_edit_accounts:
-            profile.pop("proxy_url", None)
             profile.pop("proxy_id", None)
         account["next_tasks"] = {
             kind: scheduler._next_slot(db.effective_rule(settings, account, kind), db.now_cn())
@@ -380,7 +397,7 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
             failed_today += 1
     sched = scheduler.next_run_info(settings)
     exposed_settings = db.sanitize_settings(settings)
-    if user and not auth.has_permission(user, "settings:manage"):
+    if not can_manage_settings:
         exposed_settings = {
             "timezone": settings.get("timezone"),
             "model_icons": settings.get("model_icons") or {},
@@ -389,6 +406,14 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
             "test_descriptions": settings.get("test_descriptions") or {},
             "auto_test_after_add": False,
         }
+        if can_edit_accounts or (user and auth.has_permission(user, "accounts:create")):
+            exposed_settings["proxies"] = [
+                {k: node.get(k) for k in ("id", "region", "port", "note")} for node in settings.get("proxies", [])
+            ]
+        if can_edit_accounts:
+            for field in ("risk", "app_risk", "checkin_rule", "test_rule", "checkin_enabled", "test_enabled",
+                          "checkin_times", "test_times"):
+                exposed_settings[field] = settings[field]
     return {
         "apps": _apps_meta(),
         "accounts": accounts,
@@ -416,6 +441,8 @@ def api_account_detail(
     account = db.get_account(account_id)
     if account is None:
         raise HTTPException(status_code=404, detail="账户不存在")
+    if not auth.has_permission(_user, "accounts:update"):
+        account["profile"].pop("proxy_id", None)
     runs = db.list_runs(account_id, 60)
     chats = db.list_chats(account_id, 30)
     return {"account": account, "runs": runs, "chats": chats}
@@ -1482,7 +1509,8 @@ def api_my_usage(
     limit: int = Query(default=100, ge=1, le=500),
     user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
 ) -> dict[str, Any]:
-    return {"logs": gateway_db.list_usage_logs(user_id=user["id"], key_id=key_id, limit=limit)}
+    return {"logs": gateway_db.list_usage_logs(user_id=user["id"], key_id=key_id, limit=limit,
+                                                is_superadmin=user["role"] == "superadmin")}
 
 
 @app.get("/")

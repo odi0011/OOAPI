@@ -630,7 +630,7 @@ def proxy_label(settings: dict[str, Any] | None, profile: dict[str, Any] | None 
     if item:
         port = item.get("port")
         return f"{item['region']} :{port}" if port else str(item["region"])
-    if str(prof.get("proxy_mode") or "").lower() == "custom" and str(prof.get("proxy_url") or "").strip():
+    if str(prof.get("proxy_mode") or "").lower() == "custom":
         return "独立代理"
     return "直连"
 
@@ -770,6 +770,13 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_sessions_user
                 ON sessions(user_id);
+
+            CREATE TABLE IF NOT EXISTS request_limits (
+                bucket TEXT PRIMARY KEY,
+                attempts INTEGER NOT NULL,
+                until_ts INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_request_limits_until ON request_limits(until_ts);
 
             CREATE TABLE IF NOT EXISTS email_codes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -914,6 +921,7 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
     if not isinstance(credential, dict):
         credential = {}
     profile = _json_loads(row["profile"], {})
+    profile.pop("proxy_url", None)
     keys = _public_relay_keys(credential)
     bound_keys = [item for item in keys if item.get("bound")]
     key_multipliers = sorted({float(item["multiplier"]) for item in bound_keys

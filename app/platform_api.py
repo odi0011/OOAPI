@@ -322,7 +322,7 @@ def api_save_account_billing(
 def api_group_model_pricing(
     group_id: int,
     key_id: int | None = Query(default=None),
-    user: dict[str, Any] = Depends(auth.get_current_user),
+    user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
 ) -> dict[str, Any]:
     is_admin = user["role"] == "superadmin"
     if not gateway_db.user_can_access_group(group_id, user["id"], is_admin):

@@ -75,7 +75,16 @@ export default function AvatarPicker({ library = [], count = 6, value, onChange,
               type="text"
               role="radio"
               disabled={disabled}
-              aria-label={`选择第 ${index + 1} 个头像`}
+              aria-label={`头像 ${index + 1}`}
+              tabIndex={(selected || (!choices.includes(value) && index === 0)) ? 0 : -1}
+              onKeyDown={(event) => {
+                const move = { ArrowLeft: -1, ArrowUp: -1, ArrowDown: 1, ArrowRight: 1 }[event.key];
+                if (!move) return;
+                event.preventDefault();
+                const next = (index + move + choices.length) % choices.length;
+                onChange?.(choices[next]);
+                event.currentTarget.parentElement.querySelectorAll('[role="radio"]')[next]?.focus();
+              }}
               aria-checked={selected}
               onClick={() => onChange?.(src)}
               style={{
@@ -86,7 +95,7 @@ export default function AvatarPicker({ library = [], count = 6, value, onChange,
                 border: `2px solid ${selected ? token.colorPrimary : 'transparent'}`,
               }}
             >
-              <Avatar size={46} alt={`头像 ${index + 1}`} src={src} />
+              <Avatar size={46} alt="" src={src} />
               {selected && (
                 <CheckCircleFilled
                   aria-hidden

@@ -40,14 +40,7 @@ def extract_api_key(headers: Any, query_params: Any) -> str:
 
 
 def extract_client_ip(headers: Any, fallback_host: str = "") -> str:
-    xff = str(headers.get("x-forwarded-for") or "").strip()
-    if xff:
-        first = xff.split(",", 1)[0].strip()
-        if first:
-            return first
-    xri = str(headers.get("x-real-ip") or "").strip()
-    if xri:
-        return xri
+    # The ASGI server alone handles the configured trusted reverse proxies.
     return str(fallback_host or "").strip()
 
 

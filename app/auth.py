@@ -69,6 +69,28 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def limit_attempts(request: Request, action: str, subject: str = "") -> None:
+    """Shared counters across workers. Store neither account names nor attempted codes."""
+    peer = request.client.host if request.client else "unknown"
+    limits = {"login": (30, 8), "register": (12, 6), "send-code": (10, 4), "redeem": (30, 10)}
+    ip_limit, subject_limit = limits[action]
+    buckets = [(f"{action}:ip:{peer}", ip_limit)]
+    if subject:
+        buckets.append((f"{action}:{peer}:{subject.strip().casefold()}", subject_limit))
+    now = int(time.time())
+    with db.db() as conn:
+        conn.execute("DELETE FROM request_limits WHERE until_ts <= ?", (now,))
+        for name, limit in buckets:
+            key = _token_hash(name)
+            row = conn.execute("SELECT attempts, until_ts FROM request_limits WHERE bucket=?", (key,)).fetchone()
+            if row and row["attempts"] >= limit:
+                wait = max(1, row["until_ts"] - now)
+                raise HTTPException(status_code=429, detail=f"操作过于频繁，请在 {wait} 秒后重试",
+                                    headers={"Retry-After": str(wait)})
+            conn.execute("""INSERT INTO request_limits(bucket, attempts, until_ts) VALUES(?,1,?)
+                            ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1""", (key, now + 60))
+
+
 def _normalize_permissions(role: str, raw: Any) -> list[str]:
     if role == "superadmin":
         return list(ALL_PERMISSIONS)
@@ -96,7 +118,7 @@ def _row_to_user(row: sqlite3.Row) -> dict[str, Any]:
         "username": row["username"],
         "avatar": (row["avatar"] if "avatar" in keys else "") or "",
         "email": (row["email"] if "email" in keys else "") or "",
-        "balance_od": round(float(row["balance_od"] or 0), 6) if "balance_od" in keys else 0.0,
+        "balance_od": round(float(row["balance_od"] or 0), 8) if "balance_od" in keys else 0.0,
         "role": role,
         "permissions": perms,
         "enabled": bool(row["enabled"]),
@@ -229,7 +251,7 @@ def send_register_code(email: str) -> None:
             INSERT INTO email_codes (email, code, purpose, expires_at, used, created_at)
             VALUES (?, ?, 'register', ?, 0, ?)
             """,
-            (addr, code, now_ts + 600, db.now_str()),
+            (addr, hash_password(code), now_ts + 600, db.now_str()),
         )
 
 
@@ -275,6 +297,7 @@ def register_user(
     now_ts = int(time.time())
     pw_hash = hash_password(password)
     with db.db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         count = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
         if count > 0 and not auth_cfg.get("registration_enabled", True):
             raise ValueError("管理员已关闭新用户注册")
@@ -293,7 +316,7 @@ def register_user(
                 """,
                 (clean_email,),
             ).fetchone()
-            if not code_row or int(code_row["expires_at"]) < now_ts or not hmac.compare_digest(code_row["code"], code_clean):
+            if not code_row or int(code_row["expires_at"]) < now_ts or not verify_password(code_clean, code_row["code"]):
                 raise ValueError("邮箱验证码无效或已过期")
             conn.execute("UPDATE email_codes SET used = 1 WHERE id = ?", (code_row["id"],))
         if clean_email:
@@ -352,7 +375,7 @@ def update_profile(
 
         if email is not None:
             em = email.strip().lower()
-            if em and not EMAIL_RE.match(em):
+            if em and (len(em) > 200 or not EMAIL_RE.fullmatch(em)):
                 raise ValueError("邮箱格式无效")
             if em:
                 dup = conn.execute("SELECT id FROM users WHERE LOWER(email) = ? AND id != ?", (em, user_id)).fetchone()
@@ -373,7 +396,14 @@ def update_profile(
             updates.append("updated_at = ?")
             params.append(db.now_str())
             params.append(user_id)
-            conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = ?", params)
+            if new_password:
+                params.append(row["password_hash"])
+            guard = " AND password_hash = ?" if new_password else ""
+            updated = conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = ?{guard}", params)
+            if new_password:
+                if not updated.rowcount:
+                    raise ValueError("密码已变更，请重新登录")
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
         updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         return _row_to_user(updated)
@@ -448,6 +478,7 @@ def update_user(
     enabled: bool | None = None,
 ) -> dict[str, Any]:
     with db.db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         if not row:
             raise KeyError("用户不存在")
@@ -497,12 +528,13 @@ def extract_token(request: Request) -> str | None:
     return None
 
 
-def set_session_cookie(response: Response, token: str) -> None:
+def set_session_cookie(response: Response, token: str, *, secure: bool = False) -> None:
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
         max_age=max(300, SESSION_TTL_SEC),
         httponly=True,
+        secure=secure,
         samesite="lax",
         path="/",
     )

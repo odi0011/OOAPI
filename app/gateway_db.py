@@ -313,7 +313,10 @@ def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> li
         else:
             rows = conn.execute(
                 """
-                SELECT g.* FROM account_groups g
+                SELECT g.id, g.name, g.description,
+                       (SELECT COUNT(*) FROM account_group_members m
+                        WHERE m.group_id = g.id AND m.enabled = 1) AS member_count
+                FROM account_groups g
                 WHERE g.enabled = 1 AND (
                     g.visibility = 'public'
                     OR EXISTS (SELECT 1 FROM group_user_access a WHERE a.group_id = g.id AND a.user_id = ?)
@@ -322,6 +325,7 @@ def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> li
                 """,
                 (user_id,),
             ).fetchall()
+            return [dict(row) for row in rows]
         return [_serialize_group(conn, r) for r in rows]
 
 
@@ -694,7 +698,8 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
             FROM gateway_keys k
             JOIN account_groups g ON g.id = k.group_id
             JOIN users u ON u.id = k.user_id
-            WHERE k.key_hash = ?
+            WHERE k.key_hash = ? AND (g.visibility = 'public' OR u.role = 'superadmin'
+                OR EXISTS (SELECT 1 FROM group_user_access a WHERE a.group_id=g.id AND a.user_id=u.id))
             """,
             (digest,),
         ).fetchone()

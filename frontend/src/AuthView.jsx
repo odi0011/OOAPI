@@ -134,17 +134,14 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
               >
                 <Input prefix={<MailOutlined aria-hidden />} placeholder="请输入邮箱地址" autoComplete="email" />
               </Form.Item>
-              <Form.Item
-                name="email_code"
-                label="邮箱验证码"
-                rules={[{ required: true, message: '请输入邮箱验证码' }]}
-              >
+              <Form.Item label="邮箱验证码" htmlFor="email_code">
                 <Flex gap={8}>
-                  <Input
-                    prefix={<SafetyCertificateOutlined aria-hidden />}
-                    placeholder="请输入 6 位验证码"
-                    maxLength={16}
-                  />
+                  <Form.Item name="email_code" noStyle rules={[
+                    { required: true, pattern: /^\d{6}$/, message: '请输入 6 位验证码' },
+                  ]}>
+                    <Input prefix={<SafetyCertificateOutlined aria-hidden />} placeholder="请输入 6 位验证码"
+                      inputMode="numeric" autoComplete="one-time-code" maxLength={6} />
+                  </Form.Item>
                   <Button
                     onClick={sendCode}
                     loading={sendingCode}
