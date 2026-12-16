@@ -4240,6 +4240,15 @@ def _parse_zcode(
         profile["email"] = email
     if nickname:
         profile["nickname"] = nickname
+    try:
+        at = credential.get("access_token") or ""
+        if len(at.split(".")) == 3:
+            payload = json.loads(base64.urlsafe_b64decode(at.split(".")[1] + "=" * (-len(at.split(".")[1]) % 4)))
+            exp = payload.get("exp")
+            if isinstance(exp, (int, float)):
+                profile["session_expires_at"] = datetime.fromtimestamp(exp, TZ).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        pass
     return credential, profile
 
 
@@ -4278,29 +4287,25 @@ def _zcode_extract_balance(data: dict[str, Any]) -> float | int | None:
 
 
 def _zcode_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
-    bal_data = _zcode_get("/api/v1/zcode-plan/billing/balance", credential)
-    bal = _zcode_extract_balance(bal_data)
-    details: dict[str, Any] = {}
-    if bal is not None:
-        details["total_reward_credits"] = bal
-        details["balance"] = bal
-    msg = f"连接正常（余额 {bal}）" if bal is not None else "连接正常"
+    data = _zcode_get("/api/v1/zcode-plan/billing/current", credential)
+    plans = data.get("plans") if isinstance(data.get("plans"), list) else []
+    details: dict[str, Any] = {"plan_count": len(plans)}
+    exp = profile.get("session_expires_at")
+    msg = "连接正常" + (f"（会话有效期至 {exp}）" if exp else "")
+    if not plans:
+        msg += "；当前无可领取资源包"
     return _outcome("success", "OK", msg, details)
 
 
 def _zcode_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
-    preview = _zcode_get("/api/v1/zcode-plan/billing/preview", credential)
-    plans = preview.get("plans") or preview.get("items") or preview.get("list") or []
-    if not isinstance(plans, list):
-        plans = []
+    data = _zcode_get("/api/v1/zcode-plan/billing/current", credential)
+    plans = data.get("plans") if isinstance(data.get("plans"), list) else []
     claimable = [
         p for p in plans
         if isinstance(p, dict) and (p.get("claimable") is True or p.get("can_claim") is True or p.get("status") in ("available", "claimable"))
     ]
     if not claimable:
-        bal_data = _zcode_get("/api/v1/zcode-plan/billing/balance", credential)
-        bal = _zcode_extract_balance(bal_data)
-        details = {"total_reward_credits": bal} if bal is not None else {}
+        details = {"plan_count": len(plans)}
         return _outcome("already", "ALREADY_CHECKED_IN", "当前无可领取活动（今日已领或暂无活动）", details)
 
     claimed = 0
@@ -4724,8 +4729,14 @@ def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
             st = _monkeycode_status(credential)
             return {"total_reward_credits": st.get("points") or st.get("reward")}
         if app in ("zcode", "zcode_global"):
-            bal = _zcode_extract_balance(_zcode_get("/api/v1/zcode-plan/billing/balance", credential))
-            return {"total_reward_credits": bal} if bal is not None else {}
+            out: dict[str, Any] = {}
+            try:
+                current = _zcode_get("/api/v1/zcode-plan/billing/current", credential)
+                plans = current.get("plans") if isinstance(current.get("plans"), list) else []
+                out["plan_count"] = len(plans)
+            except ProviderError:
+                pass
+            return out if bal is not None else {}
         if app == "dumate":
             val = _dumate_test(credential, profile)["details"].get("total_reward_credits")
             return {"total_reward_credits": val} if val is not None else {}

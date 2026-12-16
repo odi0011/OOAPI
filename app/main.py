@@ -288,6 +288,7 @@ CHAT_SUPPORTED_APPS: set[str] = {
     "workbuddy", "workbuddy_ai", "codebuddy_ai",
     "qoder", "qoder_global",
     "trae", "trae_global",
+    "zcode", "zcode_global",
     *db.RELAY_APPS,
 }
 

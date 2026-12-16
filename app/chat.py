@@ -1670,6 +1670,56 @@ def _relay_chat_stream(
 # ---------------------------------------------------------------------------
 
 
+def _zcode_credential_patcher(account_id: int, secret: dict[str, Any]):
+    def _patch(update: dict[str, Any]) -> None:
+        if not isinstance(update, dict) or not update:
+            return
+        update = dict(update)
+        prof_update = update.pop("_profile", None)
+        fresh = db.get_account_secret(account_id)
+        base = (fresh or secret).get("credential") if (fresh or secret) else secret.get("credential")
+        base_prof = (fresh or secret).get("profile") if (fresh or secret) else secret.get("profile")
+        next_cred = {**(base or {}), **update}
+        next_prof = {**(base_prof or {}), **prof_update} if isinstance(prof_update, dict) else (base_prof or {})
+        db.update_account(account_id, credential=next_cred, profile=next_prof)
+        secret["credential"] = next_cred
+        secret["profile"] = next_prof
+    return _patch
+
+
+def _zcode_chat_stream(
+    app: str, credential: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any],
+    model: str, messages: list[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    from . import zcode_relay
+    proxy = _proxy_for(app, profile)
+    account_id = int(profile.get("_account_id") or 0)
+    try:
+        yield from zcode_relay.chat_stream(
+            account_id, credential, profile, model, messages, proxy,
+            on_credential=_zcode_credential_patcher(account_id, {"credential": credential, "profile": profile}) if account_id else None,
+        )
+    except zcode_relay.ZcodeError as exc:
+        if exc.code == "relogin":
+            raise ChatError(str(exc)) from None
+        raise ChatError(str(exc)) from None
+
+
+def _zcode_models(
+    app: str, credential: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any]
+) -> list[dict[str, Any]]:
+    from . import zcode_relay
+    proxy = _proxy_for(app, profile)
+    account_id = int(profile.get("_account_id") or 0)
+    try:
+        return zcode_relay.list_models(
+            account_id, credential, profile, proxy,
+            on_credential=_zcode_credential_patcher(account_id, {"credential": credential, "profile": profile}) if account_id else None,
+        )
+    except zcode_relay.ZcodeError as exc:
+        raise ChatError(str(exc)) from None
+
+
 def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[dict[str, Any]]:
     now = time.time()
     with _models_lock:
@@ -1689,6 +1739,8 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
         models = _qoder_models(app, credential, profile, settings)
     elif app in ("trae", "trae_global"):
         models = _trae_models(app, credential, profile, settings)
+    elif app in ("zcode", "zcode_global"):
+        models = _zcode_models(app, credential, profile, settings)
     elif app in db.RELAY_APPS:
         models = _relay_models_for_account(app, credential, profile, settings, account_id)
     else:
@@ -1714,6 +1766,8 @@ def chat_stream_for_account_messages(
         yield from _qoder_chat_stream(app, credential, profile, settings, model, messages)
     elif app in ("trae", "trae_global"):
         yield from _trae_chat_stream(app, credential, profile, settings, model, messages)
+    elif app in ("zcode", "zcode_global"):
+        yield from _zcode_chat_stream(app, credential, profile, settings, model, messages)
     elif app in db.RELAY_APPS:
         yield from _relay_chat_stream(app, credential, profile, settings, model, messages)
     else:
