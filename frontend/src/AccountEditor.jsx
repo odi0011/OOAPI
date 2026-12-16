@@ -6,6 +6,7 @@ import {
 import { ArrowLeftOutlined, ExportOutlined, LoginOutlined, SearchOutlined } from '@ant-design/icons';
 import { AppIcon, AppLabel } from './shared';
 import RelayKeyTags from './RelayKeyTags';
+import { ProxySelect } from './proxyTags';
 import { api } from './api';
 
 const required = (message) => [{ required: true, whitespace: true, message }];
@@ -56,28 +57,27 @@ function SiteField() {
   </Form.Item>;
 }
 
-function ProxyFields() {
-  const mode = Form.useWatch('proxy_mode') || 'default';
+function ProxyField({ proxies = [], app, isNew = false }) {
+  const isInternational = app?.region === '国际';
   return <>
-    <Form.Item label="代理策略" name="proxy_mode" tooltip="超管可为该账户单独覆盖全局/应用代理设置">
-      <Segmented block aria-label="账户代理策略" options={[
-        { value: 'default', label: '跟随系统默认' },
-        { value: 'direct', label: '强制直连' },
-        { value: 'custom', label: '独立代理' },
-      ]} />
-    </Form.Item>
-    {mode === 'custom' && (
-      <Form.Item label="独立代理地址" name="proxy_url"
-        rules={required('请填写独立代理地址')}
-        extra="支持 http://、https://、socks5://，多条换行将按顺序回退">
-        <Input.TextArea autoSize={{ minRows: 2, maxRows: 4 }} autoComplete="off" spellCheck={false}
-          placeholder="http://127.0.0.1:10809" />
-      </Form.Item>
+    {isNew && isInternational && (
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 14 }}
+        message="国际版应用代理提示"
+        description={proxies.length
+          ? '检测到该应用为国际版，如需经代理访问请在下方选择代理节点；不选则默认直连。'
+          : '检测到该应用为国际版，当前暂未配置代理（将直连访问）；如需代理请先在「设置 → 代理设置」中添加。'}
+      />
     )}
+    <Form.Item label="代理节点" name="proxy_id" tooltip="从「设置 → 代理设置」维护的代理池中选择；留空即直连">
+      <ProxySelect proxies={proxies} />
+    </Form.Item>
   </>;
 }
 
-function ManualFields({ app, account }) {
+function ManualFields({ app, account, proxies }) {
   return <>
     {!account && app.login_mode === 'manual' && (
       <Alert
@@ -101,7 +101,7 @@ function ManualFields({ app, account }) {
         placeholder={account ? '留空不修改' : app.credential_placeholder} />
     </Form.Item>
     {app.device_id && <Form.Item label="设备 ID" name="device_id"><Input placeholder="可选" /></Form.Item>}
-    <ProxyFields />
+    <ProxyField proxies={proxies} app={app} isNew={!account} />
     <Collapse size="small" items={[{
       key: 'headers', label: '附加请求头', children: <Form.Item name="headers" noStyle>
         <Input.TextArea aria-label="附加请求头" rows={3} autoComplete="off" spellCheck={false} placeholder='{"Header": "value"}' />
@@ -110,7 +110,7 @@ function ManualFields({ app, account }) {
   </>;
 }
 
-function RelayKeyFields({ app, account }) {
+function RelayKeyFields({ app, account, proxies }) {
   return <>
     <SiteField />
     <Form.Item name="api_key" label={account ? 'API Key（留空不修改）' : 'API Key'}
@@ -124,7 +124,7 @@ function RelayKeyFields({ app, account }) {
     <Form.Item name="name" label="账户名称" rules={required('请输入账户名称')}>
       <Input maxLength={60} autoComplete="off" placeholder={app.short} />
     </Form.Item>
-    <ProxyFields />
+    <ProxyField proxies={proxies} app={app} isNew={!account} />
   </>;
 }
 
@@ -156,8 +156,7 @@ function manualPayload(values, account, app) {
     body.extra_headers = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, String(v)]));
   }
   if (!body.credential && (body.extra_headers || body.device_id)) throw new Error('修改设备 ID 或请求头时请填写凭据');
-  if (values.proxy_mode) body.proxy_mode = values.proxy_mode;
-  if (values.proxy_mode === 'custom') body.proxy_url = (values.proxy_url || '').trim();
+  body.proxy_id = (values.proxy_id || '').trim();
   return body;
 }
 
@@ -168,7 +167,7 @@ function defaultModeForApp(item) {
   return 'login';
 }
 
-export default function AccountEditor({ apps, account, initialApp, onClose, onSaved }) {
+export default function AccountEditor({ apps, account, initialApp, proxies = [], onBack, onClose, onSaved }) {
   const { message } = AntApp.useApp();
   const startingApp = apps.find((item) => item.id === (account?.app || (initialApp === 'all' ? apps[0]?.id : initialApp))) || apps[0];
   const [step, setStep] = useState(() => (account ? 'configure' : 'pick'));
@@ -220,8 +219,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
       form.setFieldsValue({
         name: '',
         base_url: next.default_base_url || '',
-        proxy_mode: 'default',
-        proxy_url: '',
+        proxy_id: '',
       });
     });
   }
@@ -232,6 +230,10 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
       if (session.id) api(`/api/login/${session.id}/cancel`, { method: 'POST' }).catch(() => {});
       setSession(null);
       setError('');
+      return;
+    }
+    if (account && onBack) {
+      onBack();
       return;
     }
     if (!account && step === 'configure') {
@@ -248,8 +250,8 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
   }
 
   function switchMode(next) {
-    const { name, base_url, proxy_mode, proxy_url } = form.getFieldsValue();
-    carried.current = { name, base_url: base_url || app?.default_base_url || '', proxy_mode: proxy_mode || 'default', proxy_url: proxy_url || '' };
+    const { name, base_url, proxy_id } = form.getFieldsValue();
+    carried.current = { name, base_url: base_url || app?.default_base_url || '', proxy_id: proxy_id || '' };
     form.resetFields();
     setMode(next);
     setError('');
@@ -331,9 +333,8 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
         const body = {
           name: values.name.trim(),
           base_url: values.base_url.trim(),
-          proxy_mode: values.proxy_mode || 'default',
+          proxy_id: (values.proxy_id || '').trim(),
         };
-        if (body.proxy_mode === 'custom') body.proxy_url = (values.proxy_url || '').trim();
         if (!account) body.app = app.id;
         if (values.api_key?.trim()) body.api_key = values.api_key.trim();
         const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
@@ -348,7 +349,10 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
       } else {
         const callback = session?.status === 'pending' && session.mode === 'callback';
         const { login } = await api(callback ? `/api/login/${session.id}/callback` : '/api/login/start', {
-          method: 'POST', body: callback ? { callback_url: values.callback_url.trim() } : { app: app.id },
+          method: 'POST',
+          body: callback
+            ? { callback_url: values.callback_url.trim() }
+            : { app: app.id, proxy_id: (values.proxy_id || '').trim() || undefined },
         });
         if (login.status === 'success') finish(login);
         else setSession(login);
@@ -385,7 +389,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
     );
   }
 
-  const canGoBack = !account && (step === 'configure' || !!session);
+  const canGoBack = (!account && (step === 'configure' || !!session)) || (Boolean(account) && Boolean(onBack));
   const waiting = session?.status === 'pending';
   const primary = account ? '保存' : manual ? '添加账户' : relayKey ? '验证并添加' : relay ? '登录并导入' :
     session?.status === 'error' ? '重试' : session ? '导入' : '一键登录';
@@ -393,10 +397,11 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
   const modalTitle = canGoBack ? (
     <Flex align="center" gap={8}>
       <Button type="text" size="small" icon={<ArrowLeftOutlined aria-hidden />} disabled={busy}
-        aria-label={session ? '返回上一步' : '返回选择应用'} onClick={goBack}>
+        aria-label={account ? '返回账户详情' : session ? '返回上一步' : '返回选择应用'} onClick={goBack}>
         返回
       </Button>
-      <AppLabel app={app} />
+      {account && <span>编辑账户</span>}
+      <AppLabel app={app} size={account ? 20 : undefined} />
     </Flex>
   ) : account ? (
     <Flex align="center" gap={8}>
@@ -480,8 +485,7 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
           initialValues={{
             name: account?.name,
             base_url: account?.profile?.base_url || app?.default_base_url || '',
-            proxy_mode: account?.profile?.proxy_mode || 'default',
-            proxy_url: account?.profile?.proxy_url || '',
+            proxy_id: account?.profile?.proxy_id || '',
           }}
           onFinish={submit} scrollToFirstError={{ focus: true }} onValuesChange={() => setError('')}
           disabled={busy} preserve={false} requiredMark={false} autoComplete="off">
@@ -515,16 +519,19 @@ export default function AccountEditor({ apps, account, initialApp, onClose, onSa
               </Form.Item>
             )}
             {!account && oauth && mode === 'login' ? (
-              <Alert
-                type="info"
-                showIcon
-                message={`点击下方「一键登录」发起 ${app.short} 官方授权`}
-                description={app.login_mode === 'callback'
-                  ? '将生成官方授权链接与二维码，完成登录后粘贴回调地址即可自动导入账户。'
-                  : '将生成官方授权二维码（或设备授权码），扫码确认后自动轮询并导入账户。'}
-              />
-            ) : manual ? <ManualFields app={app} account={account} /> :
-              relay ? (relayKey ? <RelayKeyFields app={app} account={account} /> : <RelayFields app={app} />) : null}
+              <Flex vertical gap={14}>
+                <Alert
+                  type="info"
+                  showIcon
+                  message={`点击下方「一键登录」发起 ${app.short} 官方授权`}
+                  description={app.login_mode === 'callback'
+                    ? '将生成官方授权链接与二维码，完成登录后粘贴回调地址即可自动导入账户。'
+                    : '将生成官方授权二维码（或设备授权码），扫码确认后自动轮询并导入账户。'}
+                />
+                <ProxyField proxies={proxies} app={app} isNew />
+              </Flex>
+            ) : manual ? <ManualFields app={app} account={account} proxies={proxies} /> :
+              relay ? (relayKey ? <RelayKeyFields app={app} account={account} proxies={proxies} /> : <RelayFields app={app} />) : null}
           </>}
           {error && <Alert type="error" showIcon message={error} style={{ marginTop: 12 }} />}
         </Form>

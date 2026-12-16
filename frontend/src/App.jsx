@@ -344,12 +344,14 @@ export default function ODAIApp() {
       </Modal>
       <Suspense fallback={<Spin fullscreen delay={150} />}>
         {panel?.type === 'editor' && (panel.id ? canUpdate : canCreate) && <AccountEditor apps={apps} account={detail} initialApp={selected}
+          proxies={data?.settings?.proxies || []}
+          onBack={panel.fromDetail && detail ? () => openAccount(detail, 'overview') : null}
           onClose={close} onSaved={saved} />}
         {panel?.type === 'detail' && detail && canManageAccount && <AccountDetail key={detail.id} account={detail}
           app={appById.get(detail.app)} initialTab={panel.tab} stream={streams[detail.id]} settings={data.settings}
           catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
           canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute}
-          onClose={close} onEdit={() => edit(detail)} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
+          onClose={close} onEdit={() => setPanel({ type: 'editor', id: detail.id, fromDetail: true })} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
         {panel?.type === 'test' && detail && canExecute && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
           prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
           icons={data.settings.model_icons} initialModel={panel.model || detail.rules?.test?.model}

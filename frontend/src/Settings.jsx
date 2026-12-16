@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { App as AntApp, Button, Checkbox, Flex, Form, Grid, Input, Modal, Select, Tabs, Typography } from 'antd';
-import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, MailOutlined, PictureOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
+import { App as AntApp, AutoComplete, Button, Empty, Flex, Form, Grid, Input, Modal, Select, Tabs, Typography } from 'antd';
+import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, MailOutlined, PictureOutlined, PlusOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { appOptions, DEFAULT_PROMPT } from './shared';
 import TaskRule, { RiskFields, ruleError, systemRule, Toggle } from './TaskRule';
@@ -8,6 +8,7 @@ import IconSettings from './IconSettings';
 import UserPermissions from './UserPermissions';
 import { RegistrationSettings, SmtpSettings } from './AuthSettings';
 import { GatewaySettings, GroupSettings, PricingSettings } from './GatewayAdmin';
+import { parseProxyPort, ProxyTag, REGION_PRESETS } from './proxyTags';
 
 function Scope({ apps, children }) {
   const [scope, setScope] = useState('all');
@@ -35,26 +36,119 @@ function Testing({ apps }) {
   </Flex>;
 }
 
-function Proxy({ apps }) {
-  const direct = Form.useWatch('direct_apps', { preserve: true }) || [];
-  const form = Form.useFormInstance();
-  return <Scope apps={apps}>{(id) => {
-    const global = apps.find((item) => item.id === id)?.region === '国际';
-    return id ? <>
-      {!global && <Form.Item><Checkbox checked={direct.includes(id)} onChange={(e) =>
-        form.setFieldValue('direct_apps', e.target.checked ? [...direct, id] : direct.filter((v) => v !== id))}>始终直连</Checkbox></Form.Item>}
-      <Form.Item name={['app_proxies', id]} label="应用代理" tooltip="每行一个地址，失败重试时轮换">
-        <Input.TextArea disabled={direct.includes(id)} rows={5} placeholder={global ? '继承国际版代理' : '继承默认代理'} spellCheck={false} />
-      </Form.Item>
-    </> : <>
-      <Form.Item name="international_proxy" label="国际版代理" tooltip="自动识别国际版应用及官方国际域名。每行一个地址，失败重试时轮换。">
-        <Input.TextArea rows={3} placeholder="http://127.0.0.1:10809" spellCheck={false} />
-      </Form.Item>
-      <Form.Item name="default_proxy" label="国内应用与中转站默认代理" tooltip="每行一个 HTTP、HTTPS 或 SOCKS5 地址">
-        <Input.TextArea rows={3} placeholder="留空直连" spellCheck={false} />
-      </Form.Item>
-    </>;
-  }}</Scope>;
+function ProxyPool({ value = [], onChange }) {
+  const { message } = AntApp.useApp();
+  const [region, setRegion] = useState('');
+  const [url, setUrl] = useState('');
+  const [note, setNote] = useState('');
+  const [editingId, setEditingId] = useState('');
+
+  const list = Array.isArray(value) ? value : [];
+
+  function resetDraft() {
+    setRegion('');
+    setUrl('');
+    setNote('');
+    setEditingId('');
+  }
+
+  function startEdit(item) {
+    setEditingId(item.id);
+    setRegion(item.region || '');
+    setUrl(item.url || '');
+    setNote(item.note || '');
+  }
+
+  function submitDraft() {
+    const cleanUrl = url.trim();
+    const cleanRegion = region.trim() || '节点';
+    const cleanNote = note.trim();
+    if (!cleanUrl) {
+      message.warning('请填写代理地址');
+      return;
+    }
+    if (!/^(https?|socks5h?|socks4):\/\/[^\s/]+/i.test(cleanUrl)) {
+      message.error('代理地址需以 http://、https:// 或 socks5:// 开头');
+      return;
+    }
+    const port = parseProxyPort(cleanUrl);
+    if (editingId) {
+      onChange?.(list.map((item) => (
+        item.id === editingId ? { ...item, region: cleanRegion, url: cleanUrl, port, note: cleanNote } : item
+      )));
+      message.success('已更新代理，请点击右下角保存设置');
+    } else {
+      const id = `px_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      onChange?.([...list, { id, region: cleanRegion, url: cleanUrl, port, note: cleanNote }]);
+    }
+    resetDraft();
+  }
+
+  function removeProxy(id) {
+    onChange?.(list.filter((item) => item.id !== id));
+    if (editingId === id) resetDraft();
+  }
+
+  return (
+    <Flex vertical gap={16}>
+      <Typography.Text type="secondary">
+        在此集中管理多个代理节点；各账户在编辑或添加时按需选择，不选则默认直连。点击标签可修改，点 × 可移除。
+      </Typography.Text>
+      {list.length ? (
+        <Flex wrap gap={8} align="center" role="list" aria-label="已配置代理列表">
+          {list.map((item) => (
+            <span key={item.id} role="listitem">
+              <ProxyTag
+                proxy={item}
+                closable
+                onClick={() => startEdit(item)}
+                onClose={(e) => { e.preventDefault(); removeProxy(item.id); }}
+                style={editingId === item.id ? { outline: '2px solid var(--ant-color-primary)' } : undefined}
+              />
+            </span>
+          ))}
+        </Flex>
+      ) : (
+        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂未添加代理节点（所有账户默认直连）" />
+      )}
+      <Flex vertical gap={10}>
+        <Flex gap={8} wrap>
+          <AutoComplete
+            style={{ width: 140 }}
+            value={region}
+            onChange={setRegion}
+            placeholder="地区（如 美国）"
+            aria-label="代理地区"
+            options={REGION_PRESETS.map((r) => ({ value: r }))}
+          />
+          <Input
+            style={{ flex: 1, minWidth: 220 }}
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            onPressEnter={submitDraft}
+            placeholder="代理地址，如 http://127.0.0.1:10809 或 socks5://..."
+            aria-label="代理地址"
+            spellCheck={false}
+          />
+        </Flex>
+        <Flex gap={8} wrap align="center">
+          <Input
+            style={{ flex: 1, minWidth: 180 }}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            onPressEnter={submitDraft}
+            placeholder="备注（可选，例如 洛杉矶 VLESS）"
+            aria-label="代理备注"
+            maxLength={120}
+          />
+          {editingId && <Button onClick={resetDraft}>取消编辑</Button>}
+          <Button type="primary" icon={<PlusOutlined aria-hidden />} onClick={submitDraft}>
+            {editingId ? '更新代理' : '添加代理'}
+          </Button>
+        </Flex>
+      </Flex>
+    </Flex>
+  );
 }
 
 function Risk({ apps }) {
@@ -96,7 +190,9 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
     { key: 'icons', label: '模型图标', icon: <PictureOutlined aria-hidden />, children: <Form.Item name="model_icons" noStyle>
       <IconSettings {...{ accounts, apps, catalogs }} />
     </Form.Item> },
-    { key: 'proxy', label: '代理设置', icon: <GlobalOutlined aria-hidden />, children: <Proxy apps={apps} /> },
+    { key: 'proxy', label: '代理设置', icon: <GlobalOutlined aria-hidden />, children: <Form.Item name="proxies" noStyle>
+      <ProxyPool />
+    </Form.Item> },
     { key: 'risk', label: '风控设置', icon: <SafetyOutlined aria-hidden />, children: <Risk apps={apps} /> },
     { key: 'groups', label: '账户分组', icon: <AppstoreOutlined aria-hidden />, children: <GroupSettings accounts={accounts} /> },
     { key: 'pricing', label: '模型定价', icon: <DollarOutlined aria-hidden />, children: <PricingSettings /> },

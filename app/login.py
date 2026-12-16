@@ -243,8 +243,8 @@ def _login_proxy_for(app: str, profile: dict[str, Any] | None = None) -> str | N
     return proxies[0] if proxies else None
 
 
-def _with_login_proxy(app: str):
-    return _LOGIN_PROXY.set(_login_proxy_for(app))
+def _with_login_proxy(app: str, profile: dict[str, Any] | None = None):
+    return _LOGIN_PROXY.set(_login_proxy_for(app, profile))
 
 
 def _request(
@@ -1053,8 +1053,10 @@ def _poll_zcode(secret: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def start_login(app: str) -> dict[str, Any]:
-    token = _with_login_proxy(app)
+def start_login(app: str, proxy_id: str | None = None) -> dict[str, Any]:
+    clean_proxy_id = str(proxy_id or "").strip()
+    login_profile = {"proxy_id": clean_proxy_id} if clean_proxy_id else None
+    token = _with_login_proxy(app, login_profile)
     try:
         if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
             auth_url, secret = _start_workbuddy(app)
@@ -1080,6 +1082,7 @@ def start_login(app: str) -> dict[str, Any]:
     session = {
         "id": login_id,
         "app": app,
+        "proxy_id": clean_proxy_id,
         "status": "pending",
         "mode": mode,
         "auth_url": auth_url,
@@ -1123,10 +1126,11 @@ def poll_login(login_id: str) -> dict[str, Any]:
             return _public_session(session)
         session["polling"] = True
         secret = dict(session["secret"])
+        proxy_id = str(session.get("proxy_id") or "")
 
     result: dict[str, Any] | None = None
     error_message: str | None = None
-    token = _with_login_proxy(app)
+    token = _with_login_proxy(app, {"proxy_id": proxy_id} if proxy_id else None)
     try:
         if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
             result = _poll_workbuddy(app, secret)
@@ -1160,10 +1164,13 @@ def poll_login(login_id: str) -> dict[str, Any]:
             session["finished_at"] = time.time()
         elif result and session["status"] == "pending":
             try:
+                stored_profile = dict(result["profile"] or {})
+                if proxy_id:
+                    stored_profile["proxy_id"] = proxy_id
                 account, created = _store_account(
                     app,
                     result["credential"],
-                    result["profile"],
+                    stored_profile,
                     result.get("fallback_name") or "账户",
                 )
             except Exception:
@@ -1199,8 +1206,9 @@ def submit_trae_callback(login_id: str, callback_url: str) -> dict[str, Any]:
             return _public_session(session)
         snapshot = {**session, "secret": dict(session["secret"])}
         app = session["app"]
+        proxy_id = str(session.get("proxy_id") or "")
 
-    token = _with_login_proxy(app)
+    token = _with_login_proxy(app, {"proxy_id": proxy_id} if proxy_id else None)
     try:
         parsed = _trae_extract_callback(callback_url, snapshot)
     finally:
@@ -1226,6 +1234,8 @@ def submit_trae_callback(login_id: str, callback_url: str) -> dict[str, Any]:
         if session["status"] != "pending":
             raise LoginError("登录会话已结束，请重新发起")
         try:
+            if proxy_id:
+                profile = {**profile, "proxy_id": proxy_id}
             account, created = _store_account(
                 app,
                 credential,

@@ -105,6 +105,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_test_after_add": True,
     "default_proxy": "",
     "international_proxy": LOCAL_PROXY,
+    "proxies": [],
     "app_proxies": {},
     "direct_apps": [],
     "risk": dict(DEFAULT_RISK),
@@ -331,6 +332,7 @@ def normalize_settings(
             if normalized:
                 proxies[app_key] = normalized
     out["app_proxies"] = proxies
+    out["proxies"] = _normalize_proxy_pool(merged.get("proxies"))
     out["risk"] = _normalize_risk(merged.get("risk"))
     app_risk: dict[str, dict[str, Any]] = {}
     raw_app_risk = merged.get("app_risk")
@@ -476,6 +478,44 @@ def _normalize_gateway_settings(raw: Any) -> dict[str, Any]:
     }
 
 
+def _normalize_proxy_pool(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https", "socks5", "socks5h", "socks4") or not parsed.hostname:
+            raise ValueError(f"代理地址无效：{url}")
+        region = str(item.get("region") or "").strip()[:32] or "节点"
+        pid = str(item.get("id") or "").strip()[:48]
+        if not pid or pid in seen_ids:
+            pid = f"px_{idx + 1}_{abs(hash((region, url))) % 100000:05d}"
+            while pid in seen_ids:
+                pid += "x"
+        seen_ids.add(pid)
+        try:
+            port = parsed.port
+        except ValueError:
+            raise ValueError(f"代理端口无效：{url}") from None
+        note = str(item.get("note") or "").strip()[:120]
+        out.append({
+            "id": pid,
+            "region": region,
+            "url": url,
+            "port": port,
+            "note": note,
+        })
+        if len(out) >= 100:
+            break
+    return out
+
+
 def sanitize_settings(settings: dict[str, Any]) -> dict[str, Any]:
     cleaned = copy.deepcopy(settings)
     smtp = cleaned.get("smtp")
@@ -499,6 +539,19 @@ def load_settings(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
                         for key in INTERNATIONAL_APPS:
                             if (stored.get("app_proxies") or {}).get(key) == LOCAL_PROXY:
                                 stored["app_proxies"].pop(key)
+                    if "proxies" not in stored:
+                        seeded: list[dict[str, Any]] = []
+                        seen_urls: set[str] = set()
+                        for raw_text, default_region in (
+                            (stored.get("international_proxy") or LOCAL_PROXY, "美国"),
+                            (stored.get("default_proxy") or "", "本地"),
+                        ):
+                            for line in str(raw_text).splitlines():
+                                u = line.strip()
+                                if u and u not in seen_urls:
+                                    seen_urls.add(u)
+                                    seeded.append({"id": f"px_seed_{len(seeded) + 1}", "region": default_region, "url": u})
+                        stored["proxies"] = seeded
             except (ValueError, TypeError):
                 stored = {}
         try:
@@ -560,20 +613,39 @@ def is_international(app: str, profile: dict[str, Any] | None = None) -> bool:
     return False
 
 
-def resolve_proxies(settings: dict[str, Any] | None, app: str, profile: dict[str, Any] | None = None) -> list[str]:
-    proxy_mode = str((profile or {}).get("proxy_mode") or "default").strip().lower()
-    if proxy_mode == "direct":
-        return []
-    if proxy_mode == "custom":
-        raw_custom = str((profile or {}).get("proxy_url") or "")
-        return [part.strip() for part in raw_custom.splitlines() if part.strip()]
+def find_proxy(settings: dict[str, Any] | None, proxy_id: str | None) -> dict[str, Any] | None:
+    pid = str(proxy_id or "").strip()
+    if not pid:
+        return None
     settings = settings or load_settings()
-    international = is_international(app, profile)
-    if not international and app in (settings.get("direct_apps") or []):
-        return []
-    default = (settings.get("international_proxy") or LOCAL_PROXY) if international else settings.get("default_proxy", "")
-    raw = (settings.get("app_proxies") or {}).get(app) or default
-    return [part.strip() for part in str(raw).splitlines() if part.strip()]
+    for item in settings.get("proxies") or []:
+        if isinstance(item, dict) and str(item.get("id") or "") == pid:
+            return item
+    return None
+
+
+def proxy_label(settings: dict[str, Any] | None, profile: dict[str, Any] | None = None) -> str:
+    prof = profile or {}
+    item = find_proxy(settings, prof.get("proxy_id"))
+    if item:
+        port = item.get("port")
+        return f"{item['region']} :{port}" if port else str(item["region"])
+    if str(prof.get("proxy_mode") or "").lower() == "custom" and str(prof.get("proxy_url") or "").strip():
+        return "独立代理"
+    return "直连"
+
+
+def resolve_proxies(settings: dict[str, Any] | None, app: str, profile: dict[str, Any] | None = None) -> list[str]:
+    prof = profile or {}
+    pid = str(prof.get("proxy_id") or "").strip()
+    if pid:
+        item = find_proxy(settings, pid)
+        return [item["url"]] if item and item.get("url") else []
+    proxy_mode = str(prof.get("proxy_mode") or "").strip().lower()
+    if proxy_mode == "custom":
+        raw_custom = str(prof.get("proxy_url") or "")
+        return [part.strip() for part in raw_custom.splitlines() if part.strip()]
+    return []
 
 
 @contextmanager

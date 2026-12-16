@@ -55,6 +55,7 @@ class AccountCreate(BaseModel):
     api_key: str | None = None
     device_id: str | None = None
     extra_headers: dict[str, str] | None = None
+    proxy_id: str | None = None
     proxy_mode: str | None = None
     proxy_url: str | None = None
 
@@ -69,6 +70,7 @@ class AccountPatch(BaseModel):
     enabled_checkin: bool | None = None
     enabled_test: bool | None = None
     rules: dict[str, Any] | None = None
+    proxy_id: str | None = None
     proxy_mode: str | None = None
     proxy_url: str | None = None
 
@@ -77,12 +79,25 @@ def _apply_account_proxy(
     profile: dict[str, Any],
     proxy_mode: str | None,
     proxy_url: str | None,
+    proxy_id: str | None = None,
 ) -> bool:
+    if proxy_id is not None:
+        clean_id = str(proxy_id).strip()
+        profile.pop("proxy_mode", None)
+        profile.pop("proxy_url", None)
+        if not clean_id:
+            profile.pop("proxy_id", None)
+            return True
+        if db.find_proxy(db.load_settings(), clean_id) is None:
+            raise _input_error("所选代理不存在，请先在「设置 → 代理设置」中添加", "proxy_id")
+        profile["proxy_id"] = clean_id
+        return True
     if proxy_mode is None and proxy_url is None:
         return False
     mode = (proxy_mode if proxy_mode is not None else str(profile.get("proxy_mode") or "default")).strip().lower()
     if mode not in ("default", "direct", "custom"):
         raise _input_error("代理模式无效（仅支持 default / direct / custom）", "proxy_mode")
+    profile.pop("proxy_id", None)
     if mode == "default":
         profile.pop("proxy_mode", None)
         profile.pop("proxy_url", None)
@@ -113,6 +128,7 @@ class RunAllBody(BaseModel):
 
 class LoginStart(BaseModel):
     app: str
+    proxy_id: str | None = None
 
 
 class TraeCallbackBody(BaseModel):
@@ -288,9 +304,10 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
     can_edit_accounts = bool(user and auth.has_permission(user, "accounts:update"))
     for account in accounts:
         profile = account.get("profile") or {}
-        account["proxy_route"] = "代理" if db.resolve_proxies(settings, account["app"], profile) else "直连"
-        if not can_edit_accounts and "proxy_url" in profile:
+        account["proxy_route"] = db.proxy_label(settings, profile)
+        if not can_edit_accounts:
             profile.pop("proxy_url", None)
+            profile.pop("proxy_id", None)
         account["next_tasks"] = {
             kind: scheduler._next_slot(db.effective_rule(settings, account, kind), db.now_cn())
             for kind in ("test", "checkin")
@@ -594,7 +611,7 @@ def api_create_account(
             )
         except ValueError as exc:
             raise _input_error(str(exc), "credential") from None
-    _apply_account_proxy(profile, body.proxy_mode, body.proxy_url)
+    _apply_account_proxy(profile, body.proxy_mode, body.proxy_url, body.proxy_id)
     try:
         account_id = db.create_account(app_id, name, credential, profile)
     except sqlite3.IntegrityError:
@@ -720,13 +737,13 @@ def api_update_account(
                 credential = new_credential
                 profile = {**old_profile, **new_profile}
     proxy_changed = False
-    if body.proxy_mode is not None or body.proxy_url is not None:
+    if body.proxy_id is not None or body.proxy_mode is not None or body.proxy_url is not None:
         base_profile = dict(profile if profile is not None else old_profile)
-        proxy_changed = _apply_account_proxy(base_profile, body.proxy_mode, body.proxy_url)
+        proxy_changed = _apply_account_proxy(base_profile, body.proxy_mode, body.proxy_url, body.proxy_id)
         profile = base_profile
     elif profile is not None:
-        # 仅更新凭据时保留原账户独立代理配置
-        for field in ("proxy_mode", "proxy_url"):
+        # 仅更新凭据时保留原账户代理配置
+        for field in ("proxy_id", "proxy_mode", "proxy_url"):
             if field in old_profile and field not in profile:
                 profile[field] = old_profile[field]
     try:
@@ -923,7 +940,7 @@ def api_login_start(
     if providers.APPS[app_id].get("login_mode") == "manual":
         raise HTTPException(status_code=400, detail="该平台暂未提供一键登录，请使用手动凭据导入")
     try:
-        return {"login": login.start_login(app_id)}
+        return {"login": login.start_login(app_id, proxy_id=body.proxy_id)}
     except login.LoginError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
     except httpx.HTTPError as exc:
