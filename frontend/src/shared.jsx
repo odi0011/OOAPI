@@ -16,6 +16,12 @@ export function fmtDuration(ms) {
   return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
 }
 
+export function fmtCredits(value) {
+  const number = Number(value);
+  if (value == null || !Number.isFinite(number)) return null;
+  return Number(number.toPrecision(4)).toLocaleString('zh-CN', { maximumFractionDigits: 6 });
+}
+
 export function fmtFactor(value) {
   const number = Number(value);
   if (value == null || !Number.isFinite(number)) return '—';

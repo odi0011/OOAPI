@@ -357,3 +357,16 @@ body { background: var(--pale); -webkit-font-smoothing: antialiased; }
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
   .status-bar.current { animation: none; }
 }
+
+.run-tip-value.run-model-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.run-model-value .run-model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

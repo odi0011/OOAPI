@@ -4,7 +4,7 @@ import {
   CheckCircleFilled, ClockCircleOutlined, CloseCircleFilled, CompressOutlined, LoadingOutlined,
   MessageOutlined, ReloadOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
-import { AppIcon, factorClass, fmtDuration, fmtFactor } from './shared';
+import { fmtCredits, AppIcon, factorClass, fmtDuration, fmtFactor } from './shared';
 import { ModelIcon } from './Models';
 
 const { Text } = Typography;
@@ -26,7 +26,7 @@ function ProbeResult({ running, test, compact, error, loading, path }) {
       test ? ['success', CheckCircleFilled, compact ? '压缩验证通过' : '对话成功'] :
         ['idle', ClockCircleOutlined, loading ? '加载模型中…' : '等待测试'];
   const metrics = [fmtDuration(test?.duration_ms), test?.tokens > 0 && `${test.tokens.toLocaleString()} Token`,
-    test?.credits != null && `${test.credits} 积分`].filter(Boolean);
+    test?.credits != null && `${fmtCredits(test.credits)} 积分`].filter(Boolean);
   return <Flex className={`probe-result is-${state}`} vertical gap={8}>
     <Flex align="center" justify="space-between" gap={6} wrap role="status">
       <Flex align="center" gap={7} className="probe-status"><Icon aria-hidden />{status}</Flex>

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Collapse, Descriptions, Empty, Flex, Segmented, Table, Typography } from 'antd';
-import { fmtDuration, fmtTime, RunBadge } from './shared';
+import { fmtCredits, fmtDuration, fmtTime, RunBadge } from './shared';
 
 const labels = {
   checked_in: '已签到', active: '活动开启', activity_name: '活动', today_credit: '今日积分',
@@ -33,7 +33,7 @@ function display(key, value) {
   if (key === 'mode') return value === 'compact' ? 'Compact 探测' : '常规请求';
   if (key === 'metrics') return [
     value.requests != null && `请求 ${value.requests} 次`, value.tokens != null && `${value.tokens} tokens`,
-    value.latency_ms != null && fmtDuration(value.latency_ms), value.credits != null && `${value.credits} 积分`,
+    value.latency_ms != null && fmtDuration(value.latency_ms), value.credits != null && `${fmtCredits(value.credits)} 积分`,
   ].filter(Boolean).join(' · ');
   if (key === 'risk_events' && Array.isArray(value)) return value.map((item) =>
     `第 ${item.attempt} 次 ${item.result || ''} 等待 ${item.wait_sec ?? '—'}s ${item.message || ''}`).join('\n');

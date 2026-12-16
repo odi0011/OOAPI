@@ -1,6 +1,7 @@
 import React, { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Badge, Button, Descriptions, Flex, Modal, Popover, Tooltip, Typography } from 'antd';
-import { fmtDuration } from './shared';
+import { fmtCredits, fmtDuration } from './shared';
+import { ModelIcon } from './Models';
 
 const labels = { success: '成功', already: '已签到', info: '提示', failed: '失败', unknown: '无记录' };
 const colors = { success: 'success', already: 'success', info: 'warning', failed: 'error', unknown: 'default' };
@@ -9,7 +10,26 @@ const count = 60;
 const taskLabel = (run) => `${run.trigger === 'schedule' ? '定时' : '手动'}${kinds[run.kind] || '对话测试'}`;
 const resultText = (run) => (run.status === 'failed' && run.message) || run.response || run.message || '—';
 
-function RunTip({ run }) {
+
+function resolveModel(catalog, key) {
+  if (!key) return null;
+  const hit = (catalog?.models || []).find((item) => item.id === key);
+  return hit || { id: key };
+}
+
+function ModelValue({ app, catalog, icons, modelKey: key }) {
+  const model = resolveModel(catalog, key);
+  if (!model) return <span className="run-tip-value">—</span>;
+  const label = model.name || model.id;
+  return (
+    <span className="run-tip-value run-model-value" title={model.id !== label ? `${label} · ${model.id}` : label}>
+      <ModelIcon app={app} icons={icons} model={model} size={14} />
+      <span className="run-model-name">{label}</span>
+    </span>
+  );
+}
+
+function RunTip({ run, app, catalog, icons }) {
   if (!run) return <Typography.Text type="secondary">无记录</Typography.Text>;
   return <Flex vertical gap={8} className="run-tip">
     <Flex align="center" className={`run-tip-result is-${run.status}`}>
@@ -17,28 +37,28 @@ function RunTip({ run }) {
     </Flex>
     <Flex vertical gap={4} className="run-tip-meta">
       {[
-        ['模型', run.model || '—'],
+        ['模型', <ModelValue key="m" {...{ app, catalog, icons }} modelKey={run.model} />],
         ['耗时', fmtDuration(run.duration_ms)],
         ['时间', run.time || '—'],
         ['任务', taskLabel(run)],
       ].map(([label, value]) => (
         <div className="run-tip-row" key={label}>
           <span className="run-tip-label">{label}</span>
-          <span className="run-tip-value" title={value}>{value}</span>
+          {label === '模型' ? value : <span className="run-tip-value" title={value}>{value}</span>}
         </div>
       ))}
     </Flex>
   </Flex>;
 }
 
-function RunDetail({ run, name }) {
+function RunDetail({ run, name, app, catalog, icons }) {
   const result = resultText(run);
   const items = [
     ['任务', taskLabel(run)],
-    ['模型', run.model],
+    ['模型', run.model ? <ModelValue {...{ app, catalog, icons }} modelKey={run.model} /> : null],
     ['耗时', fmtDuration(run.duration_ms)],
     ['Token', run.tokens?.toLocaleString()],
-    ['积分', run.credits],
+    ['积分', run.credits != null ? fmtCredits(run.credits) : null],
     ['提示词', run.description && run.description !== result ? run.description : null],
     ['恢复', run.recovery],
   ].filter(([, value]) => value != null && value !== false && value !== '').map(([label, children]) => ({ key: label, label, children }));
@@ -56,7 +76,7 @@ function RunDetail({ run, name }) {
 }
 
 // A single keyboard stop and a single movable hover tip for the entire strip.
-function StatusBars({ name, row }) {
+function StatusBars({ name, row, app, catalog, icons }) {
   const [hover, setHover] = useState(null);
   const [detail, setDetail] = useState(null);
   const strip = useRef(null);
@@ -164,7 +184,7 @@ function StatusBars({ name, row }) {
         ))}
         <Popover ref={popover} open={open} trigger={[]} transitionName="" fresh placement="top"
           autoAdjustOverflow={{ shiftX: true }} align={{ htmlRegion: 'visible' }}
-          classNames={{ root: 'run-popover' }} content={<RunTip run={activeRun} />}>
+          classNames={{ root: 'run-popover' }} content={<RunTip run={activeRun} app={app} catalog={catalog} icons={icons} />}>
           <span className="run-anchor" aria-hidden="true" style={{ gridColumn: `${activeIndex + 1} / span 1` }} />
         </Popover>
       </div>
@@ -173,7 +193,7 @@ function StatusBars({ name, row }) {
           {detail && <Badge status={colors[detail.status]} text={labels[detail.status]} />}</Flex>}
         onCancel={() => setDetail(null)}
         footer={<Flex justify="flex-end"><Button onClick={() => setDetail(null)}>关闭</Button></Flex>}>
-        {detail && <RunDetail run={detail} name={name} />}
+        {detail && <RunDetail run={detail} name={name} app={app} catalog={catalog} icons={icons} />}
       </Modal>
     </Flex>
   );
