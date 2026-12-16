@@ -1732,6 +1732,86 @@ def _zcode_models(
         raise ChatError(str(exc)) from None
 
 
+def _extra_patcher(account_id: int, secret: dict[str, Any]):
+    base_patch = _zcode_credential_patcher(account_id, secret)
+
+    def _patch(cred_patch: dict[str, Any], prof_patch: dict[str, Any] | None = None) -> None:
+        merged = dict(cred_patch or {})
+        if isinstance(prof_patch, dict) and prof_patch:
+            merged["_profile"] = prof_patch
+        if merged:
+            base_patch(merged)
+
+    return _patch
+
+
+def _extra_models(
+    app: str, credential: dict[str, Any], profile: dict[str, Any]
+) -> list[dict[str, Any]]:
+    from . import extra_chat
+
+    proxy = _proxy_for(app, profile)
+    account_id = int(profile.get("_account_id") or 0)
+    patcher = _extra_patcher(account_id, {"credential": credential, "profile": profile}) if account_id else None
+    try:
+        if app == "minimax_code":
+            return extra_chat.minimax_models(credential, proxy, patcher)
+        if app == "codearts":
+            return extra_chat.codearts_models(credential, proxy)
+        if app == "dumate":
+            return extra_chat.dumate_models(credential, proxy)
+        if app in ("monkeycode", "monkeycode_global"):
+            return extra_chat.monkeycode_models(app, credential, proxy)
+        if app == "modelscope":
+            return extra_chat.modelscope_models(credential, proxy)
+    except extra_chat.ExtraChatError as exc:
+        raise ChatError(exc.message) from None
+    raise ChatError("该应用暂不支持模型对话")
+
+
+def _extra_chat_stream(
+    app: str,
+    credential: dict[str, Any],
+    profile: dict[str, Any],
+    model: str,
+    messages: list[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    from . import extra_chat
+
+    proxy = _proxy_for(app, profile)
+    account_id = int(profile.get("_account_id") or 0)
+    patcher = _extra_patcher(account_id, {"credential": credential, "profile": profile}) if account_id else None
+    try:
+        if app == "minimax_code":
+            yield from extra_chat.minimax_chat_stream(credential, proxy, model, messages, patcher)
+            return
+        if app == "codearts":
+            yield from extra_chat.codearts_chat_stream(credential, proxy, model, messages)
+            return
+        if app == "dumate":
+            yield from extra_chat.dumate_chat_stream(credential, proxy, model, messages)
+            return
+        if app in ("monkeycode", "monkeycode_global"):
+            yield from extra_chat.monkeycode_chat_stream(app, credential, proxy, model, messages, patcher)
+            return
+        if app == "modelscope":
+            yield from extra_chat.modelscope_chat_stream(credential, proxy, model, messages)
+            return
+    except extra_chat.ExtraChatError as exc:
+        raise ChatError(exc.message) from None
+    raise ChatError("该应用暂不支持模型对话")
+
+
+_EXTRA_CHAT_APPS = frozenset({
+    "minimax_code",
+    "codearts",
+    "dumate",
+    "monkeycode",
+    "monkeycode_global",
+    "modelscope",
+})
+
+
 def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[dict[str, Any]]:
     now = time.time()
     with _models_lock:
@@ -1753,6 +1833,8 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
         models = _trae_models(app, credential, profile, settings)
     elif app in ("zcode", "zcode_global"):
         models = _zcode_models(app, credential, profile, settings)
+    elif app in _EXTRA_CHAT_APPS:
+        models = _extra_models(app, credential, profile)
     elif app in db.RELAY_APPS:
         models = _relay_models_for_account(app, credential, profile, settings, account_id)
     else:
@@ -1780,6 +1862,8 @@ def chat_stream_for_account_messages(
         yield from _trae_chat_stream(app, credential, profile, settings, model, messages)
     elif app in ("zcode", "zcode_global"):
         yield from _zcode_chat_stream(app, credential, profile, settings, model, messages)
+    elif app in _EXTRA_CHAT_APPS:
+        yield from _extra_chat_stream(app, credential, profile, model, messages)
     elif app in db.RELAY_APPS:
         yield from _relay_chat_stream(app, credential, profile, settings, model, messages)
     else:

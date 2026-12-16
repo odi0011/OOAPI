@@ -237,7 +237,7 @@ APPS: dict[str, dict[str, Any]] = {
         "region": "CN",
         "badge": "魔",
         "icon": "/static/icons/modelscope.png",
-        "credential_placeholder": "粘贴 modelscope.cn 会话 Cookie 或 JSON",
+        "credential_placeholder": "粘贴 modelscope.cn 会话 Cookie、ms-... 令牌，或含 cookie + api_key 的 JSON",
         "device_id": False,
         "login_mode": "manual",
         "login_url": "https://modelscope.cn/",
@@ -758,7 +758,7 @@ def parse_credential(
     if app == "meoo":
         return _parse_cookie_site(text, advanced, "秒悟 Meoo", "https://meoo.com")
     if app == "modelscope":
-        return _parse_cookie_site(text, advanced, "魔搭 ModelScope", "https://modelscope.cn")
+        return _parse_modelscope(text, advanced)
     if app in NEWAPI_FAMILY_APPS:
         return _parse_newapi(text, advanced)
     if app == "voapi":
@@ -4384,6 +4384,37 @@ def _parse_cookie_site(
     return credential, {"endpoint": origin}
 
 
+def _parse_modelscope(
+    text: str, advanced: dict[str, str]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = text.strip()
+    if not raw:
+        raise ValueError("请输入魔搭 ModelScope 会话 Cookie 或 ms-... 令牌")
+    credential: dict[str, Any] = {}
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"魔搭凭据 JSON 格式错误：{exc}") from None
+        if not isinstance(obj, dict):
+            raise ValueError("魔搭凭据 JSON 须为对象")
+        cookie = _clean_str(obj.get("cookie") or obj.get("Cookie")) or ""
+        api_key = _clean_str(obj.get("api_key") or obj.get("apiKey") or obj.get("token")) or ""
+        if cookie:
+            credential["cookie"] = cookie
+        if api_key:
+            credential["api_key"] = api_key
+        if not credential:
+            raise ValueError("魔搭凭据 JSON 至少需包含 cookie 或 api_key（ms-...）")
+    elif raw.startswith("ms-") and "=" not in raw and ";" not in raw:
+        credential["api_key"] = raw
+    else:
+        credential["cookie"] = _extract_cookie_string(raw, "魔搭 ModelScope")
+    if advanced:
+        credential["headers"] = dict(advanced)
+    return credential, {"endpoint": "https://modelscope.cn"}
+
+
 def _parse_dumate(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     cookie = _extract_cookie_string(text, "百度搭子 DuMate")
     if "BDUSS=" not in cookie:
@@ -4555,6 +4586,19 @@ def _modelscope_balance(credential: dict[str, Any]) -> float | int | None:
 
 
 def _modelscope_test(credential: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    if not _clean_str(credential.get("cookie")) and _clean_str(credential.get("api_key")):
+        key = str(credential["api_key"]).strip()
+        code, body, _ = _http(
+            "GET",
+            "https://api-inference.modelscope.cn/v1/models",
+            {"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": _WEB_UA},
+        )
+        if code in (401, 403):
+            raise ProviderError("魔搭 API-Inference 令牌无效", result="AUTH_EXPIRED", details={"http": code})
+        if code < 200 or code >= 300:
+            raise ProviderError(f"魔搭 API-Inference 接口异常（HTTP {code}）", result="ERROR", details={"http": code})
+        rows = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), list) else []
+        return _outcome("success", "OK", f"API-Inference 令牌有效（{len(rows)} 个模型）", {"models": len(rows)})
     bal = _modelscope_balance(credential)
     details = {"total_reward_credits": bal} if bal is not None else {}
     return _outcome("success", "OK", f"连接正常（魔粒余额 {bal}）" if bal is not None else "连接正常", details)

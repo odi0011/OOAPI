@@ -289,6 +289,11 @@ CHAT_SUPPORTED_APPS: set[str] = {
     "qoder", "qoder_global",
     "trae", "trae_global",
     "zcode", "zcode_global",
+    "minimax_code",
+    "codearts",
+    "dumate",
+    "monkeycode", "monkeycode_global",
+    "modelscope",
     *db.RELAY_APPS,
 }
 
