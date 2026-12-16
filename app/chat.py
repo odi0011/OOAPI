@@ -32,6 +32,12 @@ from . import db, login, providers, relay_keys as relay_util
 
 APP_DIR = Path(__file__).resolve().parent
 QODER_BASEPROMPT = APP_DIR / "qoder_baseprompt.json"
+
+_CHAT_WEB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/136.0.0.0 Safari/537.36"
+)
 TRAE_CATALOG_CN = APP_DIR / "trae_catalog_cn.json"
 TRAE_CATALOG_INTL = APP_DIR / "trae_catalog_intl.json"
 
@@ -192,7 +198,7 @@ def probe_relay_key_meta(
     headers = {
         "Accept": "application/json",
         "Authorization": "Bearer " + key,
-        "User-Agent": "ODAI/1.0",
+        "User-Agent": _CHAT_WEB_UA,
     }
     headers.update(extra_headers or {})
     if app in db.NEWAPI_FAMILY_APPS:
@@ -1385,7 +1391,7 @@ def _relay_headers(credential: dict[str, Any]) -> dict[str, str]:
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "User-Agent": "ODAI/1.0",
+        "User-Agent": _CHAT_WEB_UA,
     }
     headers.update(credential.get("headers") or {})
     return headers

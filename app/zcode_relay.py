@@ -51,6 +51,7 @@ _PKCS8_ED25519_PREFIX = bytes(
 
 _APP_ID = "zcode"
 _DEFAULT_CLIENT_VERSION = "0.17.1"
+_CLI_UA = "zcode/" + _DEFAULT_CLIENT_VERSION
 _RELAY_TIMEOUT = 120.0
 _CN_TZ = timezone(timedelta(hours=8))
 
@@ -157,7 +158,10 @@ def _client_version(jwt_token: str, proxy: str | None) -> str:
         if proxy:
             kwargs["proxy"] = proxy
         with httpx.Client(**kwargs) as client:
-            resp = client.get(_CLIENT_CONFIGS_URL, headers={"Authorization": f"Bearer {jwt_token}"})
+            resp = client.get(
+                _CLIENT_CONFIGS_URL,
+                headers={"Authorization": f"Bearer {jwt_token}", "user-agent": _CLI_UA},
+            )
             if resp.status_code == 200:
                 body = resp.json()
                 cfgs = ((body.get("data") or {}).get("configs") or {}) if isinstance(body, dict) else {}
@@ -174,7 +178,11 @@ def _client_version(jwt_token: str, proxy: str | None) -> str:
 
 
 def _post(client: httpx.Client, url: str, body: dict[str, Any], auth: str | None) -> dict[str, Any]:
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "user-agent": _CLI_UA,
+    }
     if auth:
         headers["Authorization"] = auth
     resp = client.post(url, headers=headers, json=body)
@@ -190,7 +198,7 @@ def _post(client: httpx.Client, url: str, body: dict[str, Any], auth: str | None
 
 
 def _get(client: httpx.Client, url: str, auth: str | None) -> dict[str, Any]:
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "user-agent": _CLI_UA}
     if auth:
         headers["Authorization"] = auth
     resp = client.get(url, headers=headers)

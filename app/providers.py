@@ -639,6 +639,8 @@ def _http(
             "message": f"→ {method} {safe_url}",
         }
     )
+    if not any(k.lower() == "user-agent" for k in headers):
+        headers = {**headers, "User-Agent": _WEB_UA}
     kwargs: dict[str, Any] = {}
     if json_body is not _UNSET:
         kwargs["json"] = json_body
@@ -2597,7 +2599,7 @@ def _relay_key_headers(credential: dict[str, Any]) -> dict[str, str]:
     headers = {
         "Accept": "application/json",
         "Authorization": "Bearer " + key,
-        "User-Agent": "ODAI/1.0",
+        "User-Agent": _WEB_UA,
     }
     headers.update(credential.get("headers") or {})
     return headers
@@ -2699,7 +2701,7 @@ def _newapi_headers(credential: dict[str, Any], app: str = "newapi") -> dict[str
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "User-Agent": "ODAI/1.0",
+        "User-Agent": _WEB_UA,
     }
     cookie = _clean_str(credential.get("cookie"))
     if cookie:
@@ -2908,7 +2910,7 @@ def _sub2api_headers(credential: dict[str, Any]) -> dict[str, str]:
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "User-Agent": "ODAI/1.0",
+        "User-Agent": _WEB_UA,
         "Authorization": "Bearer " + str(credential.get("access_token") or ""),
     }
     headers.update(credential.get("headers") or {})
@@ -3794,6 +3796,8 @@ def _codearts_sign_headers(
 
     for k, v in headers.items():
         put(k, v)
+    if not any(k.lower() == "user-agent" for k, _ in items):
+        put("User-Agent", "huaweicloud-usdk-python/3.0")
     if credential.get("security_token"):
         put("X-Security-Token", str(credential["security_token"]))
     if credential.get("domain_id"):
@@ -4602,7 +4606,7 @@ def _voapi_headers(credential: dict[str, Any]) -> dict[str, str]:
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "User-Agent": "ODAI/1.0",
+        "User-Agent": _WEB_UA,
     }
     if tok:
         # VoAPI v2 使用原始 JWT 作为 Authorization，不加 Bearer 前缀

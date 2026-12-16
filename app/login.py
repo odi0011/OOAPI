@@ -269,8 +269,15 @@ def _request(
     proxy = _LOGIN_PROXY.get()
     if proxy:
         client_kwargs["proxy"] = proxy
+    hdrs = dict(headers or {})
+    if not any(k.lower() == "user-agent" for k in hdrs):
+        hdrs["User-Agent"] = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/136.0.0.0 Safari/537.36"
+        )
     with httpx.Client(**client_kwargs) as client:
-        return client.request(method, url, headers=headers or {}, **kwargs)
+        return client.request(method, url, headers=hdrs, **kwargs)
 
 
 def _json_of(response: httpx.Response) -> Any:
