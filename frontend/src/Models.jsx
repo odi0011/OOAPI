@@ -53,9 +53,14 @@ export function useModels(accounts, appById) {
     update({ loading: true, error: '', ...(keyChanged && { models: [], selected: undefined, balance: null, key_multiplier: null }) });
     try {
       const result = await api(`/api/accounts/${id}/models${force ? '?refresh=true' : ''}`, { signal: controller.signal });
-      if (!controller.signal.aborted) update({ models: result.models, selected: result.selected, loading: false });
+      if (!controller.signal.aborted) update({ models: result.models, selected: result.selected, loading: false, warning: '' });
     } catch (err) {
-      if (!controller.signal.aborted) update({ loading: false, models: [], selected: undefined, error: err.message });
+      if (!controller.signal.aborted) setCatalogs((prev) => {
+        const last = prev[id];
+        if (last?.models?.length && !keyChanged) return { ...prev, [id]: { ...last, loading: false,
+          warning: `显示上次成功获取的目录。${err.message}`, error: '' } };
+        return { ...prev, [id]: { loading: false, models: [], error: err.message, balance: last?.balance } };
+      });
     } finally {
       if (requests.current.get(id) === controller) requests.current.delete(id);
     }
@@ -109,6 +114,7 @@ export function ModelList({ app, icons, catalog, onReload, onTest }) {
       <Button aria-label="刷新模型" loading={catalog?.loading} icon={<ReloadOutlined aria-hidden />} onClick={() => onReload?.()} />
     </Flex>
     {catalog?.error && <Typography.Text type="danger">{catalog.error}</Typography.Text>}
+    {catalog?.warning && <Typography.Text type="warning">{catalog.warning}</Typography.Text>}
     <Flex wrap gap={8} className="model-cloud">
       {filtered.map((model) => (onTest ? (
         <Button type="text" size="small" key={model.id} onClick={() => onTest(model.id)}>

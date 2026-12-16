@@ -25,7 +25,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import relay_http
+from . import codebuddy_proxy, relay_http
 from .db import NEWAPI_FAMILY_APPS, RELAY_APPS, TZ
 
 APP_ORDER = (
@@ -657,6 +657,8 @@ def _http(
         }
         if relay:
             client_kwargs["event_hooks"] = relay_http.request_hooks(proxy)
+        elif proxy:
+            client_kwargs['mounts'] = codebuddy_proxy.mounts(url, proxy)
         if proxy:
             client_kwargs["proxy"] = proxy
         with httpx.Client(**client_kwargs) as client:

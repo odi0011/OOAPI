@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes, padding as sym_padding, seria
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import db, login, providers, qoder_limits, relay_http, relay_keys as relay_util
+from . import codebuddy_proxy, db, login, providers, qoder_limits, relay_http, relay_keys as relay_util
 
 APP_DIR = Path(__file__).resolve().parent
 QODER_BASEPROMPT = APP_DIR / "qoder_baseprompt.json"
@@ -340,7 +340,7 @@ def probe_account_key(account_id: int) -> dict[str, Any]:
     return meta
 
 
-def _client(timeout: float = 60.0, proxy: str | None = None, *, relay: bool = False) -> httpx.Client:
+def _client(timeout: float = 60.0, proxy: str | None = None, *, relay: bool = False, target: str = '') -> httpx.Client:
     transport = _job_transport.get()
     if transport is not None:
         proxy, timeout = transport
@@ -353,6 +353,8 @@ def _client(timeout: float = 60.0, proxy: str | None = None, *, relay: bool = Fa
         kwargs["proxy"] = proxy
     if relay:
         kwargs["event_hooks"] = relay_http.request_hooks(proxy)
+    elif target and proxy:
+        kwargs['mounts'] = codebuddy_proxy.mounts(target, proxy)
     return httpx.Client(**kwargs)
 
 
@@ -481,13 +483,14 @@ def _wb_models(
     for attempt in range(2 if global_region else 1):
         proxy = proxies[attempt % len(proxies)] if proxies else None
         try:
-            with _client(30, proxy) as client:
+            with _client(30, proxy, target=base) as client:
                 resp = client.get(base + path, headers=headers)
             if not global_region or resp.status_code not in (502, 503, 504) or attempt:
                 break
         except httpx.HTTPError as exc:
             if not global_region or attempt:
-                raise ChatError(f"获取模型清单失败（{type(exc).__name__}）") from None
+                route = '已选代理' if proxy else '直连'
+                raise ChatError(f"{route}获取模型清单失败（{type(exc).__name__}）", result='NETWORK') from None
         time.sleep(0.35)
     if resp.status_code == 401:
         raise ChatError("登录态已失效（HTTP 401），请重新登录")
@@ -575,7 +578,7 @@ def _stream_openai_sse(
 ) -> Iterator[dict[str, Any]]:
     usage: dict[str, Any] = {}
     reasoning_sent = ""
-    with _client(120, proxy, relay=relay) as client:
+    with _client(120, proxy, relay=relay, target=url) as client:
         try:
             yield {"type": "request"}
             with client.stream("POST", url, headers=headers, json=payload) as resp:

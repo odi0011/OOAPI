@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from . import db, providers, relay_http, relay_keys as relay_util
+from . import codebuddy_proxy, db, providers, relay_http, relay_keys as relay_util
 
 SESSION_SECONDS = 600
 TERMINAL_KEEP_SECONDS = 900
@@ -270,6 +270,8 @@ def _request(
     proxy = _LOGIN_PROXY.get()
     if relay:
         client_kwargs["event_hooks"] = relay_http.request_hooks(proxy)
+    elif proxy:
+        client_kwargs['mounts'] = codebuddy_proxy.mounts(url, proxy)
     if proxy:
         client_kwargs["proxy"] = proxy
     hdrs = dict(headers or {})
