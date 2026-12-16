@@ -1,13 +1,13 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Avatar, Button, Card, Empty, Flex, Layout, Menu, Result, Skeleton, Spin, Tag, Typography, theme,
+  Alert, App as AntApp, Avatar, Button, Card, Divider, Drawer, Empty, Flex, Grid, Layout, Menu, Result, Skeleton, Spin, Tooltip, Typography,
 } from 'antd';
 import {
   AppstoreOutlined, AuditOutlined, ClusterOutlined, GiftOutlined, KeyOutlined,
-  PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined,
+  MenuFoldOutlined, MenuOutlined, MenuUnfoldOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined, WalletOutlined,
 } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
-import { DEFAULT_PROMPT } from './shared';
+import { DEFAULT_PROMPT, fmtOD } from './shared';
 import { AccountCard, Tools } from './Dashboard';
 import { useModels } from './Models';
 import AuthView from './AuthView';
@@ -24,6 +24,26 @@ const RedeemPage = lazyWithRetry(() => import('./RedeemPage').then((m) => ({ def
 const AdminRedeemPage = lazyWithRetry(() => import('./AdminRedeemPage').then((m) => ({ default: m.AdminRedeemPage })));
 const AdminGroupsPage = lazyWithRetry(() => import('./AdminGroupsPage').then((m) => ({ default: m.AdminGroupsPage })));
 const UserPermissions = lazyWithRetry(() => import('./UserPermissions'));
+
+const pages = [
+  { key: 'accounts', icon: <AppstoreOutlined aria-hidden />, label: '可用账户' },
+  { key: 'profile', icon: <UserOutlined aria-hidden />, label: '个人中心' },
+  { key: 'keys', icon: <KeyOutlined aria-hidden />, label: 'API Key 管理' },
+  { key: 'logs', icon: <AuditOutlined aria-hidden />, label: '日志记录' },
+  { key: 'redeem', icon: <GiftOutlined aria-hidden />, label: 'OD币兑换' },
+];
+const adminPages = [
+  { key: 'admin-settings', icon: <SettingOutlined aria-hidden />, label: '系统设置' },
+  { key: 'admin-groups', icon: <ClusterOutlined aria-hidden />, label: '分组管理' },
+  { key: 'admin-users', icon: <TeamOutlined aria-hidden />, label: '用户管理' },
+  { key: 'admin-logs', icon: <AuditOutlined aria-hidden />, label: '全局日志' },
+  { key: 'admin-redeem', icon: <TagOutlined aria-hidden />, label: '兑换码管理' },
+];
+const pageTitles = Object.fromEntries([...pages, ...adminPages].map(({ key, label }) => [key, label]));
+const brand = <Flex align="center" gap={10} className="console-brand">
+  <img src="/static/icons/odai-logo.png" width={32} height={32} alt="" />ODAI
+</Flex>;
+const headerContainer = (trigger) => trigger.closest('header') || trigger.parentElement;
 
 function hasPermission(user, perm) {
   if (!user) return false;
@@ -83,7 +103,11 @@ function useDashboard(enabled) {
 
 export default function ODAIApp() {
   const { message } = AntApp.useApp();
-  const { token: antToken } = theme.useToken();
+  const { lg: desktop, sm } = Grid.useBreakpoint();
+  const [collapsed, setCollapsed] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const pageTitle = useRef(null);
+  useEffect(() => { if (desktop) setDrawerOpen(false); }, [desktop]);
   const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true, authConfig: null });
   const [activePage, setActivePage] = useState('accounts');
 
@@ -103,6 +127,7 @@ export default function ODAIApp() {
   useEffect(() => { loadAuth(); }, [loadAuth]);
   const handleUnauthorized = useCallback(() => {
     setPanel(null);
+    setDrawerOpen(false);
     setActivePage('accounts');
     setAuth((prev) => ({ ...prev, loading: false, user: null }));
     loadAuth();
@@ -157,8 +182,11 @@ export default function ODAIApp() {
   const testPrompt = data?.settings.chat_prompt?.trim() || DEFAULT_PROMPT;
 
   async function logout() {
-    try { await api('/api/auth/logout', { method: 'POST' }); } catch { /* ignore */ }
+    try { await api('/api/auth/logout', { method: 'POST' }); }
+    catch (err) { message.error(err.message); return; }
     setPanel(null);
+    setDrawerOpen(false);
+    clearFilters();
     setActivePage('accounts');
     setAuth((prev) => ({ ...prev, loading: false, user: null, hasUsers: true }));
     message.success('已退出登录');
@@ -231,34 +259,39 @@ export default function ODAIApp() {
     message.success(updated ? '账户已更新' : '账户已添加');
     if (updated && account?.id) load(account.id, true, true);
     await refresh();
-    if (account?.id && !panel.id && data.settings.auto_test_after_add &&
+    if (canExecute && account?.id && !panel.id && data.settings.auto_test_after_add &&
         (appById.get(account.app)?.login_mode !== 'relay' || account.key_bound)) run(account, 'test', { auto: true });
   }
 
+  const compact = desktop && collapsed;
   const menuItems = useMemo(() => {
-    const items = [
-      { key: 'accounts', icon: <AppstoreOutlined />, label: '可用账户' },
-      { key: 'profile', icon: <UserOutlined />, label: '个人中心' },
-      ...(canManageKeys ? [{ key: 'keys', icon: <KeyOutlined />, label: 'KEY 管理' }] : []),
-      { key: 'logs', icon: <AuditOutlined />, label: '日志记录' },
-      { key: 'redeem', icon: <GiftOutlined />, label: '兑换' },
+    const visiblePages = pages.filter(({ key }) => key !== 'keys' || canManageKeys);
+    const section = (label, children) => compact ? children : [{ type: 'group', label, children }];
+    return [
+      ...section('工作空间', visiblePages),
+      ...(isSuperadmin ? [{ type: 'divider' }, ...section('系统管理', adminPages)] : []),
     ];
-    if (isSuperadmin) {
-      items.push({ type: 'divider' });
-      items.push({
-        type: 'group',
-        label: '超级管理员',
-        children: [
-          { key: 'admin-settings', icon: <SettingOutlined />, label: '系统设置' },
-          { key: 'admin-groups', icon: <ClusterOutlined />, label: '分组管理' },
-          { key: 'admin-users', icon: <TeamOutlined />, label: '用户管理' },
-          { key: 'admin-logs', icon: <AuditOutlined />, label: '日志记录（全部）' },
-          { key: 'admin-redeem', icon: <TagOutlined />, label: '兑换码' },
-        ],
-      });
-    }
-    return items;
-  }, [isSuperadmin, canManageKeys]);
+  }, [compact, isSuperadmin, canManageKeys]);
+
+  function navigate(key) {
+    setDrawerOpen(false);
+    setActivePage(key);
+    window.scrollTo(0, 0);
+    requestAnimationFrame(() => pageTitle.current?.focus({ preventScroll: true }));
+  }
+  const menu = <nav aria-label="主导航" className="console-nav">
+    <Menu mode="inline" inlineIndent={16} selectedKeys={[activePage]} items={menuItems}
+      onClick={({ key }) => navigate(key)} />
+  </nav>;
+  const toggleLabel = desktop ? (collapsed ? '展开侧栏' : '收起侧栏') : '打开导航';
+  const ToggleIcon = desktop ? (collapsed ? MenuUnfoldOutlined : MenuFoldOutlined) : MenuOutlined;
+  const role = isSuperadmin ? '超级管理员' : '普通用户';
+  const balance = Number(user?.balance_od || 0);
+  const updateBalance = useCallback((bal) => setAuth((prev) => prev.user && prev.user.balance_od !== bal
+    ? { ...prev, user: { ...prev.user, balance_od: bal } } : prev), []);
+  const shortBalance = balance >= 10000 && !sm
+    ? balance.toLocaleString('zh-CN', { notation: 'compact', maximumFractionDigits: 2 })
+    : balance > 0 && balance < 0.0001 ? '<0.0001' : balance.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 
   const renderAccountsView = () => {
     if (!canRead) {
@@ -268,7 +301,7 @@ export default function ODAIApp() {
       return error ? (
         <Result status="warning" title="加载失败" subTitle={error}
           extra={<Button loading={refreshing} onClick={() => refresh(true)}>重试</Button>} />
-      ) : <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card>;
+      ) : <Card aria-busy="true"><Skeleton title={false} active avatar paragraph={{ rows: 4 }} /></Card>;
     }
     return (
       <Flex vertical gap={16}>
@@ -298,13 +331,12 @@ export default function ODAIApp() {
   };
 
   const renderMainContent = () => {
-    if (auth.loading || !user) {
-      return <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card>;
-    }
+    if (auth.loading) return <Spin fullscreen delay={150} />;
+    if (!user) return null;
     if (activePage === 'accounts') return renderAccountsView();
     return (
       <ErrorBoundary onReset={() => setActivePage('accounts')}>
-        <Suspense fallback={<Card><Skeleton active paragraph={{ rows: 6 }} /></Card>}>
+        <Suspense fallback={<Card aria-busy="true"><Skeleton active title={false} paragraph={{ rows: 6 }} /></Card>}>
           {activePage === 'profile' && (
             <ProfilePage
               user={user}
@@ -312,17 +344,12 @@ export default function ODAIApp() {
               avatarCount={auth.authConfig?.avatar_choice_count || 6}
               onUserUpdated={(updated) => setAuth((prev) => ({ ...prev, user: updated }))}
               onLogout={logout}
-              onNavigate={setActivePage}
+              canManageKeys={canManageKeys} onNavigate={navigate}
             />
           )}
           {activePage === 'keys' && canManageKeys && <KeysPage isSuperadmin={isSuperadmin} />}
           {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
-          {activePage === 'redeem' && (
-            <RedeemPage onBalanceChanged={(bal) => setAuth((prev) => ({
-              ...prev,
-              user: prev.user ? { ...prev.user, balance_od: bal } : prev.user,
-            }))} />
-          )}
+          {activePage === 'redeem' && <RedeemPage onBalanceChanged={updateBalance} />}
           {activePage === 'admin-settings' && isSuperadmin && data && canManageSettings && (
             <Settings
               embedded
@@ -337,8 +364,8 @@ export default function ODAIApp() {
               onSaved={() => { refresh(); loadAuth(); }}
             />
           )}
-          {activePage === 'admin-groups' && isSuperadmin && <AdminGroupsPage accounts={accounts} />}
-          {activePage === 'admin-users' && isSuperadmin && <UserPermissions asPage currentUserId={user?.id} />}
+          {activePage === 'admin-groups' && isSuperadmin && <AdminGroupsPage accounts={accounts} gateway={data?.settings.gateway} onSaved={refresh} />}
+          {activePage === 'admin-users' && isSuperadmin && <UserPermissions asPage currentUserId={user?.id} onBalanceChanged={updateBalance} />}
           {activePage === 'admin-logs' && isSuperadmin && <LogsPage isAdminView isSuperadmin />}
           {activePage === 'admin-redeem' && isSuperadmin && <AdminRedeemPage />}
         </Suspense>
@@ -346,87 +373,64 @@ export default function ODAIApp() {
     );
   };
 
-  const pageTitles = {
-    accounts: '可用账户',
-    profile: '个人中心',
-    keys: 'KEY 管理',
-    logs: '日志记录',
-    redeem: 'OD币兑换',
-    'admin-settings': '系统设置',
-    'admin-groups': '分组管理',
-    'admin-users': '用户管理',
-    'admin-logs': '全局日志记录',
-    'admin-redeem': '兑换码管理',
-  };
-
   return (
     <Layout className="shell">
       {user && (
-        <Layout.Sider
-          className="app-sider"
-          theme="light"
-          width={220}
-          breakpoint="lg"
-          collapsedWidth="0"
-        >
-          <Flex align="center" justify="space-between" style={{ padding: '14px 16px 10px', borderBottom: `1px solid ${antToken.colorBorderSecondary}` }}>
-            <Flex vertical style={{ lineHeight: 1.15 }}>
-              <Typography.Text strong style={{ fontSize: 16, letterSpacing: 0.6 }}>ODAI</Typography.Text>
-              <Typography.Text type="secondary" style={{ fontSize: 11 }}>API Console</Typography.Text>
-            </Flex>
-            <Tag color="gold" bordered={false} style={{ marginInlineEnd: 0, fontWeight: 500 }}>
-              {Number(user.balance_od || 0).toFixed(2)} OD
-            </Tag>
+        <Layout.Header className="app-header">
+          {desktop && <div className={`brand-slot${collapsed ? ' compact' : ''}`}>
+            {collapsed ? <img src="/static/icons/odai-logo.png" alt="ODAI" width={32} height={32} /> : brand}
+          </div>}
+          <Flex align="center" gap={12} className="page-heading">
+            <Button type="text" icon={<ToggleIcon aria-hidden />} aria-label={toggleLabel} title={toggleLabel}
+              aria-expanded={desktop ? !collapsed : drawerOpen}
+              onClick={() => desktop ? setCollapsed(!collapsed) : setDrawerOpen(true)} />
+            <h1 ref={pageTitle} tabIndex={-1}>{pageTitles[activePage]}</h1>
           </Flex>
-          <Menu
-            mode="inline"
-            selectedKeys={[activePage]}
-            items={menuItems}
-            onClick={({ key }) => setActivePage(key)}
-          />
-        </Layout.Sider>
+          <Flex align="center" className="header-account" gap={sm ? 14 : 8}>
+            <Tooltip getPopupContainer={headerContainer} title={`账户余额 ${fmtOD(balance)} OD币`}>
+              <Button type="text" className="wallet-link" aria-label={`${shortBalance} OD，前往兑换`} icon={<WalletOutlined aria-hidden />} onClick={() => navigate('redeem')}>
+                {shortBalance} OD
+              </Button>
+            </Tooltip>
+            {sm && <Divider type="vertical" />}
+            <Tooltip getPopupContainer={headerContainer} title={sm ? '进入个人中心' : `${user.username} · ${role}`}>
+              <Button type="text" className="profile-link" aria-label={`${user.username} ${role} 进入个人中心`}
+                onClick={() => navigate('profile')}>
+                <Avatar size={32} alt="" src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
+                {sm && <Flex component="span" vertical align="start" className="profile-info">
+                  <Typography.Text strong ellipsis>{user.username}</Typography.Text>
+                  <Typography.Text type="secondary">{role}</Typography.Text>
+                </Flex>}
+              </Button>
+            </Tooltip>
+          </Flex>
+        </Layout.Header>
       )}
-
-      <Layout style={{ minWidth: 0, background: 'transparent' }}>
-        {user && (
-          <Layout.Header className="app-header">
-            <Typography.Text strong style={{ fontSize: 15 }}>
-              {pageTitles[activePage] || 'ODAI'}
-            </Typography.Text>
-            <Button
-              type="text"
-              size="small"
-              aria-label="进入个人中心"
-              onClick={() => setActivePage('profile')}
-              style={{ height: 'auto', padding: '4px 8px', borderRadius: 8 }}
-            >
-              <Flex align="center" gap={8}>
-                <Avatar size={26} alt={user.username} src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
-                <Typography.Text strong style={{ fontSize: 13 }}>{user.username}</Typography.Text>
-                <Tag color={isSuperadmin ? 'gold' : 'blue'} bordered={false} style={{ marginInlineEnd: 0 }}>
-                  {isSuperadmin ? '超级管理员' : '普通用户'}
-                </Tag>
-              </Flex>
-            </Button>
-          </Layout.Header>
-        )}
-
+      <Layout hasSider={!!user && !!desktop}>
+        {user && (desktop ? (
+          <Layout.Sider className="app-sider" theme="light" width={216} collapsedWidth={72} collapsed={collapsed} trigger={null}>
+            {menu}
+          </Layout.Sider>
+        ) : (
+          <Drawer title={brand} open={drawerOpen} placement="left" width="min(280px, 86vw)" styles={{ body: { padding: 0 } }}
+            onClose={() => setDrawerOpen(false)}>{menu}</Drawer>
+        ))}
         <Layout.Content className="dashboard" aria-label="ODAI 控制台">
-          <h1 className="sr-only">ODAI</h1>
+          {!user && <h1 className="sr-only">ODAI</h1>}
           <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
           {renderMainContent()}
         </Layout.Content>
       </Layout>
 
-      <AuthView
-        open={!auth.loading && !user}
+      {!auth.loading && !user && <AuthView
+        open
         hasUsers={auth.hasUsers}
         authConfig={auth.authConfig}
         onAuth={(loggedInUser) => {
           setAuth((prev) => ({ ...prev, loading: false, user: loggedInUser, hasUsers: true }));
           loadAuth();
         }}
-      />
+      />}
 
       <ErrorBoundary modal onReset={close}>
         <Suspense fallback={<Spin fullscreen delay={150} />}>
@@ -437,7 +441,7 @@ export default function ODAIApp() {
           {panel?.type === 'detail' && detail && appById.get(detail.app) && data?.settings && canManageAccount && <AccountDetail key={detail.id} account={detail}
             app={appById.get(detail.app)} initialTab={panel.tab} stream={streams[detail.id]} settings={data.settings}
             catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
-            canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute}
+            canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute} canBill={isSuperadmin}
             onClose={close} onEdit={() => setPanel({ type: 'editor', id: detail.id, fromDetail: true })} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
           {panel?.type === 'test' && detail && appById.get(detail.app) && data?.settings && canExecute && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
             prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}

@@ -10,6 +10,7 @@ import './styles.css';
 const theme = {
   token: {
     colorPrimary: '#315fde', colorInfo: '#315fde', colorSuccess: '#14a679',
+    colorPrimaryHover: '#254fc5', colorLink: '#2855c5', colorLinkHover: '#1c42a3',
     colorWarning: '#dd911e', colorError: '#bf3142',
     colorText: '#17243b', colorTextSecondary: '#53637a', colorTextTertiary: '#586982', colorTextPlaceholder: '#64748b',
     colorBorder: '#d9e0eb', colorBorderSecondary: '#e5eaf2', colorSplit: '#e9edf4',
@@ -22,7 +23,9 @@ const theme = {
     Card: { bodyPadding: 20, bodyPaddingSM: 16 },
     Form: { itemMarginBottom: 16, labelColor: '#374661' },
     Select: { optionSelectedBg: '#eaf1ff', optionSelectedColor: '#204ab7', optionActiveBg: '#f3f6fb', optionHeight: 38, optionPadding: '8px 12px' },
-    Tabs: { horizontalItemGutter: 24 },
+    Tabs: { horizontalItemGutter: 24, itemHoverColor: '#244ab6' },
+    Menu: { itemHeight: 42, itemMarginInline: 12, itemMarginBlock: 4, itemBorderRadius: 9,
+      itemColor: '#40516a', itemSelectedColor: '#214fc3', itemSelectedBg: '#eaf1ff', iconSize: 17, iconMarginInlineEnd: 12 },
     Tag: { defaultBg: '#f0f3f8', defaultColor: '#52637d', borderRadiusSM: 5 },
   },
 };

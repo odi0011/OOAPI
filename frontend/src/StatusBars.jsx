@@ -31,7 +31,7 @@ function ModelValue({ app, catalog, icons, modelKey: key }) {
 
 function RunTip({ run, app, catalog, icons }) {
   if (!run) return <Typography.Text type="secondary">无记录</Typography.Text>;
-  return <Flex vertical gap={8} className="run-tip">
+  return <Flex vertical gap={8} className="run-tip" role="region" aria-label="测试摘要">
     <Flex align="center" className={`run-tip-result is-${run.status}`}>
       <span className="run-tip-result-text">{resultText(run)}</span>
     </Flex>
