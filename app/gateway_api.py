@@ -178,7 +178,10 @@ async def _execute_nonstream(
     cb_thresh = int(gw.get("circuit_breaker_threshold") or 3)
     cb_cool = int(gw.get("circuit_breaker_cooldown_sec") or 60)
 
-    candidates = router.select_candidates(key_info["group_id"], model=req.model, strategy=key_info["group_strategy"])
+    candidates = router.select_candidates(
+        key_info["group_id"], model=req.model, strategy=key_info["group_strategy"],
+        key_prefs=key_info.get("model_price_prefs"),
+    )
     last_err: Exception | None = None
     req_id = proto.new_req_id()
 
@@ -207,7 +210,11 @@ async def _execute_nonstream(
             if usage["completion_tokens"] == 0 and text:
                 usage["completion_tokens"] = proto.estimate_tokens(text)
 
-            cost_od, _ = pricing.calculate_cost_od(req.model, **usage)
+            bill = pricing.calculate_request_billing(
+                key_info["group_id"], aid, req.model,
+                key_prefs=key_info.get("model_price_prefs"), **usage,
+            )
+            cost_od = bill["sale_cost_od"]
             router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=latency_ms)
             gateway_db.record_usage(
                 key_id=key_info["id"],
@@ -217,6 +224,10 @@ async def _execute_nonstream(
                 protocol=req.protocol,
                 model=req.model,
                 cost_od=cost_od,
+                upstream_cost_od=bill["upstream_cost_od"],
+                profit_od=bill["profit_od"],
+                pricing_source=bill["pricing_source"],
+                billing_mode=bill["billing_mode"],
                 latency_ms=latency_ms,
                 ttft_ms=latency_ms,
                 status_code=200,
@@ -270,7 +281,10 @@ async def _execute_stream(
     timeout_sec = float(gw.get("request_timeout_sec") or 120.0)
     cb_thresh = int(gw.get("circuit_breaker_threshold") or 3)
     cb_cool = int(gw.get("circuit_breaker_cooldown_sec") or 60)
-    candidates = router.select_candidates(key_info["group_id"], model=req.model, strategy=key_info["group_strategy"])
+    candidates = router.select_candidates(
+        key_info["group_id"], model=req.model, strategy=key_info["group_strategy"],
+        key_prefs=key_info.get("model_price_prefs"),
+    )
     req_id = proto.new_req_id()
 
     def _sse_err(err_msg: str, status_code: int) -> str:
@@ -317,7 +331,11 @@ async def _execute_stream(
                     usage["prompt_tokens"] = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
                 if usage["completion_tokens"] == 0 and full_text:
                     usage["completion_tokens"] = proto.estimate_tokens(full_text)
-                cost_od, _ = pricing.calculate_cost_od(req.model, **usage)
+                bill = pricing.calculate_request_billing(
+                    key_info["group_id"], aid, req.model,
+                    key_prefs=key_info.get("model_price_prefs"), **usage,
+                )
+                cost_od = bill["sale_cost_od"]
                 router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=ttft_ms or latency_ms)
                 gateway_db.record_usage(
                     key_id=key_info["id"],
@@ -327,6 +345,10 @@ async def _execute_stream(
                     protocol=req.protocol,
                     model=req.model,
                     cost_od=cost_od,
+                    upstream_cost_od=bill["upstream_cost_od"],
+                    profit_od=bill["profit_od"],
+                    pricing_source=bill["pricing_source"],
+                    billing_mode=bill["billing_mode"],
                     latency_ms=latency_ms,
                     ttft_ms=ttft_ms or latency_ms,
                     status_code=200,

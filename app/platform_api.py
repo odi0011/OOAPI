@@ -1,0 +1,448 @@
+"""平台工程化 API 路由：个人中心、统一审计日志、OD币兑换码、账户计费规则、分组统一计价与 Key 首选价。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+
+from . import auth, chat, db, gateway_db, gateway_router, platform_db, pricing
+
+router = APIRouter()
+
+
+def _req_ip(request: Request) -> str:
+    return gateway_router.extract_client_ip(
+        request.headers, request.client.host if request.client else ""
+    )
+
+
+def _require_superadmin(user: dict[str, Any] = Depends(auth.get_current_user)) -> dict[str, Any]:
+    if user.get("role") != "superadmin":
+        raise HTTPException(status_code=403, detail="仅超级管理员可执行此操作")
+    return user
+
+
+# ---------------------------------------------------------------------------
+# 个人中心汇总
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/me/summary")
+def api_me_summary(
+    request: Request,
+    user: dict[str, Any] = Depends(auth.get_current_user),
+) -> dict[str, Any]:
+    is_admin = user["role"] == "superadmin"
+    uid = user["id"]
+    groups = gateway_db.list_groups(user_id=uid, is_superadmin=is_admin)
+    keys = gateway_db.list_gateway_keys(user_id=uid)
+    redeem_logs = platform_db.list_redeem_logs(user_id=uid, limit=20)
+    total_redeemed = round(sum(float(x.get("amount_od") or 0) for x in redeem_logs), 6)
+    total_spent = round(sum(float(k.get("used_od") or 0) for k in keys), 6)
+    gw = db.load_settings().get("gateway") or {}
+    return {
+        "user": user,
+        "balance_od": platform_db.get_user_balance(uid),
+        "total_redeemed_od": total_redeemed,
+        "total_spent_od": total_spent,
+        "key_count": len(keys),
+        "groups": groups,
+        "permissions_meta": auth.PERMISSION_META,
+        "currency_name": gw.get("currency_name") or "OD币",
+        "gateway": {
+            "enabled": bool(gw.get("enabled", True)),
+            "api_prefix": gw.get("api_prefix") or "/v1",
+            "public_base_url": gw.get("public_base_url") or "",
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 统一审计日志（个人 / 超管全局）
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/logs/my")
+def api_my_logs(
+    category: str = Query(default="all"),
+    q: str = Query(default=""),
+    limit: int = Query(default=100, ge=1, le=500),
+    user: dict[str, Any] = Depends(auth.get_current_user),
+) -> dict[str, Any]:
+    is_admin = user["role"] == "superadmin"
+    cat = None if category in ("", "all") else category
+    audit_items = (
+        []
+        if cat == "usage"
+        else platform_db.list_audit_logs(
+            user_id=user["id"], category=cat, q=q, limit=limit, is_superadmin=is_admin
+        )
+    )
+    usage_items = (
+        gateway_db.list_usage_logs(user_id=user["id"], limit=limit, is_superadmin=is_admin)
+        if cat in (None, "usage")
+        else []
+    )
+    return {"audit_logs": audit_items, "usage_logs": usage_items}
+
+
+@router.get("/api/admin/logs")
+def api_admin_logs(
+    category: str = Query(default="all"),
+    user_id: int | None = Query(default=None),
+    q: str = Query(default=""),
+    limit: int = Query(default=150, ge=1, le=500),
+    _admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    cat = None if category in ("", "all") else category
+    audit_items = (
+        []
+        if cat == "usage"
+        else platform_db.list_audit_logs(
+            user_id=user_id, category=cat, q=q, limit=limit, is_superadmin=True
+        )
+    )
+    usage_items = (
+        gateway_db.list_usage_logs(user_id=user_id, limit=limit, is_superadmin=True)
+        if cat in (None, "usage")
+        else []
+    )
+    return {"audit_logs": audit_items, "usage_logs": usage_items}
+
+
+# ---------------------------------------------------------------------------
+# OD币兑换码模块（用户兑换 + 超管管理）
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/redeem")
+def api_redeem_code(
+    request: Request,
+    body: dict[str, Any] = Body(...),
+    user: dict[str, Any] = Depends(auth.get_current_user),
+) -> dict[str, Any]:
+    try:
+        res = platform_db.redeem_code_for_user(
+            str(body.get("code") or ""),
+            user_id=user["id"],
+            username=user["username"],
+            ip=_req_ip(request),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return res
+
+
+@router.get("/api/redeem/my-logs")
+def api_my_redeem_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    user: dict[str, Any] = Depends(auth.get_current_user),
+) -> dict[str, Any]:
+    return {
+        "balance_od": platform_db.get_user_balance(user["id"]),
+        "logs": platform_db.list_redeem_logs(user_id=user["id"], limit=limit),
+    }
+
+
+@router.get("/api/admin/redeem-codes")
+def api_admin_list_redeem_codes(
+    _admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    return {
+        "codes": platform_db.list_redeem_codes(),
+        "logs": platform_db.list_redeem_logs(limit=100),
+    }
+
+
+@router.post("/api/admin/redeem-codes")
+def api_admin_create_redeem_codes(
+    request: Request,
+    body: dict[str, Any] = Body(...),
+    admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    try:
+        created = platform_db.create_redeem_codes(
+            body, created_by=admin["id"], creator_name=admin["username"], ip=_req_ip(request)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"codes": created}
+
+
+@router.patch("/api/admin/redeem-codes/{code_id}")
+def api_admin_update_redeem_code(
+    request: Request,
+    code_id: int,
+    body: dict[str, Any] = Body(...),
+    admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    updated = platform_db.update_redeem_code(code_id, body)
+    if not updated:
+        raise HTTPException(status_code=404, detail="兑换码不存在")
+    platform_db.log_audit(
+        user_id=admin["id"],
+        username=admin["username"],
+        category="mutate",
+        action="redeem_code_update",
+        target_type="redeem_code",
+        target_id=updated["code"],
+        summary=f"修改兑换码 {updated['code']}（启用={updated['enabled']}）",
+        ip=_req_ip(request),
+    )
+    return {"code": updated}
+
+
+@router.delete("/api/admin/redeem-codes/{code_id}")
+def api_admin_delete_redeem_code(
+    request: Request,
+    code_id: int,
+    admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    if not platform_db.delete_redeem_code(code_id):
+        raise HTTPException(status_code=404, detail="兑换码不存在")
+    platform_db.log_audit(
+        user_id=admin["id"],
+        username=admin["username"],
+        category="mutate",
+        action="redeem_code_delete",
+        target_type="redeem_code",
+        target_id=code_id,
+        summary=f"删除兑换码 #{code_id}",
+        ip=_req_ip(request),
+    )
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# 超管手动调账用户余额
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/admin/users/{user_id}/balance")
+def api_admin_adjust_balance(
+    request: Request,
+    user_id: int,
+    body: dict[str, Any] = Body(...),
+    admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    try:
+        res = platform_db.adjust_user_balance(
+            user_id,
+            float(body.get("delta_od") or 0),
+            operator_id=admin["id"],
+            operator_name=admin["username"],
+            reason=str(body.get("reason") or "").strip()[:120],
+            ip=_req_ip(request),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return res
+
+
+# ---------------------------------------------------------------------------
+# 账户级计费规则（成本计费 / 普通计费 + 逐模型成本/销售价预览）
+# ---------------------------------------------------------------------------
+
+
+def _build_account_pricing_preview(account_id: int, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    cmap = pricing._account_cached_models_map(account_id)
+    if not cmap:
+        try:
+            models = chat.fetch_models_for_account(account_id, force=False)
+            cmap = {str(m["id"]): m for m in models if isinstance(m, dict) and m.get("id")}
+        except Exception:
+            cmap = {}
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for mid, meta in cmap.items():
+        seen.add(mid)
+        mult = meta.get("multiplier") if isinstance(meta, dict) else None
+        q = pricing.compute_account_model_pricing(account_id, mid, billing=cfg, credit_multiplier=mult)
+        rows.append({**q, "name": str((meta or {}).get("name") or mid)})
+    for mid in (cfg.get("model_overrides") or {}).keys():
+        if mid not in seen:
+            q = pricing.compute_account_model_pricing(account_id, mid, billing=cfg)
+            rows.append({**q, "name": mid})
+    return rows
+
+
+@router.get("/api/accounts/{account_id}/billing")
+def api_get_account_billing(
+    account_id: int,
+    _admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    cfg = platform_db.get_account_billing(account_id)
+    return {"billing": cfg, "preview": _build_account_pricing_preview(account_id, cfg)}
+
+
+@router.post("/api/accounts/{account_id}/billing/preview")
+def api_preview_account_billing(
+    account_id: int,
+    body: dict[str, Any] = Body(...),
+    _admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    try:
+        cfg = platform_db.normalize_account_billing(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"billing": cfg, "preview": _build_account_pricing_preview(account_id, cfg)}
+
+
+@router.put("/api/accounts/{account_id}/billing")
+def api_save_account_billing(
+    request: Request,
+    account_id: int,
+    body: dict[str, Any] = Body(...),
+    admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    try:
+        saved = platform_db.save_account_billing(account_id, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    platform_db.log_audit(
+        user_id=admin["id"],
+        username=admin["username"],
+        category="mutate",
+        action="account_billing_update",
+        target_type="account",
+        target_id=account_id,
+        summary=f"更新账户 #{account_id} 计费规则（模式={saved['mode']}，成本={saved['account_cost_od']}，初始积分={saved['initial_credits']}）",
+        ip=_req_ip(request),
+    )
+    return {"billing": saved, "preview": _build_account_pricing_preview(account_id, saved)}
+
+
+# ---------------------------------------------------------------------------
+# 分组模型计价视图、统一计价与 Key 级首选价
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/groups/{group_id}/model-pricing")
+def api_group_model_pricing(
+    group_id: int,
+    key_id: int | None = Query(default=None),
+    user: dict[str, Any] = Depends(auth.get_current_user),
+) -> dict[str, Any]:
+    is_admin = user["role"] == "superadmin"
+    if not gateway_db.user_can_access_group(group_id, user["id"], is_admin):
+        raise HTTPException(status_code=403, detail="无权访问该分组")
+    key_prefs: dict[str, int] = {}
+    if key_id is not None:
+        keys = gateway_db.list_gateway_keys(user_id=None if is_admin else user["id"])
+        hit = next((k for k in keys if int(k["id"]) == int(key_id) and int(k["group_id"]) == int(group_id)), None)
+        if hit:
+            key_prefs = hit.get("model_price_prefs") or {}
+    models = pricing.compute_group_model_catalog(
+        group_id, is_superadmin=is_admin, key_prefs=key_prefs
+    )
+    return {"group_id": group_id, "models": models}
+
+
+@router.post("/api/admin/groups/{group_id}/unified-price/preview")
+def api_preview_group_unified_price(
+    group_id: int,
+    body: dict[str, Any] = Body(...),
+    _admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    mid = str(body.get("model_id") or "").strip()
+    if not mid:
+        raise HTTPException(status_code=400, detail="请指定模型 ID")
+    markup = float(body.get("target_markup_pct") if body.get("target_markup_pct") is not None else 20.0)
+    try:
+        return pricing.compute_optimal_unified_price(group_id, mid, target_markup_pct=markup)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.put("/api/admin/groups/{group_id}/unified-price/{model_id:path}")
+def api_upsert_group_unified_price(
+    request: Request,
+    group_id: int,
+    model_id: str,
+    body: dict[str, Any] = Body(...),
+    admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    try:
+        if body.get("auto_compute"):
+            calc = pricing.compute_optimal_unified_price(
+                group_id, model_id, target_markup_pct=float(body.get("target_markup_pct") or 20.0)
+            )
+            payload = {**calc, "enabled": bool(body.get("enabled", True)), "auto_computed": True}
+        else:
+            payload = body
+        item = platform_db.upsert_group_unified_price(group_id, model_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    platform_db.log_audit(
+        user_id=admin["id"],
+        username=admin["username"],
+        category="mutate",
+        action="group_unified_price",
+        target_type="group",
+        target_id=f"{group_id}:{model_id}",
+        summary=f"设置分组 #{group_id} 模型 {model_id} 统一计价（输入 {item['sale_input_per_m']} / 输出 {item['sale_output_per_m']} OD币/1M）",
+        ip=_req_ip(request),
+    )
+    return {"item": item}
+
+
+@router.delete("/api/admin/groups/{group_id}/unified-price/{model_id:path}")
+def api_delete_group_unified_price(
+    request: Request,
+    group_id: int,
+    model_id: str,
+    admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    platform_db.delete_group_unified_price(group_id, model_id)
+    platform_db.log_audit(
+        user_id=admin["id"],
+        username=admin["username"],
+        category="mutate",
+        action="group_unified_price_delete",
+        target_type="group",
+        target_id=f"{group_id}:{model_id}",
+        summary=f"取消分组 #{group_id} 模型 {model_id} 统一计价",
+        ip=_req_ip(request),
+    )
+    return {"ok": True}
+
+
+@router.put("/api/my/keys/{key_id}/price-prefs")
+def api_update_key_price_prefs(
+    request: Request,
+    key_id: int,
+    body: dict[str, Any] = Body(...),
+    user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
+) -> dict[str, Any]:
+    is_admin = user["role"] == "superadmin"
+    uid = None if is_admin else user["id"]
+    keys = gateway_db.list_gateway_keys(user_id=uid)
+    target = next((k for k in keys if int(k["id"]) == int(key_id)), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="API Key 不存在或无权修改")
+    unified_map = platform_db.list_group_unified_prices(int(target["group_id"]))
+    prefs_in = body.get("model_price_prefs")
+    if not isinstance(prefs_in, dict):
+        raise HTTPException(status_code=400, detail="model_price_prefs 必须是对象")
+    cleaned: dict[str, int] = {}
+    for mid, opt_id in prefs_in.items():
+        mkey = str(mid or "").strip()
+        if not mkey or opt_id in (None, "", 0, "0"):
+            continue
+        u_row = unified_map.get(mkey)
+        if u_row and u_row.get("enabled"):
+            raise HTTPException(status_code=400, detail=f"模型 {mkey} 已由管理员设定统一计价，无法选择其他计价")
+        cleaned[mkey] = int(opt_id)
+    updated = gateway_db.update_gateway_key(key_id, {"model_price_prefs": cleaned}, user_id=uid)
+    platform_db.log_audit(
+        user_id=user["id"],
+        username=user["username"],
+        category="mutate",
+        action="key_price_prefs_update",
+        target_type="gateway_key",
+        target_id=key_id,
+        summary=f"更新 API Key #{key_id} 的模型首选计价（{len(cleaned)} 项）",
+        ip=_req_ip(request),
+    )
+    return {"key": updated}

@@ -96,6 +96,7 @@ def _row_to_user(row: sqlite3.Row) -> dict[str, Any]:
         "username": row["username"],
         "avatar": (row["avatar"] if "avatar" in keys else "") or "",
         "email": (row["email"] if "email" in keys else "") or "",
+        "balance_od": round(float(row["balance_od"] or 0), 6) if "balance_od" in keys else 0.0,
         "role": role,
         "permissions": perms,
         "enabled": bool(row["enabled"]),
@@ -315,19 +316,65 @@ def register_user(
         return _row_to_user(row)
 
 
-def update_profile(user_id: int, *, avatar: str) -> dict[str, Any]:
-    library = list((db.load_settings().get("auth") or {}).get("avatar_library") or db.DEFAULT_AVATARS)
-    chosen = avatar.strip()
-    if chosen not in library:
-        raise ValueError("请选择头像库中的有效头像")
+def update_profile(
+    user_id: int,
+    *,
+    avatar: str | None = None,
+    username: str | None = None,
+    email: str | None = None,
+    current_password: str | None = None,
+    new_password: str | None = None,
+) -> dict[str, Any]:
     with db.db() as conn:
-        row = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         if not row:
             raise KeyError("用户不存在")
-        conn.execute(
-            "UPDATE users SET avatar = ?, updated_at = ? WHERE id = ?",
-            (chosen, db.now_str(), user_id),
-        )
+        updates: list[str] = []
+        params: list[Any] = []
+
+        if avatar is not None and avatar != "":
+            library = list((db.load_settings().get("auth") or {}).get("avatar_library") or db.DEFAULT_AVATARS)
+            chosen = avatar.strip()
+            if chosen not in library:
+                raise ValueError("请选择头像库中的有效头像")
+            updates.append("avatar = ?")
+            params.append(chosen)
+
+        if username is not None and username.strip() != row["username"]:
+            uname = username.strip()
+            if not USERNAME_RE.match(uname):
+                raise ValueError("用户名需为 3–32 位字母、数字、点、横线或下划线")
+            dup = conn.execute("SELECT id FROM users WHERE username = ? AND id != ?", (uname, user_id)).fetchone()
+            if dup:
+                raise ValueError("该用户名已被占用")
+            updates.append("username = ?")
+            params.append(uname)
+
+        if email is not None:
+            em = email.strip().lower()
+            if em and not EMAIL_RE.match(em):
+                raise ValueError("邮箱格式无效")
+            if em:
+                dup = conn.execute("SELECT id FROM users WHERE LOWER(email) = ? AND id != ?", (em, user_id)).fetchone()
+                if dup:
+                    raise ValueError("该邮箱已被其他账号绑定")
+            updates.append("email = ?")
+            params.append(em)
+
+        if new_password:
+            if len(new_password) < 6 or len(new_password) > 128:
+                raise ValueError("新密码长度需在 6–128 位之间")
+            if not current_password or not verify_password(current_password, row["password_hash"]):
+                raise ValueError("原密码不正确")
+            updates.append("password_hash = ?")
+            params.append(hash_password(new_password))
+
+        if updates:
+            updates.append("updated_at = ?")
+            params.append(db.now_str())
+            params.append(user_id)
+            conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = ?", params)
+
         updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         return _row_to_user(updated)
 

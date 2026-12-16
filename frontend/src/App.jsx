@@ -1,21 +1,29 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Avatar, Button, Card, Empty, Flex, FloatButton, Layout, Modal, Result, Skeleton, Spin, Tag, Tooltip,
+  Alert, App as AntApp, Avatar, Button, Card, Empty, Flex, Layout, Menu, Result, Skeleton, Spin, Tag, Typography, theme,
 } from 'antd';
-import { KeyOutlined, LogoutOutlined, PlusOutlined, SettingOutlined, UserOutlined } from '@ant-design/icons';
+import {
+  AppstoreOutlined, AuditOutlined, ClusterOutlined, GiftOutlined, KeyOutlined,
+  PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined,
+} from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { DEFAULT_PROMPT } from './shared';
 import { AccountCard, Tools } from './Dashboard';
 import { useModels } from './Models';
 import AuthView from './AuthView';
-import AvatarPicker from './AvatarPicker';
 import ErrorBoundary, { lazyWithRetry } from './ErrorBoundary';
 
 const AccountDetail = lazyWithRetry(() => import('./AccountDetail'));
 const ConnectionTest = lazyWithRetry(() => import('./ConnectionTest'));
 const AccountEditor = lazyWithRetry(() => import('./AccountEditor'));
 const Settings = lazyWithRetry(() => import('./Settings'));
-const UserKeysModal = lazyWithRetry(() => import('./UserKeysModal'));
+const ProfilePage = lazyWithRetry(() => import('./ProfilePage').then((m) => ({ default: m.ProfilePage })));
+const KeysPage = lazyWithRetry(() => import('./KeysPage').then((m) => ({ default: m.KeysPage })));
+const LogsPage = lazyWithRetry(() => import('./LogsPage').then((m) => ({ default: m.LogsPage })));
+const RedeemPage = lazyWithRetry(() => import('./RedeemPage').then((m) => ({ default: m.RedeemPage })));
+const AdminRedeemPage = lazyWithRetry(() => import('./AdminRedeemPage').then((m) => ({ default: m.AdminRedeemPage })));
+const AdminGroupsPage = lazyWithRetry(() => import('./AdminGroupsPage').then((m) => ({ default: m.AdminGroupsPage })));
+const UserPermissions = lazyWithRetry(() => import('./UserPermissions'));
 
 function hasPermission(user, perm) {
   if (!user) return false;
@@ -75,11 +83,9 @@ function useDashboard(enabled) {
 
 export default function ODAIApp() {
   const { message } = AntApp.useApp();
+  const { token: antToken } = theme.useToken();
   const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true, authConfig: null });
-  const [avatarModal, setAvatarModal] = useState(false);
-  const [keysModal, setKeysModal] = useState(false);
-  const [pickedAvatar, setPickedAvatar] = useState('');
-  const [savingAvatar, setSavingAvatar] = useState(false);
+  const [activePage, setActivePage] = useState('accounts');
 
   const loadAuth = useCallback(async () => {
     try {
@@ -97,8 +103,7 @@ export default function ODAIApp() {
   useEffect(() => { loadAuth(); }, [loadAuth]);
   const handleUnauthorized = useCallback(() => {
     setPanel(null);
-    setAvatarModal(false);
-    setKeysModal(false);
+    setActivePage('accounts');
     setAuth((prev) => ({ ...prev, loading: false, user: null }));
     loadAuth();
   }, [loadAuth]);
@@ -108,6 +113,7 @@ export default function ODAIApp() {
   }, [handleUnauthorized]);
 
   const user = auth.user;
+  const isSuperadmin = user?.role === 'superadmin';
   const canRead = hasPermission(user, 'accounts:read');
   const canCreate = hasPermission(user, 'accounts:create');
   const canUpdate = hasPermission(user, 'accounts:update');
@@ -140,8 +146,6 @@ export default function ODAIApp() {
   });
   const close = () => setPanel(null);
   const add = () => { if (canCreate) setPanel({ type: 'editor' }); };
-  const edit = (account) => { if (canUpdate) setPanel({ type: 'editor', id: account.id }); };
-  const settings = () => { if (canManageSettings) setPanel({ type: 'settings' }); };
   const clearFilters = () => { setFilter('all'); setQuery(''); };
   const openAccount = (account, tab, model) => {
     if (tab === 'test') {
@@ -155,29 +159,9 @@ export default function ODAIApp() {
   async function logout() {
     try { await api('/api/auth/logout', { method: 'POST' }); } catch { /* ignore */ }
     setPanel(null);
-    setAvatarModal(false);
+    setActivePage('accounts');
     setAuth((prev) => ({ ...prev, loading: false, user: null, hasUsers: true }));
     message.success('已退出登录');
-  }
-
-  function openAvatarModal() {
-    setPickedAvatar(user?.avatar || '');
-    setAvatarModal(true);
-  }
-
-  async function saveAvatar() {
-    if (!pickedAvatar || savingAvatar) return;
-    setSavingAvatar(true);
-    try {
-      const res = await api('/api/auth/profile', { method: 'PATCH', body: { avatar: pickedAvatar } });
-      setAuth((prev) => ({ ...prev, user: res.user }));
-      setAvatarModal(false);
-      message.success('头像已更新');
-    } catch (err) {
-      message.error(err.message);
-    } finally {
-      setSavingAvatar(false);
-    }
   }
 
   async function run(account, kind, options = {}) {
@@ -251,71 +235,186 @@ export default function ODAIApp() {
         (appById.get(account.app)?.login_mode !== 'relay' || account.key_bound)) run(account, 'test', { auto: true });
   }
 
+  const menuItems = useMemo(() => {
+    const items = [
+      { key: 'accounts', icon: <AppstoreOutlined />, label: '可用账户' },
+      { key: 'profile', icon: <UserOutlined />, label: '个人中心' },
+      ...(canManageKeys ? [{ key: 'keys', icon: <KeyOutlined />, label: 'KEY 管理' }] : []),
+      { key: 'logs', icon: <AuditOutlined />, label: '日志记录' },
+      { key: 'redeem', icon: <GiftOutlined />, label: '兑换' },
+    ];
+    if (isSuperadmin) {
+      items.push({ type: 'divider' });
+      items.push({
+        type: 'group',
+        label: '超级管理员',
+        children: [
+          { key: 'admin-settings', icon: <SettingOutlined />, label: '系统设置' },
+          { key: 'admin-groups', icon: <ClusterOutlined />, label: '分组管理' },
+          { key: 'admin-users', icon: <TeamOutlined />, label: '用户管理' },
+          { key: 'admin-logs', icon: <AuditOutlined />, label: '日志记录（全部）' },
+          { key: 'admin-redeem', icon: <TagOutlined />, label: '兑换码' },
+        ],
+      });
+    }
+    return items;
+  }, [isSuperadmin, canManageKeys]);
+
+  const renderAccountsView = () => {
+    if (!canRead) {
+      return <Result status="403" title="暂无查看权限" subTitle="请联系超级管理员为您分配查看权限" />;
+    }
+    if (!data) {
+      return error ? (
+        <Result status="warning" title="加载失败" subTitle={error}
+          extra={<Button loading={refreshing} onClick={() => refresh(true)}>重试</Button>} />
+      ) : <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card>;
+    }
+    return (
+      <Flex vertical gap={16}>
+        {error && <Alert showIcon type="warning" message={error} action={
+          <Button size="small" loading={refreshing} onClick={() => refresh(true)}>重试</Button>
+        } />}
+        {(selected !== 'all' || query) && <Flex justify="space-between" align="center">
+          <span>{appById.get(selected)?.short} {query} · {shown.length} 个账户</span>
+          <Button size="small" onClick={clearFilters}>清空筛选</Button>
+        </Flex>}
+        {!shown.length && !!accounts.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的账户" />}
+        {!accounts.length && !canCreate && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无账户" />}
+        <div className="account-grid">
+          {shown.map((account) => (
+            <AccountCard key={account.id} account={account} app={appById.get(account.app)} today={data.today}
+              row={runsById.get(account.id)} stream={streams[account.id]} catalog={catalogs[account.id]}
+              icons={data.settings.model_icons} onReload={() => load(account.id, true)}
+              canManageAccount={canManageAccount} canExecute={canExecute}
+              onOpen={(tab, model) => openAccount(account, tab, model)} />
+          ))}
+          {canCreate && (
+            <Button type="dashed" className="add-account" aria-label="添加账户" onClick={add} icon={<PlusOutlined aria-hidden />} />
+          )}
+        </div>
+      </Flex>
+    );
+  };
+
+  const renderMainContent = () => {
+    if (auth.loading || !user) {
+      return <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card>;
+    }
+    if (activePage === 'accounts') return renderAccountsView();
+    return (
+      <ErrorBoundary onReset={() => setActivePage('accounts')}>
+        <Suspense fallback={<Card><Skeleton active paragraph={{ rows: 6 }} /></Card>}>
+          {activePage === 'profile' && (
+            <ProfilePage
+              user={user}
+              avatarLibrary={auth.authConfig?.avatar_library || []}
+              avatarCount={auth.authConfig?.avatar_choice_count || 6}
+              onUserUpdated={(updated) => setAuth((prev) => ({ ...prev, user: updated }))}
+              onLogout={logout}
+              onNavigate={setActivePage}
+            />
+          )}
+          {activePage === 'keys' && canManageKeys && <KeysPage isSuperadmin={isSuperadmin} />}
+          {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
+          {activePage === 'redeem' && (
+            <RedeemPage onBalanceChanged={(bal) => setAuth((prev) => ({
+              ...prev,
+              user: prev.user ? { ...prev.user, balance_od: bal } : prev.user,
+            }))} />
+          )}
+          {activePage === 'admin-settings' && isSuperadmin && data && canManageSettings && (
+            <Settings
+              embedded
+              data={data}
+              catalogs={catalogs}
+              user={user}
+              canManageUsers={canManageUsers}
+              onClose={() => setActivePage('accounts')}
+              tools={<Tools data={data} selected={selected} onFilter={setFilter} query={query} onQuery={setQuery}
+                batch={batch} onBatch={runAll} refreshing={refreshing} onClose={() => setActivePage('accounts')}
+                onRefresh={() => { refresh(true); accounts.forEach((a) => load(a.id, true)); }} />}
+              onSaved={() => { refresh(); loadAuth(); }}
+            />
+          )}
+          {activePage === 'admin-groups' && isSuperadmin && <AdminGroupsPage accounts={accounts} />}
+          {activePage === 'admin-users' && isSuperadmin && <UserPermissions asPage currentUserId={user?.id} />}
+          {activePage === 'admin-logs' && isSuperadmin && <LogsPage isAdminView isSuperadmin />}
+          {activePage === 'admin-redeem' && isSuperadmin && <AdminRedeemPage />}
+        </Suspense>
+      </ErrorBoundary>
+    );
+  };
+
   return (
-    <Layout className="shell">
-      <Layout.Content className="dashboard" aria-label="ODAI 账户面板">
-        <h1 className="sr-only">ODAI</h1>
-        <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
+    <Layout className="shell" style={{ minHeight: '100vh' }}>
+      {user && (
+        <Layout.Sider
+          theme="light"
+          width="20%"
+          breakpoint="lg"
+          collapsedWidth="0"
+          style={{
+            minWidth: 210,
+            maxWidth: 260,
+            borderRight: `1px solid ${antToken.colorBorderSecondary}`,
+          }}
+        >
+          <Flex align="center" justify="space-between" style={{ padding: '16px 20px 12px' }}>
+            <Typography.Title level={4} style={{ margin: 0, letterSpacing: 0.5 }}>ODAI</Typography.Title>
+            <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+              {Number(user.balance_od || 0).toFixed(2)} OD
+            </Tag>
+          </Flex>
+          <Menu
+            mode="inline"
+            selectedKeys={[activePage]}
+            items={menuItems}
+            onClick={({ key }) => setActivePage(key)}
+            style={{ borderInlineEnd: 0 }}
+          />
+        </Layout.Sider>
+      )}
+
+      <Layout>
         {user && (
-          <Flex justify="flex-end" align="center" gap={8} style={{ marginBottom: 16 }}>
-            {canManageKeys && (
-              <Button size="small" icon={<KeyOutlined aria-hidden />} onClick={() => setKeysModal(true)}>API 密钥</Button>
-            )}
-            <Tooltip title="点击修改头像">
-              <Button
-                type="text"
-                size="small"
-                aria-label="修改头像"
-                onClick={openAvatarModal}
-                style={{ height: 'auto', padding: '2px 6px' }}
-              >
-                <Flex align="center" gap={6}>
-                  <Avatar size={26} alt={user.username} src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
-                  <span>{user.username}</span>
-                  <Tag color={user.role === 'superadmin' ? 'blue' : 'default'} bordered={false} style={{ marginInlineEnd: 0 }}>
-                    {user.role === 'superadmin' ? '超级管理员' : '普通用户'}
-                  </Tag>
-                </Flex>
-              </Button>
-            </Tooltip>
-            <Button size="small" icon={<LogoutOutlined aria-hidden />} onClick={logout}>退出登录</Button>
-          </Flex>
+          <Layout.Header
+            style={{
+              background: antToken.colorBgContainer,
+              borderBottom: `1px solid ${antToken.colorBorderSecondary}`,
+              padding: '0 24px',
+              height: 56,
+              lineHeight: '56px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+            }}
+          >
+            <Button
+              type="text"
+              size="small"
+              aria-label="进入个人中心"
+              onClick={() => setActivePage('profile')}
+              style={{ height: 'auto', padding: '4px 8px' }}
+            >
+              <Flex align="center" gap={8}>
+                <Avatar size={28} alt={user.username} src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
+                <Typography.Text strong>{user.username}</Typography.Text>
+                <Tag color={isSuperadmin ? 'gold' : 'blue'} bordered={false} style={{ marginInlineEnd: 0 }}>
+                  {isSuperadmin ? '超级管理员' : '普通用户'}
+                </Tag>
+              </Flex>
+            </Button>
+          </Layout.Header>
         )}
-        {auth.loading || !user ? (
-          <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card>
-        ) : !canRead ? (
-          <Result status="403" title="暂无查看权限" subTitle="请联系超级管理员为您分配查看权限" />
-        ) : !data ? error ? (
-          <Result status="warning" title="加载失败" subTitle={error}
-            extra={<Button loading={refreshing} onClick={() => refresh(true)}>重试</Button>} />
-        ) : <Card><Skeleton active avatar paragraph={{ rows: 4 }} /></Card> : (
-          <Flex vertical gap={16}>
-            {error && <Alert showIcon type="warning" message={error} action={
-              <Button size="small" loading={refreshing} onClick={() => refresh(true)}>重试</Button>
-            } />}
-            {(selected !== 'all' || query) && <Flex justify="space-between" align="center">
-              <span>{appById.get(selected)?.short} {query} · {shown.length} 个账户</span>
-              <Button size="small" onClick={clearFilters}>清空筛选</Button>
-            </Flex>}
-            {!shown.length && !!accounts.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的账户" />}
-            {!accounts.length && !canCreate && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无账户" />}
-            <div className="account-grid">
-              {shown.map((account) => (
-                <AccountCard key={account.id} account={account} app={appById.get(account.app)} today={data.today}
-                  row={runsById.get(account.id)} stream={streams[account.id]} catalog={catalogs[account.id]}
-                  icons={data.settings.model_icons} onReload={() => load(account.id, true)}
-                  canManageAccount={canManageAccount} canExecute={canExecute}
-                  onOpen={(tab, model) => openAccount(account, tab, model)} />
-              ))}
-              {canCreate && (
-                <Button type="dashed" className="add-account" aria-label="添加账户" onClick={add} icon={<PlusOutlined aria-hidden />} />
-              )}
-            </div>
-          </Flex>
-        )}
-      </Layout.Content>
-      {user && data && canManageSettings && <FloatButton className="panel-actions" type="primary" aria-label="设置" tooltip="设置"
-        icon={<SettingOutlined aria-hidden />} onClick={settings} />}
+
+        <Layout.Content className="dashboard" aria-label="ODAI 控制台" style={{ maxWidth: '100%', padding: 20 }}>
+          <h1 className="sr-only">ODAI</h1>
+          <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
+          {renderMainContent()}
+        </Layout.Content>
+      </Layout>
+
       <AuthView
         open={!auth.loading && !user}
         hasUsers={auth.hasUsers}
@@ -325,25 +424,8 @@ export default function ODAIApp() {
           loadAuth();
         }}
       />
-      <Modal
-        open={avatarModal && Boolean(user)}
-        centered
-        title="修改头像"
-        okText="保存头像"
-        confirmLoading={savingAvatar}
-        onOk={saveAvatar}
-        onCancel={() => setAvatarModal(false)}
-        destroyOnHidden
-      >
-        <AvatarPicker
-          library={auth.authConfig?.avatar_library || []}
-          count={auth.authConfig?.avatar_choice_count || 6}
-          value={pickedAvatar}
-          onChange={setPickedAvatar}
-          disabled={savingAvatar}
-        />
-      </Modal>
-      <ErrorBoundary modal onReset={() => { close(); setKeysModal(false); }}>
+
+      <ErrorBoundary modal onReset={close}>
         <Suspense fallback={<Spin fullscreen delay={150} />}>
           {panel?.type === 'editor' && (panel.id ? canUpdate : canCreate) && <AccountEditor apps={apps} account={detail} initialApp={selected}
             proxies={data?.settings?.proxies || []}
@@ -360,13 +442,6 @@ export default function ODAIApp() {
             catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
             onManageKeys={canUpdate ? () => openAccount(detail, 'overview') : null}
             onReset={() => openAccount(detail, 'test')} onStart={(options) => run(detail, 'test', options)} />}
-          {panel?.type === 'settings' && data && canManageSettings && <Settings data={data} catalogs={catalogs} onClose={close}
-            user={user} canManageUsers={canManageUsers}
-            tools={<Tools data={data} selected={selected} onFilter={setFilter} query={query} onQuery={setQuery}
-              batch={batch} onBatch={runAll} refreshing={refreshing} onClose={close}
-              onRefresh={() => { refresh(true); accounts.forEach((a) => load(a.id, true)); }} />}
-            onSaved={() => { close(); refresh(); loadAuth(); }} />}
-          {keysModal && user && canManageKeys && <UserKeysModal open={keysModal} onClose={() => setKeysModal(false)} />}
         </Suspense>
       </ErrorBoundary>
     </Layout>

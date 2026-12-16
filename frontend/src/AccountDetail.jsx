@@ -2,7 +2,8 @@ import React, { useEffect, useState } from 'react';
 import {
   Alert, App as AntApp, Button, Collapse, Flex, Form, Modal, Popconfirm, Segmented, Skeleton, Space, Tabs, Tooltip, Typography,
 } from 'antd';
-import { CheckCircleOutlined, DeleteOutlined, EditOutlined, SyncOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { CheckCircleOutlined, DeleteOutlined, DollarOutlined, EditOutlined, SyncOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { AccountBillingModal } from './AccountBillingModal';
 import { api } from './api';
 import { AppIcon, fmtClock, Region } from './shared';
 import AccountFacts from './AccountFacts';
@@ -121,6 +122,7 @@ export default function AccountDetail(props) {
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [billingOpen, setBillingOpen] = useState(false);
   const [dirty, setDirty] = useState(false);
   const path = `/api/accounts/${account.id}`;
   const resetLabel = account.app.startsWith('trae') ? '重置设备并解除冷却' : '解除冷却';
@@ -175,6 +177,12 @@ export default function AccountDetail(props) {
       <Typography.Text type="secondary" ellipsis>{app.short}</Typography.Text>
       <Region app={app} />
       {canUpdate && (
+        <Tooltip title="计费规则（成本/销售价）">
+          <Button shape="circle" size="small" onClick={() => setBillingOpen(true)} disabled={saving || !!stream}
+            aria-label="计费规则" icon={<DollarOutlined aria-hidden />} />
+        </Tooltip>
+      )}
+      {canUpdate && (
         <Tooltip title="编辑账户">
           <Button shape="circle" size="small" onClick={onEdit} disabled={saving || !!stream}
             aria-label="编辑账户" icon={<EditOutlined aria-hidden />} />
@@ -216,5 +224,6 @@ export default function AccountDetail(props) {
           runs ? <RunHistory runs={runs} /> : <Skeleton active /> },
       ]} />
     </Form>
+    <AccountBillingModal account={account} open={billingOpen} onClose={() => setBillingOpen(false)} />
   </Modal>;
 }

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { App as AntApp, AutoComplete, Button, Empty, Flex, Form, Grid, Input, Modal, Select, Tabs, Typography } from 'antd';
+import { App as AntApp, AutoComplete, Button, Card, Empty, Flex, Form, Grid, Input, Modal, Select, Tabs, Typography } from 'antd';
 import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, MailOutlined, PictureOutlined, PlusOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { appOptions, DEFAULT_PROMPT } from './shared';
@@ -161,7 +161,7 @@ function Risk({ apps }) {
   </Flex>}</Scope>;
 }
 
-export default function Settings({ data, catalogs, onClose, onSaved, tools, user, canManageUsers }) {
+export default function Settings({ data, catalogs, onClose, onSaved, tools, user, canManageUsers, embedded = false }) {
   const { settings, scheduler, apps, accounts } = data;
   const { message } = AntApp.useApp();
   const [form] = Form.useForm();
@@ -194,14 +194,40 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
       <ProxyPool />
     </Form.Item> },
     { key: 'risk', label: '风控设置', icon: <SafetyOutlined aria-hidden />, children: <Risk apps={apps} /> },
-    { key: 'groups', label: '账户分组', icon: <AppstoreOutlined aria-hidden />, children: <GroupSettings accounts={accounts} /> },
-    { key: 'pricing', label: '模型定价', icon: <DollarOutlined aria-hidden />, children: <PricingSettings /> },
-    { key: 'gateway', label: '网关配置', icon: <ApiOutlined aria-hidden />, children: <GatewaySettings /> },
     { key: 'auth', label: '登录与注册', icon: <UserAddOutlined aria-hidden />, children: <RegistrationSettings /> },
     { key: 'smtp', label: 'SMTP 邮件', icon: <MailOutlined aria-hidden />, children: <SmtpSettings hasPassword={Boolean(settings.smtp?.has_password)} /> },
     { key: 'tools', label: '筛选与批量操作', icon: <ToolOutlined aria-hidden />, children: tools },
-    ...(canManageUsers ? [{ key: 'users', label: '用户与权限', icon: <TeamOutlined aria-hidden />, children: <UserPermissions currentUserId={user?.id} /> }] : []),
+    ...(!embedded ? [
+      { key: 'groups', label: '账户分组', icon: <AppstoreOutlined aria-hidden />, children: <GroupSettings accounts={accounts} /> },
+      { key: 'pricing', label: '模型定价', icon: <DollarOutlined aria-hidden />, children: <PricingSettings /> },
+      { key: 'gateway', label: '网关配置', icon: <ApiOutlined aria-hidden />, children: <GatewaySettings /> },
+      ...(canManageUsers ? [{ key: 'users', label: '用户与权限', icon: <TeamOutlined aria-hidden />, children: <UserPermissions currentUserId={user?.id} /> }] : []),
+    ] : []),
   ];
+  const body = (
+    <Form form={form} initialValues={settings} layout="vertical" requiredMark={false} disabled={saving}>
+      {!md && <Select className="settings-nav" value={tab} aria-label="设置分类" onChange={setTab}
+        options={sections.map(({ key, label, icon }) => ({ value: key, label: <Flex align="center" gap={8}>{icon}{label}</Flex> }))} />}
+      <Tabs tabPosition={md ? 'left' : 'top'} activeKey={tab} onChange={setTab} items={sections}
+        renderTabBar={md ? undefined : () => null} />
+    </Form>
+  );
+  if (embedded) {
+    return (
+      <Card
+        size="small"
+        title="系统设置（超管）"
+        extra={
+          <Flex align="center" gap={12}>
+            <Typography.Text type="secondary">{scheduler.alive ? '调度运行中' : '调度已停止'}</Typography.Text>
+            <Button type="primary" onClick={save} loading={saving}>保存设置</Button>
+          </Flex>
+        }
+      >
+        {body}
+      </Card>
+    );
+  }
   return <Modal title="设置" open centered className="panel-modal settings" width={860}
     onCancel={onClose} closable={!saving} maskClosable={!saving} keyboard={!saving} footer={
       <Flex align="center" gap={10}>
@@ -210,11 +236,6 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
         <Button type="primary" onClick={save} loading={saving}>保存设置</Button>
       </Flex>
     }>
-    <Form form={form} initialValues={settings} layout="vertical" requiredMark={false} disabled={saving}>
-      {!md && <Select className="settings-nav" value={tab} aria-label="设置分类" onChange={setTab}
-        options={sections.map(({ key, label, icon }) => ({ value: key, label: <Flex align="center" gap={8}>{icon}{label}</Flex> }))} />}
-      <Tabs tabPosition={md ? 'left' : 'top'} activeKey={tab} onChange={setTab} items={sections}
-        renderTabBar={md ? undefined : () => null} />
-    </Form>
+    {body}
   </Modal>;
 }

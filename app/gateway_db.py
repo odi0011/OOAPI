@@ -114,6 +114,18 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_gw_logs_user_time ON gateway_usage_logs(user_id, created_at DESC);
         """
     )
+    key_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_keys)")}
+    if "model_price_prefs" not in key_cols:
+        conn.execute("ALTER TABLE gateway_keys ADD COLUMN model_price_prefs TEXT NOT NULL DEFAULT '{}'")
+    log_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_usage_logs)")}
+    if "upstream_cost_od" not in log_cols:
+        conn.execute("ALTER TABLE gateway_usage_logs ADD COLUMN upstream_cost_od REAL NOT NULL DEFAULT 0")
+    if "profit_od" not in log_cols:
+        conn.execute("ALTER TABLE gateway_usage_logs ADD COLUMN profit_od REAL NOT NULL DEFAULT 0")
+    if "pricing_source" not in log_cols:
+        conn.execute("ALTER TABLE gateway_usage_logs ADD COLUMN pricing_source TEXT NOT NULL DEFAULT 'optimal'")
+    if "billing_mode" not in log_cols:
+        conn.execute("ALTER TABLE gateway_usage_logs ADD COLUMN billing_mode TEXT NOT NULL DEFAULT 'standard'")
 
 
 def ensure_tables() -> None:
@@ -462,18 +474,43 @@ def delete_group(group_id: int) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _parse_price_prefs(raw: str | None) -> dict[str, int]:
+    try:
+        parsed = json.loads(raw or "{}")
+        if isinstance(parsed, dict):
+            out: dict[str, int] = {}
+            for k, v in parsed.items():
+                mk = str(k or "").strip()[:160]
+                if not mk:
+                    continue
+                if isinstance(v, dict):
+                    v = v.get("account_id")
+                try:
+                    aid = int(v)
+                    if aid > 0:
+                        out[mk] = aid
+                except (TypeError, ValueError):
+                    continue
+            return out
+    except ValueError:
+        pass
+    return {}
+
+
 def _serialize_key(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     spend = get_key_spend(conn, row["id"])
+    keys = row.keys()
     return {
         "id": row["id"],
         "user_id": row["user_id"],
-        "username": row["username"] if "username" in row.keys() else "",
+        "username": row["username"] if "username" in keys else "",
         "group_id": row["group_id"],
-        "group_name": row["group_name"] if "group_name" in row.keys() else "",
+        "group_name": row["group_name"] if "group_name" in keys else "",
         "name": row["name"],
         "key_prefix": row["key_prefix"],
         "allowed_ips": _parse_json_list(row["allowed_ips"]),
         "allowed_models": _parse_json_list(row["allowed_models"]),
+        "model_price_prefs": _parse_price_prefs(row["model_price_prefs"] if "model_price_prefs" in keys else "{}"),
         "quota_limit_od": row["quota_limit_od"],
         "daily_limit_od": row["daily_limit_od"],
         "weekly_limit_od": row["weekly_limit_od"],
@@ -601,14 +638,19 @@ def update_gateway_key(key_id: int, payload: dict[str, Any], *, user_id: int | N
         rpm = _clean_opt_rpm(payload["rpm_limit"]) if "rpm_limit" in payload else row["rpm_limit"]
         expires_at = (str(payload["expires_at"]).strip()[:32] or None) if "expires_at" in payload else row["expires_at"]
         enabled = int(bool(payload["enabled"])) if "enabled" in payload else row["enabled"]
+        prefs_json = (
+            json.dumps(_parse_price_prefs(json.dumps(payload["model_price_prefs"])), ensure_ascii=False)
+            if "model_price_prefs" in payload
+            else (row["model_price_prefs"] if "model_price_prefs" in row.keys() else "{}")
+        )
         conn.execute(
             """
             UPDATE gateway_keys
-            SET name=?, allowed_ips=?, allowed_models=?, quota_limit_od=?, daily_limit_od=?,
+            SET name=?, allowed_ips=?, allowed_models=?, model_price_prefs=?, quota_limit_od=?, daily_limit_od=?,
                 weekly_limit_od=?, rpm_limit=?, expires_at=?, enabled=?, updated_at=?
             WHERE id=?
             """,
-            (name, ips_json, models_json, quota, daily, weekly, rpm, expires_at, enabled, db.now_str(), key_id),
+            (name, ips_json, models_json, prefs_json, quota, daily, weekly, rpm, expires_at, enabled, db.now_str(), key_id),
         )
         updated = conn.execute(
             """
@@ -647,7 +689,8 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
                    g.rpm_limit AS group_rpm_limit,
                    g.allowed_models AS group_allowed_models,
                    g.strategy AS group_strategy,
-                   u.username AS username, u.enabled AS user_enabled
+                   u.username AS username, u.enabled AS user_enabled,
+                   u.role AS user_role, u.balance_od AS user_balance_od
             FROM gateway_keys k
             JOIN account_groups g ON g.id = k.group_id
             JOIN users u ON u.id = k.user_id
@@ -659,10 +702,13 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
             return None
         key_spend = get_key_spend(conn, row["id"])
         group_spend = get_group_spend(conn, row["group_id"])
+        keys = row.keys()
         return {
             "id": row["id"],
             "user_id": row["user_id"],
             "username": row["username"],
+            "user_role": row["user_role"] if "user_role" in keys else "viewer",
+            "user_balance_od": round(float(row["user_balance_od"] or 0), 6) if "user_balance_od" in keys else 0.0,
             "user_disabled": not bool(row["user_enabled"]),
             "group_id": row["group_id"],
             "group_name": row["group_name"],
@@ -675,6 +721,7 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
             "name": row["name"],
             "allowed_ips": _parse_json_list(row["allowed_ips"]),
             "allowed_models": _parse_json_list(row["allowed_models"]),
+            "model_price_prefs": _parse_price_prefs(row["model_price_prefs"] if "model_price_prefs" in keys else "{}"),
             "quota_limit_od": row["quota_limit_od"],
             "daily_limit_od": row["daily_limit_od"],
             "weekly_limit_od": row["weekly_limit_od"],
@@ -859,6 +906,10 @@ def record_usage(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
     cost_od: float = 0.0,
+    upstream_cost_od: float = 0.0,
+    profit_od: float | None = None,
+    pricing_source: str = "optimal",
+    billing_mode: str = "standard",
     latency_ms: int = 0,
     ttft_ms: int = 0,
     status_code: int = 200,
@@ -867,6 +918,8 @@ def record_usage(
 ) -> int:
     now = db.now_str()
     cost_val = round(max(0.0, float(cost_od)), 8)
+    up_cost_val = round(max(0.0, float(upstream_cost_od)), 8)
+    profit_val = round(float(profit_od if profit_od is not None else (cost_val - up_cost_val)), 8)
     with db.db() as conn:
         init_gateway_tables(conn)
         cur = conn.execute(
@@ -874,8 +927,9 @@ def record_usage(
             INSERT INTO gateway_usage_logs(
                 key_id, user_id, group_id, account_id, protocol, model,
                 prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
-                cost_od, latency_ms, ttft_ms, status_code, error, client_ip, created_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                cost_od, upstream_cost_od, profit_od, pricing_source, billing_mode,
+                latency_ms, ttft_ms, status_code, error, client_ip, created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 key_id,
@@ -889,6 +943,10 @@ def record_usage(
                 max(0, int(cache_read_tokens)),
                 max(0, int(cache_write_tokens)),
                 cost_val,
+                up_cost_val,
+                profit_val,
+                str(pricing_source or "optimal")[:32],
+                str(billing_mode or "standard")[:32],
                 max(0, int(latency_ms)),
                 max(0, int(ttft_ms)),
                 int(status_code),
@@ -902,10 +960,22 @@ def record_usage(
                 "UPDATE gateway_keys SET used_od = used_od + ?, last_used_at = ? WHERE id = ?",
                 (cost_val, now, key_id),
             )
+        if user_id is not None and cost_val > 0:
+            conn.execute(
+                "UPDATE users SET balance_od = MAX(0, ROUND(balance_od - ?, 6)) WHERE id = ?",
+                (cost_val, user_id),
+            )
         return int(cur.lastrowid)
 
 
-def list_usage_logs(*, user_id: int | None = None, key_id: int | None = None, group_id: int | None = None, limit: int = 100) -> list[dict[str, Any]]:
+def list_usage_logs(
+    *,
+    user_id: int | None = None,
+    key_id: int | None = None,
+    group_id: int | None = None,
+    limit: int = 100,
+    is_superadmin: bool = True,
+) -> list[dict[str, Any]]:
     with db.db() as conn:
         init_gateway_tables(conn)
         clauses: list[str] = []
@@ -922,14 +992,22 @@ def list_usage_logs(*, user_id: int | None = None, key_id: int | None = None, gr
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
             f"""
-            SELECT l.*, k.name AS key_name, g.name AS group_name, a.name AS account_name
+            SELECT l.*, k.name AS key_name, g.name AS group_name, a.name AS account_name, u.username AS username
             FROM gateway_usage_logs l
             LEFT JOIN gateway_keys k ON k.id = l.key_id
             LEFT JOIN account_groups g ON g.id = l.group_id
             LEFT JOIN accounts a ON a.id = l.account_id
+            LEFT JOIN users u ON u.id = l.user_id
             {where}
             ORDER BY l.id DESC LIMIT ?
             """,
             [*params, max(1, min(500, limit))],
         ).fetchall()
-        return [dict(r) for r in rows]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        if not is_superadmin:
+            for secret_k in ("account_id", "account_name", "upstream_cost_od", "profit_od", "billing_mode", "client_ip"):
+                item.pop(secret_k, None)
+        out.append(item)
+    return out

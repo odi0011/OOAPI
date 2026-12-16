@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, chat, db, gateway_api, gateway_db, gateway_router, login, pricing, providers, scheduler, service
+from . import auth, chat, db, gateway_api, gateway_db, gateway_router, login, platform_api, platform_db, pricing, providers, scheduler, service
 
 logging.basicConfig(
     level=logging.INFO,
@@ -36,6 +36,7 @@ STATIC_DIR = BASE_DIR / "static"
 async def lifespan(_app: FastAPI):
     db.init_db()
     gateway_db.ensure_tables()
+    platform_db.ensure_tables()
     auth.ensure_env_superadmin()
     scheduler.start_scheduler()
     try:
@@ -175,7 +176,11 @@ class SendCodeBody(BaseModel):
 
 
 class ProfilePatchBody(BaseModel):
-    avatar: str = Field(min_length=1, max_length=600_000)
+    avatar: str | None = Field(default=None, max_length=600_000)
+    username: str | None = Field(default=None, max_length=64)
+    email: str | None = Field(default=None, max_length=200)
+    current_password: str | None = Field(default=None, max_length=128)
+    new_password: str | None = Field(default=None, max_length=128)
 
 
 class SmtpTestBody(BaseModel):
@@ -211,7 +216,7 @@ def api_auth_send_code(body: SendCodeBody) -> dict[str, Any]:
 
 
 @app.post("/api/auth/register")
-def api_auth_register(body: RegisterBody, response: Response) -> dict[str, Any]:
+def api_auth_register(body: RegisterBody, request: Request, response: Response) -> dict[str, Any]:
     try:
         user = auth.register_user(
             body.username,
@@ -224,38 +229,71 @@ def api_auth_register(body: RegisterBody, response: Response) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     token = auth.create_session(user["id"])
     auth.set_session_cookie(response, token)
+    platform_db.log_audit(
+        user_id=user["id"], username=user["username"], category="auth", action="register",
+        target_type="user", target_id=user["id"], summary=f"新用户 {user['username']} 注册成功",
+        ip=gateway_router.extract_client_ip(request.headers, request.client.host if request.client else ""),
+    )
     return {"user": user}
 
 
 @app.patch("/api/auth/profile")
 def api_auth_profile(
     body: ProfilePatchBody,
+    request: Request,
     user: dict[str, Any] = Depends(auth.get_current_user),
 ) -> dict[str, Any]:
     try:
-        updated = auth.update_profile(user["id"], avatar=body.avatar)
+        updated = auth.update_profile(
+            user["id"],
+            avatar=body.avatar,
+            username=body.username,
+            email=body.email,
+            current_password=body.current_password,
+            new_password=body.new_password,
+        )
     except KeyError:
         raise HTTPException(status_code=404, detail="用户不存在") from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    changed = [k for k in ("avatar", "username", "email") if getattr(body, k) is not None]
+    if body.new_password:
+        changed.append("password")
+    platform_db.log_audit(
+        user_id=updated["id"], username=updated["username"], category="mutate", action="profile_update",
+        target_type="user", target_id=updated["id"], summary=f"更新个人资料（{', '.join(changed) or '无变更'}）",
+        ip=gateway_router.extract_client_ip(request.headers, request.client.host if request.client else ""),
+    )
     return {"user": updated}
 
 
 @app.post("/api/auth/login")
-def api_auth_login(body: AuthCredentials, response: Response) -> dict[str, Any]:
+def api_auth_login(body: AuthCredentials, request: Request, response: Response) -> dict[str, Any]:
     try:
         user = auth.authenticate(body.username, body.password)
     except ValueError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from None
     token = auth.create_session(user["id"])
     auth.set_session_cookie(response, token)
+    platform_db.log_audit(
+        user_id=user["id"], username=user["username"], category="auth", action="login",
+        target_type="user", target_id=user["id"], summary=f"用户 {user['username']} 登录系统",
+        ip=gateway_router.extract_client_ip(request.headers, request.client.host if request.client else ""),
+    )
     return {"user": user}
 
 
 @app.post("/api/auth/logout")
 def api_auth_logout(request: Request, response: Response) -> dict[str, Any]:
+    u = auth.get_current_user_optional(request)
     auth.delete_session(auth.extract_token(request))
     auth.clear_session_cookie(response)
+    if u:
+        platform_db.log_audit(
+            user_id=u["id"], username=u["username"], category="auth", action="logout",
+            target_type="user", target_id=u["id"], summary=f"用户 {u['username']} 退出登录",
+            ip=gateway_router.extract_client_ip(request.headers, request.client.host if request.client else ""),
+        )
     return {"ok": True}
 
 
@@ -1341,6 +1379,9 @@ def api_delete_price(
     if not gateway_db.delete_model_price(model_id):
         raise HTTPException(status_code=404, detail="模型定价不存在")
     return {"ok": True}
+
+
+app.include_router(platform_api.router)
 
 
 @app.get("/api/gateway/logs")

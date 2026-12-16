@@ -792,6 +792,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
         if "email" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+        if "balance_od" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN balance_od REAL NOT NULL DEFAULT 0")
         if conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('prompt_v2', 'true')").rowcount:
             row = conn.execute("SELECT value FROM settings WHERE key='schedule'").fetchone()
             settings = _json_loads(row["value"], {}) if row else {}

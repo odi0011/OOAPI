@@ -145,6 +145,10 @@ def validate_gateway_request(
         if not model_matches_rules(model, key_info["allowed_models"]):
             raise GatewayError(f"该 API Key 不允许调用模型 {model}", status_code=403, code="model_not_allowed")
 
+    # 用户 OD币余额检查（普通用户余额不足直接拦截，防止零余额透支）
+    if key_info.get("user_role") != "superadmin" and float(key_info.get("user_balance_od") or 0) <= 0:
+        raise GatewayError("账户 OD币余额不足，请前往「兑换」页面充值兑换码", status_code=402, code="insufficient_balance")
+
     # OD币额度检查（Key 总/日/周 + 分组 日/周）
     if key_info["quota_limit_od"] is not None and key_info["used_od"] >= key_info["quota_limit_od"]:
         raise GatewayError("该 API Key 的 OD币总额度已用尽", status_code=429, code="quota_exceeded")
@@ -246,9 +250,10 @@ def select_candidates(
     *,
     model: str | None = None,
     strategy: str | None = None,
+    key_prefs: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
-    """按分组策略 + 模型亲和度 + 健康分 + 熔断状态返回有序候选上游账户列表。"""
-    from . import chat
+    """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
+    from . import chat, platform_db, pricing
 
     group = gateway_db.get_group(group_id)
     if not group or not group["enabled"]:
@@ -262,6 +267,27 @@ def select_candidates(
         raise GatewayError("该分组尚未绑定任何可用上游账户", status_code=503, code="no_group_members")
 
     target_model = (model or "").strip().lower()
+    raw_model = (model or "").strip()
+
+    unified_map = platform_db.list_group_unified_prices(group_id) if raw_model else {}
+    u_row = unified_map.get(raw_model)
+    is_unified = bool(u_row and u_row.get("enabled"))
+    preferred_aid = None
+    if not is_unified and raw_model and key_prefs:
+        preferred_aid = key_prefs.get(raw_model) or key_prefs.get(target_model)
+
+    billings = platform_db.list_account_billings() if raw_model else {}
+    cost_by_aid: dict[int, float] = {}
+    sale_by_aid: dict[int, float] = {}
+    if raw_model:
+        for m in members:
+            aid = int(m["account_id"])
+            cmap = pricing._account_cached_models_map(aid)
+            meta = cmap.get(raw_model) or next((v for k, v in cmap.items() if k.lower() == target_model), None)
+            mult = meta.get("multiplier") if isinstance(meta, dict) else None
+            q = pricing.compute_account_model_pricing(aid, raw_model, billing=billings.get(aid), credit_multiplier=mult)
+            cost_by_aid[aid] = q["composite_cost"]
+            sale_by_aid[aid] = q["composite_sale"]
 
     def _affinity_tier(account_id: int) -> int:
         if not target_model:
@@ -283,31 +309,37 @@ def select_candidates(
             healthy.append((m, h, tier))
 
     pool = healthy if healthy else sorted(cooling, key=lambda pair: (pair[2], pair[1].open_until))
-    # 如果已有明确支持该模型（Tier 0）或未缓存（Tier 1）的候选，不再向明确不支持该模型的节点（Tier 2）无效重试，
-    # 避免误触发健康节点熔断并保留真实上游报错。
     if target_model and any(p[2] < 2 for p in pool):
         pool = [p for p in pool if p[2] < 2]
 
+    def _pref_rank(aid: int) -> int:
+        return 0 if (preferred_aid is not None and int(aid) == int(preferred_aid)) else 1
+
     if strat == "lowest_latency":
-        pool.sort(key=lambda pair: (pair[2], -pair[0]["priority"], pair[1].ewma_ms, -pair[0]["weight"]))
+        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), pair[2], -pair[0]["priority"], pair[1].ewma_ms, -pair[0]["weight"]))
     elif strat == "priority":
-        pool.sort(key=lambda pair: (pair[2], -pair[0]["priority"], -pair[0]["weight"], pair[1].ewma_ms))
+        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), pair[2], -pair[0]["priority"], -pair[0]["weight"], pair[1].ewma_ms))
     elif strat == "weighted_rr":
-        pool.sort(key=lambda pair: (pair[2], -pair[0]["priority"], -pair[0]["weight"], pair[0]["account_id"]))
-        # Rotate within the top affinity tier only
+        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), pair[2], -pair[0]["priority"], -pair[0]["weight"], pair[0]["account_id"]))
         top_tier = pool[0][2]
-        same_tier = [p for p in pool if p[2] == top_tier]
-        others = [p for p in pool if p[2] != top_tier]
+        same_tier = [p for p in pool if p[2] == top_tier and _pref_rank(p[0]["account_id"]) == 1]
+        preferred_items = [p for p in pool if _pref_rank(p[0]["account_id"]) == 0]
+        others = [p for p in pool if p[2] != top_tier and _pref_rank(p[0]["account_id"]) == 1]
         if len(same_tier) > 1:
             offset = health_tracker.next_rr(group_id) % len(same_tier)
             same_tier = same_tier[offset:] + same_tier[:offset]
-        pool = same_tier + others
+        pool = preferred_items + same_tier + others
     else:
-        # smart: model affinity tier -> priority -> composite health score (weight * success_rate / latency_factor)
-        def _smart_key(pair: tuple[dict[str, Any], AccountHealth, int]) -> tuple[int, int, float]:
+        # smart:
+        # 1) 若 Key 设定了首选价且非统一计价，首选账户置顶；
+        # 2) 若开启分组统一计价（价格统一但底层各账户成本不统一），后台优先路由给真实成本最低且健康的账户；
+        # 3) 否则默认优先路由给对外销售价最低的最优解账户。
+        def _smart_key(pair: tuple[dict[str, Any], AccountHealth, int]) -> tuple[int, int, float, int, float]:
             m, h, tier = pair
+            aid = int(m["account_id"])
+            price_metric = cost_by_aid.get(aid, 0.0) if is_unified else sale_by_aid.get(aid, 0.0)
             score = (m["weight"] * h.success_rate) / (1.0 + h.ewma_ms / 1500.0)
-            return (tier, -m["priority"], -score)
+            return (_pref_rank(aid), tier, round(price_metric, 4), -m["priority"], -score)
 
         pool.sort(key=_smart_key)
 
