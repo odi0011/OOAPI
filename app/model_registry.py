@@ -20,12 +20,12 @@ _FAMILIES = [
     ('Meta', r'llama-?'), ('Mistral', r'mistral-|mixtral-|codestral-|magistral-'),
     ('Cohere', r'command-|embed-'), ('百度', r'ernie-'), ('Microsoft', r'phi-'),
     ('Amazon', r'nova-'), ('Perplexity', r'sonar-'), ('BAAI', r'bge-'),
-    ('NVIDIA', r'nemotron-'), ('智源', r'chatglm-'), ('百川', r'baichuan-'),
+    ('NVIDIA', r'nemotron-'), ('百川', r'baichuan-'),
     ('讯飞', r'spark-'), ('零一万物', r'yi-'), ('上海人工智能实验室', r'internlm-'),
     ('美团', r'longcat-'), ('蚂蚁', r'ling-'), ('商汤', r'sensenova-'),
 ]
 _VENDORS = [(vendor, re.compile('^(?:' + expr + ')')) for vendor, expr in _FAMILIES]
-_NAMESPACE = re.compile(r'^(?:openai|anthropic|google|deepseek(?:-ai)?|qwen|z-ai|zhipuai|minimax|moonshotai|x-ai|xiaomi|stepfun|meta-llama|mistralai)/')
+_NAMESPACE = re.compile(r'^(?:nvidia|openai|anthropic|google|deepseek(?:-ai)?|qwen|z-ai|zhipuai|minimax|moonshotai|x-ai|xiaomi|stepfun|meta-llama|mistralai)/')
 _FLASH = re.compile(r'deepseek-(?:v4(?:\.?1)?-)?flash(?:-vision-exp)?(?:-\d{4})?(?:-sg)?')
 _PRO = re.compile(r'deepseek-(?:v4-)?pro(?:-\d{4})?(?:-sg)?')
 _QODER = {
@@ -41,10 +41,42 @@ def _key(value: str) -> str:
     return _NAMESPACE.sub('', key, count=1)
 
 
+# Exact aliases observed in provider directories. Never remove free/preview
+# suffixes generically: they may identify a distinct model or channel.
+_PUBLIC_ALIASES = {
+    'deepseek-v4.1-flash-1214-free': 'deepseek-flash',
+    'deepseek-v4-flash-official': 'deepseek-flash',
+    'deepseek-v4-pro-official': 'deepseek-v4-pro',
+    'glm-5.3-flash-free': 'glm-5.3-flash',
+    'hy4flash-free': 'hy4flash',
+    'nemotron-3-nano-omni-30b-a3b-reasoning:free': 'nemotron-3-nano-omni-30b-a3b-reasoning',
+    'aws-claude-4.6-sonnet': 'claude-sonnet-4-6',
+    'aws-claude-4.7-opus': 'claude-opus-4-7',
+}
+_DUMATE = {
+    'glm-54': 'glm-5.4', 'glm-53': 'glm-5.3', 'glm-53-flash': 'glm-5.3-flash',
+    'kimi-k31': 'kimi-k3.1', 'qwen38-flash': 'qwen3.8-flash',
+    'doubao-seed-2-0-pro': 'doubao-seed-2.0-pro',
+}
+
+
+def channel(app: str, native: str) -> dict[str, Any]:
+    key = _key(native)
+    return {
+        'free_variant': key.endswith(('-free', ':free')),
+        'region': 'SG' if key.endswith('-sg') else ('intl' if app.endswith(('_global','_ai')) else ''),
+        'version': re.sub(r'(-free|:free|-sg|-official)$', '', key),
+    }
+
+
 @lru_cache(maxsize=8192)
 def canonical(model: str, app: str = '', name: str = '') -> str:
     native = model.strip()
     key = _key(native)
+    if key in _PUBLIC_ALIASES:
+        return _PUBLIC_ALIASES[key]
+    if app == 'dumate' and key in _DUMATE:
+        return _DUMATE[key]
     if key in _ROUTER_TIERS:
         return native
     if app in ('qoder', 'qoder_global'):
@@ -104,7 +136,7 @@ def catalog(app: str, rows: list[dict[str, Any]], routes: dict[str, str] | None 
         mult = meta.get('multiplier')
         rank = (mult if isinstance(mult, (int, float)) else float('inf'), native != public, native)
         if public not in out or rank < out[public]['_rank']:
-            out[public] = {**meta, 'id': public, 'name': public, '_native': native, '_rank': rank}
+            out[public] = {**meta, 'id': public, 'name': public, '_native': native, '_channel': channel(app,native), '_rank': rank}
     return out
 
 
@@ -123,7 +155,7 @@ def directory(accounts: list[dict[str, Any]], cached: dict[int, list[dict[str, A
             return
         entry['aliases'].append({
             'account_id': account['id'], 'account_name': account['name'], 'app': account['app'],
-            'native_id': native, 'display_name': meta.get('name') or native,
+            'native_id': native, **channel(account['app'],native), 'display_name': meta.get('name') or native,
             'multiplier': meta.get('multiplier'), 'capability': capability(public, account['app']),
         })
 

@@ -412,6 +412,8 @@ export function PricingSettings() {
                       <Flex key={`${a.account_id}-${a.native_id}`} gap={5} align="center" wrap>
                         <Tag color="processing" bordered={false}>{a.account_name}</Tag>
                         <Typography.Text type="secondary">{a.native_id}</Typography.Text>
+                        {a.free_variant && <Tag color="cyan" bordered={false}>免费渠道</Tag>}
+                        {a.region && <Tag bordered={false}>{a.region === "intl" ? "国际" : a.region}</Tag>}
                         {a.multiplier != null && <Tag bordered={false}>{a.multiplier}×</Tag>}
                       </Flex>
                     ))}

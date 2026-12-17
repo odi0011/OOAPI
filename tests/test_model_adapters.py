@@ -28,6 +28,19 @@ class ModelAdaptersTest(unittest.TestCase):
         self.assertEqual(registry.vendor('deepseek-flash'), 'DeepSeek')
         self.assertNotEqual(registry.canonical('deepseek-chat'), 'deepseek-flash')
 
+    def test_channel_aliases(self):
+        native = 'deepseek/deepseek-v4.1-flash-1214-free'
+        item = registry.catalog('newapi', [{'id':native}])['deepseek-flash']
+        self.assertEqual(item['_native'], native)
+        self.assertTrue(item['_channel']['free_variant'])
+        self.assertEqual(registry.canonical('deepseek-v4-pro-official'), 'deepseek-v4-pro')
+        self.assertEqual(registry.canonical('glm-54','dumate'), 'glm-5.4')
+        self.assertNotEqual(registry.canonical('glm-54','other'), 'glm-5.4')
+        self.assertEqual(registry.canonical('aws_claude_4.7_opus'), 'claude-opus-4-7')
+        self.assertEqual(registry.vendor('nvidia/nemotron-3-nano'), 'NVIDIA')
+        self.assertEqual(registry.canonical('deepseek-r1-free'), 'deepseek-r1-free')
+        self.assertEqual(registry.canonical('deepseek-v3-0324'), 'deepseek-v3-0324')
+
     def test_catalog_dedupe_and_lowest_multiplier(self):
         rows = [
             {'id': 'deepseek-v4.1-flash', 'name': 'DeepSeek-V4.1-Flash', 'multiplier': 0.11},
