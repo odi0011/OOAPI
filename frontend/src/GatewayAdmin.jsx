@@ -275,13 +275,17 @@ export function PricingSettings() {
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
   const [view, setView] = useState('library');
+  const [page,setPage]=useState(1);
+  const latestPriceRequest=React.useRef(0);
   const [adapters, setAdapters] = useState({ items: [], loading: true });
 
   const load = useCallback(async (q = search, ov = overridesOnly) => {
+    const seq = ++latestPriceRequest.current;
     setLoading(true);
     try {
-      const qs = new URLSearchParams({ search: q, overrides_only: String(ov), limit: '100' });
+      const qs = new URLSearchParams({ search: q, overrides_only: String(ov), limit: '10', offset: String((page-1)*10) });
       const res = await api(`/api/pricing?${qs.toString()}`);
+      if (seq !== latestPriceRequest.current) return;
       setData(res);
       if (res.price_sync_source) setSource(res.price_sync_source);
     } catch (err) {
@@ -289,7 +293,7 @@ export function PricingSettings() {
     } finally {
       setLoading(false);
     }
-  }, [message, overridesOnly, search]);
+  }, [message, overridesOnly, search,page]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -310,7 +314,7 @@ export function PricingSettings() {
     setSyncing(true);
     try {
       const res = await api('/api/pricing/sync', { method: 'POST', body: { source } });
-      message.success(`已同步 ${res.synced} 个官方模型价格（保留 ${res.skipped_overrides} 项超管覆盖）`);
+      message.success(`已同步 ${res.synced} 条模型价格（保留 ${res.skipped_overrides} 项超管覆盖）`);
       load();
     } catch (err) {
       message.error(err.message);
@@ -365,11 +369,6 @@ export function PricingSettings() {
 
   return (
     <Flex vertical gap={12}>
-      <Alert
-        type="info"
-        showIcon
-        message={`统一货币：1 OD币 = 1 USD（单位：OD币 / 1M Tokens） · 共 ${data.total} 条定价${data.last_price_sync_at ? ` · 上次官方同步：${data.last_price_sync_at}` : ''}`}
-      />
       <Flex justify="space-between" align="center" wrap gap={8}>
         <Segmented size="small" value={view} onChange={setView} options={[
           { value: 'library', label: '模型定价库' }, { value: 'adapters', label: '模型自动适配' },
@@ -378,8 +377,6 @@ export function PricingSettings() {
       </Flex>
       {view === 'adapters' ? (
         <Flex vertical gap={10}>
-          <Alert type="info" showIcon message="自动适配在网关内部生效"
-            description="不同账户的模型 ID 会自动归一到统一模型，并按最低已知倍率选择渠道。Key 目录只暴露统一 ID，上游原名和渠道映射只在后台展示。" />
           <Table
             size="small"
             rowKey="model_id"
@@ -391,6 +388,7 @@ export function PricingSettings() {
             columns={[
               { title: '统一模型 ID', dataIndex: 'model_id', render: (v) => <Typography.Text code>{v}</Typography.Text> },
               { title: '厂商', dataIndex: 'vendor', width: 100 },
+              { title:'参考价', render:(_,r)=>r.price_source==='fallback'?<Tag color="warning">兜底</Tag>:r.price_source },
               {
                 title: '思考模式',
                 width: 190,
@@ -434,10 +432,10 @@ export function PricingSettings() {
             aria-label="搜索模型 ID 或厂商"
             style={{ width: 200 }}
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {setPage(1);setSearch(e.target.value)}}
             onSearch={(val) => load(val, overridesOnly)}
           />
-          <Checkbox checked={overridesOnly} onChange={(e) => { setOverridesOnly(e.target.checked); load(search, e.target.checked); }}>
+          <Checkbox checked={overridesOnly} onChange={(e) => { setPage(1);setOverridesOnly(e.target.checked); }}>
             仅看超管覆盖
           </Checkbox>
         </Space>
@@ -448,13 +446,13 @@ export function PricingSettings() {
             onChange={setSource}
             aria-label="官方定价同步源"
             options={[
-              { value: 'litellm', label: 'LiteLLM 官方库' },
-              { value: 'openrouter', label: 'OpenRouter 实时库' },
+              { value: 'litellm', label: 'LiteLLM 参考价' },
+              { value: 'openrouter', label: 'OpenRouter 参考价' },
               { value: 'both', label: '双源合并同步' },
             ]}
           />
           <Button size="small" icon={<SyncOutlined spin={syncing} />} loading={syncing} onClick={syncOfficial}>
-            同步官方价格
+            同步模型价格
           </Button>
           <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => openEdit(null)}>
             自定义单价
@@ -466,8 +464,8 @@ export function PricingSettings() {
         rowKey="model_id"
         loading={loading}
         dataSource={data.items}
-        scroll={{ x: 620 }}
-        pagination={{ pageSize: 10, showSizeChanger: false }}
+        scroll={{ x: 930 }}
+        pagination={{current:page,total:data.total,onChange:setPage,pageSize:10,showSizeChanger:false}}
         columns={[
           {
             title: '模型 ID',
@@ -482,7 +480,10 @@ export function PricingSettings() {
           },
           { title: '输入 (OD/1M)', dataIndex: 'input_per_m', width: 110 },
           { title: '输出 (OD/1M)', dataIndex: 'output_per_m', width: 110 },
-          { title: '来源', dataIndex: 'source', width: 90, render: (s) => <Tag bordered={false}>{s}</Tag> },
+          { title:'缓存读 / 写',width:126,render:(_,r)=>r.cache_read_per_m+' / '+r.cache_write_per_m },
+          { title:'价格来源',width:158,render:(_,r)=><Tag bordered={false} color={r.rate_band?'blue':undefined}>
+            {r.rate_band?'DeepSeek · '+(r.rate_band==='peak'?'高峰':'低峰'):({manual:'手动',litellm:'LiteLLM',openrouter:'OpenRouter',fallback:'兜底'})[r.source]||r.source}
+          </Tag> },
           {
             title: '操作',
             width: 90,
