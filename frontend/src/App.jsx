@@ -1,6 +1,6 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Avatar, Button, Card, Drawer, Empty, Flex, Grid, Layout, Menu, Result, Skeleton, Spin, Tooltip, Typography,
+  Alert, App as AntApp, Avatar, Button, Card, Drawer, Empty, Flex, Grid, Layout, Menu, Result, Skeleton, Spin,
 } from 'antd';
 import {
   AppstoreOutlined, AuditOutlined, ClusterOutlined, GiftOutlined, KeyOutlined,
@@ -29,16 +29,16 @@ const UserPermissions = lazyWithRetry(() => import('./UserPermissions'));
 const pages = [
   { key: 'accounts', icon: <AppstoreOutlined aria-hidden />, label: '可用账户' },
   { key: 'profile', icon: <UserOutlined aria-hidden />, label: '个人中心' },
-  { key: 'keys', icon: <KeyOutlined aria-hidden />, label: 'API Key 管理' },
+  { key: 'keys', icon: <KeyOutlined aria-hidden />, label: 'KEY 管理' },
   { key: 'logs', icon: <AuditOutlined aria-hidden />, label: '日志记录' },
-  { key: 'redeem', icon: <GiftOutlined aria-hidden />, label: 'OD币兑换' },
+  { key: 'redeem', icon: <GiftOutlined aria-hidden />, label: '兑换' },
 ];
 const adminPages = [
   { key: 'admin-settings', icon: <SettingOutlined aria-hidden />, label: '系统设置' },
   { key: 'admin-groups', icon: <ClusterOutlined aria-hidden />, label: '分组管理' },
   { key: 'admin-users', icon: <TeamOutlined aria-hidden />, label: '用户管理' },
   { key: 'admin-logs', icon: <AuditOutlined aria-hidden />, label: '全局日志' },
-  { key: 'admin-redeem', icon: <TagOutlined aria-hidden />, label: '兑换码管理' },
+  { key: 'admin-redeem', icon: <TagOutlined aria-hidden />, label: '兑换码' },
 ];
 const pageTitles = Object.fromEntries([...pages, ...adminPages].map(({ key, label }) => [key, label]));
 const brand = <Flex align="center" gap={8} className="console-brand">
@@ -52,7 +52,6 @@ const WalletIcon = () => (
     <rect x="15.2" y="11.1" width="3.9" height="1.8" rx=".9" fill="currentColor" />
   </svg>
 );
-const headerContainer = (trigger) => trigger.closest('header') || trigger.parentElement;
 
 function hasPermission(user, perm) {
   if (!user) return false;
@@ -123,7 +122,7 @@ function useDashboard(enabled, active) {
 
 export default function ODAIApp() {
   const { message } = AntApp.useApp();
-  const { lg: desktop, sm } = Grid.useBreakpoint();
+  const { lg: desktop } = Grid.useBreakpoint();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const pageTitle = useRef(null);
   useEffect(() => { if (desktop) setDrawerOpen(false); }, [desktop]);
@@ -287,12 +286,16 @@ export default function ODAIApp() {
   }
 
   const menuItems = useMemo(() => {
-    const visiblePages = pages.filter(({ key }) => key !== 'keys' || canManageKeys);
+    const visiblePages = pages.filter(({ key }) => key !== 'keys' || canManageKeys).map((page) => (
+      page.key === 'profile'
+        ? { ...page, icon: <Avatar size={18} alt="" src={user?.avatar || undefined} icon={<UserOutlined aria-hidden />} className="nav-avatar" /> }
+        : page
+    ));
     return [
       { type: 'group', label: '工作空间', children: visiblePages },
       ...(isSuperadmin ? [{ type: 'divider' }, { type: 'group', label: '系统管理', children: adminPages }] : []),
     ];
-  }, [isSuperadmin, canManageKeys]);
+  }, [isSuperadmin, canManageKeys, user?.avatar]);
 
   function navigate(key) {
     setDrawerOpen(false);
@@ -396,26 +399,19 @@ export default function ODAIApp() {
               title="打开导航" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)} />
           )}
           <div className="brand-slot">{brand}</div>
-          <Flex align="center" className="header-account" gap={sm ? 10 : 6}>
+          <Flex align="center" className="header-account">
             <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
               <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
               <span className="sr-only">OD币余额</span>
               <RollingNumber className="wallet-number" value={balance} formatter={headerBalance} />
               <span className="sr-only">前往兑换</span>
             </Button>
-            <Tooltip getPopupContainer={headerContainer} title="进入个人中心">
-              <Button type="text" className="profile-link" aria-label={`${user.username} 进入个人中心`}
-                onClick={() => navigate('profile')}>
-                <Avatar size={26} alt="" src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
-                <Typography.Text strong ellipsis className="profile-name">{user.username}</Typography.Text>
-              </Button>
-            </Tooltip>
           </Flex>
         </Layout.Header>
       )}
       <Layout hasSider={!!user && !!desktop}>
         {user && (desktop ? (
-          <Layout.Sider className="app-sider" theme="light" width={216} trigger={null}>
+          <Layout.Sider className="app-sider" theme="light" width={196} trigger={null}>
             {menu}
           </Layout.Sider>
         ) : (
