@@ -21,6 +21,7 @@ class ConsoleTest(unittest.TestCase):
         self.enterContext(patch.multiple(db, DATA_DIR=directory, DB_PATH=directory / 'panel.db'))
         self.enterContext(patch.object(main, '_balance_cache', {}))
         db.init_db()
+        main.notices.init()
         gateway_db.ensure_tables()
         platform_db.ensure_tables()
         db.save_settings({'auth': {'registration_enabled': True, 'require_email_verification': False}})
@@ -81,12 +82,18 @@ class ConsoleTest(unittest.TestCase):
             main.api_update_user(self.uid,patch,viewer)
         main.api_update_user(self.uid,patch,self.admin)
         self.assertFalse(gateway_db.lookup_gateway_key(first)["trace_enabled"])
-        main.acknowledge_audit(viewer)
+        viewer["content_audit"]="pending"
+        notice, = main.notices.inbox(viewer)["items"]
+        main.notices.mark(notice["id"],True,viewer)
+        self.assertFalse(gateway_db.lookup_gateway_key(first)["trace_enabled"])
+        self.assertTrue(main.notices.inbox(viewer)["items"][0]["action"])
+        main.acknowledge_audit(notice["id"],viewer)
         keys = [first,issue()]
         for raw in keys:
             self.assertTrue(gateway_db.lookup_gateway_key(raw)["trace_enabled"])
         main.api_update_user(self.uid,main.UserPatchBody(content_audit=False),self.admin)
-        main.acknowledge_audit(viewer)
+        with self.assertRaises(HTTPException):
+            main.acknowledge_audit(notice["id"],viewer)
         for raw in keys:
             self.assertFalse(gateway_db.lookup_gateway_key(raw)["trace_enabled"])
 
