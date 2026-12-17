@@ -215,9 +215,9 @@ def reasoning_options(mid: str, body: dict[str, Any]) -> dict[str, Any]:
         if effort is None and isinstance(value, dict):
             effort = value.get('effort')
     if thinking is not None:
-        if not isinstance(thinking, dict) or thinking.get('type') not in ('enabled', 'disabled'):
-            raise ValueError('thinking 应为 {"type":"enabled"|"disabled"}')
-        options['thinking'] = {'type': thinking['type']}
+        if not isinstance(thinking, dict) or thinking.get('type') not in ('enabled', 'disabled', 'adaptive'):
+            raise ValueError('thinking 应为 {"type":"enabled"|"disabled"|"adaptive"}')
+        options['thinking'] = {'type': 'enabled' if thinking['type']=='adaptive' else thinking['type']}
     model = canonical(mid).lower()
     caps = capability(model)
     if effort is not None:
