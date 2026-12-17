@@ -2,10 +2,7 @@ import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } fr
 import {
   Alert, App as AntApp, Avatar, Button, Card, Drawer, Empty, Flex, Grid, Layout, Menu, Result, Skeleton, Spin,
 } from 'antd';
-import {
-  AppstoreOutlined, AuditOutlined, ClusterOutlined, GiftOutlined, KeyOutlined,
-  MenuOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined,
-} from '@ant-design/icons';
+import { MenuOutlined, PlusOutlined, UserOutlined } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { DEFAULT_PROMPT } from './shared';
 import { useWalletLive } from './wallet';
@@ -27,19 +24,114 @@ const AdminRedeemPage = lazyWithRetry(() => import('./AdminRedeemPage').then((m)
 const AdminGroupsPage = lazyWithRetry(() => import('./AdminGroupsPage').then((m) => ({ default: m.AdminGroupsPage })));
 const UserPermissions = lazyWithRetry(() => import('./UserPermissions'));
 
+const NavIcon = ({ children, className = '', ...rest }) => (
+  <span className={`nav-icon${className ? ` ${className}` : ''}`} aria-hidden="true" {...rest}>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"
+      strokeLinecap="round" strokeLinejoin="round">
+      {children}
+    </svg>
+  </span>
+);
+
+const navIcons = {
+  accounts: (
+    <NavIcon>
+      <rect x="3.5" y="3.5" width="7" height="7" rx="1.8" />
+      <rect x="13.5" y="3.5" width="7" height="7" rx="1.8" />
+      <rect x="3.5" y="13.5" width="7" height="7" rx="1.8" />
+      <rect x="13.5" y="13.5" width="7" height="7" rx="1.8" />
+    </NavIcon>
+  ),
+  profile: (
+    <NavIcon>
+      <circle cx="12" cy="8.2" r="3.6" />
+      <path d="M5 19.2c1.2-3.1 4-4.7 7-4.7s5.8 1.6 7 4.7" />
+    </NavIcon>
+  ),
+  keys: (
+    <NavIcon>
+      <circle cx="8.2" cy="14.2" r="4.2" />
+      <path d="M11.3 11.2 19 3.5" />
+      <path d="M16.5 6l2.5 2.5" />
+      <path d="M14.3 8.2l2 2" />
+    </NavIcon>
+  ),
+  logs: (
+    <NavIcon>
+      <rect x="4.5" y="3.5" width="15" height="17" rx="2.4" />
+      <path d="M8.5 8.5h7" />
+      <path d="M8.5 12.2h7" />
+      <path d="M8.5 15.9h4.5" />
+    </NavIcon>
+  ),
+  redeem: (
+    <NavIcon>
+      <rect x="3.5" y="9" width="17" height="4" rx="1.2" />
+      <path d="M5.5 13v6a1.8 1.8 0 0 0 1.8 1.8h9.4a1.8 1.8 0 0 0 1.8-1.8v-6" />
+      <path d="M12 9v11.8" />
+      <path d="M12 9H8.8a2.2 2.2 0 1 1 0-4.4C11.1 4.6 12 9 12 9Z" />
+      <path d="M12 9h3.2a2.2 2.2 0 1 0 0-4.4C12.9 4.6 12 9 12 9Z" />
+    </NavIcon>
+  ),
+  'admin-settings': (
+    <NavIcon>
+      <path d="M4 7h4" />
+      <path d="M12 7h8" />
+      <circle cx="10" cy="7" r="2" />
+      <path d="M4 17h9" />
+      <path d="M17 17h3" />
+      <circle cx="15" cy="17" r="2" />
+      <path d="M4 12h11" />
+      <path d="M19 12h1" />
+      <circle cx="17" cy="12" r="2" />
+    </NavIcon>
+  ),
+  'admin-groups': (
+    <NavIcon>
+      <rect x="8.8" y="3.5" width="6.4" height="5" rx="1.5" />
+      <rect x="3.5" y="15.5" width="6.2" height="5" rx="1.5" />
+      <rect x="14.3" y="15.5" width="6.2" height="5" rx="1.5" />
+      <path d="M12 8.5V12m0 0H6.6v3.5M12 12h5.4v3.5" />
+    </NavIcon>
+  ),
+  'admin-users': (
+    <NavIcon>
+      <circle cx="9.2" cy="8.5" r="3.2" />
+      <path d="M3.5 19c.9-2.8 3.1-4.3 5.7-4.3s4.8 1.5 5.7 4.3" />
+      <circle cx="16.4" cy="9.4" r="2.3" />
+      <path d="M16.5 14.9c1.9.3 3.4 1.5 4 3.6" />
+    </NavIcon>
+  ),
+  'admin-logs': (
+    <NavIcon>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+      <path d="M7.5 10l2.5 2-2.5 2" />
+      <path d="M12 14h4.5" />
+    </NavIcon>
+  ),
+  'admin-redeem': (
+    <NavIcon>
+      <path d="M4 7.5A2 2 0 0 1 6 5.5h12a2 2 0 0 1 2 2v2.4a2.1 2.1 0 0 0 0 4.2v2.4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2.4a2.1 2.1 0 0 0 0-4.2V7.5Z" />
+      <path d="M10 9.5v5" strokeDasharray="1.5 2.5" />
+      <path d="M13.5 10.5h3" />
+      <path d="M13.5 13.5h2" />
+    </NavIcon>
+  ),
+};
+
 const pages = [
-  { key: 'accounts', icon: <AppstoreOutlined aria-hidden />, label: '可用账户' },
-  { key: 'profile', icon: <UserOutlined aria-hidden />, label: '个人中心' },
-  { key: 'keys', icon: <KeyOutlined aria-hidden />, label: 'KEY 管理' },
-  { key: 'logs', icon: <AuditOutlined aria-hidden />, label: '日志记录' },
-  { key: 'redeem', icon: <GiftOutlined aria-hidden />, label: '兑换' },
+  { key: 'accounts', icon: navIcons.accounts, label: '可用账户' },
+  { key: 'profile', icon: navIcons.profile, label: '个人中心' },
+  { key: 'keys', icon: navIcons.keys, label: 'KEY 管理' },
+  { key: 'logs', icon: navIcons.logs, label: '日志记录' },
+  { key: 'redeem', icon: navIcons.redeem, label: '兑换' },
 ];
 const adminPages = [
-  { key: 'admin-settings', icon: <SettingOutlined aria-hidden />, label: '系统设置' },
-  { key: 'admin-groups', icon: <ClusterOutlined aria-hidden />, label: '分组管理' },
-  { key: 'admin-users', icon: <TeamOutlined aria-hidden />, label: '用户管理' },
-  { key: 'admin-logs', icon: <AuditOutlined aria-hidden />, label: '全局日志' },
-  { key: 'admin-redeem', icon: <TagOutlined aria-hidden />, label: '兑换码' },
+  { key: 'admin-settings', icon: navIcons['admin-settings'], label: '系统设置' },
+  { key: 'admin-groups', icon: navIcons['admin-groups'], label: '分组管理' },
+  { key: 'admin-users', icon: navIcons['admin-users'], label: '用户管理' },
+  { key: 'admin-logs', icon: navIcons['admin-logs'], label: '全局日志' },
+  { key: 'admin-redeem', icon: navIcons['admin-redeem'], label: '兑换码' },
 ];
 const pageTitles = Object.fromEntries([...pages, ...adminPages].map(({ key, label }) => [key, label]));
 const brand = <Flex align="center" gap={8} className="console-brand">
@@ -289,12 +381,19 @@ export default function ODAIApp() {
   const menuItems = useMemo(() => {
     const visiblePages = pages.filter(({ key }) => key !== 'keys' || canManageKeys).map((page) => (
       page.key === 'profile'
-        ? { ...page, icon: <Avatar size={18} alt="" src={user?.avatar || undefined} icon={<UserOutlined aria-hidden />} className="nav-avatar" /> }
+        ? {
+            ...page,
+            icon: (
+              <span className="nav-icon" aria-hidden="true">
+                <Avatar size={19} alt="" src={user?.avatar || undefined} icon={<UserOutlined aria-hidden />} className="nav-avatar" />
+              </span>
+            ),
+          }
         : page
     ));
     return [
       { type: 'group', label: '工作空间', children: visiblePages },
-      ...(isSuperadmin ? [{ type: 'divider' }, { type: 'group', label: '系统管理', children: adminPages }] : []),
+      ...(isSuperadmin ? [{ type: 'group', label: '系统管理', children: adminPages }] : []),
     ];
   }, [isSuperadmin, canManageKeys, user?.avatar]);
 
@@ -305,7 +404,7 @@ export default function ODAIApp() {
     requestAnimationFrame(() => pageTitle.current?.focus({ preventScroll: true }));
   }
   const menu = <nav aria-label="主导航" className="console-nav">
-    <Menu mode="inline" inlineIndent={16} selectedKeys={[activePage]} items={menuItems}
+    <Menu mode="inline" inlineIndent={10} selectedKeys={[activePage]} items={menuItems}
       onClick={({ key }) => navigate(key)} />
   </nav>;
   const balance = Number(user?.balance_od || 0);
@@ -392,33 +491,39 @@ export default function ODAIApp() {
   };
 
   return (
-    <Layout className="shell">
-      {user && (
-        <Layout.Header className="app-header">
-          {!desktop && (
-            <Button type="text" className="mobile-nav-btn" icon={<MenuOutlined aria-hidden />} aria-label="打开导航"
-              title="打开导航" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)} />
-          )}
-          <div className="brand-slot">{brand}</div>
-          <Flex align="center" className="header-account">
-            <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
-              <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
-              <span className="sr-only">OD币余额</span>
-              <NumberTicker className="wallet-number" value={balance} format={headerBalance} blur />
-              <span className="sr-only">前往兑换</span>
-            </Button>
-          </Flex>
-        </Layout.Header>
+    <Layout className="shell" hasSider={!!user && !!desktop}>
+      {user && desktop && (
+        <Layout.Sider className="app-sider" theme="light" width={216} trigger={null}>
+          <div className="sider-brand">{brand}</div>
+          {menu}
+        </Layout.Sider>
       )}
-      <Layout hasSider={!!user && !!desktop}>
-        {user && (desktop ? (
-          <Layout.Sider className="app-sider" theme="light" width={196} trigger={null}>
-            {menu}
-          </Layout.Sider>
-        ) : (
-          <Drawer title={brand} open={drawerOpen} placement="left" width="min(280px, 86vw)" rootClassName="console-drawer"
-            styles={{ body: { padding: 0, background: '#fff' } }} onClose={() => setDrawerOpen(false)}>{menu}</Drawer>
-        ))}
+      <Layout className="shell-main">
+        {user && (
+          <Layout.Header className="app-header">
+            {desktop ? (
+              <div className="header-page-title" aria-hidden="true">{pageTitles[activePage]}</div>
+            ) : (
+              <>
+                <Button type="text" className="mobile-nav-btn" icon={<MenuOutlined aria-hidden />} aria-label="打开导航"
+                  title="打开导航" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)} />
+                <div className="brand-slot">{brand}</div>
+              </>
+            )}
+            <Flex align="center" className="header-account">
+              <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
+                <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
+                <span className="sr-only">OD币余额</span>
+                <NumberTicker className="wallet-number" value={balance} format={headerBalance} blur />
+                <span className="sr-only">前往兑换</span>
+              </Button>
+            </Flex>
+          </Layout.Header>
+        )}
+        {user && !desktop && (
+          <Drawer title={brand} open={drawerOpen} placement="left" width="min(272px, 84vw)" rootClassName="console-drawer"
+            styles={{ body: { padding: 0, background: 'var(--sider-bg)' } }} onClose={() => setDrawerOpen(false)}>{menu}</Drawer>
+        )}
         <Layout.Content className="dashboard" aria-label="ODAI 控制台">
           {user ? <h1 ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</h1> : <h1 className="sr-only">ODAI</h1>}
           <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />

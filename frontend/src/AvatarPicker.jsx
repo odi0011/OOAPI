@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Avatar, Button, Flex, theme, Typography } from 'antd';
+import { Avatar, Button, Flex, Typography } from 'antd';
 import { CheckCircleFilled, ReloadOutlined } from '@ant-design/icons';
 
 function pickBatch(library, count, previous = []) {
@@ -20,8 +20,15 @@ function pickBatch(library, count, previous = []) {
   return [...unseen, ...seen].slice(0, limit);
 }
 
-export default function AvatarPicker({ library = [], count = 6, value, onChange, disabled = false }) {
-  const { token } = theme.useToken();
+export default function AvatarPicker({
+  library = [],
+  count = 6,
+  value,
+  onChange,
+  disabled = false,
+  preserveSelection = false,
+  label = '选择头像',
+}) {
   const limit = Math.max(1, Number(count) || 6);
   const canRefresh = library.length > limit;
   const libraryKey = `${limit}|${library.join('\n')}`;
@@ -34,7 +41,7 @@ export default function AvatarPicker({ library = [], count = 6, value, onChange,
       next = [value, ...next.slice(0, Math.max(0, limit - 1))];
     }
     setChoices(next);
-    if (next.length && (!value || !library.includes(value))) {
+    if (!preserveSelection && next.length && (!value || !library.includes(value))) {
       const randomItem = next[Math.floor(Math.random() * next.length)];
       onChange?.(randomItem);
     }
@@ -43,21 +50,22 @@ export default function AvatarPicker({ library = [], count = 6, value, onChange,
   const refreshBatch = useCallback(() => {
     const next = pickBatch(library, limit, choices);
     setChoices(next);
-    if (next.length && !next.includes(value)) {
+    if (!preserveSelection && next.length && !next.includes(value)) {
       onChange?.(next[Math.floor(Math.random() * next.length)]);
     }
-  }, [library, limit, choices, value, onChange]);
+  }, [library, limit, choices, value, onChange, preserveSelection]);
 
   if (!choices.length) return null;
 
   return (
-    <Flex vertical gap={8}>
-      <Flex align="center" justify="space-between">
-        <Typography.Text type="secondary">选择头像</Typography.Text>
+    <div className="avatar-picker">
+      <Flex align="center" justify="space-between" className="avatar-picker-head">
+        <Typography.Text className="avatar-picker-label">{label}</Typography.Text>
         {canRefresh && (
           <Button
             size="small"
-            type="link"
+            type="text"
+            className="avatar-picker-refresh"
             disabled={disabled}
             icon={<ReloadOutlined aria-hidden />}
             onClick={refreshBatch}
@@ -66,16 +74,18 @@ export default function AvatarPicker({ library = [], count = 6, value, onChange,
           </Button>
         )}
       </Flex>
-      <Flex wrap gap={10} role="radiogroup" aria-label="选择头像">
+      <div className="avatar-picker-grid" role="radiogroup" aria-label={label}>
         {choices.map((src, index) => {
           const selected = value === src;
           return (
-            <Button
+            <button
               key={src}
-              type="text"
+              type="button"
               role="radio"
               disabled={disabled}
               aria-label={`头像 ${index + 1}`}
+              aria-checked={selected}
+              className={`avatar-picker-item${selected ? ' is-selected' : ''}`}
               tabIndex={(selected || (!choices.includes(value) && index === 0)) ? 0 : -1}
               onKeyDown={(event) => {
                 const move = { ArrowLeft: -1, ArrowUp: -1, ArrowDown: 1, ArrowRight: 1 }[event.key];
@@ -85,35 +95,14 @@ export default function AvatarPicker({ library = [], count = 6, value, onChange,
                 onChange?.(choices[next]);
                 event.currentTarget.parentElement.querySelectorAll('[role="radio"]')[next]?.focus();
               }}
-              aria-checked={selected}
               onClick={() => onChange?.(src)}
-              style={{
-                padding: 3,
-                height: 'auto',
-                borderRadius: '50%',
-                position: 'relative',
-                border: `2px solid ${selected ? token.colorPrimary : 'transparent'}`,
-              }}
             >
-              <Avatar size={46} alt="" src={src} />
-              {selected && (
-                <CheckCircleFilled
-                  aria-hidden
-                  style={{
-                    position: 'absolute',
-                    right: 0,
-                    bottom: 0,
-                    color: token.colorPrimary,
-                    background: '#fff',
-                    borderRadius: '50%',
-                    fontSize: 15,
-                  }}
-                />
-              )}
-            </Button>
+              <Avatar size={46} alt="" src={src} className="avatar-picker-img" />
+              {selected && <CheckCircleFilled aria-hidden className="avatar-picker-check" />}
+            </button>
           );
         })}
-      </Flex>
-    </Flex>
+      </div>
+    </div>
   );
 }
