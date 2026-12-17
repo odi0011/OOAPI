@@ -1,0 +1,68 @@
+import React, { useEffect, useSyncExternalStore } from 'react';
+import { ModelIcon } from './Models';
+
+const snapshots = new Map();
+const listeners = new Set();
+const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+const notify = () => listeners.forEach(fn => fn());
+
+function result(run) {
+  const response = run?.details?.response || run?.response;
+  return {runId:run?.id, model:run?.details?.model || run?.model, done:true,
+    text:run?.status === 'failed' ? run.message : response || run?.message};
+}
+
+export function finishManual(id, run, error, model) {
+  if (!listeners.size || (!run && !error)) return;
+  snapshots.set(id, run ? result(run) : {model, text:error, done:true, until:Date.now()+10000});
+  notify();
+}
+
+export function useTestFeed(uid, refresh) {
+  useEffect(() => {
+    if (!uid) return;
+    const source = new EventSource('/api/test-feed');
+    let timer;
+    const clearActive = () => {
+      for (const [id,item] of snapshots) if (!item.done) snapshots.delete(id);
+      notify();
+    };
+    source.onerror = clearActive;
+    source.onmessage = e => {
+      const updates = JSON.parse(e.data);
+      for (const [id, value] of Object.entries(updates)) {
+        if (value.done && !value.runId) value.until = Date.now()+10000;
+        snapshots.set(Number(id), value);
+      }
+      notify();
+      if (Object.values(updates).some(v => v.done)) {
+        clearTimeout(timer);
+        timer = setTimeout(() => refresh(), 350);
+      }
+    };
+    return () => {
+      source.close();
+      clearTimeout(timer);
+      snapshots.clear();
+      notify();
+    };
+  }, [uid, refresh]);
+}
+
+export function TestLine({ account, app, catalog, icons, stream, latestRun }) {
+  const live = useSyncExternalStore(subscribe, () => snapshots.get(account.id));
+  const last = (account.latest_test?.id || 0) > (latestRun?.id || 0) ? account.latest_test : latestRun;
+  const pending = live && (!live.done || live.runId > (last?.id || 0) || live.until > Date.now());
+  const item = stream?.kind === 'test' ? stream : pending ? live : result(last);
+  const model = catalog?.models?.find(m => m.id === item.model) || {id:item.model};
+  const label = model.name || model.id;
+  const text = (item.text || '').slice(0,400).replace(/\s+/g,' ').trim();
+  return <div className="test-line" aria-label="最新测试结果" aria-busy={!item.done}>
+    {label && <span className="test-model" title={label}>
+      <ModelIcon {...{app,model,icons}} size={15}/><span>{label}</span>
+    </span>}
+    <span className="test-prompt" aria-hidden="true">›</span>
+    <span className="test-output" title={item.done ? text : undefined}>{text || (item.done ? '—' : '')}</span>
+    {!item.done && <span className="test-cursor" aria-hidden="true"/>}
+  </div>;
+}

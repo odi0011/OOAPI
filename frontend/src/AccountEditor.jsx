@@ -275,6 +275,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     if (result.account?.key_sync_error) message.warning(`登录成功，${result.account.key_sync_error}。可在账户详情中重试。`);
     else if (result.mode === 'relay' && !result.keys?.length) message.info('登录成功，站点没有可用 Key。创建后可在账户详情中同步。');
     if (!account && result.keys?.length) {
+      if (!result.account?.key_sync_error) message.success(`已获取 ${result.keys.length} 个可用 Key`);
       setKeyChoice({
         account: result.account,
         keys: result.keys,
@@ -383,8 +384,6 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
           </Flex>
         }>
         <Flex vertical gap={12}>
-          <Alert type={keyChoice.account.key_sync_error ? 'warning' : 'success'} showIcon
-            message={keyChoice.account.key_sync_error ? '同步失败，显示上次保存的 Key' : `登录成功，已获取 ${keyChoice.keys.length} 个可用 Key`} />
           <Typography.Text type="secondary">点击 Tag 可多选，未选择时默认绑定第一个；关闭窗口保留当前绑定。</Typography.Text>
           <RelayKeyTags keys={keyChoice.keys} selected={keyChoice.selected} disabled={keySubmitting}
             fallbackIcon={app?.icon} label="选择绑定 API Key"

@@ -233,7 +233,7 @@ function UnifiedPricingPanel() {
   );
 }
 
-export function AdminGroupsPage({ accounts = [], gateway, onSaved }) {
+export function AdminGroupsPage({ accounts = [], apps, catalogs, icons, gateway, onSaved }) {
   const { message } = App.useApp();
   const { md } = Grid.useBreakpoint();
   const [tab, setTab] = useState('groups');
@@ -248,7 +248,7 @@ export function AdminGroupsPage({ accounts = [], gateway, onSaved }) {
     finally { setSaving(false); }
   }
   const sections = [
-    { key: 'groups', label: '账户分组与权限', children: <GroupSettings accounts={accounts} /> },
+    { key: 'groups', label: '账户分组与权限', children: <GroupSettings {...{accounts, apps, catalogs, icons}} /> },
     { key: 'unified', label: '分组模型统一计价', destroyOnHidden: true, children: <UnifiedPricingPanel /> },
     { key: 'pricing', label: '官方标准定价库', children: <PricingSettings /> },
     { key: 'gateway', label: '统一网关配置', children: gateway ? (

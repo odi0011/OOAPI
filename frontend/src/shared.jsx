@@ -1,5 +1,6 @@
+import LoadingIcon from './LoadingIcon';
 import React from 'react';
-import { Avatar, Badge, Flex, Tag, Tooltip, Typography } from 'antd';
+import { Badge, Flex, Tag, Tooltip, Typography } from 'antd';
 
 export const DEFAULT_PROMPT = 'ciallo~';
 
@@ -42,11 +43,7 @@ export function factorClass(value) {
 }
 
 export function AppIcon({ app, size = 24 }) {
-  return (
-    <Avatar className="app-icon" size={size} shape="square" src={app.icon || undefined} alt="">
-      {app.short?.[0]}
-    </Avatar>
-  );
+  return <LoadingIcon className="app-icon" src={app.icon} size={size} fallback={app.short || app.id} />;
 }
 
 export function Region({ app }) {

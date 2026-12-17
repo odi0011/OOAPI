@@ -1,13 +1,14 @@
+import { TestLine } from './TestLine';
 import React from 'react';
-import { Button, Card, Flex, Input, Select, Space, Tag, Tooltip, Typography } from 'antd';
+import { Button, Card, Empty, Flex, Input, Select, Space, Tag, Tooltip, Typography } from 'antd';
 import {
-  AppstoreOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled, EllipsisOutlined,
+  LockFilled, AppstoreOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled, EllipsisOutlined,
   InfoCircleFilled, ReloadOutlined, SearchOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
-import { AppIcon, AppLabel, fmtClock, fmtTime, Region, runState } from './shared';
-import { ProxyTag } from './proxyTags';
+import { AppIcon, AppLabel, fmtClock, fmtTime, runState } from './shared';
+import { GroupIcon } from './GroupIcon';
 import StatusBars from './StatusBars';
-import AccountFacts from './AccountFacts';
+import { accountBalance } from './AccountFacts';
 import { ModelRow } from './Models';
 
 const { Text } = Typography;
@@ -58,20 +59,76 @@ function CheckinTag({ account, today, stream }) {
   return <Tooltip title={tip}><Tag className="checkin-tag" bordered={false} color={color} icon={icons[color]}>{label}</Tag></Tooltip>;
 }
 
-export function AccountCard({ account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
+export function AccountSkeleton() {
+  return <div className="account-grid skeleton-grid" role="status" aria-label="正在加载账户" aria-busy="true">
+    {Array.from({length:8}, (_,i) => <Card key={i} className="account-card" aria-hidden="true">
+      <Flex vertical className="card-stack">
+        <div className="sk-head"><i/><div><i/><i/></div><i/></div>
+        <div className="sk-groups"><i/><i/></div>
+        <div className="model-placeholders"><i/><i/><i/></div>
+        <div className="sk-history"><i/><i/><i/></div>
+        <div className="sk-result"><i/><i/></div>
+      </Flex>
+    </Card>)}
+  </div>;
+}
+
+function AccountGroups({ groups, onGroup }) {
+  const ref = React.useRef(null);
+  React.useEffect(() => {
+    const el = ref.current;
+    if (!el || groups.length <= 2) return;
+    function scroll(e) {
+      if (e.ctrlKey || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+      const before = el.scrollLeft;
+      el.scrollLeft += e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientWidth : 1);
+      if (before !== el.scrollLeft) e.preventDefault();
+    }
+    el.addEventListener('wheel', scroll, { passive:false });
+    return () => el.removeEventListener('wheel', scroll);
+  }, [groups.length]);
+  const Item = onGroup ? 'button' : 'div';
+  const action = g => onGroup ? {
+    type:'button', 'aria-label':g ? '编辑分组 ' + g.name : '新建分组',
+    onClick:() => onGroup(g?.id),
+  } : {};
+  if (!groups.length) return <Item className="card-groups group-empty" {...action()}>
+    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={false} />
+  </Item>;
+  return <Flex ref={ref} className="card-groups" role="group" aria-label="所属分组"
+    data-count={groups.length} tabIndex={groups.length > 2 ? 0 : undefined}>
+    {groups.map(g => <Tooltip key={g.id} title={<>{g.name}{g.visibility === 'exclusive' && ' · 专属'}{g.description && <div>{g.description}</div>}</>}>
+      <Item className="card-group" data-access={g.visibility} {...action(g)}>
+        <span className="group-image">
+          <GroupIcon apps={g.apps} size={30} />
+          {g.visibility === 'exclusive' && <LockFilled className="group-lock" aria-label="专属分组" />}
+        </span>
+        <div><strong>{g.name}</strong>{g.description?.trim() && <span>{g.description}</span>}</div>
+      </Item>
+    </Tooltip>)}
+  </Flex>;
+}
+
+export function AccountCard({ onGroup, groups = [], account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
   const latestRun = row?.runs?.length ? row.runs[row.runs.length - 1] : null;
   const failedPulse = !stream && latestRun?.status === 'failed';
+  const [label, value] = accountBalance(account, app.login_mode === 'relay', catalog?.balance);
+  const region = [app.region, account.proxy?.region, account.proxy?.port].filter(Boolean).join(':');
+  const profile = account.profile || {};
+  const identifier = [profile.uid, profile.email, profile.username]
+    .find(v => v != null && String(v).trim());
   const identityContent = (
     <Flex component="span" align="center" gap={10} className="identity-inner">
       <AppIcon app={app} size={40} />
       <Flex component="span" vertical align="start" className="identity-text">
-        <Text className="account-name" strong ellipsis={{ tooltip: account.name }}>{account.name}</Text>
-        <Flex component="span" align="center" gap={5} className="service-name" wrap>
-          <Text type="secondary" ellipsis>{app.short}</Text>
-          <Region app={app} />
-          {account.proxy && (
-            <ProxyTag proxy={account.proxy} style={{ fontSize: 11, lineHeight: '18px', paddingInline: 6 }} />
-          )}
+        <span className="account-heading">
+          <Text className="account-name" strong ellipsis={{ tooltip: app.short }}>{app.short}</Text>
+          {identifier != null && <span className="account-identifier" title={String(identifier)}>{String(identifier)}</span>}
+        </span>
+        <Flex component="span" align="center" gap={4} className="service-name">
+          {region && <Tag bordered={false} color={({ 国际:'blue', 中转:'purple' })[app.region]}
+            title={region}>{region}</Tag>}
+          <Tag bordered={false} color="cyan" title={catalog?.balanceWarning || `${label} ${value}`}>{label} {value}</Tag>
         </Flex>
       </Flex>
     </Flex>
@@ -91,10 +148,11 @@ export function AccountCard({ account, app, today, row, stream, catalog, icons, 
             aria-label={`${account.name} 账户详情`} onClick={() => onOpen('overview')} />
         )}
       </Flex>
-      <AccountFacts {...{ account, app, catalog }} />
+      <AccountGroups groups={groups} onGroup={onGroup} />
       <ModelRow {...{ account, app, icons, catalog, onReload }} onManageKeys={canManageAccount ? () => onOpen('overview') : null}
         onTest={canExecute ? (model) => onOpen('test', model) : null} />
       <StatusBars name={account.name} row={row} app={app} catalog={catalog} icons={icons} />
+      <TestLine {...{account, app, catalog, icons, stream, latestRun}} />
     </Flex>
   </Card>;
 }

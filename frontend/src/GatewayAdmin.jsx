@@ -4,7 +4,11 @@ import {
 } from 'antd';
 import { DeleteOutlined, EditOutlined, PlusOutlined, SyncOutlined } from '@ant-design/icons';
 import { api } from './api';
-import { fmtOD } from './shared';
+import { GroupIcon } from './GroupIcon';
+import GroupModels from './GroupModels';
+import { Avatar } from 'antd';
+import { UserOutlined } from '@ant-design/icons';
+import { AppIcon, fmtOD } from './shared';
 
 const STRATEGY_OPTIONS = [
   { value: 'smart', label: '智能综合（健康分+延迟+权重）' },
@@ -13,7 +17,7 @@ const STRATEGY_OPTIONS = [
   { value: 'priority', label: '严格优先级' },
 ];
 
-export function GroupSettings({ accounts }) {
+export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps = [], catalogs = {}, icons }) {
   const { message } = AntApp.useApp();
   const [groups, setGroups] = useState([]);
   const [users, setUsers] = useState([]);
@@ -21,6 +25,9 @@ export function GroupSettings({ accounts }) {
   const [editing, setEditing] = useState(null); // null | {} | group
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
+  const ids = Form.useWatch('account_ids', form) || [];
+  const byApp = new Map(apps.map(app => [app.id, app]));
+  const byAccount = new Map(accounts.map(a => [a.id, byApp.get(a.app)]));
   const visibility = Form.useWatch('visibility', form);
 
   const load = useCallback(async () => {
@@ -36,7 +43,20 @@ export function GroupSettings({ accounts }) {
     }
   }, [message]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (!quick) { load(); return; }
+    let live = true;
+    Promise.all([quick.groupId ? api('/api/groups') : null, api('/api/users')]).then(([res, users]) => {
+      if (!live) return;
+      const group = res?.groups.find(g => g.id === quick.groupId);
+      if (quick.groupId && !group) throw new Error('分组已不存在');
+      setUsers(users.users || []);
+      openEditor(group);
+    }).catch(err => {
+      if (live) { message.error(err.message); onDismiss(); }
+    });
+    return () => { live = false; };
+  }, [quick, load]);
 
   function openEditor(group) {
     setEditing(group || {});
@@ -48,7 +68,7 @@ export function GroupSettings({ accounts }) {
       daily_limit_od: group.daily_limit_od,
       weekly_limit_od: group.weekly_limit_od,
       rpm_limit: group.rpm_limit,
-      allowed_models: (group.allowed_models || []).join('\n'),
+      allowed_models: group.allowed_models || [],
       account_ids: (group.members || []).map((m) => m.account_id),
       allowed_user_ids: group.allowed_user_ids || [],
       enabled: group.enabled,
@@ -60,8 +80,8 @@ export function GroupSettings({ accounts }) {
       daily_limit_od: null,
       weekly_limit_od: null,
       rpm_limit: null,
-      allowed_models: '',
-      account_ids: [],
+      allowed_models: [],
+      account_ids: quick ? [quick.accountId] : [],
       allowed_user_ids: [],
       enabled: true,
     });
@@ -79,7 +99,7 @@ export function GroupSettings({ accounts }) {
         daily_limit_od: vals.daily_limit_od ?? null,
         weekly_limit_od: vals.weekly_limit_od ?? null,
         rpm_limit: vals.rpm_limit ?? null,
-        allowed_models: vals.allowed_models || '',
+        allowed_models: (vals.allowed_models || []).join('\n'),
         members: (vals.account_ids || []).map((id) => {
           const member = editing?.members?.find((item) => item.account_id === id);
           return { account_id: id, weight: member?.weight ?? 100, priority: member?.priority ?? 0, enabled: member?.enabled ?? true };
@@ -95,7 +115,7 @@ export function GroupSettings({ accounts }) {
         message.success('分组已创建');
       }
       setEditing(null);
-      load();
+      if (quick) onSaved(); else load();
     } catch (err) {
       message.error(err.message);
     } finally {
@@ -114,7 +134,8 @@ export function GroupSettings({ accounts }) {
   }
 
   return (
-    <Flex vertical gap={12}>
+    <>
+      {!quick && <Flex vertical gap={12}>
       <Flex justify="space-between" align="center" wrap gap={8}>
         <Typography.Text type="secondary">
           将上游账户分组并设置公开/专属可见性与 OD币（1 OD币 = 1 USD）日/周限额，供用户创建 API Key。
@@ -131,6 +152,7 @@ export function GroupSettings({ accounts }) {
         scroll={{ x: 'max-content' }}
         pagination={false}
         columns={[
+          { title: '图标', width: 62, render: (_, g) => <GroupIcon apps={(g.members || []).map(m => byAccount.get(m.account_id) || byApp.get(m.app))} /> },
           {
             title: '分组名称',
             dataIndex: 'name',
@@ -167,14 +189,15 @@ export function GroupSettings({ accounts }) {
           },
         ]}
       />
+      </Flex>}
       <Modal
         open={Boolean(editing)}
         centered
         width={560}
-        title={editing?.id ? '编辑账户分组' : '新建账户分组'}
+        title={<Space><GroupIcon apps={ids.map(id => byAccount.get(id))} />{editing?.id ? '编辑账户分组' : '新建账户分组'}</Space>}
         confirmLoading={saving}
         onOk={submitGroup}
-        onCancel={() => setEditing(null)}
+        onCancel={() => quick ? onDismiss() : setEditing(null)}
         destroyOnHidden
       >
         <Form form={form} layout="vertical" requiredMark={false}>
@@ -197,7 +220,10 @@ export function GroupSettings({ accounts }) {
               <Select
                 mode="multiple"
                 placeholder="选择允许使用此专属分组的用户"
-                options={users.map((u) => ({ value: u.id, label: `${u.username} (${u.role === 'superadmin' ? '超管' : '普通'})` }))}
+                showSearch optionFilterProp="keywords"
+                options={users.map(u => ({ value:u.id, keywords:u.username,
+                  label:<Space size={5}><Avatar size={19} src={u.avatar || undefined} icon={<UserOutlined />} />
+                    {u.username} ({u.role === 'superadmin' ? '超管' : '普通'})</Space> }))}
               />
             </Form.Item>
           )}
@@ -205,9 +231,13 @@ export function GroupSettings({ accounts }) {
             <Select
               mode="multiple"
               showSearch
-              optionFilterProp="label"
-              placeholder="选择归属该分组的上游账户"
-              options={(accounts || []).map((a) => ({ value: a.id, label: `${a.name} (${a.app})` }))}
+              optionFilterProp="keywords"
+              placeholder="选择上游账户"
+              options={accounts.map(a => {
+                const app = byApp.get(a.app) || { id:a.app, short:a.app };
+                return { value:a.id, keywords:[a.name,a.app,app.short,app.region].join(' '),
+                  label:<Space size={5}><AppIcon app={app} size={19} />{a.name} ({app.short})</Space> };
+              })}
             />
           </Form.Item>
           <Flex gap={12}>
@@ -221,15 +251,15 @@ export function GroupSettings({ accounts }) {
               <InputNumber min={1} precision={0} style={{ width: '100%' }} placeholder="留空不限" />
             </Form.Item>
           </Flex>
-          <Form.Item name="allowed_models" label="允许模型白名单（每行一个，支持 * 通配，留空不限）">
-            <Input.TextArea rows={2} placeholder="例如：\ngpt-4o\nclaude-*" spellCheck={false} />
+          <Form.Item name="allowed_models" label="允许模型">
+            <GroupModels ids={ids} members={editing?.members || []} {...{apps, catalogs, icons}} />
           </Form.Item>
           <Form.Item name="enabled" label="启用分组" valuePropName="checked">
             <Switch />
           </Form.Item>
         </Form>
       </Modal>
-    </Flex>
+    </>
   );
 }
 

@@ -5,6 +5,9 @@ import { ModelIcon } from './Models';
 
 const labels = { success: '成功', already: '已签到', info: '提示', failed: '失败', unknown: '无记录' };
 const colors = { success: 'success', already: 'success', info: 'warning', failed: 'error', unknown: 'default' };
+const slowSuccess = run => (run?.status === 'success' || run?.status === 'already') && run.duration_ms > 10000;
+const tone = run => slowSuccess(run) ? 'info' : (run?.status || 'unknown');
+const runLabel = run => slowSuccess(run) ? '成功（响应较慢）' : labels[run.status];
 const kinds = { test: '状态测试', checkin: '签到', chat: '对话测试', compact: 'Compact 探测' };
 const count = 60;
 const taskLabel = (run) => `${run.trigger === 'schedule' ? '定时' : '手动'}${kinds[run.kind] || '对话测试'}`;
@@ -32,7 +35,7 @@ function ModelValue({ app, catalog, icons, modelKey: key }) {
 function RunTip({ run, app, catalog, icons }) {
   if (!run) return <Typography.Text type="secondary">无记录</Typography.Text>;
   return <Flex vertical gap={8} className="run-tip" role="region" aria-label="测试摘要">
-    <Flex align="center" className={`run-tip-result is-${run.status}`}>
+    <Flex align="center" className={`run-tip-result is-${tone(run)}`}>
       <span className="run-tip-result-text">{resultText(run)}</span>
     </Flex>
     <Flex vertical gap={4} className="run-tip-meta">
@@ -64,10 +67,10 @@ function RunDetail({ run, name, app, catalog, icons }) {
   ].filter(([, value]) => value != null && value !== false && value !== '').map(([label, children]) => ({ key: label, label, children }));
   return <Flex vertical gap={14} className="run-detail">
     <Flex align="center" justify="space-between" gap={8} wrap>
-      <Badge status={colors[run.status]} text={labels[run.status]} />
+      <Badge status={colors[tone(run)]} text={runLabel(run)} />
       <Typography.Text type="secondary">{name} · {run.time}</Typography.Text>
     </Flex>
-    <div className={`run-detail-result is-${run.status}`}>
+    <div className={`run-detail-result is-${tone(run)}`}>
       <Typography.Text type="secondary" className="run-detail-label">结果</Typography.Text>
       <div className="run-detail-text">{result}</div>
     </div>
@@ -162,7 +165,7 @@ function StatusBars({ name, row, app, catalog, icons }) {
       <Flex justify="space-between" align="center" className="status-label">
         <Typography.Text type="secondary">近 {count} 次状态</Typography.Text>
         <Tooltip trigger={['hover', 'focus', 'click']}
-          title={`仅统计对话测试：成功 ${ok} 次，失败 ${failed} 次，其他 ${runs.length - total} 次。`}>
+          title={`仅统计对话测试：成功 ${ok} 次（其中超过 10 秒 ${runs.filter(slowSuccess).length} 次），失败 ${failed} 次，其他 ${runs.length - total} 次。`}>
           <Button type="text" size="small" className="uptime-help">
             <Typography.Text type="secondary">可用率</Typography.Text><Typography.Text strong>{uptime}</Typography.Text>
           </Button>
@@ -172,14 +175,14 @@ function StatusBars({ name, row, app, catalog, icons }) {
         style={{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }}
         role="slider" tabIndex={0} aria-label={`${name} 账户状态，左右键查看，回车打开详情`}
         aria-haspopup="dialog" aria-valuemin={1} aria-valuemax={count} aria-valuenow={activeIndex + 1}
-        aria-valuetext={activeRun ? `${activeRun.time} ${kinds[activeRun.kind] || '任务'} ${labels[activeRun.status]}` : '无记录'}
+        aria-valuetext={activeRun ? `${activeRun.time} ${kinds[activeRun.kind] || '任务'} ${runLabel(activeRun)}` : '无记录'}
         onKeyDown={changeRun}
         onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) setHover(activeIndex); }}
         onBlur={closeHover}
         onPointerEnter={point} onPointerMove={point} onPointerLeave={(event) => { if (event.pointerType !== 'touch') closeHover(); }}
         onPointerCancel={closeHover} onClick={openDetail}>
         {slots.map((item, index) => (
-          <span className={`status-bar ${item?.status || 'unknown'}${open && activeIndex === index ? ' current' : ''}`}
+          <span className={`status-bar ${tone(item)}${open && activeIndex === index ? ' current' : ''}`}
             key={index} data-run={item?.id} data-index={index} aria-hidden="true" />
         ))}
         <Popover ref={popover} open={open} trigger={[]} transitionName="" fresh placement="top"
@@ -190,7 +193,7 @@ function StatusBars({ name, row, app, catalog, icons }) {
       </div>
       <Modal open={!!detail} centered className="panel-modal run-detail-modal" width={600}
         title={<Flex align="center" gap={8}><Typography.Text strong>测试详情</Typography.Text>
-          {detail && <Badge status={colors[detail.status]} text={labels[detail.status]} />}</Flex>}
+          {detail && <Badge status={colors[tone(detail)]} text={runLabel(detail)} />}</Flex>}
         onCancel={() => setDetail(null)}
         footer={<Flex justify="flex-end"><Button onClick={() => setDetail(null)}>关闭</Button></Flex>}>
         {detail && <RunDetail run={detail} name={name} app={app} catalog={catalog} icons={icons} />}

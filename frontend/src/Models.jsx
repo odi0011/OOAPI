@@ -1,5 +1,6 @@
+import LoadingIcon from './LoadingIcon';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Avatar, Button, Flex, Input, Popover, Skeleton, Tag, Tooltip, Typography } from 'antd';
+import { Button, Flex, Input, Popover, Tag, Tooltip, Typography } from 'antd';
 import { EllipsisOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { factorClass, fmtFactor } from './shared';
@@ -92,7 +93,7 @@ export function useModels(accounts, appById, active = true) {
 }
 
 export function ModelIcon({ app, model, icons, size = 16 }) {
-  return <Avatar size={size} shape="square" alt="" className="model-icon" src={modelIcon(app, model, icons)} />;
+  return <LoadingIcon size={size} className="model-icon" src={modelIcon(app, model, icons)} fallback={model.name || model.id} />;
 }
 
 function ModelTag({ app, model, icons }) {
@@ -153,7 +154,7 @@ export function ModelRow(props) {
       <Typography.Text type="secondary">未绑定 API Key</Typography.Text>}
   </Flex>;
   if (!models.length) return <Flex className="model-line" align="center">
-    {!catalog || catalog.loading ? <Skeleton.Button active size="small" block /> :
+    {!catalog || catalog.loading ? <span className="model-placeholders" aria-label="正在加载模型"><i/><i/><i/></span> :
       <Tooltip title={catalog.error}><Button type="text" size="small" onClick={() => onReload?.()}
         icon={<ReloadOutlined aria-hidden />}>重新获取模型</Button></Tooltip>}
   </Flex>;

@@ -1,10 +1,11 @@
+import LoadingIcon from './LoadingIcon';
 import React, { useState } from 'react';
-import { App as AntApp, Avatar, Button, Flex, Input, Select, Space, Tooltip, Typography, Upload } from 'antd';
+import { App as AntApp, Button, Flex, Input, Select, Space, Tooltip, Typography, Upload } from 'antd';
 import { ReloadOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons';
 import { brandFor, brandImage, brands, modelIcon, modelKey } from './modelIcons';
 
 const options = Object.entries(brands).map(([value, label]) => ({ value, label }));
-const preview = (src) => <Avatar className="model-icon" alt="" src={src} shape="square" size={23} />;
+const preview = (src) => <LoadingIcon className="model-icon" src={src} size={23} />;
 
 async function readIcon(file) {
   if (!['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'].includes(file.type) || file.size > 2_000_000) {

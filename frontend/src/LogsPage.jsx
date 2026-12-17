@@ -1,6 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import LogDetail, { NativeModel } from './LogDetail';
+import LoadingIcon from './LoadingIcon';
+import { ArrowDownOutlined, ArrowUpOutlined, DatabaseOutlined } from '@ant-design/icons';
+import { ModelIcon } from './Models';
+import { GroupIcon } from './GroupIcon';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  App, Button, Card, Flex, Input, Segmented, Table, Tabs, Tag, Typography,
+  App, Button, Card, Flex, Input, Segmented, Select, Table, Tabs, Tag, Tooltip, Typography,
 } from 'antd';
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { api } from './api';
@@ -16,35 +21,88 @@ const CATEGORY_LABELS = {
   mutate: { label: '修改记录', color: 'purple' },
 };
 
-const SOURCE_LABELS = {
-  optimal: { label: '最优价', color: 'green' },
-  key_preferred: { label: 'Key首选', color: 'blue' },
-  unified: { label: '分组统一价', color: 'gold' },
-};
+const number = n => Number(n || 0).toLocaleString('zh-CN');
+const duration = ms => !ms ? '—' : ms < 1000 ? ms + ' ms' : (Math.round(ms / 10) / 100).toFixed(2) + ' s';
+const protocols = {openai:'Chat Completions',openai_responses:'Responses',openai_responses_compact:'Responses Compact',
+  claude:'Claude',gemini:'Gemini',plain:'Plain'};
 
-const MODE_LABELS = {
-  standard: { label: '普通计费', color: 'default' },
-  cost: { label: '成本计费', color: 'geekblue' },
-};
+function Tokens({row:r}) {
+  const read = r.cache_read_tokens || 0, write = r.cache_write_tokens || 0;
+  const ratio = r.prompt_tokens ? Math.min(100, read * 100 / r.prompt_tokens) : null;
+  return <Tooltip title={<div>输入 {number(r.prompt_tokens)} · 输出 {number(r.completion_tokens)}<br/>
+    缓存读取 {number(read)} · 写入 {number(write)}</div>}>
+    <div className="log-tokens">
+      <div><span><ArrowDownOutlined aria-label="输入" />{number(r.prompt_tokens)}</span>
+        <span><ArrowUpOutlined aria-label="输出" />{number(r.completion_tokens)}</span></div>
+      <small><DatabaseOutlined />缓存 {number(read)}<span data-tone={ratio == null ? undefined : ratio < 30 ? "bad" : ratio < 80 ? "warn" : "good"}>命中 {ratio == null ? '—' : ratio.toFixed(1)+'%'}</span></small>
+    </div>
+  </Tooltip>;
+}
 
-export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
+function Timing({row:r}) {
+  const first = r.ttft_ms, total = r.latency_ms;
+  const measured = first > 0 && first < total;
+  const rate = measured && r.completion_tokens > 1 ? (r.completion_tokens-1)*1000/(total-first) : null;
+  const tone = !measured ? undefined : first <= 1000 ? 'good' : first <= 3000 ? 'warn' : 'bad';
+  return <div className="log-timing">
+    <span>首字</span><b data-tone={tone}>{measured ? duration(first) : '—'}</b>
+    <span>总耗时</span><b>{duration(total)}</b>
+    <span>输出</span><b>{rate == null ? '—' : rate.toFixed(1)+' tok/s'}</b>
+  </div>;
+}
+
+const legacyPaths = {openai:'/chat/completions',openai_responses:'/responses',
+  openai_responses_compact:'/responses/compact',claude:'/messages',plain:'/chat'};
+const effortNames = {none:'关闭',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',
+  max:'最高',ultra:'超高',adaptive:'自适应',auto:'自动'};
+const typeColors = { WS:'purple', Live:'magenta', 流式:'blue', 同步:'default' };
+const typeOptions = ['全部类型', ...Object.keys(typeColors)].map(label => ({label, value:label}));
+function requestType(r) {
+  const transport = String(r.request_type || r.protocol || '').toLowerCase();
+  if (['ws','websocket'].includes(transport)) return 'WS';
+  if (transport === 'live') return 'Live';
+  return r.is_stream == null ? '—' : r.is_stream ? '流式' : '同步';
+}
+const compact = r => r.protocol === 'openai_responses_compact' || /[/]responses[/]compact[/]?$/.test(r.endpoint || '');
+function RequestTags({row}) {
+  const type = requestType(row);
+  return <Flex align="center" gap={5}>
+    {type === '—' ? '—' : <Tag bordered={false} color={typeColors[type]}>{type}</Tag>}
+    {compact(row) && <Tag bordered={false} color="cyan">压缩</Tag>}
+  </Flex>;
+}
+const pathFor = r => r.endpoint || legacyPaths[r.protocol] || '—';
+
+export function LogsPage({ groupsByAccount, icons, isAdminView = false, isSuperadmin = false }) {
   const { message } = App.useApp();
   const [category, setCategory] = useState('all');
+  const [typeFilter, setTypeFilter] = useState('全部类型');
   const [q, setQ] = useState('');
   const [loading, setLoading] = useState(false);
   const [auditLogs, setAuditLogs] = useState([]);
+  const [detail,setDetail] = useState(null);
+  const [avatars, setAvatars] = useState({});
+  const host = useRef(null);
+  const [width, setWidth] = useState(1200);
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
+    observer.observe(host.current);
+    return () => observer.disconnect();
+  }, []);
   const [usageLogs, setUsageLogs] = useState([]);
   const [activeTab, setActiveTab] = useState('usage');
 
   const showSensitive = isAdminView && isSuperadmin;
 
+  const auditQuery = activeTab === 'usage' ? '' : q.trim();
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const endpoint = isAdminView ? '/api/admin/logs' : '/api/logs/my';
       const params = new URLSearchParams({ category, limit: isAdminView ? '150' : '100' });
-      if (q.trim()) params.set('q', q.trim());
+      if (auditQuery) params.set('q', auditQuery);
       const data = await api(`${endpoint}?${params.toString()}`);
+      setAvatars(data.avatars || {});
       setAuditLogs(data.audit_logs || []);
       setUsageLogs(data.usage_logs || []);
     } catch (err) {
@@ -52,110 +110,86 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     } finally {
       setLoading(false);
     }
-  }, [isAdminView, category, q, message]);
+  }, [isAdminView, category, auditQuery, message]);
 
   useEffect(() => { load(); }, [load]);
 
-  const usageColumns = [
-    { title: '时间', dataIndex: 'created_at', width: 160 },
-    ...(isAdminView ? [{ title: '用户', dataIndex: 'username', width: 110, render: (v) => v || '-' }] : []),
-    { title: '模型', dataIndex: 'model', width: 180, ellipsis: true, render: (v) => <Text code>{v}</Text> },
-    { title: '协议', dataIndex: 'protocol', width: 85, render: (v) => <Tag>{v}</Tag> },
-    {
-      title: 'Tokens (入/出/缓存)',
-      width: 170,
-      render: (_, r) => (
-        <Text style={{ fontSize: 12 }}>
-          {r.prompt_tokens || 0} / {r.completion_tokens || 0}
-          {(r.cache_read_tokens || r.cache_write_tokens) ? ` (读${r.cache_read_tokens || 0}/写${r.cache_write_tokens || 0})` : ''}
-        </Text>
-      ),
-    },
-    {
-      title: '销售扣费 (OD币)',
-      dataIndex: 'cost_od',
-      width: 130,
-      render: (v) => <Text strong>{fmtOD(v)}</Text>,
-    },
-    ...(showSensitive ? [
-      {
-        title: '上游成本 (OD币)',
-        dataIndex: 'upstream_cost_od',
-        width: 130,
-        render: (v) => <Text type="secondary">{fmtOD(v)}</Text>,
-      },
-      {
-        title: '毛利 (OD币)',
-        dataIndex: 'profit_od',
-        width: 120,
-        render: (v) => {
-          const n = Number(v || 0);
-          return <Text type={n >= 0 ? 'success' : 'danger'}>{n >= 0 ? '+' : ''}{fmtOD(n)}</Text>;
-        },
-      },
-      { title: '上游账户', dataIndex: 'account_name', width: 120, ellipsis: true, render: (v, r) => v || (r.account_id ? `#${r.account_id}` : '-') },
-    ] : []),
-    {
-      title: '计价来源',
-      dataIndex: 'pricing_source',
-      width: 105,
-      render: (v) => {
-        const m = SOURCE_LABELS[v] || { label: v || '最优价', color: 'default' };
-        return <Tag color={m.color}>{m.label}</Tag>;
-      },
-    },
-    {
-      title: '计费模式',
-      dataIndex: 'billing_mode',
-      width: 95,
-      render: (v) => {
-        const m = MODE_LABELS[v] || { label: v || '普通计费', color: 'default' };
-        return <Tag color={m.color}>{m.label}</Tag>;
-      },
-    },
-    { title: '耗时', dataIndex: 'latency_ms', width: 85, render: (v) => `${v || 0}ms` },
-    {
-      title: '状态',
-      dataIndex: 'status_code',
-      width: 80,
-      render: (v) => <Tag color={v >= 200 && v < 300 ? 'success' : 'error'}>{v}</Tag>,
-    },
-  ];
+  const visibleLogs = usageLogs.filter(r => typeFilter === '全部类型' || requestType(r) === typeFilter).filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.key_name,r.key_prefix,r.group_name,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
+  const groups = new Map();
+  for (const list of groupsByAccount?.values() || []) for (const g of list) groups.set(g.id,g);
 
-  const auditColumns = [
-    { title: '时间', dataIndex: 'created_at', width: 160 },
-    ...(isAdminView ? [{ title: '用户', dataIndex: 'username', width: 110, render: (v) => v || '-' }] : []),
-    {
-      title: '分类',
-      dataIndex: 'category',
-      width: 100,
-      render: (v) => {
-        const m = CATEGORY_LABELS[v] || { label: v, color: 'default' };
-        return <Tag color={m.color}>{m.label}</Tag>;
-      },
-    },
-    { title: '动作', dataIndex: 'action', width: 150, render: (v) => <Text code>{v}</Text> },
-    { title: '摘要', dataIndex: 'summary', ellipsis: true },
-    ...(showSensitive ? [{ title: 'IP', dataIndex: 'ip', width: 130, render: (v) => v || '-' }] : []),
+  const mobile = width < 790;
+  const user = r => <div className="log-identity log-user">
+    <LoadingIcon src={avatars[r.user_id]} fallback={r.username || '—'} size={28} />
+    <div className="log-pair"><b title={r.username}>{r.username || '—'}</b>
+      <small title={r.client_ip || r.ip}>{r.client_ip || r.ip || '—'}</small></div>
+  </div>;
+  const time = r => <div className="log-pair"><b>{r.created_at?.slice(11,19) || '—'}</b><small>{r.created_at?.slice(0,10)}</small></div>;
+  const model = r => {
+    const app = groups.get(r.group_id)?.apps?.find(a => a?.id === r.icon_app) || {id:'gateway',icon:'/static/icons/odai-logo.png'};
+    return <div className="log-identity"><ModelIcon app={app} model={{id:r.model || '',name:r.model || ''}} icons={icons} size={21}/>
+      <div className="log-pair"><b title={r.model}>{r.model || '—'}</b>
+        {r.native_model ? <NativeModel row={r}/> : <small title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}>{pathFor(r)}</small>}</div></div>;
+  };
+  const group = r => <div className="log-identity">
+    {groups.has(r.group_id) && <GroupIcon size={25} apps={groups.get(r.group_id).apps}/>}
+    <div className="log-pair"><b title={r.group_name}>{r.group_name || '—'}</b>
+      {showSensitive && <small title={r.account_name}>{r.account_name || '—'}</small>}</div></div>;
+  const key = r => <div className="log-pair"><b title={r.key_name}>{r.key_name || '已删除'}</b>
+    <small title={r.key_prefix} className="log-prefix">{r.key_prefix || '—'}</small></div>;
+  const fee = r => <div className="log-pair log-charge"><b>{fmtOD(r.cost_od)}</b>
+    {showSensitive && <><small>成本 {fmtOD(r.upstream_cost_od)}</small>
+      <small>毛利 {fmtOD(r.profit_od)}</small></>}</div>;
+  const status = r => <Tag bordered={false} color={r.status_code >= 200 && r.status_code < 300 ? 'success':'error'}>{r.status_code}</Tag>;
+  const effort = r => effortNames[r.reasoning_effort] || r.reasoning_effort || '—';
+  const col = (title, render, width, fixed) => ({title,key:title,width,fixed,render:(_,r)=>render(r)});
+  const usageColumns = [
+    col('时间',time,99,'left'),
+    ...(isAdminView ? [col('用户 / IP',user,163)] : []),
+    col('模型 / 上游 ID',model,224),
+    col('KEY',key,168),
+    col(showSensitive?'分组 / 上游':'分组',group,145),
+    col('Token',r=><Tokens row={r}/>,188),
+    col('扣费 (OD币)',fee,showSensitive ? 148 : 115),
+    col('耗时',r=><Timing row={r}/>,155),
+    col('端点',r=><div className="log-pair"><small title={r.endpoint || '按协议推断'}>{pathFor(r)}</small><small>{protocols[r.protocol] || r.protocol}</small></div>,168),
+    col('类型',r=><RequestTags row={r}/>,122),
+    col('推理强度',r=><span title={r.reasoning_effort || undefined}>{effort(r)}</span>,96),
+    ...(!isAdminView ? [col('IP',r=><div className="log-pair"><small title={r.client_ip}>{r.client_ip || '—'}</small></div>,136)] : []),
+    col('状态',status,66,'right')
+  ];
+  const usageWidth = usageColumns.reduce((sum,column)=>sum+column.width,0);
+  const categoryTag = r => {
+    const m = CATEGORY_LABELS[r.category] || {label:r.category,color:'default'};
+    return <Tag color={m.color}>{m.label}</Tag>;
+  };
+  const auditColumns = mobile ? [col('操作记录',r=><div className="log-mobile">
+    <div>{isAdminView ? user(r) : categoryTag(r)}{time(r)}</div>
+    <b>{r.action}</b><span>{r.summary}</span></div>)] : [
+    col('时间',time,106), ...(isAdminView ? [col('用户 / IP',user,'23%')] : []),
+    col('分类',categoryTag,100),col('动作',r=><Text code>{r.action}</Text>,'19%'),
+    col('摘要',r=>r.summary)
   ];
 
   return (
-    <Card
+    <Card ref={host} className="logs-panel"
       size="small"
-      title={isAdminView ? '全局日志记录（全站用户 · 含成本与毛利）' : '我的日志记录'}
+      title={isAdminView ? '全局日志' : '我的日志记录'}
     >
       <Flex wrap gap={8} style={{ marginBottom: 12 }}>
           <Input
             size="small"
             allowClear
             prefix={<SearchOutlined />}
-            placeholder="搜索动作或摘要"
-            aria-label="搜索动作或摘要"
+            placeholder={activeTab === 'usage' ? '模型、KEY、分组、IP' : '搜索动作或摘要'}
+            aria-label="搜索日志"
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onPressEnter={load}
             style={{ width: 180 }}
           />
+          {activeTab === 'usage' && <Select aria-label="请求类型" size="small" style={{width:112}}
+            value={typeFilter} options={typeOptions} onChange={setTypeFilter} />}
           <Button size="small" icon={<ReloadOutlined />} onClick={load} loading={loading}>
             刷新
           </Button>
@@ -188,16 +222,21 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
         items={[
           {
             key: 'usage',
-            label: `API 调用记录 (${usageLogs.length})`,
+            label: `API 调用记录 (${visibleLogs.length})`,
             children: (
               <Table
                 size="small"
                 rowKey="id"
                 loading={loading}
-                dataSource={usageLogs}
+                className="usage-table" tableLayout="fixed"
+                dataSource={visibleLogs}
                 columns={usageColumns}
-                scroll={{ x: 'max-content' }}
-                pagination={{ pageSize: 20, showSizeChanger: false }}
+                onRow={showSensitive ? row=>({tabIndex:0,className:'trace-row','aria-haspopup':'dialog',
+                  onClick:()=>{if (!window.getSelection()?.toString()) setDetail(row);},
+                  onKeyDown:e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();setDetail(row);}}
+                }) : undefined}
+                scroll={{x:usageWidth}}
+                pagination={{ pageSize: 20, showSizeChanger: false, hideOnSinglePage:true }}
               />
             ),
           },
@@ -211,13 +250,15 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
                 loading={loading}
                 dataSource={auditLogs}
                 columns={auditColumns}
-                scroll={{ x: 'max-content' }}
+                tableLayout="fixed" showHeader={!mobile} className="usage-table"
                 pagination={{ pageSize: 20, showSizeChanger: false }}
               />
             ),
           },
         ]}
       />
+      {detail && showSensitive && <LogDetail key={detail.id} row={detail} icons={icons}
+        group={groups.get(detail.group_id)} avatar={avatars[detail.user_id]} onClose={()=>setDetail(null)}/>}
     </Card>
   );
 }

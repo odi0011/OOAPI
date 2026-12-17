@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Alert, App, Button, Card, Col, Form, Input, Row, Space, Statistic, Table, Tag, Typography,
+  App, Button, Card, Col, Form, Input, Row, Space, Statistic, Table, Tag, Typography,
 } from 'antd';
 import { GiftOutlined, ReloadOutlined } from '@ant-design/icons';
 import { api } from './api';
@@ -14,7 +14,6 @@ export function RedeemPage({ onBalanceChanged }) {
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [lastResult, setLastResult] = useState(null);
   const [form] = Form.useForm();
 
   const load = useCallback(async () => {
@@ -37,10 +36,8 @@ export function RedeemPage({ onBalanceChanged }) {
     const code = (values.code || '').trim();
     if (!code || submitting) return;
     setSubmitting(true);
-    setLastResult(null);
     try {
       const res = await api('/api/redeem', { method: 'POST', body: { code } });
-      setLastResult(res);
       setBalance(Number(res.balance_after || 0));
       form.resetFields();
       message.success(`兑换成功！获得 ${res.amount_od} OD币`);
@@ -77,14 +74,6 @@ export function RedeemPage({ onBalanceChanged }) {
                 </Button>
               </Form.Item>
             </Form>
-            {lastResult && (
-              <Alert
-                type="success"
-                showIcon
-                style={{ marginTop: 12 }}
-                message={`兑换成功，已到账 ${fmtOD(lastResult.amount_od)} OD币，当前余额 ${fmtOD(lastResult.balance_after)} OD币`}
-              />
-            )}
           </Card>
         </Col>
       </Row>

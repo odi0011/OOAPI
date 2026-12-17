@@ -1,17 +1,25 @@
+import { useTestFeed, finishManual } from './TestLine';
+import { appGroup } from './GroupIcon';
+import { accountBalance } from './AccountFacts';
+import { Dropdown } from 'antd';
+import { SwapOutlined } from '@ant-design/icons';
+import AccountFilters from './AccountFilters';
+import { availability, matches } from './accountFilters';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, App as AntApp, Avatar, Button, Card, Drawer, Empty, Flex, Grid, Layout, Menu, Result, Skeleton, Spin,
 } from 'antd';
 import { MenuOutlined, PlusOutlined, UserOutlined } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
-import { DEFAULT_PROMPT } from './shared';
+import { AppIcon, DEFAULT_PROMPT } from './shared';
 import { useWalletLive } from './wallet';
 import NumberTicker from './NumberTicker';
-import { AccountCard, Tools } from './Dashboard';
+import { AccountCard, AccountSkeleton, Tools } from './Dashboard';
 import { useModels } from './Models';
 import AuthView from './AuthView';
 import ErrorBoundary, { lazyWithRetry } from './ErrorBoundary';
 
+const QuickGroup = lazyWithRetry(() => import('./GatewayAdmin').then(m => ({ default: m.GroupSettings })));
 const AccountDetail = lazyWithRetry(() => import('./AccountDetail'));
 const ConnectionTest = lazyWithRetry(() => import('./ConnectionTest'));
 const AccountEditor = lazyWithRetry(() => import('./AccountEditor'));
@@ -164,6 +172,46 @@ function resolvePageFromLocation() {
   return 'accounts';
 }
 
+function accountGroups(accounts, apps) {
+  const ids = new Set(accounts.map(a => a.app));
+  const groups = new Map();
+  for (const app of apps) {
+    if (!ids.has(app.id)) continue;
+    const id = appGroup(app.id);
+    const label = apps.find(item => item.id === id)?.short || app.short;
+    groups.set(id, { ...app, id, name: label });
+  }
+  return [...groups.values()];
+}
+
+function AccountApps({ accounts, apps, selected, choose }) {
+  const [open, setOpen] = useState(false);
+  const items = accountGroups(accounts, apps)
+    .sort((a, b) => Number(b.id === selected) - Number(a.id === selected));
+  if (!items.length) return null;
+  return <div className="account-apps" role="group" aria-label={'\u6309\u5e94\u7528\u7b5b\u9009'}
+    onMouseEnter={() => { if (matchMedia('(hover:hover)').matches) setOpen(true); }}
+    onMouseLeave={() => setOpen(false)}
+    onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false); }}
+    onKeyDown={e => { if (e.key === 'Escape') setOpen(false); }}
+    data-open={open}>
+    {items.map((app, index) => <button type="button" key={app.id}
+      hidden={!open && index >= 4} style={{ zIndex: items.length - index }}
+      title={app.name || app.short} aria-pressed={selected === app.id}
+      aria-label={app.name || app.short}
+      onFocus={e => { if (e.target.matches(':focus-visible')) setOpen(true); }}
+      onClick={e => {
+        if (!open && e.detail && matchMedia('(hover:none)').matches) return setOpen(true);
+        choose(selected === app.id ? 'all' : app.id);
+        e.currentTarget.parentElement.scrollLeft = 0;
+        setOpen(false);
+      }}>
+      <AppIcon app={app} size={24} />
+    </button>)}
+    {!open && items.length > 4 && <button type="button" onClick={() => setOpen(true)}>+{items.length - 4}</button>}
+  </div>;
+}
+
 const pageTitles = Object.fromEntries([...pages, ...adminPages].map(({ key, label }) => [key, label]));
 const brand = <Flex align="center" gap={8} className="console-brand">
   <img src="/static/icons/odai-logo.png" width={24} height={24} alt="" /><span className="brand-name">ODAI</span>
@@ -279,6 +327,20 @@ export default function ODAIApp() {
   }, [handleUnauthorized]);
 
   const user = auth.user;
+  const updateAudit = useCallback(state => setAuth(prev => prev.user && prev.user.content_audit !== state
+    ? {...prev,user:{...prev.user,content_audit:state}} : prev), []);
+  useEffect(() => {
+    if (!user) return;
+    let live = true;
+    const sync = () => {
+      if (document.hidden) return;
+      api('/api/auth/me').then(res => {
+        if (live && res.user?.id === user.id) updateAudit(res.user.content_audit);
+      }).catch(() => {});
+    };
+    window.addEventListener('focus',sync);
+    return () => { live=false; window.removeEventListener('focus',sync); };
+  }, [user?.id,updateAudit]);
   const isSuperadmin = user?.role === 'superadmin';
   const canRead = hasPermission(user, 'accounts:read');
   const canCreate = hasPermission(user, 'accounts:create');
@@ -295,9 +357,11 @@ export default function ODAIApp() {
   const walletLive = useWalletLive(user?.id, updateBalance, handleUnauthorized);
   const dashboardActive = ['accounts', 'admin-settings', 'admin-groups'].includes(activePage);
   const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead), dashboardActive);
+  const [group, setGroup] = useState('all');
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
   const [panel, setPanel] = useState(null);
+  useTestFeed(activePage === 'accounts' && canRead ? user?.id : null, refresh);
   const [streams, setStreams] = useState({});
   const [batch, setBatch] = useState(null);
   const active = useRef(new Set());
@@ -308,15 +372,62 @@ export default function ODAIApp() {
   const { catalogs, load, loadBalance, remember } = useModels(accounts, appById, dashboardActive);
   const detail = accounts.find((a) => a.id === panel?.id);
   const selected = accounts.some((a) => a.app === filter) ? filter : 'all';
-  const shown = accounts.filter((account) => {
+  const activeGroup = accounts.some(a => appGroup(a.app) === group) ? group : 'all';
+  const groupsByAccount = useMemo(() => {
+    const result = new Map();
+    const appByAccount = new Map(accounts.map(a => [a.id, appById.get(a.app)]));
+    for (const group of data?.card_groups || []) {
+      const item = { ...group, apps: group.ids.map(id => appByAccount.get(id)) };
+      for (const id of group.ids) {
+        if (!result.has(id)) result.set(id, []);
+        result.get(id).push(item);
+      }
+    }
+    return result;
+  }, [data, accounts, appById]);
+  const [quickGroup, setQuickGroup] = useState(null);
+  const [fine, setFine] = useState({});
+  const [memberships, setMemberships] = useState([]);
+  const scoped = accounts.filter((account) => {
+    if (activeGroup !== 'all' && appGroup(account.app) !== activeGroup) return false;
     if (selected !== 'all' && account.app !== selected) return false;
     const app = appById.get(account.app);
     const fields = [account.name, app?.name, app?.short, account.profile?.nickname, account.profile?.email, account.profile?.uid];
     return fields.some((s) => String(s ?? '').toLowerCase().includes(query.trim().toLowerCase()));
   });
+  const rows = scoped.map(account => {
+    const app = appById.get(account.app);
+    const groups = canManageSettings ? memberships.filter(g =>
+      g.members?.some(m => m.account_id === account.id)).map(g => g.id) : [];
+    return {
+      amount: accountBalance(account, app?.login_mode === 'relay', catalogs[account.id]?.balance, Number),
+      account, region: app?.region, groups: groups.length ? groups : ['none'],
+      text: [account.name, account.id, app?.name, app?.short, account.profile?.nickname,
+        account.profile?.email, account.profile?.uid].join(' ').toLowerCase(),
+      rate: availability(runsById.get(account.id)?.runs || []),
+      app, models: catalogs[account.id]?.models || [],
+    };
+  });
+  const defaultOrder = '可用率:desc';
+  const [order, setOrder] = useState(defaultOrder);
+  const fields = ['可用率', '积分', '余额', '余额（额度）'];
+  const sortItems = [...fields
+    .filter(field => ['可用率', '积分', '余额'].includes(field) || rows.some(r => r.amount[0] === field) || order.startsWith(field))
+    .flatMap(field => ['desc', 'asc'].map(dir => ({
+      key: field + ':' + dir, label: field + (dir === 'desc' ? '  ↓ 从高到低' : '  ↑ 从低到高'),
+    })))];
+  const [field, direction] = order.split(':');
+  const metric = row => field === '可用率' ? row.rate : row.amount[0] === field ? row.amount[1] : null;
+  const filtered = rows.filter(row => matches(row, fine));
+  if (direction) filtered.sort((a, b) => {
+    const x = metric(a), y = metric(b);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return Number.isFinite(y) - Number.isFinite(x);
+    return direction === 'asc' ? x - y : y - x;
+  });
+  const shown = filtered.map(row => row.account);
   const close = () => setPanel(null);
   const add = () => { if (canCreate) setPanel({ type: 'editor' }); };
-  const clearFilters = () => { setFilter('all'); setQuery(''); };
+  const clearFilters = () => { setFine({}); setMemberships([]); setGroup('all'); setFilter('all'); setQuery(''); };
   const openAccount = (account, tab, model) => {
     if (tab === 'test') {
       if (canExecute) setPanel({ type: 'test', id: account.id, model });
@@ -331,6 +442,7 @@ export default function ODAIApp() {
     catch (err) { message.error(err.message); return; }
     setPanel(null);
     setDrawerOpen(false);
+    setQuickGroup(null);
     clearFilters();
     setActivePage('accounts');
     if (typeof window !== 'undefined' && (window.location.pathname !== '/' || window.location.hash)) {
@@ -366,6 +478,7 @@ export default function ODAIApp() {
         }
       });
       if (test) {
+        finishManual(id, result.run);
         outcome = { ...body, ...result.chat, endpoint: result.run?.details?.endpoint || endpoint };
         if (outcome.model && body.mode === 'regular') remember(id, outcome.model);
       } else if (result.run) {
@@ -373,6 +486,7 @@ export default function ODAIApp() {
         message[level](result.run.message || '签到完成');
       }
     } catch (err) {
+      if (test) finishManual(id, err.result?.run, err.message, model);
       if (test) outcome = { ...body, ...err.result?.chat, endpoint, status: 'failed', error: err.message };
       else message.error(err.message);
     } finally {
@@ -506,6 +620,13 @@ export default function ODAIApp() {
   const balance = Number(user?.balance_od || 0);
   const headerBalance = (value) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+  const wallet = <div className="sidebar-wallet"><Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
+                <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
+                <span className="sr-only">OD币余额</span>
+                <NumberTicker className="wallet-number" value={balance} format={headerBalance} blur />
+                <span className="sr-only">前往兑换</span>
+              </Button></div>;
+
   const renderAccountsView = () => {
     if (!canRead) {
       return <Result status="403" title="暂无查看权限" subTitle="请联系超级管理员为您分配查看权限" />;
@@ -514,7 +635,7 @@ export default function ODAIApp() {
       return error ? (
         <Result status="warning" title="加载失败" subTitle={error}
           extra={<Button loading={refreshing} onClick={() => refresh(true)}>重试</Button>} />
-      ) : <Card aria-busy="true"><Skeleton title={false} active avatar paragraph={{ rows: 4 }} /></Card>;
+      ) : <AccountSkeleton />;
     }
     return (
       <Flex vertical gap={16}>
@@ -527,9 +648,15 @@ export default function ODAIApp() {
         </Flex>}
         {!shown.length && !!accounts.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的账户" />}
         {!accounts.length && !canCreate && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无账户" />}
+        {isSuperadmin && quickGroup && <Suspense fallback={null}>
+          <QuickGroup quick={quickGroup} {...{accounts, apps, catalogs}} icons={data.settings.model_icons}
+            onDismiss={() => setQuickGroup(null)}
+            onSaved={() => { setQuickGroup(null); refresh(true); }} />
+        </Suspense>}
         <div className="account-grid">
           {shown.map((account) => (
-            <AccountCard key={account.id} account={account} app={appById.get(account.app)} today={data.today}
+            <AccountCard onGroup={isSuperadmin ? groupId => setQuickGroup({groupId, accountId:account.id}) : undefined}
+              groups={groupsByAccount.get(account.id)} key={account.id} account={account} app={appById.get(account.app)} today={data.today}
               row={runsById.get(account.id)} stream={streams[account.id]} catalog={catalogs[account.id]}
               icons={data.settings.model_icons} onReload={() => load(account.id, true)}
               canManageAccount={canManageAccount} canExecute={canExecute}
@@ -559,8 +686,8 @@ export default function ODAIApp() {
               onLogout={logout}
             />
           )}
-          {activePage === 'keys' && canManageKeys && <KeysPage isSuperadmin={isSuperadmin} />}
-          {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
+          {activePage === 'keys' && canManageKeys && <KeysPage icons={data?.settings?.model_icons} isSuperadmin={isSuperadmin} />}
+          {activePage === 'logs' && <LogsPage groupsByAccount={groupsByAccount} icons={data?.settings?.model_icons} isAdminView={false} isSuperadmin={isSuperadmin} />}
           {activePage === 'redeem' && <RedeemPage onBalanceChanged={updateBalance} />}
           {activePage === 'admin-settings' && isSuperadmin && data && canManageSettings && (
             <Settings
@@ -570,15 +697,15 @@ export default function ODAIApp() {
               user={user}
               canManageUsers={canManageUsers}
               onClose={() => navigate('accounts')}
-              tools={<Tools data={data} selected={selected} onFilter={setFilter} query={query} onQuery={setQuery}
+              tools={<Tools data={data} selected={selected} onFilter={id => { setFine({}); setGroup('all'); setFilter(id); }} query={query} onQuery={setQuery}
                 batch={batch} onBatch={runAll} refreshing={refreshing} onClose={() => navigate('accounts')}
                 onRefresh={() => { refresh(true); accounts.forEach((a) => load(a.id, true)); }} />}
               onSaved={() => { refresh(); loadAuth(); }}
             />
           )}
-          {activePage === 'admin-groups' && isSuperadmin && <AdminGroupsPage accounts={accounts} gateway={data?.settings.gateway} onSaved={refresh} />}
-          {activePage === 'admin-users' && isSuperadmin && <UserPermissions asPage currentUserId={user?.id} onBalanceChanged={updateBalance} />}
-          {activePage === 'admin-logs' && isSuperadmin && <LogsPage isAdminView isSuperadmin />}
+          {activePage === 'admin-groups' && isSuperadmin && <AdminGroupsPage accounts={accounts} apps={apps} catalogs={catalogs} icons={data?.settings?.model_icons} gateway={data?.settings.gateway} onSaved={refresh} />}
+          {activePage === 'admin-users' && isSuperadmin && <UserPermissions asPage onAuditChange={updateAudit} currentUserId={user?.id} onBalanceChanged={updateBalance} />}
+          {activePage === 'admin-logs' && isSuperadmin && <LogsPage groupsByAccount={groupsByAccount} icons={data?.settings?.model_icons} isAdminView isSuperadmin />}
           {activePage === 'admin-redeem' && isSuperadmin && <AdminRedeemPage />}
         </Suspense>
       </ErrorBoundary>
@@ -590,13 +717,21 @@ export default function ODAIApp() {
       {user && desktop && (
         <Layout.Sider className="app-sider" theme="light" width={216} trigger={null}>
           <div className="sider-brand">{brand}</div>
-          {menu}
+          {menu}{wallet}
         </Layout.Sider>
       )}
       <Layout className="shell-main">
         {user && (
           <Layout.Header className="app-header">
-            {desktop ? (
+            {activePage === 'accounts' ? (
+              <>
+                {!desktop && <Button type="text" className="mobile-nav-btn" icon={<MenuOutlined />}
+                  aria-label={'\u6253\u5f00\u5bfc\u822a'} aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)} />}
+                {canRead && !data && !error ? <div className="sk-apps" aria-hidden="true"><i/><i/><i/><i/></div> :
+                <AccountApps accounts={accounts} apps={apps} selected={activeGroup}
+                  choose={id => { setOrder(defaultOrder); setFine({}); setFilter('all'); setGroup(id); setQuery(''); }} />}
+              </>
+            ) : desktop ? (
               <div className="header-page-title" aria-hidden="true">{pageTitles[activePage]}</div>
             ) : (
               <>
@@ -605,23 +740,32 @@ export default function ODAIApp() {
                 <div className="brand-slot">{brand}</div>
               </>
             )}
-            <Flex align="center" className="header-account">
-              <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
-                <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
-                <span className="sr-only">OD币余额</span>
-                <NumberTicker className="wallet-number" value={balance} format={headerBalance} blur />
-                <span className="sr-only">前往兑换</span>
-              </Button>
-            </Flex>
+            {activePage === 'accounts' && <Flex align="center" gap={8} className="header-account">
+                <AccountFilters appById={appById} icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} canManageSettings={canManageSettings}
+                  groups={memberships} setGroups={setMemberships} />
+                <Dropdown trigger={['click']} placement="bottomRight"
+                  menu={{ items: sortItems, selectable: true, selectedKeys: [order], onClick: ({key}) => setOrder(key) }}>
+                  <button className="account-filter-button" data-active={order !== defaultOrder} aria-label="账户排序" title="账户排序">
+                    <SwapOutlined rotate={90} />
+                  </button>
+                </Dropdown>
+            </Flex>}
           </Layout.Header>
         )}
         {user && !desktop && (
           <Drawer title={brand} open={drawerOpen} placement="left" width="min(272px, 84vw)" rootClassName="console-drawer"
-            styles={{ body: { padding: 0, background: 'var(--sider-bg)' } }} onClose={() => setDrawerOpen(false)}>{menu}</Drawer>
+            styles={{ body: { padding: 0, background: 'var(--sider-bg)' } }} onClose={() => setDrawerOpen(false)}>{menu}{wallet}</Drawer>
         )}
         <Layout.Content className="dashboard" aria-label="ODAI 控制台">
           {user ? <h1 ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</h1> : <h1 className="sr-only">ODAI</h1>}
-          <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
+          {user?.content_audit === 'pending' && <Alert type="info" showIcon style={{marginBottom:12}}
+            message="管理员申请开启内容审计。确认后，全部 API Key 的请求、上下文、回复及客户端信息将由超管查看，最长保留 24 小时。"
+            action={<Button size="small" onClick={async()=>{
+              try { await api('/api/auth/audit-notice',{method:'POST'}); await loadAuth(); }
+              catch(err){ message.error(err.message); }
+            }}>同意并确认</Button>} />}
+          {user?.content_audit === 'active' && !isSuperadmin && <Alert type="info" style={{marginBottom:12}}
+            message="内容审计已开启 · 全部 API Key 的请求、上下文、回复与客户端信息最多保留 24 小时" />}
           {renderMainContent()}
         </Layout.Content>
       </Layout>

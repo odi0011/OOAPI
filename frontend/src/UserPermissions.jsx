@@ -7,7 +7,7 @@ import { UserOutlined, WalletOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { fmtOD } from './shared';
 
-export default function UserPermissions({ currentUserId, asPage = false, onBalanceChanged }) {
+export default function UserPermissions({ currentUserId, onAuditChange, asPage = false, onBalanceChanged }) {
   const { message } = AntApp.useApp();
   const [users, setUsers] = useState([]);
   const [meta, setMeta] = useState([]);
@@ -40,7 +40,10 @@ export default function UserPermissions({ currentUserId, asPage = false, onBalan
     try {
       const res = await api(`/api/users/${userId}`, { method: 'PATCH', body });
       setUsers((prev) => prev.map((item) => (item.id === userId ? res.user : item)));
-      message.success('权限已更新');
+      if ('content_audit' in body) {
+        if (userId === currentUserId) onAuditChange?.(res.user.content_audit);
+        message.success(res.user.content_audit === 'pending' ? '等待用户确认审计告知' : body.content_audit ? '内容审计已开启' : '内容审计已关闭');
+      } else message.success('权限已更新');
     } catch (err) {
       message.error(err.message);
     } finally {
@@ -142,6 +145,14 @@ export default function UserPermissions({ currentUserId, asPage = false, onBalan
         />
       ),
     },
+    ...(users.some(u=>u.id===currentUserId && u.role==='superadmin') ? [{
+      title:'内容审计', key:'content_audit', width:100,
+      render:(_,row)=><Flex vertical gap={4} align="start">
+        <Switch size="small" aria-label={row.username+' 内容审计'} checked={['pending','active'].includes(row.content_audit)}
+          disabled={savingId!==null} onChange={v=>patchUser(row.id,{content_audit:v})} />
+        {row.content_audit==='pending' && <Tag color="gold" bordered={false}>待确认</Tag>}
+      </Flex>
+    }] : []),
     {
       title: '状态',
       dataIndex: 'enabled',

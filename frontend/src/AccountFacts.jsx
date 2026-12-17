@@ -7,25 +7,25 @@ const { Text } = Typography;
 const amount = (value, precision = 6) => value == null ? '—' : Number(value).toLocaleString('zh-CN', { maximumFractionDigits: precision });
 const numeric = (value) => typeof value === 'number' && Number.isFinite(value);
 
-function balance(account, relay, snapshot) {
+export function accountBalance(account, relay, snapshot, format = amount) {
   const p = account.profile || {};
   const current = snapshot && { kind: 'test', details: snapshot.values, created_at: snapshot.updated_at };
   const records = [current, account.latest_test, account.latest_checkin].filter(Boolean)
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
-  if (!relay && current?.details.credits_total != null) return ['积分', amount(current.details.credits_total, 2)];
+  if (!relay && current?.details.credits_total != null) return ['积分', format(current.details.credits_total, 2)];
   for (const item of [...records, { details: p }]) {
     const d = item.details || {};
     if (relay) {
       const value = d.new_balance ?? d.newBalance ?? d.balance ?? d.remaining;
-      if (value != null) return ['余额', amount(value)];
+      if (value != null) return ['余额', format(value)];
       const unit = d.quota_per_unit || current?.details.quota_per_unit || p.quota_per_unit;
-      if (d.quota != null) return unit ? ['余额', amount(d.quota / unit)] : ['余额（额度）', amount(d.quota)];
-      if (item.kind === 'test' && d.credits != null) return ['余额', amount(d.credits)];
+      if (d.quota != null) return unit ? ['余额', format(d.quota / unit)] : ['余额（额度）', format(d.quota)];
+      if (item.kind === 'test' && d.credits != null) return ['余额', format(d.credits)];
     } else {
       const value = d.credits_total ?? d.remaining_credits ?? d.balance ?? (account.app.startsWith('trae') ? d.credits : null);
-      if (value != null) return ['积分', amount(value)];
+      if (value != null) return ['积分', format(value)];
       const earned = d.total_credits ?? d.total_reward_credits;
-      if (earned != null) return ['累计签到积分', amount(earned)];
+      if (earned != null) return ['积分', format(earned)];
     }
   }
   return [relay ? '余额' : '积分', '—'];
@@ -60,7 +60,7 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
   })();
   const credential = account.credential_hint || '—';
   const credentialValue = multiKey ? '多key调度' : credential;
-  const [balanceLabel, balanceValue] = balance(account, relay, catalog?.balance);
+  const [balanceLabel, balanceValue] = accountBalance(account, relay, catalog?.balance);
   const keyValue = !account.key_bound
     ? <Text type="danger">未绑定 Key</Text>
     : <FactorList values={keyFactors} ellipsis={!detailed} />;
@@ -97,10 +97,6 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
   ];
 
   return <Flex vertical className="account-facts" gap={9}>
-    <Flex align="center" gap={8} className="fact-account">
-      <Text type="secondary">账号</Text>{identity}
-      {relay && profile.site && profile.site !== id && <Text className="relay-site" type="secondary" ellipsis={{ tooltip: profile.site }}>{profile.site}</Text>}
-    </Flex>
     <div className={`fact-grid${relay ? ' relay-facts' : ''}`}>
       {fields.map((field) => <Flex key={field.label} vertical gap={2}>
         <Text type="secondary" className="fact-label">{field.label}</Text>

@@ -1,3 +1,4 @@
+import { KeyCopy } from './KeyCopy';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Alert, App as AntApp, Button, Flex, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tabs, Tag, Typography,
@@ -14,7 +15,7 @@ export default function UserKeysModal({ open, onClose }) {
   const [loading, setLoading] = useState(false);
   const [editing, setEditing] = useState(null);
   const [saving, setSaving] = useState(false);
-  const [createdRawKey, setCreatedRawKey] = useState('');
+
   const [form] = Form.useForm();
 
   const load = useCallback(async () => {
@@ -85,9 +86,8 @@ export default function UserKeysModal({ open, onClose }) {
         await api(`/api/my/keys/${editing.id}`, { method: 'PATCH', body: payload });
         message.success('API Key 已更新');
       } else {
-        const res = await api('/api/my/keys', { method: 'POST', body: payload });
-        setCreatedRawKey(res.raw_key || '');
-        message.success('API Key 已创建，请立即保存明文密钥');
+        await api('/api/my/keys', { method: 'POST', body: {...payload, masked_only:true} });
+        message.success('API Key 已创建');
       }
       setEditing(null);
       load();
@@ -144,17 +144,6 @@ export default function UserKeysModal({ open, onClose }) {
       onCancel={onClose}
       destroyOnHidden
     >
-      {createdRawKey && (
-        <Alert
-          type="success"
-          showIcon
-          closable
-          onClose={() => setCreatedRawKey('')}
-          style={{ marginBottom: 12 }}
-          message="新 API Key 已生成（明文仅显示一次，请立即复制保存）"
-          description={<Typography.Paragraph copyable code style={{ marginBottom: 0 }}>{createdRawKey}</Typography.Paragraph>}
-        />
-      )}
       <Tabs
         items={[
           {
@@ -195,7 +184,7 @@ export default function UserKeysModal({ open, onClose }) {
                             <Tag color="blue" bordered={false}>{k.group_name}</Tag>
                             {!k.enabled && <Tag bordered={false}>已停用</Tag>}
                           </Space>
-                          <Typography.Text type="secondary" code>{k.key_prefix}</Typography.Text>
+                          <KeyCopy item={k} />
                         </Flex>
                       ),
                     },
