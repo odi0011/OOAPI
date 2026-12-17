@@ -1,214 +1,198 @@
-import { useCallback, useEffect, useState } from 'react';
-import {
-  App, Avatar, Badge, Button, Card, Col, Divider, Flex, Form, Input, Row, Space, Spin, Tag, Typography,
-} from 'antd';
-import {
-  KeyOutlined, LogoutOutlined, SaveOutlined, UserOutlined, WalletOutlined,
-} from '@ant-design/icons';
+import { useEffect, useId, useState } from 'react';
+import { App, Avatar, Button, Form, Input, Spin, Tag } from 'antd';
+import { LogoutOutlined, SafetyOutlined, UserOutlined } from '@ant-design/icons';
 import { api } from './api';
-import { fmtOD } from './shared';
-import { AnimatedNumber } from './wallet';
 import AvatarPicker from './AvatarPicker';
+import './profile-page.css';
 
-const { Title, Text } = Typography;
+const usernameRule = {
+  pattern: /^[A-Za-z0-9_.-]{3,32}$/,
+  message: '需为 3–32 位字母、数字、点、横线或下划线',
+};
 
-function Metric({ label, value, hint, formatter = fmtOD }) {
+function PanelHeading({ id, icon, title, description }) {
   return (
-    <Card size="small" className="profile-metric" bordered={false}>
-      <Text type="secondary" className="profile-metric-label">{label}</Text>
-      <div className="profile-metric-value"><AnimatedNumber value={value} formatter={formatter} /></div>
-      {hint && <Text type="secondary" className="profile-metric-hint">{hint}</Text>}
-    </Card>
+    <div className="od-profile-panel-heading">
+      <span className="od-profile-panel-icon" aria-hidden="true">{icon}</span>
+      <div>
+        <h3 id={id}>{title}</h3>
+        <p>{description}</p>
+      </div>
+    </div>
   );
 }
 
-export function ProfilePage({ user, avatarLibrary = [], avatarCount = 6, onUserUpdated, onLogout, onNavigate, canManageKeys, wallet }) {
+export function ProfilePage({ user, avatarLibrary = [], avatarCount = 6, onUserUpdated, onLogout }) {
   const { message } = App.useApp();
+  const [profileForm] = Form.useForm();
+  const [passwordForm] = Form.useForm();
+  const [savedUser, setSavedUser] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [summary, setSummary] = useState(null);
-  const [saving, setSaving] = useState(false);
+  const [saving, setSaving] = useState(null);
   const [selectedAvatar, setSelectedAvatar] = useState(user?.avatar || '');
-  const [form] = Form.useForm();
+  const [showAvatarPicker, setShowAvatarPicker] = useState(false);
+  const id = useId();
+  const accountId = user?.id;
 
-  const load = useCallback(async () => {
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
-    try {
-      const data = await api('/api/me/summary');
-      setSummary(data);
-      const u = data.user || user;
-      setSelectedAvatar(u?.avatar || '');
-      form.setFieldsValue({
-        username: u?.username || '',
-        email: u?.email || '',
-        current_password: '',
-        new_password: '',
-        confirm_password: '',
-      });
-    } catch (err) {
-      message.error(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [form, user.id, message]);
-
-  useEffect(() => { load(); }, [load]);
-
-  const handleSaveProfile = async (values) => {
-    setSaving(true);
-    try {
-      const payload = {
-        avatar: selectedAvatar || undefined,
-        username: values.username?.trim(),
-        email: values.email?.trim() ?? '',
-      };
-      if (values.new_password) {
-        payload.current_password = values.current_password || '';
-        payload.new_password = values.new_password;
+    setSavedUser(null);
+    setShowAvatarPicker(false);
+    passwordForm.resetFields();
+    (async () => {
+      let nextUser = user;
+      try {
+        const data = await api('/api/me/summary');
+        nextUser = data?.user || user;
+      } catch (err) {
+        if (!cancelled) message.error(err.message);
+      } finally {
+        if (!cancelled) {
+          setSavedUser(nextUser);
+          setSelectedAvatar(nextUser?.avatar || '');
+          profileForm.setFieldsValue({ username: nextUser?.username || '', email: nextUser?.email || '' });
+          setLoading(false);
+        }
       }
+    })();
+    return () => { cancelled = true; };
+    // Only reload when switching accounts; wallet and in-session user refreshes must not clear edits.
+  }, [accountId, message, profileForm, passwordForm]);
+
+  const u = savedUser || user || {};
+  const pending = saving !== null;
+  const canChooseAvatar = avatarLibrary.length > 0 && avatarCount > 0;
+  const isSuperadmin = u.role === 'superadmin';
+
+  const saveProfile = async (values) => {
+    setSaving('profile');
+    const payload = {
+      username: values.username.trim(),
+      email: values.email?.trim() ?? '',
+      avatar: selectedAvatar || undefined,
+    };
+    try {
       const res = await api('/api/auth/profile', { method: 'PATCH', body: payload });
-      if (res?.user && onUserUpdated) onUserUpdated(res.user);
-      form.setFieldsValue({ current_password: '', new_password: '', confirm_password: '' });
-      message.success(values.new_password ? '密码已更新，其他设备需重新登录' : '个人信息已更新');
-      load();
+      const updated = res?.user || { ...u, ...payload, avatar: selectedAvatar };
+      setSavedUser(updated);
+      setSelectedAvatar(updated.avatar || '');
+      setShowAvatarPicker(false);
+      profileForm.setFieldsValue({ username: updated.username || '', email: updated.email || '' });
+      if (res?.user) onUserUpdated?.(res.user);
+      message.success('个人资料已更新');
     } catch (err) {
       message.error(err.message);
     } finally {
-      setSaving(false);
+      setSaving(null);
     }
   };
 
-  if (loading && !summary) {
-    return <Flex justify="center" style={{ padding: 64 }}><Spin size="large" /></Flex>;
-  }
-
-  const u = summary?.user || user || {};
-  const live = wallet?.totals;
-  const currency = live?.currency_name || summary?.currency_name || 'OD币';
-  const balance = live?.balance_od ?? summary?.balance_od ?? u.balance_od ?? 0;
-  const redeemed = live?.total_redeemed_od ?? summary?.total_redeemed_od ?? 0;
-  const spent = live?.total_spent_od ?? summary?.total_spent_od ?? 0;
-  const keyCount = live?.key_count ?? summary?.key_count ?? 0;
-  const prefix = summary?.gateway?.api_prefix || '/v1';
-  const integrated = Boolean(wallet?.connected);
+  const savePassword = async ({ current_password, new_password }) => {
+    setSaving('password');
+    try {
+      const res = await api('/api/auth/profile', { method: 'PATCH', body: { current_password, new_password } });
+      if (res?.user) {
+        setSavedUser(res.user);
+        onUserUpdated?.(res.user);
+      }
+      passwordForm.resetFields();
+      message.success('密码已更新，其他设备需重新登录');
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setSaving(null);
+    }
+  };
 
   return (
-    <Flex vertical gap={16} className="profile-page">
-      <Card className="profile-hero" bordered={false}>
-        <div className="profile-hero-orb orb-a" aria-hidden="true" />
-        <div className="profile-hero-orb orb-b" aria-hidden="true" />
-        <Flex className="profile-hero-main" justify="space-between" align="center" wrap="wrap" gap={20}>
-          <Flex align="center" gap={16} style={{ minWidth: 0 }}>
-            <div className="profile-avatar-wrap">
-              <Avatar size={66} alt="" src={u.avatar || undefined} icon={!u.avatar ? <UserOutlined aria-hidden /> : undefined} />
-              <span className={`profile-presence${integrated ? ' is-live' : ''}`} aria-hidden="true" />
+    <div className="od-profile" aria-busy={loading}>
+      <section className="od-profile-identity" aria-labelledby={id + '-identity'}>
+        <div className="od-profile-person">
+          <Avatar className="od-profile-avatar" size={54} alt="" src={u.avatar || undefined}
+            icon={!u.avatar ? <UserOutlined aria-hidden="true" /> : undefined} />
+          <div className="od-profile-person-copy">
+            <div className="od-profile-person-title">
+              <h2 id={id + '-identity'}>{u.username || '用户资料'}</h2>
+              {u.role && <Tag color={isSuperadmin ? 'gold' : 'blue'} bordered={false}>
+                {isSuperadmin ? '超级管理员' : '普通用户'}
+              </Tag>}
             </div>
-            <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-              <Text className="profile-eyebrow">ODAI · PERSONAL CONSOLE</Text>
-              <Flex align="center" gap={8} wrap>
-                <Title level={2} className="profile-username">{u.username}</Title>
-                <Tag color={u.role === 'superadmin' ? 'gold' : 'blue'} bordered={false}>
-                  {u.role === 'superadmin' ? '超级管理员' : '普通用户'}
-                </Tag>
-              </Flex>
-              <Text className="profile-meta">{u.email || '未绑定邮箱'} · 注册于 {u.created_at || '—'}</Text>
-            </div>
-          </Flex>
-
-          <div className="profile-wallet">
-            <Flex align="center" gap={8} wrap>
-              <span className="profile-wallet-icon" aria-hidden="true"><WalletOutlined /></span>
-              <Text className="profile-wallet-label">实时余额</Text>
-              <Badge status={integrated ? 'success' : 'default'}
-                text={<span className="profile-sync">{integrated ? '实时同步中' : '正在连接同步'}</span>} />
-            </Flex>
-            <div className="profile-wallet-value">
-              <AnimatedNumber value={Number(balance || 0)} formatter={fmtOD} />
-              <span>{currency}</span>
-            </div>
-            <Space wrap className="profile-actions">
-              <Button type="primary" icon={<WalletOutlined aria-hidden />} onClick={() => onNavigate?.('redeem')}>
-                去兑换 {currency}
-              </Button>
-              {canManageKeys && <Button icon={<KeyOutlined aria-hidden />} onClick={() => onNavigate?.('keys')}>
-                管理 API Key
-              </Button>}
-              <Button danger icon={<LogoutOutlined aria-hidden />} onClick={onLogout}>退出登录</Button>
-            </Space>
+            {u.created_at && <p>注册于 {u.created_at}</p>}
           </div>
-        </Flex>
-      </Card>
+        </div>
+        <Button className="od-profile-logout" icon={<LogoutOutlined aria-hidden="true" />}
+          onClick={onLogout} disabled={!onLogout || pending}>退出登录</Button>
+      </section>
 
-      <Row gutter={[14, 14]} className="profile-stats">
-        <Col xs={12} lg={6}>
-          <Metric label={`累计兑换 (${currency})`} value={redeemed} hint="包含全部历史兑换" />
-        </Col>
-        <Col xs={12} lg={6}>
-          <Metric label={`累计消费 (${currency})`} value={spent} hint="包含已删除 Key 的消费" />
-        </Col>
-        <Col xs={12} lg={6}>
-          <Metric label="名下 API Key" value={keyCount} formatter={(v) => `${Math.round(v).toLocaleString('zh-CN')} 个`} hint="实时更新数量" />
-        </Col>
-        <Col xs={12} lg={6}>
-          <Card size="small" className="profile-metric profile-gateway" bordered={false}>
-            <Text type="secondary" className="profile-metric-label">统一网关入口</Text>
-            <div className="profile-prefix"><Text code copyable>{prefix}</Text></div>
-            <Text type="secondary" className="profile-metric-hint">OpenAI / Claude / Gemini 适配</Text>
-          </Card>
-        </Col>
-      </Row>
-
-      <Card title="基本资料与账号安全" size="small" className="profile-form-card">
-        <Form form={form} layout="vertical" onFinish={handleSaveProfile}>
-          <Row gutter={[18, 4]} align="top">
-            <Col xs={24} md={9}>
-              <Form.Item>
-                <AvatarPicker library={avatarLibrary} count={avatarCount} value={selectedAvatar}
-                  onChange={setSelectedAvatar} disabled={saving} />
+      <Spin spinning={loading} tip="正在加载资料…">
+        <div className="od-profile-forms">
+          <section className="od-profile-panel" aria-labelledby={id + '-profile'}>
+            <PanelHeading id={id + '-profile'} icon={<UserOutlined />} title="基本资料"
+              description="修改头像、用户名和绑定邮箱。" />
+            <Form name="personal-profile" form={profileForm} layout="vertical" onFinish={saveProfile}
+              disabled={loading || pending} requiredMark={false} className="od-profile-form">
+              <div className="od-profile-avatar-row">
+                <Avatar className="od-profile-avatar" size={40} alt="" src={selectedAvatar || undefined}
+                  icon={!selectedAvatar ? <UserOutlined aria-hidden="true" /> : undefined} />
+                <Button htmlType="button" aria-expanded={showAvatarPicker} aria-controls={id + '-avatar-options'}
+                  disabled={!canChooseAvatar || loading || pending}
+                  onClick={() => setShowAvatarPicker((open) => !open)}>
+                  {showAvatarPicker ? '收起头像' : '更换头像'}
+                </Button>
+              </div>
+              <div id={id + '-avatar-options'} hidden={!showAvatarPicker}>
+                {showAvatarPicker && (
+                  <AvatarPicker library={avatarLibrary} count={avatarCount} value={selectedAvatar}
+                    onChange={setSelectedAvatar} disabled={loading || pending} />
+                )}
+              </div>
+              <Form.Item label="用户名" name="username" rules={[
+                { required: true, message: '请输入用户名' }, usernameRule,
+              ]}>
+                <Input placeholder="输入用户名" autoComplete="username" />
               </Form.Item>
-            </Col>
-            <Col xs={24} md={15}>
-              <Row gutter={12}>
-                <Col xs={24} sm={12}>
-                  <Form.Item label="用户名" name="username"
-                    rules={[{ required: true, message: '请输入用户名' },
-                      { pattern: /^[A-Za-z0-9_.-]{3,32}$/, message: '需为 3–32 位字母、数字、点、横线或下划线' }]}>
-                    <Input placeholder="3–32 位字母/数字/点/横线/下划线" autoComplete="username" />
-                  </Form.Item>
-                </Col>
-                <Col xs={24} sm={12}>
-                  <Form.Item label="绑定邮箱" name="email" rules={[{ type: 'email', max: 200, message: '请输入有效的邮箱地址' }]}>
-                    <Input placeholder="name@example.com（可留空）" autoComplete="email" />
-                  </Form.Item>
-                </Col>
-              </Row>
-              <Divider orientation="left" plain className="profile-divider">修改密码（留空则不修改）</Divider>
-              <Row gutter={12}>
-                <Col xs={24} sm={8}>
-                  <Form.Item label="原密码" name="current_password" dependencies={['new_password']}
-                    rules={[({ getFieldValue }) => ({ required: !!getFieldValue('new_password'), message: '请填写原密码' })]}>
-                    <Input.Password placeholder="修改密码时必填" autoComplete="current-password" />
-                  </Form.Item>
-                </Col>
-                <Col xs={24} sm={8}>
-                  <Form.Item label="新密码" name="new_password" rules={[{ min: 6, max: 128, message: '请输入 6–128 位密码' }]}>
-                    <Input.Password placeholder="6–128 位新密码" autoComplete="new-password" />
-                  </Form.Item>
-                </Col>
-                <Col xs={24} sm={8}>
-                  <Form.Item label="确认新密码" name="confirm_password" dependencies={['new_password']}
-                    rules={[({ getFieldValue }) => ({ validator: (_, value) => (value || '') === (getFieldValue('new_password') || '')
-                      ? Promise.resolve() : Promise.reject(new Error('两次输入的新密码不一致')) })]}>
-                    <Input.Password placeholder="再次输入新密码" autoComplete="new-password" />
-                  </Form.Item>
-                </Col>
-              </Row>
-            </Col>
-          </Row>
-          <Button type="primary" htmlType="submit" icon={<SaveOutlined aria-hidden />} loading={saving}>
-            保存个人信息
-          </Button>
-        </Form>
-      </Card>
-    </Flex>
+              <Form.Item label="绑定邮箱" name="email"
+                rules={[{ type: 'email', max: 200, message: '请输入有效的邮箱地址' }]}>
+                <Input type="email" placeholder="输入邮箱地址" autoComplete="email" />
+              </Form.Item>
+              <div className="od-profile-submit">
+                <Button type="primary" htmlType="submit" loading={saving === 'profile'}>保存资料</Button>
+              </div>
+            </Form>
+          </section>
+
+          <section className="od-profile-panel" aria-labelledby={id + '-password'}>
+            <PanelHeading id={id + '-password'} icon={<SafetyOutlined />} title="修改密码"
+              description="通过当前密码验证身份。" />
+            <Form name="personal-password" form={passwordForm} layout="vertical" onFinish={savePassword}
+              disabled={loading || pending} requiredMark={false} className="od-profile-form">
+              <Form.Item label="当前密码" name="current_password"
+                rules={[{ required: true, message: '请输入当前密码' }]}>
+                <Input.Password placeholder="输入当前登录密码" autoComplete="current-password" />
+              </Form.Item>
+              <Form.Item label="新密码" name="new_password" rules={[
+                { required: true, message: '请输入新密码' },
+                { min: 6, max: 128, message: '请输入 6–128 位密码' },
+              ]}>
+                <Input.Password placeholder="6–128 位字符" autoComplete="new-password" />
+              </Form.Item>
+              <Form.Item label="确认新密码" name="confirm_password" dependencies={['new_password']} rules={[
+                { required: true, message: '请再次输入新密码' },
+                ({ getFieldValue }) => ({
+                  validator: (_, value) => !value || value === getFieldValue('new_password')
+                    ? Promise.resolve() : Promise.reject(new Error('两次输入的新密码不一致')),
+                }),
+              ]}>
+                <Input.Password placeholder="再次输入新密码" autoComplete="new-password" />
+              </Form.Item>
+              <div className="od-profile-submit">
+                <Button type="primary" htmlType="submit" loading={saving === 'password'}>更新密码</Button>
+              </div>
+            </Form>
+          </section>
+        </div>
+      </Spin>
+    </div>
   );
 }
