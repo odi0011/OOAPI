@@ -371,12 +371,17 @@ def select_candidates(
         # 1) 若 Key 设定了首选价且非统一计价，首选账户置顶；
         # 2) 若开启分组统一计价（价格统一但底层各账户成本不统一），后台优先路由给真实成本最低且健康的账户；
         # 3) 否则默认优先路由给对外销售价最低的最优解账户。
-        def _smart_key(pair: tuple[dict[str, Any], AccountHealth]) -> tuple[bool, int, bool, float, int, float]:
+        def _smart_key(pair: tuple[dict[str, Any], AccountHealth]):
             m, h = pair
             aid = int(m["account_id"])
             price_metric = metrics.get(aid, 0.0)
             score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
-            return (bool(h.consecutive_errors), _pref_rank(aid), delay(h) > 10000, round(price_metric, 6), -m["priority"], -score)
+            # Prefer a configured API relay for translated agent tool requests.
+            # Explicit key preferences and group routing policies still apply.
+            translated_tools = scope and scope[0] in ('claude','openai_responses') and scope[3]
+            compat_rank = int(bool(translated_tools and m['app'] not in db.RELAY_APPS))
+            return (bool(h.consecutive_errors), _pref_rank(aid), compat_rank, delay(h) > 10000,
+                    round(price_metric, 6), -m["priority"], -score)
 
         pool.sort(key=_smart_key)
 
