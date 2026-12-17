@@ -46,6 +46,117 @@ class ConsoleTest(unittest.TestCase):
         with patch.object(providers, '_zcode_get', return_value={'plans': []}):
             self.assertNotIn('credits_total', main.api_balance(self.aid, refresh=True)['values'])
 
+    def test_key_change_group(self):
+        key = self.key()
+        other = gateway_db.create_group({"name":"other", "visibility":"public"})
+        private = gateway_db.create_group({"name":"private", "visibility":"exclusive"})
+        def move(g):
+            return gateway_db.update_gateway_key(key["id"], {"group_id":g["id"], "allowed_models":["demo"]}, user_id=self.uid)
+        with self.assertRaises(ValueError):
+            move(private)
+        saved = move(other)
+        self.assertEqual(saved["group_id"], other["id"])
+        self.assertEqual(saved["allowed_models"], ["demo"])
+        self.assertEqual(main.api_my_groups({"role":"user","id":self.uid})["group_apps"][self.gid][0]["id"], "zcode")
+
+    def test_owner_copy(self):
+        key, raw = gateway_db.create_gateway_key(self.uid, {"name":"demo","group_id":self.gid})
+        self.assertTrue(key["can_copy"])
+        self.assertEqual(gateway_db.owner_key_copy(key["id"], self.uid), raw)
+        self.assertIsNone(gateway_db.owner_key_copy(key["id"], self.admin["id"]))
+        self.assertNotIn(raw, str(gateway_db.list_gateway_keys(user_id=self.uid)))
+        with db.db() as conn:
+            conn.execute("UPDATE gateway_keys SET sealed_key=NULL WHERE id=?", (key["id"],))
+        self.assertIsNone(gateway_db.owner_key_copy(key["id"], self.uid))
+        self.assertFalse(gateway_db.list_gateway_keys(user_id=self.uid)[0]["can_copy"])
+
+    def test_user_audit_scope(self):
+        from fastapi import HTTPException
+        def issue():
+            return gateway_db.create_gateway_key(self.uid,dict(group_id=self.gid,name="test",trace_enabled=True))[1]
+        first = issue()
+        viewer = {"role":"viewer","id":self.uid}
+        patch = main.UserPatchBody(content_audit=True)
+        with self.assertRaises(HTTPException):
+            main.api_update_user(self.uid,patch,viewer)
+        main.api_update_user(self.uid,patch,self.admin)
+        self.assertFalse(gateway_db.lookup_gateway_key(first)["trace_enabled"])
+        main.acknowledge_audit(viewer)
+        keys = [first,issue()]
+        for raw in keys:
+            self.assertTrue(gateway_db.lookup_gateway_key(raw)["trace_enabled"])
+        main.api_update_user(self.uid,main.UserPatchBody(content_audit=False),self.admin)
+        main.acknowledge_audit(viewer)
+        for raw in keys:
+            self.assertFalse(gateway_db.lookup_gateway_key(raw)["trace_enabled"])
+
+    def test_private_trace(self):
+        from app import trace_store
+        from fastapi import Request
+        from fastapi.responses import JSONResponse, StreamingResponse
+        uid = self.admin["id"]
+        key, raw = gateway_db.create_gateway_key(uid, dict(group_id=self.gid,name="test",trace_enabled=True),is_superadmin=True)
+        self.assertFalse(gateway_db.lookup_gateway_key(raw)["trace_enabled"])
+        main.api_update_user(uid,main.UserPatchBody(content_audit=True),self.admin)
+        info = gateway_db.lookup_gateway_key(raw)
+        self.assertTrue(info["trace_enabled"])
+        info["_log_id"] = gateway_db.record_usage(key_id=key["id"],user_id=uid,group_id=self.gid,
+            account_id=self.aid,protocol="openai",model="example",native_model="example-native",native_app="zcode",
+            prompt_tokens=1,completion_tokens=1)
+        item, = gateway_db.list_usage_logs(user_id=uid)
+        self.assertEqual(item["native_model"],"example-native")
+        self.assertTrue(item["native_icon"])
+        request=Request({"type":"http","method":"POST","headers":[(b"authorization",b"private"),(b"user-agent",b"demo")]})
+        response=JSONResponse({"text":"hello"})
+        trace_store.attach(response,dict(info,trace_enabled=False),{},request)
+        self.assertTrue(trace_store._jobs.empty())
+        trace_store.attach(response,info,{"password":"private","messages":["hello"]},request)
+        trace_store._save(*trace_store._jobs.get_nowait())
+        trace_store._jobs.task_done()
+        from app import platform_api
+        from fastapi import HTTPException
+        with self.assertRaises(HTTPException):
+            platform_api._require_superadmin({"role":"viewer"})
+        saved=trace_store.read_admin(item["id"])
+        self.assertNotIn("private",str(saved))
+        self.assertEqual(saved["response"]["text"],"hello")
+        self.assertEqual(saved["client"]["user-agent"],"demo")
+        async def pieces():
+            yield 'data: {"text":"one"}'
+            yield 'data: [DONE]'
+        async def consume():
+            stream=trace_store.attach(StreamingResponse(pieces()),info,{},request)
+            return [chunk async for chunk in stream.body_iterator]
+        self.assertEqual(len(asyncio.run(consume())),2)
+        trace_store._save(*trace_store._jobs.get_nowait())
+        trace_store._jobs.task_done()
+        self.assertEqual(trace_store.read_admin(item["id"])["response"][0]["text"],"one")
+
+    def test_log_fields(self):
+        k = self.key()
+        gateway_db.record_usage(key_id=k["id"], user_id=self.uid, group_id=self.gid, account_id=self.aid,
+            protocol="openai_responses", model="demo", prompt_tokens=10, completion_tokens=2,
+            endpoint="/v1/responses", is_stream=True, client_ip="192.0.2.1",
+            reasoning_effort=gateway_api._effort({"reasoning":{"effort":"high"}}))
+        row, = gateway_db.list_usage_logs(user_id=self.uid, is_superadmin=False)
+        self.assertEqual((row["endpoint"],row["is_stream"],row["reasoning_effort"],row["client_ip"]),
+                         ("/v1/responses",1,"high","192.0.2.1"))
+        self.assertNotIn("upstream_cost_od",row)
+        self.assertNotIn("client_ip",gateway_db.list_usage_logs(is_superadmin=False)[0])
+        self.assertEqual(gateway_api._effort({"reasoning_effort":"unknown"}),"")
+
+    def test_card_visibility_is_not_gateway_access(self):
+        viewer = {"role":"viewer","id":self.uid,"permissions":["accounts:read"]}
+        def ids(user):
+            return {g["id"] for g in main._overview(user)["card_groups"]}
+        private = gateway_db.create_group({"name":"exclusive","visibility":"exclusive",
+            "members":[{"account_id":self.aid}]})["id"]
+        self.assertEqual(ids(viewer),{self.gid,private})
+        self.assertFalse(gateway_db.user_can_access_group(private,self.uid,False))
+        gateway_db.update_group(private,{"enabled":False})
+        self.assertEqual(ids(viewer),{self.gid})
+        self.assertIn(private,ids(self.admin))
+
     def test_key_contract(self):
         key = self.key(quota_limit_od=0, rpm_limit=0)
         self.assertIsNone(key['quota_limit_od'])

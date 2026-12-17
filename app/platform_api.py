@@ -81,6 +81,13 @@ def api_my_logs(
     return {"audit_logs": audit_items, "usage_logs": usage_items}
 
 
+@router.get("/api/admin/logs/{log_id}/trace")
+def test_trace(log_id: int, user: dict = Depends(_require_superadmin)):
+    from . import trace_store
+    from fastapi.responses import JSONResponse
+    return JSONResponse({"trace":trace_store.read_admin(log_id)}, headers={"Cache-Control":"no-store"})
+
+
 @router.get("/api/admin/logs")
 def api_admin_logs(
     category: str = Query(default="all"),
@@ -102,7 +109,16 @@ def api_admin_logs(
         if cat in (None, "usage")
         else []
     )
-    return {"audit_logs": audit_items, "usage_logs": usage_items}
+    ids = {item["user_id"] for item in audit_items + usage_items if item.get("user_id")}
+    avatars = {}
+    if ids:
+        with db.db() as conn:
+            for uid, avatar in conn.execute(
+                "SELECT id, avatar FROM users WHERE id IN (" + ",".join("?" for _ in ids) + ")", tuple(ids)
+            ):
+                if avatar:
+                    avatars[uid] = avatar
+    return {"audit_logs": audit_items, "usage_logs": usage_items, "avatars": avatars}
 
 
 # ---------------------------------------------------------------------------
@@ -316,12 +332,24 @@ def api_save_account_billing(
 @router.get("/api/groups/{group_id}/model-pricing")
 def api_group_model_pricing(
     group_id: int,
+    warm: bool = False,
     key_id: int | None = Query(default=None),
     user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
 ) -> dict[str, Any]:
     is_admin = user["role"] == "superadmin"
     if not gateway_db.user_can_access_group(group_id, user["id"], is_admin):
         raise HTTPException(status_code=403, detail="无权访问该分组")
+    if warm:
+        from concurrent.futures import ThreadPoolExecutor
+        group = gateway_db.get_group(group_id) or {}
+        missing = [m["account_id"] for m in group.get("members", [])
+                   if m["enabled"] and not m.get("model_routes")
+                   and chat.cached_model_ids(m["account_id"]) is None]
+        if missing:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                jobs = [pool.submit(chat.fetch_models_for_account, aid) for aid in missing]
+                for job in jobs:
+                    job.exception()  # Keep the available models if one provider fails.
     key_prefs: dict[str, int] = {}
     if key_id is not None:
         keys = gateway_db.list_gateway_keys(user_id=None if is_admin else user["id"])

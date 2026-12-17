@@ -11,7 +11,7 @@ import time
 import traceback
 from typing import Any, Iterator
 
-from . import chat, db, providers
+from . import chat, db, providers, test_feed
 
 log = logging.getLogger("signin_panel.service")
 
@@ -148,7 +148,7 @@ def _emit_chunks(progress: Any, message: str) -> None:
         time.sleep(0.012)
 
 
-def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str, Any], metrics: dict[str, Any]) -> dict[str, Any]:
+def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str, Any], metrics: dict[str, Any], progress=None) -> dict[str, Any]:
     account_id = secret["id"]
     prompt = rule.get("prompt") or settings["chat_prompt"]
     model = rule.get("model") or secret["profile"].get("selected_model")
@@ -157,12 +157,16 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
         if not model:
             model = chat.fetch_models_for_account(account_id)[0]["id"]
             details["model"] = model
+        if progress:
+            progress({"type":"model", "model":model})
         pieces = []
         for event in chat.chat_stream_for_account(account_id, model, prompt):
             if event["type"] == "request":
                 metrics["requests"] = metrics.get("requests", 0) + 1
             elif event["type"] == "delta":
                 pieces.append(event["text"])
+                if progress:
+                    progress({"type":"chunk", "text":event["text"]})
             elif event["type"] == "usage":
                 details["metrics"] = {"tokens": event.get("tokens"), "credits": event.get("credits"), "requests": 1}
         response = "".join(pieces).strip()
@@ -219,7 +223,7 @@ def _run_with_risk(
         try:
             if kind == "test" and rule.get("test_type") == "model":
                 with chat.job_transport(proxy, timeout):
-                    outcome = _model_test(secret, settings, rule, metrics)
+                    outcome = _model_test(secret, settings, rule, metrics, progress)
                 break
             outcome = providers.run_provider(
                 kind,
@@ -360,7 +364,8 @@ def run_account_job(
                     "metrics": {"tokens": 0, "requests": 0, "bytes": 0, "latency_ms": 0},
                 },
             }
-            _emit_chunks(progress, message)
+            if trigger != "schedule":
+                _emit_chunks(progress, message)
             duration_ms = int((time.monotonic() - started_monotonic) * 1000)
             run = db.insert_run(
                 account_id,
@@ -415,7 +420,8 @@ def run_account_job(
                 details["recovery"] = "风控冷却中，可在详情中重置设备或等待冷却结束"
         outcome["message"] = display_message
 
-        _emit_chunks(progress, display_message)
+        if run_kind != "chat" and trigger != "schedule":
+            _emit_chunks(progress, display_message)
         duration_ms = int((time.monotonic() - started_monotonic) * 1000)
         details["duration_ms"] = duration_ms
         details["finished_ts"] = time.time()
@@ -441,6 +447,32 @@ def run_account_job(
         return run
 
 
+def _broadcast_test(aid, trigger):
+    preview = ""
+    model = None
+    run = None
+
+    def progress(event):
+        nonlocal preview, model
+        if event.get("type") == "model":
+            model = event["model"]
+        elif event.get("stage") == "attempt":
+            preview = ""
+        elif event.get("type") == "chunk" and len(preview) < 400:
+            preview += str(event.get("text") or "")[:400-len(preview)]
+        else:
+            return
+        test_feed.publish(aid, preview, model=model)
+
+    test_feed.publish(aid, "")
+    try:
+        run = run_account_job(aid, "test", trigger, progress=progress)
+    finally:
+        run = run or {}
+        response = (run.get("details") or {}).get("response") if run.get("status") != "failed" else None
+        test_feed.publish(aid, str(response or run.get("message") or "测试未完成"), True, run.get("id"), model or (run.get("details") or {}).get("model"))
+
+
 def run_accounts_async(
     account_ids: list[int], kind: str, trigger: str = "manual"
 ) -> int:
@@ -457,7 +489,10 @@ def run_accounts_async(
     def _worker(app_ids: list[int]) -> None:
         for aid in app_ids:
             try:
-                run_account_job(aid, kind, trigger)
+                if kind == "test":
+                    _broadcast_test(aid, trigger)
+                else:
+                    run_account_job(aid, kind, trigger)
             except Exception as exc:  # 清理阶段兜底
                 log.error("后台任务异常 account=%s kind=%s: %s", aid, kind, exc)
 

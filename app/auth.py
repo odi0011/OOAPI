@@ -116,6 +116,7 @@ def _row_to_user(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": int(row["id"]),
         "username": row["username"],
+        "content_audit": row["content_audit"] if "content_audit" in keys else "off",
         "avatar": (row["avatar"] if "avatar" in keys else "") or "",
         "email": (row["email"] if "email" in keys else "") or "",
         "balance_od": round(float(row["balance_od"] or 0), 8) if "balance_od" in keys else 0.0,
@@ -476,6 +477,7 @@ def update_user(
     role: str | None = None,
     permissions: list[str] | None = None,
     enabled: bool | None = None,
+    content_audit: str | None = None,
 ) -> dict[str, Any]:
     with db.db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -506,6 +508,10 @@ def update_user(
             "UPDATE users SET role = ?, permissions = ?, enabled = ?, updated_at = ? WHERE id = ?",
             (new_role, json.dumps(new_perms), 1 if new_enabled else 0, db.now_str(), user_id),
         )
+        if content_audit is not None:
+            if content_audit not in ("off", "pending", "active"):
+                raise ValueError("无效的审计状态")
+            conn.execute("UPDATE users SET content_audit=? WHERE id=?", (content_audit,user_id))
         if not new_enabled:
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()

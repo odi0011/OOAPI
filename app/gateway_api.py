@@ -13,7 +13,7 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
+from . import trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
 
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
@@ -258,6 +258,7 @@ async def _execute_nonstream(
     candidates = await _candidates(req, key_info)
     last_err: Exception | None = None
     req_id = proto.new_req_id()
+    last_route = {}
 
     for member in candidates:
         aid = member["account_id"]
@@ -267,6 +268,7 @@ async def _execute_nonstream(
         t0 = time.monotonic()
         pending = False
         native = _upstream_request(req, member)
+        last_route = dict(native_model=native.model, native_app=secret["app"])
         credits = None
         reasoning = ''
         try:
@@ -308,8 +310,9 @@ async def _execute_nonstream(
             )
             cost_od = bill["sale_cost_od"]
             router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=latency_ms)
-            gateway_db.record_usage(
-                request_id=req_id,
+            key_info["_log_id"] = gateway_db.record_usage(
+                endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
+                native_model=native.model, native_app=secret["app"], request_id=req_id,
                 key_id=key_info["id"],
                 user_id=key_info["user_id"],
                 group_id=key_info["group_id"],
@@ -341,6 +344,7 @@ async def _execute_nonstream(
             else:
                 body = proto.format_openai_chat(req_id, req.model, text, usage, tool_calls=tool_calls, finish_reason=finish,
                                                 reasoning_content=reasoning if req.protocol == 'openai' else '')
+            key_info["_reply"] = text
             return JSONResponse(body, headers={"X-ODAI-Cost-OD": f"{cost_od:.8f}", "X-ODAI-Protocol": req.protocol})
         except gateway_db.SettlementError as exc:
             return JSONResponse(proto.format_protocol_error(req.protocol, str(exc), status_code=exc.status_code),
@@ -358,11 +362,12 @@ async def _execute_nonstream(
 
     msg = last_err.message if isinstance(last_err, router.GatewayError) else f"所有上游节点请求失败（{type(last_err).__name__ if last_err else 'Unknown'}）"
     status = last_err.status_code if isinstance(last_err, router.GatewayError) else 502
-    gateway_db.record_usage(
+    key_info["_log_id"] = gateway_db.record_usage(
+        endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
         key_id=key_info["id"],
         user_id=key_info["user_id"],
         group_id=key_info["group_id"],
-        account_id=None,
+        account_id=None, **last_route,
         protocol=req.protocol,
         model=req.model,
         prompt_tokens=0,
@@ -386,6 +391,7 @@ async def _execute_stream(
     cb_cool = int(gw.get("circuit_breaker_cooldown_sec") or 60)
     candidates = await _candidates(req, key_info)
     req_id = proto.new_req_id()
+    last_route = {}
 
     def _sse_err(err_msg: str, status_code: int) -> str:
         payload = proto.format_protocol_error(req.protocol, err_msg, status_code=status_code)
@@ -405,6 +411,7 @@ async def _execute_stream(
             chars = 0
             calls = {}
             native = _upstream_request(req, member)
+            last_route = dict(native_model=native.model, native_app=secret["app"])
             credits = None
             chunks: list[str] = []
             reasoning_parts: list[str] = []
@@ -468,8 +475,9 @@ async def _execute_stream(
                 )
                 cost_od = bill["sale_cost_od"]
                 router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=ttft_ms or latency_ms)
-                gateway_db.record_usage(
-                    request_id=req_id,
+                key_info["_log_id"] = gateway_db.record_usage(
+                    endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
+                    native_model=native.model, native_app=secret["app"], request_id=req_id,
                     key_id=key_info["id"],
                     user_id=key_info["user_id"],
                     group_id=key_info["group_id"],
@@ -488,6 +496,7 @@ async def _execute_stream(
                     **usage,
                 )
                 pending = False
+                key_info["_reply"] = full_text
                 for end_chunk in proto.stream_end_chunks(req.protocol, req_id, req.model, full_text, usage, cost_od,
                                                         tool_calls=list(calls.values())):
                     yield end_chunk
@@ -502,8 +511,10 @@ async def _execute_stream(
                 router.health_tracker.record_failure(aid, threshold=cb_thresh, cooldown_sec=cb_cool)
                 if started:
                     err_msg = exc.message if isinstance(exc, router.GatewayError) else str(exc)
-                    gateway_db.record_usage(
+                    key_info["_log_id"] = gateway_db.record_usage(
+                        endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                         key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+                        native_model=native.model, native_app=secret["app"],
                         account_id=aid, protocol=req.protocol, model=req.model,
                         prompt_tokens=0, completion_tokens=0, status_code=502, error=err_msg, client_ip=client_ip,
                     )
@@ -515,9 +526,10 @@ async def _execute_stream(
 
         msg = last_err.message if isinstance(last_err, router.GatewayError) else "所有上游节点流式请求失败"
         status = last_err.status_code if isinstance(last_err, router.GatewayError) else 502
-        gateway_db.record_usage(
+        key_info["_log_id"] = gateway_db.record_usage(
+            endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
             key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
-            account_id=None, protocol=req.protocol, model=req.model,
+            account_id=None, **last_route, protocol=req.protocol, model=req.model,
             prompt_tokens=0, completion_tokens=0, status_code=status, error=msg, client_ip=client_ip,
         )
         yield _sse_err(msg, status)
@@ -554,6 +566,17 @@ async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
             seen.add(mid)
             items.append({"id": mid, "object": "model", "created": int(time.time()), "owned_by": registry.vendor(mid) or 'odai'})
     return JSONResponse({"object": "list", "data": items})
+
+
+def _effort(body):
+    def nested(obj, field):
+        return obj.get(field) if isinstance(obj, dict) else None
+
+    value = (body.get("reasoning_effort") or nested(body.get("reasoning"), "effort")
+             or nested(body.get("output_config"), "effort")
+             or nested(nested(body.get("generationConfig"), "thinkingConfig"), "thinkingLevel"))
+    level = str(value or "").lower().strip()
+    return level if level in {"none","minimal","low","medium","high","xhigh","max","ultra","adaptive","auto"} else ""
 
 
 async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResponse | StreamingResponse | None:
@@ -614,6 +637,8 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                         status_code=404,
                     )
                 canonical = proto.parse_gemini_generate(gm.group(1), body, stream=(gm.group(2) == "streamGenerateContent"))
+            canonical.endpoint = norm_path
+            canonical.reasoning_effort = _effort(body)
             canonical.model = registry.canonical(canonical.model)
             proto.validate_tools(canonical.messages)
             canonical.extra = registry.reasoning_options(canonical.model, body)
@@ -621,9 +646,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             raise router.GatewayError(str(exc), status_code=400, code="invalid_request") from None
 
         key_info = router.validate_gateway_request(raw_key, client_ip=client_ip, model=canonical.model)
-        if canonical.stream:
-            return await _execute_stream(canonical, key_info, client_ip)
-        return await _execute_nonstream(canonical, key_info, client_ip)
+        execute = _execute_stream if canonical.stream else _execute_nonstream
+        response = await execute(canonical, key_info, client_ip)
+        return trace_store.attach(response, key_info, body, request)
     except router.GatewayError as exc:
         return JSONResponse(
             proto.format_protocol_error(protocol_hint, exc.message, status_code=exc.status_code, code=exc.code),

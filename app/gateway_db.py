@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
+from cryptography.fernet import Fernet, InvalidToken
 import hashlib
 import ipaddress
 import json
@@ -129,9 +132,15 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
     if 'model_routes' not in {r['name'] for r in conn.execute('PRAGMA table_info(account_group_members)')}:
         conn.execute("ALTER TABLE account_group_members ADD COLUMN model_routes TEXT NOT NULL DEFAULT '{}'")
     key_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_keys)")}
+    conn.execute("CREATE TABLE IF NOT EXISTS test_traces(log_id INTEGER PRIMARY KEY REFERENCES gateway_usage_logs(id) ON DELETE CASCADE, owner INTEGER, expires INTEGER, payload BLOB)")
+    if "sealed_key" not in key_cols:
+        conn.execute("ALTER TABLE gateway_keys ADD COLUMN sealed_key BLOB")
     if "model_price_prefs" not in key_cols:
         conn.execute("ALTER TABLE gateway_keys ADD COLUMN model_price_prefs TEXT NOT NULL DEFAULT '{}'")
     log_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_usage_logs)")}
+    for column, kind in (("native_model","TEXT"), ("native_app","TEXT"), ("endpoint","TEXT"), ("is_stream","INTEGER"), ("reasoning_effort","TEXT")):
+        if column not in log_cols:
+            conn.execute(f"ALTER TABLE gateway_usage_logs ADD COLUMN {column} {kind}")
     if "upstream_cost_od" not in log_cols:
         conn.execute("ALTER TABLE gateway_usage_logs ADD COLUMN upstream_cost_od REAL NOT NULL DEFAULT 0")
     if "profit_od" not in log_cols:
@@ -145,6 +154,33 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
 def ensure_tables() -> None:
     with db.db() as conn:
         init_gateway_tables(conn)
+
+
+def _vault(create=False):
+    path = db.DATA_DIR / ".gateway-vault"
+    if create and not path.exists():
+        with tempfile.NamedTemporaryFile(dir=db.DATA_DIR) as tmp:
+            tmp.write(Fernet.generate_key())
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, path)
+            except FileExistsError:
+                pass
+    return Fernet(path.read_bytes())
+
+
+def owner_key_copy(key_id: int, user_id: int) -> str | None:
+    with db.db() as conn:
+        row = conn.execute("SELECT key_hash, sealed_key FROM gateway_keys WHERE id=? AND user_id=?",
+                           (key_id, user_id)).fetchone()
+    if not row or not row["sealed_key"]:
+        return None
+    try:
+        raw = _vault().decrypt(row["sealed_key"]).decode()
+    except (InvalidToken, OSError, ValueError):
+        return None
+    return raw if secrets.compare_digest(hash_api_key(raw), row["key_hash"]) else None
 
 
 def hash_api_key(raw_key: str) -> str:
@@ -548,6 +584,7 @@ def _serialize_key(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
         "group_name": row["group_name"] if "group_name" in keys else "",
         "name": row["name"],
         "key_prefix": row["key_prefix"],
+        "can_copy": bool(row["sealed_key"]),
         "allowed_ips": _parse_json_list(row["allowed_ips"]),
         "allowed_models": normalize_model_list(_parse_json_list(row["allowed_models"])),
         "model_price_prefs": _parse_price_prefs(row["model_price_prefs"] if "model_price_prefs" in keys else "{}"),
@@ -610,6 +647,8 @@ def create_gateway_key(user_id: int, payload: dict[str, Any], *, is_superadmin: 
                 now,
             ),
         )
+        conn.execute("UPDATE gateway_keys SET sealed_key=? WHERE id=?",
+                     (_vault(create=True).encrypt(raw_key.encode()), cur.lastrowid))
         row = conn.execute(
             """
             SELECT k.*, g.name AS group_name, u.username AS username
@@ -662,6 +701,12 @@ def update_gateway_key(key_id: int, payload: dict[str, Any], *, user_id: int | N
             return None
         if user_id is not None and row["user_id"] != user_id:
             return None
+        group_id = int(payload.get("group_id", row["group_id"]) or 0)
+        changed_group = group_id != row["group_id"]
+        if changed_group:
+            owner = conn.execute("SELECT role FROM users WHERE id=?", (row["user_id"],)).fetchone()
+            if not owner or not user_can_access_group(group_id, row["user_id"], owner["role"] == "superadmin"):
+                raise ValueError("无权使用该分组，或分组已停用")
         name = str(payload.get("name", row["name"]) or "").strip()[:64]
         if not name:
             raise ValueError("Key 名称不能为空")
@@ -689,11 +734,11 @@ def update_gateway_key(key_id: int, payload: dict[str, Any], *, user_id: int | N
         conn.execute(
             """
             UPDATE gateway_keys
-            SET name=?, allowed_ips=?, allowed_models=?, model_price_prefs=?, quota_limit_od=?, daily_limit_od=?,
+            SET group_id=?, name=?, allowed_ips=?, allowed_models=?, model_price_prefs=?, quota_limit_od=?, daily_limit_od=?,
                 weekly_limit_od=?, rpm_limit=?, expires_at=?, enabled=?, updated_at=?
             WHERE id=?
             """,
-            (name, ips_json, models_json, prefs_json, quota, daily, weekly, rpm, expires_at, enabled, db.now_str(), key_id),
+            (group_id, name, ips_json, models_json, "{}" if changed_group else prefs_json, quota, daily, weekly, rpm, expires_at, enabled, db.now_str(), key_id),
         )
         updated = conn.execute(
             """
@@ -738,7 +783,7 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
                    g.allowed_models AS group_allowed_models,
                    g.strategy AS group_strategy,
                    u.username AS username, u.enabled AS user_enabled,
-                   u.role AS user_role, u.balance_od AS user_balance_od
+                   u.content_audit AS audit_state, u.role AS user_role, u.balance_od AS user_balance_od
             FROM gateway_keys k
             JOIN account_groups g ON g.id = k.group_id
             JOIN users u ON u.id = k.user_id
@@ -756,6 +801,7 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
             "id": row["id"],
             "user_id": row["user_id"],
             "username": row["username"],
+            "trace_enabled": row["audit_state"] == "active",
             "user_role": row["user_role"] if "user_role" in keys else "viewer",
             "user_balance_od": round(float(row["user_balance_od"] or 0), 8),
             "user_disabled": not bool(row["user_enabled"]),
@@ -1021,6 +1067,10 @@ def record_usage(
     status_code: int = 200,
     error: str = "",
     client_ip: str = "",
+    endpoint: str = "",
+    is_stream: bool | None = None,
+    reasoning_effort: str = "",
+    native_model: str = "", native_app: str = "",
 ) -> int:
     cost_val = round(max(0.0, float(cost_od)), 8)
     up_cost_val = round(max(0.0, float(upstream_cost_od)), 8)
@@ -1045,10 +1095,10 @@ def record_usage(
                 key_id, user_id, group_id, account_id, protocol, model,
                 prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
                 cost_od, upstream_cost_od, profit_od, pricing_source, billing_mode,
-                latency_ms, ttft_ms, status_code, error, client_ip, created_at
+                latency_ms, ttft_ms, status_code, error, client_ip, created_at, endpoint, is_stream, reasoning_effort, native_model, native_app
             ) VALUES((SELECT id FROM gateway_keys WHERE id=?), (SELECT id FROM users WHERE id=?),
                      (SELECT id FROM account_groups WHERE id=?), (SELECT id FROM accounts WHERE id=?),
-                     ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 key_id,
@@ -1071,7 +1121,7 @@ def record_usage(
                 int(status_code),
                 str(error or "")[:300],
                 str(client_ip or "")[:64],
-                now,
+                now, endpoint[:256], is_stream, reasoning_effort[:20], native_model[:256], native_app[:64],
             ),
         )
         if key_id is not None:
@@ -1117,7 +1167,7 @@ def list_usage_logs(
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
             f"""
-            SELECT l.*, k.name AS key_name, g.name AS group_name, a.name AS account_name, u.username AS username
+            SELECT l.*, k.name AS key_name, k.key_prefix AS key_prefix, a.app AS icon_app, g.name AS group_name, a.name AS account_name, u.username AS username
             FROM gateway_usage_logs l
             LEFT JOIN gateway_keys k ON k.id = l.key_id
             LEFT JOIN account_groups g ON g.id = l.group_id
@@ -1131,8 +1181,14 @@ def list_usage_logs(
     out: list[dict[str, Any]] = []
     for r in rows:
         item = dict(r)
+        if item.get("native_app"):
+            from .providers import APPS
+            app = APPS.get(item["native_app"], {})
+            item["native_icon"] = app.get("icon")
+            item["native_label"] = app.get("short")
         if not is_superadmin:
-            for secret_k in ("account_id", "account_name", "upstream_cost_od", "profit_od", "billing_mode", "client_ip"):
-                item.pop(secret_k, None)
+            for secret_k in ("icon_app", "account_id", "account_name", "upstream_cost_od", "profit_od", "billing_mode", "client_ip"):
+                if secret_k != "client_ip" or user_id is None:
+                    item.pop(secret_k, None)
         out.append(item)
     return out

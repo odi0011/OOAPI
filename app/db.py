@@ -806,6 +806,8 @@ def init_db() -> None:
         if "rules" not in {row["name"] for row in conn.execute("PRAGMA table_info(accounts)")}:
             conn.execute("ALTER TABLE accounts ADD COLUMN rules TEXT NOT NULL DEFAULT '{}'")
         user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+        if "content_audit" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN content_audit TEXT NOT NULL DEFAULT 'off'")
         if "avatar" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
         if "email" not in user_cols:

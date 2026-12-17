@@ -564,6 +564,7 @@ def compute_group_model_catalog(
                 "selected_option_id": chosen["option_id"] if chosen else None,
                 "options": options,
             }
+        entry["icon_app"] = pairs[0][0]["app"]
         catalog.append(entry)
     return catalog
 

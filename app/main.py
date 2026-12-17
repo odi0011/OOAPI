@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, chat, db, gateway_api, gateway_db, gateway_router, login, model_registry, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
+from . import test_feed, auth, chat, db, gateway_api, gateway_db, gateway_router, login, model_registry, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,7 +40,10 @@ async def lifespan(_app: FastAPI):
     gateway_db.ensure_tables()
     platform_db.ensure_tables()
     auth.ensure_env_superadmin()
+    test_feed.bind(asyncio.get_running_loop())
     wallet_hub.bind_loop(asyncio.get_running_loop())
+    from . import trace_store
+    trace_store.start()
     scheduler.start_scheduler()
     try:
         yield
@@ -206,6 +209,7 @@ class SmtpTestBody(BaseModel):
 
 
 class UserPatchBody(BaseModel):
+    content_audit: bool | None = None
     role: Literal["superadmin", "viewer"] | None = None
     permissions: list[str] | None = None
     enabled: bool | None = None
@@ -319,6 +323,13 @@ def api_auth_logout(request: Request, response: Response) -> dict[str, Any]:
     return {"ok": True}
 
 
+@app.post("/api/auth/audit-notice")
+def acknowledge_audit(user: dict = Depends(auth.get_current_user)):
+    with db.db() as conn:
+        conn.execute("UPDATE users SET content_audit='active' WHERE id=? AND content_audit='pending'", (user["id"],))
+    return {"ok": True}
+
+
 @app.get("/api/users")
 def api_list_users(_user: dict[str, Any] = Depends(auth.require_permission("users:manage"))) -> dict[str, Any]:
     return {"users": auth.list_users(), "permissions_meta": auth.PERMISSION_META}
@@ -333,12 +344,20 @@ def api_update_user(
     if _user["role"] != "superadmin":
         raise HTTPException(status_code=403, detail="仅超级管理员可修改用户权限")
     try:
+        audit = None
+        if body.content_audit is not None:
+            audit = ("active" if _user["id"] == user_id else "pending") if body.content_audit else "off"
         updated = auth.update_user(
             user_id,
             role=body.role,
             permissions=body.permissions,
             enabled=body.enabled,
+            content_audit=audit,
         )
+        if audit is not None:
+            platform_db.log_audit(user_id=_user["id"], username=_user["username"], category="mutate",
+                action="user.content_audit", target_type="user", target_id=user_id,
+                summary=f"内容审计 · {updated['username']} · {audit}")
     except KeyError:
         raise HTTPException(status_code=404, detail="用户不存在") from None
     except ValueError as exc:
@@ -419,8 +438,20 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
             for field in ("risk", "app_risk", "checkin_rule", "test_rule", "checkin_enabled", "test_enabled",
                           "checkin_times", "test_times"):
                 exposed_settings[field] = settings[field]
+    card_groups = {}
+    if user:
+        with db.db() as conn:
+            for gid, name, description, visibility, aid in conn.execute("""
+                SELECT g.id, g.name, g.description, g.visibility, m.account_id
+                FROM account_groups g JOIN account_group_members m ON m.group_id=g.id
+                WHERE ? OR (g.enabled=1 AND m.enabled=1)
+                ORDER BY g.id, m.priority DESC, m.weight DESC, m.account_id
+            """, (user.get("role") == "superadmin",)):
+                group = card_groups.setdefault(gid, {"id":gid, "name":name, "description":description, "visibility":visibility, "ids":[]})
+                group["ids"].append(aid)
     return {
         "apps": _apps_meta(),
+        "card_groups": list(card_groups.values()),
         "accounts": accounts,
         "settings": exposed_settings,
         "scheduler": {**sched, "alive": scheduler.scheduler_alive()},
@@ -1306,6 +1337,12 @@ def _status_entry(run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@app.get("/api/test-feed")
+async def api_test_feed(_user: dict = Depends(auth.require_permission("accounts:read"))):
+    return StreamingResponse(test_feed.events(), media_type="text/event-stream",
+                             headers={"Cache-Control":"no-store", "X-Accel-Buffering":"no"})
+
+
 @app.get("/api/status")
 def api_status(
     days: int | None = Query(default=None, ge=1, le=120),
@@ -1537,8 +1574,19 @@ def api_my_groups(
 ) -> dict[str, Any]:
     gw = db.load_settings().get("gateway") or {}
     is_admin = user["role"] == "superadmin"
+    groups = gateway_db.list_groups(user_id=user["id"], is_superadmin=is_admin)
+    group_apps = {g["id"]: [] for g in groups}
+    with db.db() as conn:
+        for gid, app_id in conn.execute("""
+            SELECT m.group_id, a.app FROM account_group_members m JOIN accounts a ON a.id=m.account_id
+            WHERE m.enabled=1 ORDER BY m.priority DESC, m.weight DESC, m.account_id
+        """):
+            if gid in group_apps and app_id not in group_apps[gid]:
+                group_apps[gid].append(app_id)
     return {
-        "groups": gateway_db.list_groups(user_id=user["id"], is_superadmin=is_admin),
+        "groups": groups,
+        "group_apps": {gid: [{k: providers.APPS[a].get(k) for k in ("id", "short", "icon")}
+                             for a in ids if a in providers.APPS] for gid, ids in group_apps.items()},
         "gateway": {
             "enabled": bool(gw.get("enabled", True)),
             "api_prefix": gw.get("api_prefix") or "/v1",
@@ -1566,7 +1614,20 @@ def api_create_my_key(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    if body.get("masked_only"):
+        return {"key": key_item}
     return {"key": key_item, "raw_key": raw_key}
+
+
+@app.post("/api/my/keys/{key_id}/copy")
+def api_copy_my_key(
+    key_id: int,
+    user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
+) -> Response:
+    raw = gateway_db.owner_key_copy(key_id, user["id"])
+    if raw is None:
+        raise HTTPException(status_code=404, detail="该 Key 无法复制")
+    return JSONResponse({"value": raw}, headers={"Cache-Control": "no-store, private"})
 
 
 @app.patch("/api/my/keys/{key_id}")
