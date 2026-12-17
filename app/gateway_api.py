@@ -492,7 +492,7 @@ async def _execute_stream(
     req: proto.CanonicalRequest,
     key_info: dict[str, Any],
     client_ip: str,
-) -> StreamingResponse:
+) -> StreamingResponse | JSONResponse:
     settings = db.load_settings()
     gw = settings.get("gateway") or {}
     timeout_sec = float(gw.get("request_timeout_sec") or 120.0)
@@ -507,7 +507,10 @@ async def _execute_stream(
         payload = proto.format_protocol_error(req.protocol, err_msg, status_code=status_code)
         return proto.sse_event("error", payload) if req.protocol == "claude" else proto.sse_data(payload)
 
+    early_error = None
+
     async def _gen() -> AsyncIterator[str]:
+        nonlocal early_error
         last_err: Exception | None = None
         last_route = {"account_id": None, "latency_ms":0}
         for member in candidates:
@@ -655,10 +658,27 @@ async def _execute_stream(
             **last_route, protocol=req.protocol, model=req.model,
             prompt_tokens=0, completion_tokens=0, status_code=status, error=msg, client_ip=client_ip,
         )
+        if _terminal(last_err):
+            early_error = JSONResponse(proto.format_protocol_error(req.protocol,msg,status_code=status,
+                                                                    code=last_err.code),status_code=status)
         yield _sse_err(msg, status)
 
+    events = _gen()
+    first = await anext(events)
+    if early_error is not None:
+        await events.aclose()
+        return early_error
+
+    async def forward():
+        try:
+            yield first
+            async for event in events:
+                yield event
+        finally:
+            await events.aclose()
+
     return StreamingResponse(
-        _gen(),
+        forward(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-ODAI-Protocol": req.protocol},
     )

@@ -98,9 +98,9 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             req=api.proto.CanonicalRequest('claude','model',[],True)
             with patch.object(api,'_stream_ide_bridge',source):
                 res=await api._execute_stream(req,dict(id=1,user_id=1,group_id=1),'')
-                wire=''.join([part async for part in res.body_iterator])
+                wire=res.body.decode() if mode=='rejected' else ''.join([part async for part in res.body_iterator])
             self.assertEqual(ids,[1,2] if mode=='early' else [1])
             self.assertEqual(log.call_args.kwargs['status_code'],dict(early=200,rejected=400,late=502)[mode])
-            self.assertIn('message_stop' if mode=='early' else 'event: error',wire)
+            self.assertIn({'early':'message_stop','late':'event: error','rejected':'policy_denied'}[mode],wire)
             if mode=='late':
                 self.assertNotIn('message_stop',wire)
