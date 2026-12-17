@@ -75,9 +75,27 @@ export function AccountSkeleton() {
 
 function AccountGroups({ groups, onGroup }) {
   const ref = React.useRef(null);
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     const el = ref.current;
-    if (!el || groups.length <= 2) return;
+    if (!el) return;
+    function edges() {
+      const end = el.scrollWidth - el.clientWidth;
+      el.dataset.left = String(el.scrollLeft > 1);
+      el.dataset.right = String(el.scrollLeft < end - 1);
+      if (end > 1) el.tabIndex = 0;
+      else el.removeAttribute('tabindex');
+    }
+    function layout() {
+      const width = el.clientWidth;
+      const columns = Math.min(groups.length, width >= 446 ? 4 : width >= 310 ? 3 : 2);
+      el.style.setProperty('--group-columns', columns);
+      el.style.setProperty('--peek', groups.length > columns ? '19px' : '0px');
+      edges();
+    }
+    const observer = new ResizeObserver(layout);
+    observer.observe(el);
+    layout();
+    el.addEventListener('scroll', edges, {passive:true});
     function scroll(e) {
       if (e.ctrlKey || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
       const before = el.scrollLeft;
@@ -85,7 +103,11 @@ function AccountGroups({ groups, onGroup }) {
       if (before !== el.scrollLeft) e.preventDefault();
     }
     el.addEventListener('wheel', scroll, { passive:false });
-    return () => el.removeEventListener('wheel', scroll);
+    return () => {
+      observer.disconnect();
+      el.removeEventListener('scroll', edges);
+      el.removeEventListener('wheel', scroll);
+    };
   }, [groups.length]);
   const Item = onGroup ? 'button' : 'div';
   const action = g => onGroup ? {
@@ -96,7 +118,7 @@ function AccountGroups({ groups, onGroup }) {
     <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={false} />
   </Item>;
   return <Flex ref={ref} className="card-groups" role="group" aria-label="所属分组"
-    data-count={groups.length} tabIndex={groups.length > 2 ? 0 : undefined}>
+    data-count={groups.length}>
     {groups.map(g => <Tooltip key={g.id} title={<>{g.name}{g.visibility === 'exclusive' && ' · 专属'}{g.description && <div>{g.description}</div>}</>}>
       <Item className="card-group" data-access={g.visibility} {...action(g)}>
         <span className="group-image">
