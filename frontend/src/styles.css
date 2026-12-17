@@ -1,3 +1,10 @@
+@font-face {
+  font-family: 'Oxanium';
+  src: url('./assets/oxanium-600.woff2') format('woff2');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
 :root {
   --primary: #315fde;
   --ink: #17243b;
@@ -34,18 +41,33 @@ body {
 .mobile-nav-btn.ant-btn { display: none; }
 .header-account { margin-inline-start: auto; min-width: 0; }
 .wallet-link.ant-btn {
-  display: inline-flex; align-items: center; gap: 6px; height: 32px; line-height: 1;
-  min-width: 0; padding: 0 10px; border: 1px solid #e3e9f2; border-radius: 999px; color: var(--ink);
-  background: #fff; box-shadow: 0 1px 2px rgba(16, 24, 40, .04); font-weight: 500; font-variant-numeric: tabular-nums;
-  transition: background .16s ease, border-color .16s ease, box-shadow .16s ease;
+  display: inline-flex; align-items: center; gap: 7px; height: 34px; line-height: 1;
+  min-width: 0; padding: 0 6px 0 2px; border: 0; border-radius: 999px; color: var(--ink);
+  background: transparent; box-shadow: none; font-weight: 500; font-variant-numeric: tabular-nums;
+  transition: background .16s ease;
 }
-.wallet-link.ant-btn:hover, .wallet-link.ant-btn:focus-visible { color: var(--ink); background: #f7f9fc; border-color: #d5deea; box-shadow: 0 1px 3px rgba(16, 24, 40, .07); }
+.wallet-link.ant-btn:hover, .wallet-link.ant-btn:focus-visible { color: var(--ink); background: #f3f5f9; }
 .wallet-link.ant-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-.wallet-link.ant-btn > .anticon { font-size: 15px; color: #66758a; }
-.wallet-amount { display: inline-flex; align-items: baseline; gap: 3px; font-size: 13px; font-weight: 600; color: #1b2a44; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.wallet-amount small { font-size: 10px; font-weight: 500; color: #5f6f85; }
-.wallet-live { width: 6px; height: 6px; flex: none; border-radius: 50%; background: #c8d0dc; margin-inline-start: 1px; }
-.wallet-live.is-live { background: #22b98a; }
+.wallet-badge {
+  position: relative; display: grid; place-items: center; flex: none; width: 30px; height: 30px;
+  border-radius: 10px; color: #fff;
+  background: linear-gradient(145deg, #3b6bf0 0%, #2b57d8 55%, #2246bd 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .28), inset 0 -1px 0 rgba(12, 26, 80, .22),
+    0 2px 5px rgba(34, 70, 189, .22), 0 1px 2px rgba(16, 24, 40, .08);
+  transition: transform .18s ease, box-shadow .18s ease;
+}
+.wallet-link.ant-btn:hover .wallet-badge {
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .3), inset 0 -1px 0 rgba(12, 26, 80, .22),
+    0 4px 9px rgba(34, 70, 189, .26), 0 1px 2px rgba(16, 24, 40, .08);
+}
+.wallet-badge svg { display: block; width: 17px; height: 17px; }
+.wallet-live {
+  position: absolute; right: -2px; bottom: -2px; width: 7px; height: 7px; border-radius: 50%;
+  background: #c8d0dc; border: 2px solid #fff; box-sizing: content-box;
+}
+.wallet-live.is-live { background: #22b98a; box-shadow: 0 0 0 2px rgba(34, 185, 138, .12); }
+.wallet-number { font-family: 'Oxanium', 'Segoe UI', sans-serif; font-size: 18px; font-weight: 600; letter-spacing: .015em; color: #101828; line-height: 1; }
 .profile-link.ant-btn { height: 34px; flex: 0 1 auto; min-width: 0; padding: 3px 9px 3px 3px; gap: 7px; border-radius: 999px; color: #1d2939; }
 .profile-link.ant-btn:hover, .profile-link.ant-btn:focus-visible { background: #f2f5f9 !important; }
 .profile-link.ant-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
@@ -108,9 +130,10 @@ body {
   .console-brand img { width: 22px !important; height: 22px !important; }
   .profile-link.ant-btn { height: 32px; padding: 3px 7px 3px 3px; gap: 6px; }
   .profile-link .profile-name.ant-typography { max-width: 88px; font-size: 12.5px; }
-  .wallet-link.ant-btn { height: 30px; padding: 0 8px; gap: 5px; }
-  .wallet-amount { font-size: 13px; }
-  .wallet-amount small { font-size: 10px; }
+  .wallet-link.ant-btn { height: 32px; padding: 0 4px 0 2px; gap: 6px; }
+  .wallet-badge { width: 26px; height: 26px; border-radius: 9px; }
+  .wallet-badge svg { width: 15px; height: 15px; }
+  .wallet-number { font-size: 16px; }
 }
 @media (max-width: 374px) {
   .app-header.ant-layout-header { padding: 0 10px 0 4px; }
@@ -125,9 +148,10 @@ body {
   .brand-slot { padding-inline: 0 4px; }
   .console-brand { font-size: 16px; gap: 5px !important; }
   .console-brand img { width: 18px !important; height: 18px !important; }
-  .wallet-link.ant-btn { padding: 0 7px; gap: 4px; }
-  .wallet-link.ant-btn > .anticon { display: none; }
-  .wallet-live { display: none; }
+  .wallet-link.ant-btn { padding: 0 2px; gap: 5px; }
+  .wallet-badge { width: 24px; height: 24px; border-radius: 8px; }
+  .wallet-badge svg { width: 14px; height: 14px; }
+  .wallet-number { font-size: 15px; }
   .profile-link .profile-name.ant-typography { max-width: 48px; }
 }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -560,6 +584,37 @@ body {
   .profile-actions { justify-content: flex-start; }
   .profile-username.ant-typography { font-size: 20px !important; }
   .profile-metric .ant-card-body { padding: 13px; }
+}
+
+/* Rolling balance digits */
+.rolling-number { display: inline-flex; align-items: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.roll-cell { position: relative; display: inline-flex; align-items: center; justify-content: center; height: 1.22em; overflow: hidden; vertical-align: bottom; }
+.roll-cell.is-digit { min-width: .58em; }
+.roll-char { display: block; line-height: 1; }
+.roll-old { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+.roll-new.roll-up { animation: roll-in-up var(--roll-duration, 560ms) cubic-bezier(.22, 1, .36, 1) both; animation-delay: var(--roll-delay, 0ms); }
+.roll-old.roll-up { animation: roll-out-up var(--roll-duration, 560ms) cubic-bezier(.22, 1, .36, 1) both; animation-delay: var(--roll-delay, 0ms); }
+.roll-new.roll-down { animation: roll-in-down var(--roll-duration, 560ms) cubic-bezier(.22, 1, .36, 1) both; animation-delay: var(--roll-delay, 0ms); }
+.roll-old.roll-down { animation: roll-out-down var(--roll-duration, 560ms) cubic-bezier(.22, 1, .36, 1) both; animation-delay: var(--roll-delay, 0ms); }
+@keyframes roll-in-up {
+  from { transform: translateY(110%); opacity: .35; filter: blur(1.5px); }
+  to { transform: translateY(0); opacity: 1; filter: blur(0); }
+}
+@keyframes roll-out-up {
+  from { transform: translateY(0); opacity: 1; }
+  to { transform: translateY(-110%); opacity: 0; }
+}
+@keyframes roll-in-down {
+  from { transform: translateY(-110%); opacity: .35; filter: blur(1.5px); }
+  to { transform: translateY(0); opacity: 1; filter: blur(0); }
+}
+@keyframes roll-out-down {
+  from { transform: translateY(0); opacity: 1; }
+  to { transform: translateY(110%); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .roll-new, .roll-old { animation: none !important; }
+  .roll-old { display: none; }
 }
 
 /* Pixel Prompt Button */

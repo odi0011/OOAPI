@@ -4,11 +4,11 @@ import {
 } from 'antd';
 import {
   AppstoreOutlined, AuditOutlined, ClusterOutlined, GiftOutlined, KeyOutlined,
-  MenuOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined, WalletOutlined,
+  MenuOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined,
 } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { DEFAULT_PROMPT, fmtOD } from './shared';
-import { AnimatedNumber, useWalletLive } from './wallet';
+import { RollingNumber, useWalletLive } from './wallet';
 import { AccountCard, Tools } from './Dashboard';
 import { useModels } from './Models';
 import AuthView from './AuthView';
@@ -44,6 +44,16 @@ const pageTitles = Object.fromEntries([...pages, ...adminPages].map(({ key, labe
 const brand = <Flex align="center" gap={8} className="console-brand">
   <img src="/static/icons/odai-logo.png" width={24} height={24} alt="" /><span className="brand-name">ODAI</span>
 </Flex>;
+const WalletIcon = () => (
+  <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path d="M4.2 8.1A2.8 2.8 0 0 1 7 5.3h9.4a2.8 2.8 0 0 1 2.8 2.8v8.6a2.8 2.8 0 0 1-2.8 2.8H7a2.8 2.8 0 0 1-2.8-2.8V8.1Z"
+      stroke="currentColor" strokeWidth="1.8" />
+    <path d="M4.5 9.7h15" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    <path d="M15.6 12.6h2.3a1.5 1.5 0 0 1 0 3h-2.3a1.5 1.5 0 0 1 0-3Z"
+      fill="currentColor" fillOpacity=".12" stroke="currentColor" strokeWidth="1.8" />
+    <circle cx="16.8" cy="14.1" r=".95" fill="currentColor" />
+  </svg>
+);
 const headerContainer = (trigger) => trigger.closest('header') || trigger.parentElement;
 
 function hasPermission(user, perm) {
@@ -297,10 +307,7 @@ export default function ODAIApp() {
       onClick={({ key }) => navigate(key)} />
   </nav>;
   const balance = Number(user?.balance_od || 0);
-  const headerBalance = (value) => {
-    if (!sm && Math.abs(value) >= 10000) return value.toLocaleString('zh-CN', { notation: 'compact', maximumFractionDigits: 2 });
-    return value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  };
+  const headerBalance = (value) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
   const renderAccountsView = () => {
     if (!canRead) {
@@ -394,10 +401,12 @@ export default function ODAIApp() {
           <Flex align="center" className="header-account" gap={sm ? 10 : 6}>
             <Tooltip getPopupContainer={headerContainer} title={`账户余额 ${fmtOD(balance)} OD · 点击前往兑换`}>
               <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
-                <WalletOutlined aria-hidden />
+                <span className="wallet-badge" aria-hidden="true">
+                  <WalletIcon />
+                  <span className={`wallet-live${walletLive.connected ? ' is-live' : ''}`} />
+                </span>
                 <span className="sr-only">OD币余额</span>
-                <span className="wallet-amount"><AnimatedNumber value={balance} formatter={headerBalance} /><small>OD</small></span>
-                <span className={`wallet-live${walletLive.connected ? ' is-live' : ''}`} aria-hidden="true" />
+                <RollingNumber className="wallet-number" value={balance} formatter={headerBalance} />
                 <span className="sr-only">前往兑换</span>
               </Button>
             </Tooltip>
