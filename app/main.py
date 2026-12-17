@@ -1435,6 +1435,7 @@ def api_list_pricing(
 ) -> dict[str, Any]:
     gw = db.load_settings().get("gateway") or {}
     data = gateway_db.list_model_prices(search=search, overrides_only=overrides_only, limit=limit, offset=offset)
+    data["items"] = [pricing.official_rates.current(row) for row in data["items"]]
     data["last_price_sync_at"] = gw.get("last_price_sync_at") or ""
     data["last_price_sync_count"] = gw.get("last_price_sync_count") or 0
     data["price_sync_source"] = gw.get("price_sync_source") or "litellm"
@@ -1470,7 +1471,14 @@ def api_pricing_adapters(
             mapping = member.get('model_routes') or {}
             if aid and mapping:
                 routes.setdefault(int(aid), {}).update(mapping)
-    return {'items': model_registry.directory(accounts, cached, routes)}
+    items = model_registry.directory(accounts, cached, routes)
+    with db.db() as conn:
+        sources = dict(conn.execute('SELECT model_id,source FROM model_prices'))
+    for item in items:
+        mid = item['model_id']
+        item['price_source'] = sources.get(mid) or sources.get(mid.lower()) or (
+            'deepseek' if mid in pricing.official_rates.BASE else 'fallback')
+    return {'items':items}
 
 
 @app.post("/api/pricing/sync")

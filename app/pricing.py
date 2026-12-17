@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from . import db, gateway_db, model_registry as registry, platform_db
+from . import official_rates, db, gateway_db, model_registry as registry, platform_db
 
 LITELLM_PRICING_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -16,7 +16,6 @@ LITELLM_PRICING_URL = (
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 
 _ONE_MILLION = Decimal("1000000")
-_DATE_SUFFIX_RE = re.compile(r"-(?:20\d{2}[-.]?\d{2}[-.]?\d{2}|20\d{6}|v\d+(?:\.\d+)?)$", re.IGNORECASE)
 
 
 def _to_per_m(per_token: Any) -> float:
@@ -55,7 +54,7 @@ def _fetch_litellm(proxy: str | None = None) -> list[dict[str, Any]]:
                 "provider": str(info.get("litellm_provider") or "").strip(),
                 "input_per_m": inp,
                 "output_per_m": out,
-                "cache_read_per_m": _to_per_m(info.get("cache_read_input_token_cost")),
+                "cache_read_per_m": _to_per_m(info.get("cache_read_input_token_cost",info.get("input_cost_per_token"))),
                 "cache_write_per_m": _to_per_m(info.get("cache_creation_input_token_cost")),
                 "context_window": int(info.get("max_input_tokens") or info.get("max_tokens") or 0),
                 "max_output": int(info.get("max_output_tokens") or 0),
@@ -93,7 +92,7 @@ def _fetch_openrouter(proxy: str | None = None) -> list[dict[str, Any]]:
             "provider": provider,
             "input_per_m": inp,
             "output_per_m": out,
-            "cache_read_per_m": _to_per_m(pricing.get("input_cache_read")),
+            "cache_read_per_m": _to_per_m(pricing.get("input_cache_read",pricing.get("prompt"))),
             "cache_write_per_m": _to_per_m(pricing.get("input_cache_write")),
             "context_window": int(item.get("context_length") or 0),
             "max_output": int(top_provider.get("max_completion_tokens") or 0),
@@ -154,9 +153,20 @@ def sync_official_prices(source: str | None = None) -> dict[str, Any]:
 
     normalized = {}
     for native, row in merged.items():
-        mid = registry.canonical(native)
+        # Explicit crosswalks for provider-specific price feeds only.
+        if native.lower().endswith((':free','-free')):
+            continue
+        mid = {
+            'dashscope/qwen3.8-max': 'qwen3.8-max',
+            'moonshot/kimi-k3.1-pro-highspeed': 'kimi-k3.1-pro-highspeed',
+            'tencent/hy4-flash': 'hy4flash', 'tencent/hy4': 'hy4std',
+            'deepseek/deepseek-chat-v3-0324': 'deepseek-v3-0324',
+            'deepseek-chat-v3-0324': 'deepseek-v3-0324',
+        }.get(native,registry.canonical(native))
         if mid not in normalized or mid == native:
             normalized[mid] = {**row, 'model_id': mid, 'provider': registry.vendor(mid) or row['provider']}
+    for mid in official_rates.BASE:
+        normalized[mid] = {**normalized.get(mid,{}), **official_rates.official(mid)}
     result = gateway_db.bulk_upsert_official_prices(list(normalized.values()))
     gw["last_price_sync_at"] = db.now_str()
     gw["last_price_sync_count"] = result["synced"]
@@ -171,26 +181,15 @@ def sync_official_prices(source: str | None = None) -> dict[str, Any]:
     }
 
 
-def resolve_model_price(model_id: str) -> dict[str, Any]:
-    """解析模型单价（OD币/1M tokens）：精确匹配 -> 去厂商前缀 -> 去日期后缀 -> 全局兜底价。"""
+def resolve_model_price(model_id: str, timestamp=None) -> dict[str, Any]:
+    """Never infer a price by dropping an unknown version or namespace."""
     raw = registry.canonical(model_id or '')
-    candidates: list[str] = []
-    if raw:
-        candidates.append(raw)
-        low = raw.lower()
-        if low != raw:
-            candidates.append(low)
-        if "/" in low:
-            bare = low.split("/", 1)[1]
-            candidates.append(bare)
-        stripped = _DATE_SUFFIX_RE.sub("", candidates[-1])
-        if stripped and stripped not in candidates:
-            candidates.append(stripped)
-
-    for cand in candidates:
+    for cand in dict.fromkeys((raw,raw.lower())):
         row = gateway_db.get_model_price_row(cand)
         if row:
-            return row
+            return official_rates.current(row,timestamp)
+    if raw in official_rates.BASE:
+        return official_rates.official(raw,timestamp)
 
     gw = (db.load_settings().get("gateway") or {})
     return {
@@ -301,13 +300,14 @@ def compute_account_model_pricing(
     *,
     billing: dict[str, Any] | None = None,
     credit_multiplier: float | None = None,
+    price_at: float | None = None,
 ) -> dict[str, Any]:
     """计算某账户下某模型的【成本价】与【自动最优销售价】（OD币 / 1M tokens）。"""
     native_id = model_id
     model_id = registry.canonical(model_id)
     cfg = billing if billing is not None else platform_db.get_account_billing(account_id)
     mode = str(cfg.get("mode") or "standard").lower()
-    market = resolve_model_price(model_id)
+    market = resolve_model_price(model_id,price_at)
     overrides = cfg.get("model_overrides") if isinstance(cfg.get("model_overrides"), dict) else {}
     ov = overrides.get(model_id) or overrides.get(model_id.lower()) or overrides.get(native_id) or next(
         (v for k, v in overrides.items() if registry.canonical(k) == model_id), {})
@@ -378,6 +378,8 @@ def compute_account_model_pricing(
             "cache_read_per_m": float(market.get("cache_read_per_m") or 0),
             "cache_write_per_m": float(market.get("cache_write_per_m") or 0),
             "source": market.get("source", "fallback"),
+            "rate_band": market.get("rate_band"),
+            "reference_version": market.get("reference_version"),
         },
         "composite_cost": comp_cost,
         "composite_sale": comp_sale,
@@ -577,6 +579,7 @@ def calculate_request_billing(
     key_prefs: dict[str, int] | None = None,
     upstream_credits: float | None = None,
     upstream_model: str | None = None,
+    price_at: float | None = None,
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     cache_read_tokens: int = 0,
@@ -588,7 +591,7 @@ def calculate_request_billing(
     native_id = upstream_model or model_id
     meta = cmap.get(native_id) or next((v for k, v in cmap.items() if k.lower() == native_id.lower()), None)
     mult = meta.get("multiplier") if isinstance(meta, dict) else None
-    acct_q = compute_account_model_pricing(account_id, model_id, credit_multiplier=mult)
+    acct_q = compute_account_model_pricing(account_id, model_id, credit_multiplier=mult, price_at=price_at)
     upstream_cost = _calc_tokens_od(
         acct_q["cost"],
         prompt_tokens=prompt_tokens,
@@ -634,6 +637,8 @@ def calculate_request_billing(
         "upstream_cost_od": float(upstream_cost),
         "profit_od": float(profit),
         "pricing_source": pricing_source,
+        "price_snapshot": {"model":model_id, "timestamp":price_at, "market":acct_q["market"],
+                           "sale":sale_rates, "cost":acct_q["cost"], "source":pricing_source},
         "billing_mode": acct_q["mode"],
         "sale_rates": sale_rates,
         "cost_rates": acct_q["cost"],

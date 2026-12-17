@@ -238,8 +238,9 @@ def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request
     prompt = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
     if req.tools:
         prompt += proto.estimate_tokens(json.dumps(req.tools, ensure_ascii=False))
+    key.setdefault('_price_time', time.time())
     quote = pricing.calculate_request_billing(key["group_id"], aid, req.model, key_prefs=key.get("model_price_prefs"),
-                                              prompt_tokens=prompt, completion_tokens=output, upstream_model=upstream_model)
+                                              price_at=key["_price_time"], prompt_tokens=prompt, completion_tokens=output, upstream_model=upstream_model)
     gateway_db.reserve_charge(request_id, key, quote["sale_cost_od"])
     return output
 
@@ -306,7 +307,7 @@ async def _execute_nonstream(
 
             bill = pricing.calculate_request_billing(
                 key_info["group_id"], aid, req.model,
-                key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, upstream_model=native.model, **usage,
+                key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **usage,
             )
             cost_od = bill["sale_cost_od"]
             router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=latency_ms)
@@ -322,7 +323,7 @@ async def _execute_nonstream(
                 cost_od=cost_od,
                 upstream_cost_od=bill["upstream_cost_od"],
                 profit_od=bill["profit_od"],
-                pricing_source=bill["pricing_source"],
+                pricing_source=bill["pricing_source"], price_snapshot=bill.get("price_snapshot"),
                 billing_mode=bill["billing_mode"],
                 latency_ms=latency_ms,
                 ttft_ms=latency_ms,
@@ -471,7 +472,7 @@ async def _execute_stream(
                         ''.join(reasoning_parts) + full_text + (json.dumps(list(calls.values())) if calls else ''))
                 bill = pricing.calculate_request_billing(
                     key_info["group_id"], aid, req.model,
-                    key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, upstream_model=native.model, **usage,
+                    key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **usage,
                 )
                 cost_od = bill["sale_cost_od"]
                 router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=ttft_ms or latency_ms)
@@ -487,7 +488,7 @@ async def _execute_stream(
                     cost_od=cost_od,
                     upstream_cost_od=bill["upstream_cost_od"],
                     profit_od=bill["profit_od"],
-                    pricing_source=bill["pricing_source"],
+                    pricing_source=bill["pricing_source"], price_snapshot=bill.get("price_snapshot"),
                     billing_mode=bill["billing_mode"],
                     latency_ms=latency_ms,
                     ttft_ms=ttft_ms or latency_ms,

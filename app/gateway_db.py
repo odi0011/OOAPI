@@ -138,7 +138,7 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
     if "model_price_prefs" not in key_cols:
         conn.execute("ALTER TABLE gateway_keys ADD COLUMN model_price_prefs TEXT NOT NULL DEFAULT '{}'")
     log_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_usage_logs)")}
-    for column, kind in (("native_model","TEXT"), ("native_app","TEXT"), ("endpoint","TEXT"), ("is_stream","INTEGER"), ("reasoning_effort","TEXT")):
+    for column, kind in (("price_snapshot","TEXT"), ("native_model","TEXT"), ("native_app","TEXT"), ("endpoint","TEXT"), ("is_stream","INTEGER"), ("reasoning_effort","TEXT")):
         if column not in log_cols:
             conn.execute(f"ALTER TABLE gateway_usage_logs ADD COLUMN {column} {kind}")
     if "upstream_cost_od" not in log_cols:
@@ -850,7 +850,7 @@ def list_model_prices(*, search: str = "", overrides_only: bool = False, limit: 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         total = conn.execute(f"SELECT COUNT(*) AS c FROM model_prices {where}", params).fetchone()["c"]
         rows = conn.execute(
-            f"SELECT * FROM model_prices {where} ORDER BY is_override DESC, model_id ASC LIMIT ? OFFSET ?",
+            f"SELECT * FROM model_prices {where} ORDER BY is_override DESC, (source='deepseek') DESC, model_id ASC LIMIT ? OFFSET ?",
             [*params, max(1, min(1000, limit)), max(0, offset)],
         ).fetchall()
         return {
@@ -1071,6 +1071,7 @@ def record_usage(
     is_stream: bool | None = None,
     reasoning_effort: str = "",
     native_model: str = "", native_app: str = "",
+    price_snapshot: dict | None = None,
 ) -> int:
     cost_val = round(max(0.0, float(cost_od)), 8)
     up_cost_val = round(max(0.0, float(upstream_cost_od)), 8)
@@ -1095,10 +1096,10 @@ def record_usage(
                 key_id, user_id, group_id, account_id, protocol, model,
                 prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
                 cost_od, upstream_cost_od, profit_od, pricing_source, billing_mode,
-                latency_ms, ttft_ms, status_code, error, client_ip, created_at, endpoint, is_stream, reasoning_effort, native_model, native_app
+                latency_ms, ttft_ms, status_code, error, client_ip, created_at, endpoint, is_stream, reasoning_effort, native_model, native_app, price_snapshot
             ) VALUES((SELECT id FROM gateway_keys WHERE id=?), (SELECT id FROM users WHERE id=?),
                      (SELECT id FROM account_groups WHERE id=?), (SELECT id FROM accounts WHERE id=?),
-                     ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 key_id,
@@ -1121,7 +1122,7 @@ def record_usage(
                 int(status_code),
                 str(error or "")[:300],
                 str(client_ip or "")[:64],
-                now, endpoint[:256], is_stream, reasoning_effort[:20], native_model[:256], native_app[:64],
+                now, endpoint[:256], is_stream, reasoning_effort[:20], native_model[:256], native_app[:64], json.dumps(price_snapshot) if price_snapshot else None,
             ),
         )
         if key_id is not None:
@@ -1181,6 +1182,9 @@ def list_usage_logs(
     out: list[dict[str, Any]] = []
     for r in rows:
         item = dict(r)
+        snapshot = item.pop("price_snapshot",None)
+        if is_superadmin and snapshot:
+            item["price_snapshot"] = json.loads(snapshot)
         if item.get("native_app"):
             from .providers import APPS
             app = APPS.get(item["native_app"], {})
