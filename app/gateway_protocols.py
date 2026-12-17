@@ -233,8 +233,8 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
         top_p=body.get("top_p"),
         max_tokens=body.get("max_output_tokens") or body.get("max_tokens"),
         tools=[{'type': 'function', 'function': {k: v for k, v in t.items() if k != 'type'}}
-               if t.get('type') == 'function' and 'function' not in t else t
-               for t in body.get('tools') or [] if isinstance(t, dict)] or None,
+               if 'function' not in t else t
+               for t in body.get('tools') or [] if isinstance(t, dict) and t.get('type')=='function'] or None,
         tool_choice=normalize_tool_choice(body.get('tool_choice')),
     )
 
@@ -398,22 +398,40 @@ def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = Fa
     contents = body.get("contents")
     if not isinstance(contents, list) or not contents:
         raise ValueError("contents 必须为非空数组")
+    pending = []
     for item in contents:
         if not isinstance(item, dict):
             continue
         role = "assistant" if item.get("role") == "model" else "user"
         parts = item.get("parts") if isinstance(item.get("parts"), list) else []
         out_parts: list[dict[str, Any]] = []
+        calls = []
         for p in parts:
             if not isinstance(p, dict):
                 continue
-            if "text" in p:
+            if isinstance(p.get('functionCall'),dict):
+                call = p['functionCall']
+                cid = call.get('id') or 'call_'+uuid.uuid4().hex
+                name = call.get('name')
+                pending.append((cid,name))
+                calls.append({'id':cid,'type':'function','function':{'name':name,'arguments':json.dumps(call.get('args') or {})}})
+            elif isinstance(p.get('functionResponse'),dict):
+                result = p['functionResponse']
+                match = next(((cid,name) for cid,name in pending
+                              if (cid==result['id'] if result.get('id') else name==result.get('name'))),None)
+                if match is None:
+                    raise ValueError('Gemini 工具结果缺少对应调用')
+                pending.remove(match)
+                messages.append({'role':'tool','tool_call_id':match[0],'content':json.dumps(result.get('response') or {},ensure_ascii=False)})
+            elif "text" in p:
                 out_parts.append({"type": "text", "text": str(p["text"])})
             elif isinstance(p.get("inlineData"), dict):
                 inl = p["inlineData"]
                 url = f"data:{inl.get('mimeType', 'image/png')};base64,{inl.get('data', '')}"
                 out_parts.append({"type": "image_url", "image_url": {"url": url}})
-        if len(out_parts) == 1 and out_parts[0]["type"] == "text":
+        if calls:
+            messages.append({'role':role,'content':out_parts or '', 'tool_calls':calls})
+        elif len(out_parts) == 1 and out_parts[0]["type"] == "text":
             messages.append({"role": role, "content": out_parts[0]["text"]})
         elif out_parts:
             messages.append({"role": role, "content": out_parts})
@@ -606,12 +624,16 @@ def format_claude_message(
     }
 
 
-def format_gemini_response(model: str, text: str, usage: dict[str, int], *, finish_reason: str = "stop") -> dict[str, Any]:
+def format_gemini_response(model: str, text: str, usage: dict[str, int], *, finish_reason: str = "stop", tool_calls=None) -> dict[str, Any]:
+    parts = [{'text':text}] if text else []
+    for call in tool_calls or []:
+        fn=call['function']
+        parts.append({'functionCall':{'id':call['id'],'name':fn['name'],'args':json.loads(fn['arguments'] or '{}')}})
     reason = "MAX_TOKENS" if finish_reason == "length" else "STOP"
     return {
         "candidates": [
             {
-                "content": {"role": "model", "parts": [{"text": text}]},
+                "content": {"role": "model", "parts": parts},
                 "finishReason": reason,
                 "index": 0,
             }
@@ -815,19 +837,7 @@ def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, us
             sse_event("message_stop", {"type": "message_stop"}),
         ]
     if protocol == "gemini":
-        return [
-            sse_data(
-                {
-                    "candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "MAX_TOKENS" if finish_reason=="length" else "STOP", "index": 0}],
-                    "usageMetadata": {
-                        "promptTokenCount": usage.get("prompt_tokens", 0),
-                        "candidatesTokenCount": usage.get("completion_tokens", 0),
-                        "totalTokenCount": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
-                    },
-                    "modelVersion": model,
-                }
-            )
-        ]
+        return [sse_data(format_gemini_response(model,'',usage,finish_reason=finish_reason,tool_calls=tool_calls))]
     if protocol == "openai_responses":
         state = _response(req_id, model)
         result = format_openai_responses(req_id, model, full_text, usage, tool_calls=tool_calls,finish_reason=finish_reason)

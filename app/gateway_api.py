@@ -444,7 +444,7 @@ async def _execute_nonstream(
             if req.protocol == "claude":
                 body = proto.format_claude_message(req_id, req.model, text, usage, tool_calls=tool_calls, finish_reason=finish)
             elif req.protocol == "gemini":
-                body = proto.format_gemini_response(req.model, text, usage, finish_reason=finish)
+                body = proto.format_gemini_response(req.model, text, usage, finish_reason=finish,tool_calls=tool_calls)
             elif req.protocol == "openai_responses":
                 body = proto.format_openai_responses(req_id, req.model, text, usage, tool_calls=tool_calls,finish_reason=finish)
             elif req.protocol == "openai_responses_compact":
