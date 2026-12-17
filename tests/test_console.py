@@ -161,3 +161,12 @@ class ConsoleTest(unittest.TestCase):
         self.assertTrue(client.get('/api/auth/me').json()['authenticated'])
         with db.db() as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM sessions').fetchone()[0], 1)
+
+    def test_spa_routes(self):
+        client = TestClient(main.app)
+        self.addCleanup(client.close)
+        for path in ('/accounts', '/profile', '/keys', '/admin/users'):
+            res = client.get(path)
+            self.assertEqual(res.status_code, 200, path)
+            self.assertIn('text/html', res.headers.get('content-type', ''))
+        self.assertEqual(client.get('/not-a-real-route-xyz').status_code, 404)

@@ -133,6 +133,37 @@ const adminPages = [
   { key: 'admin-logs', icon: navIcons['admin-logs'], label: '全局日志' },
   { key: 'admin-redeem', icon: navIcons['admin-redeem'], label: '兑换码' },
 ];
+const PAGE_PATHS = {
+  accounts: '/accounts',
+  profile: '/profile',
+  keys: '/keys',
+  logs: '/logs',
+  redeem: '/redeem',
+  'admin-settings': '/admin/settings',
+  'admin-groups': '/admin/groups',
+  'admin-users': '/admin/users',
+  'admin-logs': '/admin/logs',
+  'admin-redeem': '/admin/redeem',
+};
+const PATH_TO_PAGE = Object.fromEntries(Object.entries(PAGE_PATHS).map(([k, p]) => [p, k]));
+
+function normalizeRoutePath(raw) {
+  if (!raw) return '';
+  const clean = String(raw).split(/[?#]/)[0].replace(/\/+$/, '');
+  return clean || '/';
+}
+
+function resolvePageFromLocation() {
+  if (typeof window === 'undefined') return 'accounts';
+  const pathname = normalizeRoutePath(window.location.pathname);
+  if (PATH_TO_PAGE[pathname]) return PATH_TO_PAGE[pathname];
+  if (pathname === '/' && window.location.hash) {
+    const hashPath = normalizeRoutePath(window.location.hash.replace(/^#/, ''));
+    if (PATH_TO_PAGE[hashPath]) return PATH_TO_PAGE[hashPath];
+  }
+  return 'accounts';
+}
+
 const pageTitles = Object.fromEntries([...pages, ...adminPages].map(({ key, label }) => [key, label]));
 const brand = <Flex align="center" gap={8} className="console-brand">
   <img src="/static/icons/odai-logo.png" width={24} height={24} alt="" /><span className="brand-name">ODAI</span>
@@ -220,7 +251,7 @@ export default function ODAIApp() {
   const pageTitle = useRef(null);
   useEffect(() => { if (desktop) setDrawerOpen(false); }, [desktop]);
   const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true, authConfig: null });
-  const [activePage, setActivePage] = useState('accounts');
+  const [activePage, setActivePage] = useState(resolvePageFromLocation);
 
   const loadAuth = useCallback(async () => {
     try {
@@ -239,7 +270,6 @@ export default function ODAIApp() {
   const handleUnauthorized = useCallback(() => {
     setPanel(null);
     setDrawerOpen(false);
-    setActivePage('accounts');
     setAuth((prev) => ({ ...prev, loading: false, user: null }));
     loadAuth();
   }, [loadAuth]);
@@ -303,6 +333,9 @@ export default function ODAIApp() {
     setDrawerOpen(false);
     clearFilters();
     setActivePage('accounts');
+    if (typeof window !== 'undefined' && (window.location.pathname !== '/' || window.location.hash)) {
+      window.history.replaceState(null, '', '/');
+    }
     setAuth((prev) => ({ ...prev, loading: false, user: null, hasUsers: true }));
     message.success('已退出登录');
   }
@@ -378,8 +411,77 @@ export default function ODAIApp() {
         (appById.get(account.app)?.login_mode !== 'relay' || account.key_bound)) run(account, 'test', { auto: true });
   }
 
+  const canVisitPage = useCallback((key) => {
+    if (!user) return true;
+    if (key === 'keys') return canManageKeys;
+    if (key === 'admin-settings') return isSuperadmin && canManageSettings;
+    if (key.startsWith('admin-')) return isSuperadmin;
+    return true;
+  }, [user, canManageKeys, isSuperadmin, canManageSettings]);
+
+  const navigate = useCallback((key, { replace = false } = {}) => {
+    const target = PAGE_PATHS[key] ? key : 'accounts';
+    const nextPath = PAGE_PATHS[target];
+    setDrawerOpen(false);
+    setActivePage(target);
+    if (typeof window !== 'undefined' && (window.location.pathname !== nextPath || window.location.hash)) {
+      window.history[replace ? 'replaceState' : 'pushState'](null, '', nextPath);
+    }
+    window.scrollTo(0, 0);
+    requestAnimationFrame(() => pageTitle.current?.focus({ preventScroll: true }));
+  }, []);
+
+  useEffect(() => {
+    const syncFromUrl = () => {
+      const next = resolvePageFromLocation();
+      setDrawerOpen(false);
+      setActivePage(next);
+    };
+    window.addEventListener('popstate', syncFromUrl);
+    window.addEventListener('hashchange', syncFromUrl);
+    return () => {
+      window.removeEventListener('popstate', syncFromUrl);
+      window.removeEventListener('hashchange', syncFromUrl);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
+      document.title = 'ODAI';
+      return;
+    }
+    if (!canVisitPage(activePage)) {
+      const fallback = canRead ? 'accounts' : 'profile';
+      navigate(fallback, { replace: true });
+      return;
+    }
+    const expectedPath = PAGE_PATHS[activePage] || '/accounts';
+    if (window.location.pathname !== expectedPath || window.location.hash) {
+      window.history.replaceState(null, '', expectedPath);
+    }
+    document.title = `${pageTitles[activePage] || 'ODAI'} - ODAI`;
+  }, [user, activePage, canVisitPage, canRead, navigate]);
+
   const menuItems = useMemo(() => {
-    const visiblePages = pages.filter(({ key }) => key !== 'keys' || canManageKeys).map((page) => (
+    const toItem = (page) => ({
+      ...page,
+      label: (
+        <a
+          className="nav-link"
+          href={PAGE_PATHS[page.key]}
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+              e.stopPropagation();
+              return;
+            }
+            e.preventDefault();
+          }}
+        >
+          {page.label}
+        </a>
+      ),
+    });
+    const visiblePages = pages.filter(({ key }) => key !== 'keys' || canManageKeys).map((page) => toItem(
       page.key === 'profile'
         ? {
             ...page,
@@ -389,20 +491,14 @@ export default function ODAIApp() {
               </span>
             ),
           }
-        : page
+        : page,
     ));
     return [
       { type: 'group', label: '工作空间', children: visiblePages },
-      ...(isSuperadmin ? [{ type: 'group', label: '系统管理', children: adminPages }] : []),
+      ...(isSuperadmin ? [{ type: 'group', label: '系统管理', children: adminPages.map(toItem) }] : []),
     ];
   }, [isSuperadmin, canManageKeys, user?.avatar]);
 
-  function navigate(key) {
-    setDrawerOpen(false);
-    setActivePage(key);
-    window.scrollTo(0, 0);
-    requestAnimationFrame(() => pageTitle.current?.focus({ preventScroll: true }));
-  }
   const menu = <nav aria-label="主导航" className="console-nav">
     <Menu mode="inline" inlineIndent={10} selectedKeys={[activePage]} items={menuItems}
       onClick={({ key }) => navigate(key)} />
@@ -452,7 +548,7 @@ export default function ODAIApp() {
     if (!user) return null;
     if (activePage === 'accounts') return renderAccountsView();
     return (
-      <ErrorBoundary onReset={() => setActivePage('accounts')}>
+      <ErrorBoundary onReset={() => navigate('accounts')}>
         <Suspense fallback={<Card aria-busy="true"><Skeleton active title={false} paragraph={{ rows: 6 }} /></Card>}>
           {activePage === 'profile' && (
             <ProfilePage
@@ -461,7 +557,6 @@ export default function ODAIApp() {
               avatarCount={auth.authConfig?.avatar_choice_count || 6}
               onUserUpdated={(updated) => setAuth((prev) => ({ ...prev, user: updated }))}
               onLogout={logout}
-              canManageKeys={canManageKeys} onNavigate={navigate} wallet={walletLive}
             />
           )}
           {activePage === 'keys' && canManageKeys && <KeysPage isSuperadmin={isSuperadmin} />}
@@ -474,9 +569,9 @@ export default function ODAIApp() {
               catalogs={catalogs}
               user={user}
               canManageUsers={canManageUsers}
-              onClose={() => setActivePage('accounts')}
+              onClose={() => navigate('accounts')}
               tools={<Tools data={data} selected={selected} onFilter={setFilter} query={query} onQuery={setQuery}
-                batch={batch} onBatch={runAll} refreshing={refreshing} onClose={() => setActivePage('accounts')}
+                batch={batch} onBatch={runAll} refreshing={refreshing} onClose={() => navigate('accounts')}
                 onRefresh={() => { refresh(true); accounts.forEach((a) => load(a.id, true)); }} />}
               onSaved={() => { refresh(); loadAuth(); }}
             />

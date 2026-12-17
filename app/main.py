@@ -1615,9 +1615,26 @@ def index() -> FileResponse:
     )
 
 
+SPA_ROUTES = frozenset({
+    "/accounts",
+    "/profile",
+    "/keys",
+    "/logs",
+    "/redeem",
+    "/admin/settings",
+    "/admin/groups",
+    "/admin/users",
+    "/admin/logs",
+    "/admin/redeem",
+})
+
+
 @app.api_route("/{full_path:path}", methods=["GET", "POST"])
 async def dynamic_gateway_catchall(request: Request, full_path: str) -> Response:
     res = await gateway_api.dispatch_gateway_request(request, full_path)
     if res is not None:
         return res
+    norm = "/" + full_path.strip("/")
+    if request.method == "GET" and norm in SPA_ROUTES:
+        return index()
     raise HTTPException(status_code=404, detail="Not Found")

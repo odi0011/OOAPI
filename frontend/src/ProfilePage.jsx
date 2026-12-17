@@ -1,39 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  App, Avatar, Button, Card, Col, Form, Input, Row, Skeleton, Tooltip, Typography,
-} from 'antd';
-import {
-  ArrowRightOutlined, CheckOutlined, CopyOutlined, KeyOutlined,
-  LockOutlined, LogoutOutlined, SaveOutlined, UserOutlined, WalletOutlined,
-} from '@ant-design/icons';
+import { useEffect, useState } from 'react';
+import { App, Avatar, Button, Col, Form, Input, Row, Typography } from 'antd';
+import { LockOutlined, LogoutOutlined, SaveOutlined, UserOutlined } from '@ant-design/icons';
 import { api } from './api';
-import { fmtOD } from './shared';
 import AvatarPicker from './AvatarPicker';
 
 const { Text } = Typography;
-
-function splitODParts(value) {
-  const formatted = fmtOD(value);
-  const dot = formatted.indexOf('.');
-  if (dot < 0 || formatted.length - dot - 1 <= 2) {
-    return { main: formatted, tail: '' };
-  }
-  return {
-    main: formatted.slice(0, dot + 3),
-    tail: formatted.slice(dot + 3),
-  };
-}
-
-function ODAmount({ value, unit, className = '' }) {
-  const { main, tail } = splitODParts(value);
-  return (
-    <span className={`od-amount${className ? ` ${className}` : ''}`} title={`${fmtOD(value)}${unit ? ` ${unit}` : ''}`}>
-      <span className="od-amount-main">{main}</span>
-      {tail && <span className="od-amount-tail">{tail}</span>}
-      {unit && <span className="od-amount-unit">{unit}</span>}
-    </span>
-  );
-}
 
 export function ProfilePage({
   user,
@@ -41,45 +12,24 @@ export function ProfilePage({
   avatarCount = 6,
   onUserUpdated,
   onLogout,
-  onNavigate,
-  canManageKeys,
-  wallet,
 }) {
   const { message } = App.useApp();
-  const [loading, setLoading] = useState(true);
-  const [summary, setSummary] = useState(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
   const [selectedAvatar, setSelectedAvatar] = useState(user?.avatar || '');
-  const [copiedPrefix, setCopiedPrefix] = useState(false);
-  const copyTimerRef = useRef(null);
   const [profileForm] = Form.useForm();
   const [passwordForm] = Form.useForm();
 
   const watchedUsername = Form.useWatch('username', profileForm);
   const watchedEmail = Form.useWatch('email', profileForm);
 
-  useEffect(() => () => clearTimeout(copyTimerRef.current), []);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await api('/api/me/summary');
-      setSummary(data);
-      const u = data.user || user;
-      setSelectedAvatar(u?.avatar || '');
-      profileForm.setFieldsValue({
-        username: u?.username || '',
-        email: u?.email || '',
-      });
-    } catch (err) {
-      message.error(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [profileForm, user.id, message]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    setSelectedAvatar(user?.avatar || '');
+    profileForm.setFieldsValue({
+      username: user?.username || '',
+      email: user?.email || '',
+    });
+  }, [user?.id, user?.username, user?.email, user?.avatar, profileForm]);
 
   const handleSaveProfile = async (values) => {
     setSavingProfile(true);
@@ -92,7 +42,6 @@ export function ProfilePage({
       const res = await api('/api/auth/profile', { method: 'PATCH', body: payload });
       if (res?.user && onUserUpdated) onUserUpdated(res.user);
       message.success('基本资料已更新');
-      load();
     } catch (err) {
       message.error(err.message);
     } finally {
@@ -120,188 +69,48 @@ export function ProfilePage({
     }
   };
 
-  if (loading && !summary) {
-    return (
-      <div className="profile-page">
-        <Card className="profile-surface" aria-busy="true">
-          <Skeleton active avatar={{ size: 56 }} paragraph={{ rows: 3 }} />
-        </Card>
-        <div className="profile-settings-grid">
-          <Card className="profile-surface" aria-busy="true"><Skeleton active paragraph={{ rows: 4 }} /></Card>
-          <Card className="profile-surface" aria-busy="true"><Skeleton active paragraph={{ rows: 4 }} /></Card>
-        </div>
-      </div>
-    );
-  }
-
-  const u = summary?.user || user || {};
-  const live = wallet?.totals;
-  const currency = live?.currency_name || summary?.currency_name || 'OD币';
-  const balance = live?.balance_od ?? summary?.balance_od ?? u.balance_od ?? 0;
-  const redeemed = live?.total_redeemed_od ?? summary?.total_redeemed_od ?? 0;
-  const spent = live?.total_spent_od ?? summary?.total_spent_od ?? 0;
-  const keyCount = Math.round(Number(live?.key_count ?? summary?.key_count ?? 0));
-  const prefix = summary?.gateway?.api_prefix || '/v1';
-  const publicBase = (summary?.gateway?.public_base_url || '').replace(/\/+$/, '');
-  const copyTarget = publicBase ? `${publicBase}${prefix}` : prefix;
-  const integrated = Boolean(wallet?.connected);
+  const u = user || {};
   const createdDate = u.created_at ? String(u.created_at).slice(0, 10) : '—';
   const previewAvatar = selectedAvatar || u.avatar || undefined;
 
   const profileDirty = Boolean(
-    summary && (
-      (selectedAvatar && selectedAvatar !== (u.avatar || ''))
-      || (watchedUsername !== undefined && watchedUsername.trim() !== (u.username || ''))
-      || (watchedEmail !== undefined && watchedEmail.trim() !== (u.email || ''))
-    ),
+    (selectedAvatar && selectedAvatar !== (u.avatar || ''))
+    || (watchedUsername !== undefined && watchedUsername.trim() !== (u.username || ''))
+    || (watchedEmail !== undefined && watchedEmail.trim() !== (u.email || '')),
   );
-
-  const copyGateway = async () => {
-    try {
-      await navigator.clipboard.writeText(copyTarget);
-      setCopiedPrefix(true);
-      clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => setCopiedPrefix(false), 1800);
-      message.success(`已复制 ${copyTarget}`);
-    } catch {
-      message.error('复制失败，请手动复制');
-    }
-  };
 
   return (
     <div className="profile-page">
-      <section className="profile-surface profile-overview" aria-label="账户与资产概览">
-        <div className="profile-overview-top">
-          <div className="profile-identity">
-            <div className="profile-avatar-frame">
-              <Avatar
-                size={56}
-                alt=""
-                src={previewAvatar}
-                icon={!previewAvatar ? <UserOutlined aria-hidden /> : undefined}
-                className="profile-avatar"
-              />
-              <span
-                className={`profile-presence${integrated ? ' is-live' : ''}`}
-                title={integrated ? '余额实时同步中' : '正在连接同步'}
-                aria-hidden="true"
-              />
-            </div>
-            <div className="profile-identity-body">
-              <div className="profile-name-row">
-                <h2 className="profile-username">{u.username}</h2>
-                <span className={`profile-role-badge${u.role === 'superadmin' ? ' is-admin' : ''}`}>
-                  {u.role === 'superadmin' ? '超级管理员' : '普通用户'}
-                </span>
-              </div>
-              <div className="profile-meta-row">
-                <span className="profile-meta-group">
-                  <span className="profile-meta-item">{u.email || '未绑定邮箱'}</span>
-                  <span className="profile-meta-sep" aria-hidden="true">·</span>
-                  <span className="profile-meta-item" title={u.created_at || undefined}>注册于 {createdDate}</span>
-                </span>
-                <span className={`profile-sync-chip${integrated ? ' is-live' : ''}`}>
-                  <span className="profile-sync-dot" aria-hidden="true" />
-                  {integrated ? '实时同步' : '连接同步中'}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="profile-balance-block">
-            <div className="profile-balance-readout">
-              <span className="profile-balance-label">可用余额</span>
-              <ODAmount value={balance} unit={currency} className="is-hero" />
-            </div>
-            <div className="profile-actions">
-              <Button type="primary" icon={<WalletOutlined aria-hidden />} onClick={() => onNavigate?.('redeem')}>
-                去兑换 {currency}
-              </Button>
-              {canManageKeys && (
-                <Button icon={<KeyOutlined aria-hidden />} onClick={() => onNavigate?.('keys')}>
-                  管理 API Key
-                </Button>
-              )}
-              <Button
-                type="text"
-                className="profile-logout-btn"
-                icon={<LogoutOutlined aria-hidden />}
-                onClick={onLogout}
-              >
-                退出登录
-              </Button>
-            </div>
-          </div>
-        </div>
-
-        <div className="profile-ledger">
-          <div className="profile-ledger-cell">
-            <span className="profile-ledger-label">累计兑换</span>
-            <div className="profile-ledger-value">
-              <ODAmount value={redeemed} unit={currency} />
-            </div>
-            <span className="profile-ledger-hint">全部历史兑换</span>
-          </div>
-
-          <div className="profile-ledger-cell">
-            <span className="profile-ledger-label">累计消费</span>
-            <div className="profile-ledger-value">
-              <ODAmount value={spent} unit={currency} />
-            </div>
-            <span className="profile-ledger-hint">含已删除 Key 消耗</span>
-          </div>
-
-          {canManageKeys ? (
-            <button
-              type="button"
-              className="profile-ledger-cell is-interactive"
-              onClick={() => onNavigate?.('keys')}
-            >
-              <span className="profile-ledger-label">
-                名下 API Key
-                <ArrowRightOutlined className="profile-ledger-arrow" aria-hidden />
+      <section className="profile-surface profile-header-card" aria-label="用户信息">
+        <div className="profile-identity">
+          <Avatar
+            size={56}
+            alt=""
+            src={previewAvatar}
+            icon={!previewAvatar ? <UserOutlined aria-hidden /> : undefined}
+            className="profile-avatar"
+          />
+          <div className="profile-identity-body">
+            <div className="profile-name-row">
+              <h2 className="profile-username">{u.username}</h2>
+              <span className={`profile-role-badge${u.role === 'superadmin' ? ' is-admin' : ''}`}>
+                {u.role === 'superadmin' ? '超级管理员' : '普通用户'}
               </span>
-              <div className="profile-ledger-value">
-                <span className="od-amount">
-                  <span className="od-amount-main">{keyCount.toLocaleString('zh-CN')}</span>
-                  <span className="od-amount-unit">个</span>
-                </span>
-              </div>
-              <span className="profile-ledger-hint">点击前往密钥管理</span>
-            </button>
-          ) : (
-            <div className="profile-ledger-cell">
-              <span className="profile-ledger-label">名下 API Key</span>
-              <div className="profile-ledger-value">
-                <span className="od-amount">
-                  <span className="od-amount-main">{keyCount.toLocaleString('zh-CN')}</span>
-                  <span className="od-amount-unit">个</span>
-                </span>
-              </div>
-              <span className="profile-ledger-hint">当前密钥数量</span>
             </div>
-          )}
-
-          <div className="profile-ledger-cell">
-            <span className="profile-ledger-label">统一网关入口</span>
-            <div className="profile-ledger-value profile-gateway-row">
-              <Tooltip title={copyTarget}>
-                <code className="profile-gateway-code">{prefix}</code>
-              </Tooltip>
-              <Button
-                type="text"
-                size="small"
-                className={`profile-copy-btn${copiedPrefix ? ' is-copied' : ''}`}
-                aria-label="复制网关入口"
-                icon={copiedPrefix ? <CheckOutlined aria-hidden /> : <CopyOutlined aria-hidden />}
-                onClick={copyGateway}
-              >
-                {copiedPrefix ? '已复制' : '复制'}
-              </Button>
+            <div className="profile-meta-row">
+              <span className="profile-meta-item">{u.email || '未绑定邮箱'}</span>
+              <span className="profile-meta-sep" aria-hidden="true">·</span>
+              <span className="profile-meta-item" title={u.created_at || undefined}>注册于 {createdDate}</span>
             </div>
-            <span className="profile-ledger-hint">OpenAI · Claude · Gemini</span>
           </div>
         </div>
+        <Button
+          className="profile-logout-btn"
+          icon={<LogoutOutlined aria-hidden />}
+          onClick={onLogout}
+        >
+          退出登录
+        </Button>
       </section>
 
       <div className="profile-settings-grid">
@@ -354,7 +163,7 @@ export function ProfilePage({
             </Row>
 
             <div className="profile-panel-footer">
-              <Text type="secondary" className="profile-panel-note">头像切换可即时在顶部预览，保存后生效</Text>
+              <Text type="secondary" className="profile-panel-note">头像切换可即时预览，保存后生效</Text>
               <Button type="primary" htmlType="submit" icon={<SaveOutlined aria-hidden />} loading={savingProfile}>
                 保存基本资料
               </Button>
