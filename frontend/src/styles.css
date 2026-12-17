@@ -542,3 +542,51 @@ body {
   .profile-username.ant-typography { font-size: 20px !important; }
   .profile-metric .ant-card-body { padding: 13px; }
 }
+
+/* Pixel Prompt Button */
+.pixel-prompt-btn {
+  position: relative; isolation: isolate; display: inline-flex; align-items: center; justify-content: space-between;
+  width: 256px; max-width: 100%; height: 40px; padding: 0 12px 0 16px; gap: 6px;
+  border: 0; border-radius: 9999px; overflow: hidden;
+  color: #fff; font-family: inherit; font-size: 14px; line-height: 20px; font-weight: 500; letter-spacing: normal;
+  text-align: left; cursor: pointer; user-select: none; outline: none; -webkit-tap-highlight-color: transparent;
+  transition: transform .15s ease-out;
+}
+.pixel-prompt-btn:active:not(:disabled) { transform: scale(.985); }
+.pixel-prompt-btn:disabled { cursor: default; opacity: .55; }
+.pixel-prompt-btn:focus-visible { outline: 3px solid var(--pixel-focus); outline-offset: 2px; }
+.pixel-btn-canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -10; pointer-events: none; }
+.pixel-btn-glow { position: absolute; inset: 0; z-index: -10; border-radius: inherit; pointer-events: none; }
+.pixel-btn-label-wrap { position: relative; display: flex; min-width: 0; flex: 1; overflow: hidden; }
+.pixel-btn-label { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pixel-btn-label-enter { animation: pixel-label-in .28s cubic-bezier(.19, 1, .22, 1) both; }
+.pixel-btn-label-exit { position: absolute; inset-inline: 0; top: 0; pointer-events: none; animation: pixel-label-out .28s cubic-bezier(.19, 1, .22, 1) both; }
+@keyframes pixel-label-in {
+  from { opacity: 0; transform: translateY(6px); filter: blur(4px); }
+  to { opacity: 1; transform: translateY(0); filter: blur(0); }
+}
+@keyframes pixel-label-out {
+  from { opacity: 1; transform: translateY(0); filter: blur(0); }
+  to { opacity: 0; transform: translateY(-6px); filter: blur(4px); }
+}
+.pixel-btn-icon-wrap { position: relative; width: 16px; height: 16px; flex: none; }
+.pixel-btn-icon { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+.pixel-btn-icon svg { display: block; width: 100%; height: 100%; }
+.pixel-btn-icon-enter { animation: pixel-icon-in .38s cubic-bezier(.34, 1.56, .64, 1) both; }
+.pixel-btn-icon-exit { pointer-events: none; animation: pixel-icon-out .38s cubic-bezier(.34, 1.56, .64, 1) both; }
+@keyframes pixel-icon-in {
+  from { opacity: 0; transform: scale(.4) rotate(-18deg); }
+  to { opacity: 1; transform: scale(1) rotate(0deg); }
+}
+@keyframes pixel-icon-out {
+  from { opacity: 1; transform: scale(1) rotate(0deg); }
+  to { opacity: 0; transform: scale(.4) rotate(18deg); }
+}
+.pixel-btn-spinner { display: flex; width: 100%; height: 100%; color: rgb(255 255 255 / .8); animation: pixel-spin .8s linear infinite; }
+.pixel-btn-spinner.is-reduced { animation: none; }
+@keyframes pixel-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .pixel-prompt-btn { transition: none; }
+  .pixel-prompt-btn:active:not(:disabled) { transform: none; }
+  .pixel-btn-label-enter, .pixel-btn-label-exit, .pixel-btn-icon-enter, .pixel-btn-icon-exit { animation: none; }
+}

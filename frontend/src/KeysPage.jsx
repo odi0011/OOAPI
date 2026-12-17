@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert, App, Button, Card, Form, Input, InputNumber, Modal, Popconfirm, Radio,
   Select, Space, Switch, Table, Tag, Tooltip, Typography,
 } from 'antd';
 import {
-  CopyOutlined, DeleteOutlined, DollarOutlined, PlusOutlined,
+  CopyOutlined, DeleteOutlined, DollarOutlined,
   ReloadOutlined, SettingOutlined,
 } from '@ant-design/icons';
 import { api } from './api';
 import { fmtOD } from './shared';
+import PixelPromptButton from './PixelButton';
 
 const { Text } = Typography;
 
@@ -20,6 +21,7 @@ export function KeysPage({ isSuperadmin = false }) {
   const [loading, setLoading] = useState(true);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const createResolve = useRef(null);
   const [creating, setCreating] = useState(false);
   const [newRawKey, setNewRawKey] = useState('');
   const [form] = Form.useForm();
@@ -52,6 +54,8 @@ export function KeysPage({ isSuperadmin = false }) {
       const res = await api('/api/my/keys', { method: 'POST', body: values });
       setNewRawKey(res.raw_key || '');
       setCreateOpen(false);
+      createResolve.current?.('success');
+      createResolve.current = null;
       form.resetFields();
       message.success('API Key 创建成功');
       load();
@@ -115,6 +119,16 @@ export function KeysPage({ isSuperadmin = false }) {
     }
   };
 
+  const openCreateFlow = () => new Promise((resolve) => {
+    createResolve.current = resolve;
+    setCreateOpen(true);
+  });
+  const closeCreateFlow = () => {
+    setCreateOpen(false);
+    createResolve.current?.('cancel');
+    createResolve.current = null;
+  };
+
   const groupMap = Object.fromEntries(groups.map((g) => [g.id, g.name]));
   const baseUrl = (gwInfo.public_base_url || window.location.origin).replace(/\/$/, '') + (gwInfo.api_prefix || '/v1');
 
@@ -151,17 +165,18 @@ export function KeysPage({ isSuperadmin = false }) {
         size="small"
         title="我的 API Key"
         extra={
-          <Space>
-            <Button
-              size="small"
-              type="primary"
-              icon={<PlusOutlined aria-hidden />}
+          <Space wrap>
+            <PixelPromptButton
+              label="创建 API Key"
+              busyLabel="正在准备…"
+              successLabel="已创建 API Key"
+              readyLabel="再次创建"
+              busyStatus="正在准备创建 API Key"
+              successStatus="API Key 已创建"
               disabled={groups.length === 0}
-              onClick={() => setCreateOpen(true)}
-            >
-              创建 API Key
-            </Button>
-            <Button size="small" icon={<ReloadOutlined />} onClick={load} loading={loading}>
+              onAction={openCreateFlow}
+            />
+            <Button size="small" icon={<ReloadOutlined aria-hidden />} onClick={load} loading={loading}>
               刷新
             </Button>
           </Space>
@@ -230,7 +245,7 @@ export function KeysPage({ isSuperadmin = false }) {
       <Modal
         open={createOpen}
         title="创建 API Key"
-        onCancel={() => setCreateOpen(false)}
+        onCancel={closeCreateFlow}
         onOk={() => form.submit()}
         confirmLoading={creating}
         destroyOnHidden
