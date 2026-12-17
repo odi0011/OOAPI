@@ -586,7 +586,6 @@ def _wb_chat_stream(
         "model": model,
         "messages": normalized,
         "stream": True,
-        "max_tokens": 512,
         **opts,
     }
     headers = _wb_chat_headers(app, credential, accept="text/event-stream")
@@ -595,6 +594,22 @@ def _wb_chat_stream(
     url = _wb_chat_base(app, credential) + "/v2/chat/completions"
     proxy = _proxy_for(app, profile)
     yield from _stream_openai_sse(url, headers, payload, proxy, on_reasoning=True)
+
+
+def _check_upstream_policy(body, status=400):
+    if not isinstance(body, dict):
+        return
+    err = body.get('error')
+    if isinstance(err, dict):
+        _check_upstream_policy(err, status)
+    code = str(body.get('code', ''))
+    policy = body.get('retry_policy')
+    if code == '11148':
+        raise ChatError('工具调用与返回结果不匹配（11148）',result='INVALID_TOOLS',details={'terminal':True})
+    if code == '11128' or (isinstance(policy,dict) and policy.get('retry') is False):
+        reason = '渠道未经上游授权（11128），请检查渠道授权' if code=='11128' else '上游明确拒绝重试'
+        raise ChatError(reason,result='UPSTREAM_REJECTED',
+                        details={'terminal':True,'status_code':status,'code':code})
 
 
 def _stream_openai_sse(
@@ -608,12 +623,17 @@ def _stream_openai_sse(
 ) -> Iterator[dict[str, Any]]:
     usage: dict[str, Any] = {}
     reasoning_sent = ""
+    finished = False
     with _client(120, proxy, relay=relay, target=url) as client:
         try:
             yield {"type": "request"}
             with client.stream("POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
                     raw = _redact_upstream(resp.read().decode("utf-8", "replace"), headers)
+                    try:
+                        _check_upstream_policy(resp.json(), resp.status_code)
+                    except ValueError:
+                        pass
                     if resp.status_code == 401:
                         raise ChatError("登录态已失效（HTTP 401），请重新登录")
                     if resp.status_code == 429:
@@ -634,13 +654,17 @@ def _stream_openai_sse(
                     if not text:
                         continue
                     if text == "[DONE]":
+                        finished = True
                         break
                     try:
                         chunk = json.loads(text)
                     except ValueError:
+                        if line.strip().startswith("data:"):
+                            raise ChatError("上游流数据损坏") from None
                         continue
                     if not isinstance(chunk, dict):
                         continue
+                    _check_upstream_policy(chunk)
                     if chunk.get("error"):
                         err = chunk.get("error")
                         msg = err.get("message") if isinstance(err, dict) else str(err)
@@ -650,6 +674,9 @@ def _stream_openai_sse(
                     for choice in chunk.get("choices") or []:
                         if not isinstance(choice, dict):
                             continue
+                        if choice.get('finish_reason'):
+                            finished = True
+                            yield {'type':'finish','reason':choice['finish_reason']}
                         delta = choice.get("delta") or {}
                         if not isinstance(delta, dict):
                             continue
@@ -673,6 +700,8 @@ def _stream_openai_sse(
                             yield {"type": "delta", "text": content}
         except httpx.HTTPError as exc:
             raise ChatError(f"对话请求失败（{type(exc).__name__}）") from None
+    if not finished:
+        raise ChatError("上游流提前断开，未收到结束标记")
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
     total = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
@@ -970,7 +999,7 @@ def _qoder_build_chat_body(
         extra["originalContent"]["text"] = prompt
     extra["modelConfig"] = model_config
     params = template.setdefault("parameters", {})
-    params["max_tokens"] = 512
+    params.pop("max_tokens", None)
     business = template.setdefault("business", {})
     business["id"] = str(uuid.uuid4())
     business["begin_at"] = int(time.time() * 1000)
@@ -987,7 +1016,7 @@ def _qoder_chat_stream(
     profile: dict[str, Any],
     settings: dict[str, Any],
     model: str,
-    messages: list[dict[str, Any]],
+    messages: list[dict[str, Any]], max_tokens: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     global_region = _qoder_is_global(credential, profile)
     cosy = _qoder_cosy(app, credential, profile)
@@ -998,6 +1027,8 @@ def _qoder_chat_stream(
     meta = next((m for m in cached[1] if m.get('id') == model), {}) if cached else {}
     meta = {**meta, 'max_input_tokens': meta.get('context_length') or 180000}
     body_obj = _qoder_build_chat_body(model, meta, messages)
+    if max_tokens:
+        body_obj["parameters"]["max_tokens"] = max_tokens
     raw_json = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":"))
     encoded = _qoder_encode(raw_json.encode("utf-8"))
     raw_path = "/algo/api/v2/service/pro/sse/agent_chat_generation"
@@ -1286,7 +1317,7 @@ def _trae_chat_stream(
     profile: dict[str, Any],
     settings: dict[str, Any],
     model: str,
-    messages: list[dict[str, Any]],
+    messages: list[dict[str, Any]], max_tokens: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     global_region = _trae_is_global(credential, profile)
     normalized = []
@@ -1310,7 +1341,7 @@ def _trae_chat_stream(
         "model_name": model,
         "messages": normalized,
         "stream": True,
-        "max_tokens": 512,
+        **({"max_tokens": max_tokens} if max_tokens else {}),
     }
     headers = _trae_headers(app, credential, profile, chat=True)
     proxy = _proxy_for(app, profile)
@@ -1671,7 +1702,6 @@ def _relay_chat_stream(
         "model": model,
         "messages": messages,
         "stream": True,
-        "max_tokens": 512,
         **(options or {}),
     }
     proxy = _proxy_for(app, profile)
@@ -1690,7 +1720,7 @@ def _relay_chat_stream(
             return
         except ChatError as exc:
             last_error = exc
-            if emitted:
+            if emitted or exc.details.get("terminal"):
                 raise
     if last_error:
         raise last_error
@@ -1865,7 +1895,8 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
 
 
 def _guarded_qoder(secret: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any],
-                   model: str, messages: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+                   model: str, messages: list[dict[str, Any]], max_tokens: int | None = None,
+) -> Iterator[dict[str, Any]]:
     aid, app = secret['id'], secret['app']
     with _models_lock:
         if aid in _qoder_busy:
@@ -1879,7 +1910,7 @@ def _guarded_qoder(secret: dict[str, Any], profile: dict[str, Any], settings: di
                             details={'terminal': True, 'cooldown_until': hold['until_ts']})
         try:
             received = False
-            for event in _qoder_chat_stream(app, secret['credential'], profile, settings, model, messages):
+            for event in _qoder_chat_stream(app, secret['credential'], profile, settings, model, messages, **({'max_tokens':max_tokens} if max_tokens else {})):
                 received |= event['type'] == 'delta' and bool(event.get('text'))
                 yield event
             if not received:
@@ -1911,9 +1942,9 @@ def chat_stream_for_account_messages(
     if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
         yield from _wb_chat_stream(app, credential, profile, settings, model, messages, options)
     elif app in ("qoder", "qoder_global"):
-        yield from _guarded_qoder(secret, profile, settings, model, messages)
+        yield from _guarded_qoder(secret, profile, settings, model, messages, max_tokens=(options or {}).get("max_tokens"))
     elif app in ("trae", "trae_global"):
-        yield from _trae_chat_stream(app, credential, profile, settings, model, messages)
+        yield from _trae_chat_stream(app, credential, profile, settings, model, messages, max_tokens=(options or {}).get("max_tokens"))
     elif app in ("zcode", "zcode_global"):
         yield from _zcode_chat_stream(app, credential, profile, settings, model, messages)
     elif app in _EXTRA_CHAT_APPS:
