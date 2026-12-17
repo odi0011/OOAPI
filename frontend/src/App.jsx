@@ -46,12 +46,10 @@ const brand = <Flex align="center" gap={8} className="console-brand">
 </Flex>;
 const WalletIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <path d="M4.2 8.1A2.8 2.8 0 0 1 7 5.3h9.4a2.8 2.8 0 0 1 2.8 2.8v8.6a2.8 2.8 0 0 1-2.8 2.8H7a2.8 2.8 0 0 1-2.8-2.8V8.1Z"
-      stroke="currentColor" strokeWidth="1.8" />
-    <path d="M4.5 9.7h15" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-    <path d="M15.6 12.6h2.3a1.5 1.5 0 0 1 0 3h-2.3a1.5 1.5 0 0 1 0-3Z"
-      fill="currentColor" fillOpacity=".12" stroke="currentColor" strokeWidth="1.8" />
-    <circle cx="16.8" cy="14.1" r=".95" fill="currentColor" />
+    <path d="M3.5 9A3.5 3.5 0 0 1 7 5.5h10A3.5 3.5 0 0 1 20.5 9v6a3.5 3.5 0 0 1-3.5 3.5H7A3.5 3.5 0 0 1 3.5 15V9Z"
+      stroke="currentColor" strokeWidth="1.7" />
+    <path d="M3.8 9.2h16.4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+    <rect x="15.2" y="11.1" width="3.9" height="1.8" rx=".9" fill="currentColor" />
   </svg>
 );
 const headerContainer = (trigger) => trigger.closest('header') || trigger.parentElement;
@@ -401,10 +399,7 @@ export default function ODAIApp() {
           <Flex align="center" className="header-account" gap={sm ? 10 : 6}>
             <Tooltip getPopupContainer={headerContainer} title={`账户余额 ${fmtOD(balance)} OD · 点击前往兑换`}>
               <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
-                <span className="wallet-badge" aria-hidden="true">
-                  <WalletIcon />
-                  <span className={`wallet-live${walletLive.connected ? ' is-live' : ''}`} />
-                </span>
+                <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
                 <span className="sr-only">OD币余额</span>
                 <RollingNumber className="wallet-number" value={balance} formatter={headerBalance} />
                 <span className="sr-only">前往兑换</span>
