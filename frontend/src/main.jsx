@@ -33,7 +33,7 @@ const theme = {
 createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <ConfigProvider locale={zhCN} theme={theme} button={{ autoInsertSpace: false }}>
-      <AntApp message={{ maxCount: 3, duration: 2.6, top: 18 }}>
+      <AntApp notification={{ top: 68, maxCount: 3 }} message={{ maxCount: 3, duration: 2.6, top: 18 }}>
         <ErrorBoundary>
           <ODAIApp />
         </ErrorBoundary>
