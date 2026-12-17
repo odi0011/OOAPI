@@ -404,13 +404,11 @@ export default function ODAIApp() {
           <Flex align="center" className="header-account" gap={sm ? 14 : 8}>
             <Tooltip getPopupContainer={headerContainer} title={`账户余额 ${fmtOD(balance)} OD · 点击前往兑换`}>
               <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
-                <span className="wallet-orb" aria-hidden="true"><WalletOutlined /></span>
-                <span className="wallet-copy">
-                  <span className="wallet-caption">OD币余额</span>
-                  <span className="wallet-amount"><AnimatedNumber value={balance} formatter={headerBalance} /><small>OD</small></span>
-                </span>
-                <span className="sr-only">前往兑换</span>
+                <WalletOutlined aria-hidden />
+                <span className="sr-only">OD币余额</span>
+                <span className="wallet-amount"><AnimatedNumber value={balance} formatter={headerBalance} /><small>OD</small></span>
                 <span className={`wallet-live${walletLive.connected ? ' is-live' : ''}`} aria-hidden="true" />
+                <span className="sr-only">前往兑换</span>
               </Button>
             </Tooltip>
             {sm && <Divider type="vertical" />}

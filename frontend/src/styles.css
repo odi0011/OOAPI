@@ -35,25 +35,18 @@ body {
 .header-account { margin-inline-start: auto; min-width: 0; }
 .header-account .ant-divider { height: 24px; margin: 0; border-color: #e6ebf2; }
 .wallet-link.ant-btn {
-  display: inline-flex; align-items: center; gap: 9px; height: 40px; line-height: 1.1; min-width: 0;
-  padding: 4px 13px 4px 5px; border: 1px solid #e4eaf2; border-radius: 12px; color: var(--ink);
-  background: #f7f9fc; box-shadow: none;
-  font-weight: 600; font-variant-numeric: tabular-nums; overflow: hidden; position: relative;
-  transition: background .18s ease, border-color .18s ease, box-shadow .18s ease;
+  display: inline-flex; align-items: center; gap: 7px; height: 34px; line-height: 1;
+  min-width: 0; padding: 0 9px; border: 0; border-radius: 9px; color: var(--ink);
+  background: transparent; box-shadow: none; font-weight: 500; font-variant-numeric: tabular-nums;
+  transition: background .16s ease;
 }
-.wallet-link.ant-btn:hover, .wallet-link.ant-btn:focus-visible {
-  color: var(--ink); background: #fff; border-color: #cfdaea;
-  box-shadow: 0 4px 12px rgba(23, 36, 59, .06);
-}
+.wallet-link.ant-btn:hover, .wallet-link.ant-btn:focus-visible { color: var(--ink); background: #f3f5f9; }
 .wallet-link.ant-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-.wallet-orb { width: 28px; height: 28px; flex: none; border-radius: 8px; display: grid; place-items: center;
-  background: #e8f0ff; color: #2b5bd7; font-size: 15px; }
-.wallet-copy { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; min-width: 0; }
-.wallet-caption { font-size: 10px; font-weight: 500; letter-spacing: .02em; color: #76859b; white-space: nowrap; }
-.wallet-amount { display: inline-flex; align-items: baseline; gap: 4px; font-size: 15px; font-weight: 650; color: #182740; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.wallet-amount small { font-size: 10px; font-weight: 500; color: #7d8ba0; }
-.wallet-live { width: 6px; height: 6px; flex: none; border-radius: 50%; background: #c3ccd9; margin-inline-start: 3px; }
-.wallet-live.is-live { background: #1fbf8f; box-shadow: 0 0 0 3px rgba(31, 191, 143, .14); }
+.wallet-link.ant-btn > .anticon { font-size: 16px; color: #7d8ba0; }
+.wallet-amount { display: inline-flex; align-items: baseline; gap: 3px; font-size: 14px; font-weight: 600; color: #1b2a44; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.wallet-amount small { font-size: 11px; font-weight: 500; color: #7d8ba0; }
+.wallet-live { width: 6px; height: 6px; flex: none; border-radius: 50%; background: #c8d0dc; margin-inline-start: 1px; }
+.wallet-live.is-live { background: #22b98a; }
 .profile-link.ant-btn { height: 44px; flex: none; padding-inline: 8px; gap: 10px; border-radius: 12px; }
 .profile-link.ant-btn:hover, .profile-link.ant-btn:focus-visible { background: #f5f7fb !important; }
 .profile-info { line-height: 1.35; max-width: 156px; }
@@ -114,11 +107,9 @@ body {
   .page-heading { padding-inline: 0 8px; gap: 6px !important; flex: none; }
   .page-heading h1 { font-size: 16px; }
   .profile-link.ant-btn { padding: 2px; }
-  .wallet-link.ant-btn { height: 40px; font-size: 13px; padding: 3px 9px 3px 4px; gap: 6px; }
-  .wallet-caption { display: none; }
-  .wallet-orb { width: 27px; height: 27px; border-radius: 9px; font-size: 15px; }
+  .wallet-link.ant-btn { height: 32px; padding: 0 7px; gap: 5px; }
   .wallet-amount { font-size: 13px; }
-  .wallet-amount small { font-size: 9px; }
+  .wallet-amount small { font-size: 10px; }
 }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .panel-actions.ant-float-btn { inset-inline-end: 22px; inset-block-end: max(22px, env(safe-area-inset-bottom)); width: 46px; height: 46px; }
