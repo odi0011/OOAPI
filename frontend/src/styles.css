@@ -18,40 +18,39 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 ::selection { background: #dbe6ff; }
-.shell.ant-layout { --header-height: 64px; min-height: 100vh; min-height: 100dvh; }
+.shell.ant-layout { --header-height: 52px; min-height: 100vh; min-height: 100dvh; }
 .dashboard { padding: 22px 26px 48px; min-width: 0; }
 .app-header.ant-layout-header {
-  position: sticky; top: 0; z-index: 20; background: rgba(255, 255, 255, .94);
-  backdrop-filter: blur(14px) saturate(145%); border-bottom: 1px solid var(--rule);
-  box-shadow: 0 1px 2px rgba(23, 36, 59, .03);
-  height: var(--header-height); line-height: normal; padding: 0 24px 0 0; display: flex; align-items: center;
+  position: sticky; top: 0; z-index: 20;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .98) 0%, rgba(255, 255, 255, .9) 100%);
+  backdrop-filter: blur(18px) saturate(160%);
+  border-bottom: 1px solid rgba(222, 229, 240, .9);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .035), 0 8px 20px -16px rgba(16, 24, 40, .18);
+  height: var(--header-height); line-height: normal; padding: 0 20px 0 0; display: flex; align-items: center;
 }
-.console-brand { color: var(--ink); font-size: 21px; font-weight: 750; letter-spacing: .04em; }
-.brand-slot { flex: none; width: 216px; padding-inline: 24px; border-inline-end: 1px solid var(--rule); transition: width .2s; }
-.brand-slot.compact { width: 72px; padding-inline: 20px; }
-.page-heading { min-width: 0; padding-inline: 18px 12px; }
-.page-heading h1 { margin: 0; font-size: 17px; line-height: 1.4; color: var(--ink); outline: none; white-space: nowrap; }
-.page-heading .ant-btn { color: #53637a; font-size: 17px; }
+.console-brand { color: #101828; font-size: 19px; font-weight: 750; letter-spacing: .01em; }
+.console-brand img { flex: none; border-radius: 50%; box-shadow: 0 1px 2px rgba(16, 24, 40, .14); }
+.brand-slot { flex: none; width: 216px; padding-inline: 24px; display: flex; align-items: center; }
+.mobile-nav-btn.ant-btn { display: none; }
 .header-account { margin-inline-start: auto; min-width: 0; }
-.header-account .ant-divider { height: 24px; margin: 0; border-color: #e6ebf2; }
 .wallet-link.ant-btn {
-  display: inline-flex; align-items: center; gap: 7px; height: 34px; line-height: 1;
-  min-width: 0; padding: 0 9px; border: 0; border-radius: 9px; color: var(--ink);
-  background: transparent; box-shadow: none; font-weight: 500; font-variant-numeric: tabular-nums;
-  transition: background .16s ease;
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; line-height: 1;
+  min-width: 0; padding: 0 10px; border: 1px solid #e3e9f2; border-radius: 999px; color: var(--ink);
+  background: #fff; box-shadow: 0 1px 2px rgba(16, 24, 40, .04); font-weight: 500; font-variant-numeric: tabular-nums;
+  transition: background .16s ease, border-color .16s ease, box-shadow .16s ease;
 }
-.wallet-link.ant-btn:hover, .wallet-link.ant-btn:focus-visible { color: var(--ink); background: #f3f5f9; }
+.wallet-link.ant-btn:hover, .wallet-link.ant-btn:focus-visible { color: var(--ink); background: #f7f9fc; border-color: #d5deea; box-shadow: 0 1px 3px rgba(16, 24, 40, .07); }
 .wallet-link.ant-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-.wallet-link.ant-btn > .anticon { font-size: 16px; color: #7d8ba0; }
-.wallet-amount { display: inline-flex; align-items: baseline; gap: 3px; font-size: 14px; font-weight: 600; color: #1b2a44; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.wallet-amount small { font-size: 11px; font-weight: 500; color: #7d8ba0; }
+.wallet-link.ant-btn > .anticon { font-size: 15px; color: #66758a; }
+.wallet-amount { display: inline-flex; align-items: baseline; gap: 3px; font-size: 13px; font-weight: 600; color: #1b2a44; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.wallet-amount small { font-size: 10px; font-weight: 500; color: #5f6f85; }
 .wallet-live { width: 6px; height: 6px; flex: none; border-radius: 50%; background: #c8d0dc; margin-inline-start: 1px; }
 .wallet-live.is-live { background: #22b98a; }
-.profile-link.ant-btn { height: 44px; flex: none; padding-inline: 8px; gap: 10px; border-radius: 12px; }
-.profile-link.ant-btn:hover, .profile-link.ant-btn:focus-visible { background: #f5f7fb !important; }
-.profile-info { line-height: 1.35; max-width: 156px; }
-.profile-info .ant-typography { max-width: 100%; }
-.profile-info .ant-typography-secondary { font-size: 12px; }
+.profile-link.ant-btn { height: 34px; flex: 0 1 auto; min-width: 0; padding: 3px 9px 3px 3px; gap: 7px; border-radius: 999px; color: #1d2939; }
+.profile-link.ant-btn:hover, .profile-link.ant-btn:focus-visible { background: #f2f5f9 !important; }
+.profile-link.ant-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.profile-link.ant-btn .ant-avatar { flex: none; box-shadow: 0 0 0 1px rgba(16, 24, 40, .06); }
+.profile-link .profile-name.ant-typography { min-width: 0; max-width: 140px; font-size: 13px; line-height: 1.2; color: #1d2939; }
 .app-sider.ant-layout-sider {
   position: sticky; top: var(--header-height); height: calc(100dvh - var(--header-height)); overflow-y: auto;
   border-inline-end: 1px solid var(--rule); background: #fff;
@@ -75,8 +74,6 @@ body {
 }
 .console-nav .ant-menu-item-selected .anticon { color: #2454c4; }
 .console-nav .ant-menu-item-divider { margin: 12px 20px 8px; border-color: #edf1f7 !important; }
-.console-nav .ant-menu-inline-collapsed { width: 100%; }
-.console-nav .ant-menu-inline-collapsed > .ant-menu-item { padding-inline: calc(50% - 9px) !important; width: calc(100% - 16px); margin-inline: 8px; }
 .ant-tag.ant-tag-gold { color: #875200; }
 .ant-tag.ant-tag-green, .ant-tag.ant-tag-success { color: #096747; }
 .ant-tag.ant-tag-orange, .ant-tag.ant-tag-warning { color: #894b00; }
@@ -102,14 +99,36 @@ body {
   .app-choice .choice-region:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 @media (max-width: 991px) {
-  .shell.ant-layout { --header-height: 56px; }
-  .app-header.ant-layout-header { padding-inline: 10px 14px; }
-  .page-heading { padding-inline: 0 8px; gap: 6px !important; flex: none; }
-  .page-heading h1 { font-size: 16px; }
-  .profile-link.ant-btn { padding: 2px; }
-  .wallet-link.ant-btn { height: 32px; padding: 0 7px; gap: 5px; }
+  .shell.ant-layout { --header-height: 48px; }
+  .app-header.ant-layout-header { padding: 0 12px 0 6px; }
+  .mobile-nav-btn.ant-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 34px; height: 34px; margin-inline-end: 2px; padding: 0; border-radius: 10px; color: #475467; font-size: 17px; }
+  .mobile-nav-btn.ant-btn:hover, .mobile-nav-btn.ant-btn:focus-visible { background: #f2f5f9; color: #1d2939; }
+  .brand-slot { width: auto; flex: 1; min-width: 0; padding-inline: 2px 8px; }
+  .console-brand { font-size: 18px; }
+  .console-brand img { width: 22px !important; height: 22px !important; }
+  .profile-link.ant-btn { height: 32px; padding: 3px 7px 3px 3px; gap: 6px; }
+  .profile-link .profile-name.ant-typography { max-width: 88px; font-size: 12.5px; }
+  .wallet-link.ant-btn { height: 30px; padding: 0 8px; gap: 5px; }
   .wallet-amount { font-size: 13px; }
   .wallet-amount small { font-size: 10px; }
+}
+@media (max-width: 374px) {
+  .app-header.ant-layout-header { padding: 0 10px 0 4px; }
+  .brand-slot { padding-inline: 0 4px; }
+  .console-brand { font-size: 17px; gap: 6px !important; }
+  .console-brand img { width: 20px !important; height: 20px !important; }
+  .profile-link .profile-name.ant-typography { max-width: 56px; }
+}
+@media (max-width: 340px) {
+  .app-header.ant-layout-header { padding: 0 8px 0 2px; }
+  .mobile-nav-btn.ant-btn { width: 30px; height: 30px; margin-inline-end: 0; }
+  .brand-slot { padding-inline: 0 4px; }
+  .console-brand { font-size: 16px; gap: 5px !important; }
+  .console-brand img { width: 18px !important; height: 18px !important; }
+  .wallet-link.ant-btn { padding: 0 7px; gap: 4px; }
+  .wallet-link.ant-btn > .anticon { display: none; }
+  .wallet-live { display: none; }
+  .profile-link .profile-name.ant-typography { max-width: 48px; }
 }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .panel-actions.ant-float-btn { inset-inline-end: 22px; inset-block-end: max(22px, env(safe-area-inset-bottom)); width: 46px; height: 46px; }

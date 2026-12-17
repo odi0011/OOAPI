@@ -1,10 +1,10 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Avatar, Button, Card, Divider, Drawer, Empty, Flex, Grid, Layout, Menu, Result, Skeleton, Spin, Tooltip, Typography,
+  Alert, App as AntApp, Avatar, Button, Card, Drawer, Empty, Flex, Grid, Layout, Menu, Result, Skeleton, Spin, Tooltip, Typography,
 } from 'antd';
 import {
   AppstoreOutlined, AuditOutlined, ClusterOutlined, GiftOutlined, KeyOutlined,
-  MenuFoldOutlined, MenuOutlined, MenuUnfoldOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined, WalletOutlined,
+  MenuOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined, WalletOutlined,
 } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { DEFAULT_PROMPT, fmtOD } from './shared';
@@ -41,8 +41,8 @@ const adminPages = [
   { key: 'admin-redeem', icon: <TagOutlined aria-hidden />, label: '兑换码管理' },
 ];
 const pageTitles = Object.fromEntries([...pages, ...adminPages].map(({ key, label }) => [key, label]));
-const brand = <Flex align="center" gap={10} className="console-brand">
-  <img src="/static/icons/odai-logo.png" width={32} height={32} alt="" />ODAI
+const brand = <Flex align="center" gap={8} className="console-brand">
+  <img src="/static/icons/odai-logo.png" width={24} height={24} alt="" /><span className="brand-name">ODAI</span>
 </Flex>;
 const headerContainer = (trigger) => trigger.closest('header') || trigger.parentElement;
 
@@ -116,7 +116,6 @@ function useDashboard(enabled, active) {
 export default function ODAIApp() {
   const { message } = AntApp.useApp();
   const { lg: desktop, sm } = Grid.useBreakpoint();
-  const [collapsed, setCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const pageTitle = useRef(null);
   useEffect(() => { if (desktop) setDrawerOpen(false); }, [desktop]);
@@ -279,15 +278,13 @@ export default function ODAIApp() {
         (appById.get(account.app)?.login_mode !== 'relay' || account.key_bound)) run(account, 'test', { auto: true });
   }
 
-  const compact = desktop && collapsed;
   const menuItems = useMemo(() => {
     const visiblePages = pages.filter(({ key }) => key !== 'keys' || canManageKeys);
-    const section = (label, children) => compact ? children : [{ type: 'group', label, children }];
     return [
-      ...section('工作空间', visiblePages),
-      ...(isSuperadmin ? [{ type: 'divider' }, ...section('系统管理', adminPages)] : []),
+      { type: 'group', label: '工作空间', children: visiblePages },
+      ...(isSuperadmin ? [{ type: 'divider' }, { type: 'group', label: '系统管理', children: adminPages }] : []),
     ];
-  }, [compact, isSuperadmin, canManageKeys]);
+  }, [isSuperadmin, canManageKeys]);
 
   function navigate(key) {
     setDrawerOpen(false);
@@ -299,9 +296,6 @@ export default function ODAIApp() {
     <Menu mode="inline" inlineIndent={16} selectedKeys={[activePage]} items={menuItems}
       onClick={({ key }) => navigate(key)} />
   </nav>;
-  const toggleLabel = desktop ? (collapsed ? '展开侧栏' : '收起侧栏') : '打开导航';
-  const ToggleIcon = desktop ? (collapsed ? MenuUnfoldOutlined : MenuFoldOutlined) : MenuOutlined;
-  const role = isSuperadmin ? '超级管理员' : '普通用户';
   const balance = Number(user?.balance_od || 0);
   const headerBalance = (value) => {
     if (!sm && Math.abs(value) >= 10000) return value.toLocaleString('zh-CN', { notation: 'compact', maximumFractionDigits: 2 });
@@ -392,16 +386,12 @@ export default function ODAIApp() {
     <Layout className="shell">
       {user && (
         <Layout.Header className="app-header">
-          {desktop && <div className={`brand-slot${collapsed ? ' compact' : ''}`}>
-            {collapsed ? <img src="/static/icons/odai-logo.png" alt="ODAI" width={32} height={32} /> : brand}
-          </div>}
-          <Flex align="center" gap={12} className="page-heading">
-            <Button type="text" icon={<ToggleIcon aria-hidden />} aria-label={toggleLabel} title={toggleLabel}
-              aria-expanded={desktop ? !collapsed : drawerOpen}
-              onClick={() => desktop ? setCollapsed(!collapsed) : setDrawerOpen(true)} />
-            <h1 ref={pageTitle} tabIndex={-1}>{pageTitles[activePage]}</h1>
-          </Flex>
-          <Flex align="center" className="header-account" gap={sm ? 14 : 8}>
+          {!desktop && (
+            <Button type="text" className="mobile-nav-btn" icon={<MenuOutlined aria-hidden />} aria-label="打开导航"
+              title="打开导航" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)} />
+          )}
+          <div className="brand-slot">{brand}</div>
+          <Flex align="center" className="header-account" gap={sm ? 10 : 6}>
             <Tooltip getPopupContainer={headerContainer} title={`账户余额 ${fmtOD(balance)} OD · 点击前往兑换`}>
               <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
                 <WalletOutlined aria-hidden />
@@ -411,15 +401,11 @@ export default function ODAIApp() {
                 <span className="sr-only">前往兑换</span>
               </Button>
             </Tooltip>
-            {sm && <Divider type="vertical" />}
-            <Tooltip getPopupContainer={headerContainer} title={sm ? '进入个人中心' : `${user.username} · ${role}`}>
-              <Button type="text" className="profile-link" aria-label={`${user.username} ${role} 进入个人中心`}
+            <Tooltip getPopupContainer={headerContainer} title="进入个人中心">
+              <Button type="text" className="profile-link" aria-label={`${user.username} 进入个人中心`}
                 onClick={() => navigate('profile')}>
-                <Avatar size={32} alt="" src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
-                {sm && <Flex component="span" vertical align="start" className="profile-info">
-                  <Typography.Text strong ellipsis>{user.username}</Typography.Text>
-                  <Typography.Text type="secondary">{role}</Typography.Text>
-                </Flex>}
+                <Avatar size={26} alt="" src={user.avatar || undefined} icon={<UserOutlined aria-hidden />} />
+                <Typography.Text strong ellipsis className="profile-name">{user.username}</Typography.Text>
               </Button>
             </Tooltip>
           </Flex>
@@ -427,7 +413,7 @@ export default function ODAIApp() {
       )}
       <Layout hasSider={!!user && !!desktop}>
         {user && (desktop ? (
-          <Layout.Sider className="app-sider" theme="light" width={216} collapsedWidth={72} collapsed={collapsed} trigger={null}>
+          <Layout.Sider className="app-sider" theme="light" width={216} trigger={null}>
             {menu}
           </Layout.Sider>
         ) : (
@@ -435,7 +421,7 @@ export default function ODAIApp() {
             styles={{ body: { padding: 0, background: '#fff' } }} onClose={() => setDrawerOpen(false)}>{menu}</Drawer>
         ))}
         <Layout.Content className="dashboard" aria-label="ODAI 控制台">
-          {!user && <h1 className="sr-only">ODAI</h1>}
+          {user ? <h1 ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</h1> : <h1 className="sr-only">ODAI</h1>}
           <div id="feedback" role="status" aria-live="polite" aria-relevant="additions text" />
           {renderMainContent()}
         </Layout.Content>
