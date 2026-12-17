@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import test_feed, auth, chat, db, gateway_api, gateway_db, gateway_router, login, model_registry, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
+from . import notices, test_feed, auth, chat, db, gateway_api, gateway_db, gateway_router, login, model_registry, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
 
 logging.basicConfig(
     level=logging.INFO,
@@ -37,6 +37,7 @@ STATIC_DIR = BASE_DIR / "static"
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    notices.init()
     gateway_db.ensure_tables()
     platform_db.ensure_tables()
     auth.ensure_env_superadmin()
@@ -59,6 +60,7 @@ def _cross_origin(request: Request) -> bool:
 
 
 app = FastAPI(title="ODAI", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app.include_router(notices.router)
 
 
 @app.middleware("http")
@@ -324,9 +326,15 @@ def api_auth_logout(request: Request, response: Response) -> dict[str, Any]:
 
 
 @app.post("/api/auth/audit-notice")
-def acknowledge_audit(user: dict = Depends(auth.get_current_user)):
+def acknowledge_audit(notice_id: int, user: dict = Depends(auth.get_current_user)):
+    uid = user['id']
     with db.db() as conn:
-        conn.execute("UPDATE users SET content_audit='active' WHERE id=? AND content_audit='pending'", (user["id"],))
+        updated = conn.execute("""UPDATE users SET content_audit='active'
+            WHERE id=? AND content_audit='pending'
+            AND ?=(SELECT MAX(id) FROM notices WHERE recipient=? AND kind='pending')""",(uid,notice_id,uid))
+        if not updated.rowcount:
+            raise HTTPException(409,'申请状态已更新，请重新查看通知')
+        conn.execute("INSERT OR IGNORE INTO notice_reads VALUES(?,?)",(uid,notice_id))
     return {"ok": True}
 
 

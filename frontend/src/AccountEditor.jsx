@@ -185,10 +185,8 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   const [category, setCategory] = useState('all');
   const [busy, setBusy] = useState(false);
   const [session, setSession] = useState(null);
-  const [error, setError] = useState('');
   const [keyChoice, setKeyChoice] = useState(null);
   const [keySubmitting, setKeySubmitting] = useState(false);
-  const [keyError, setKeyError] = useState('');
   const [form] = Form.useForm();
   const { sm } = Grid.useBreakpoint();
   const app = apps.find((item) => item.id === appId) || startingApp;
@@ -219,7 +217,6 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     setAppId(id);
     setMode(defaultModeForApp(next));
     setSession(null);
-    setError('');
     setStep('configure');
     requestAnimationFrame(() => {
       form.setFieldsValue({
@@ -235,7 +232,6 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     if (session) {
       if (session.id) api(`/api/login/${session.id}/cancel`, { method: 'POST' }).catch(() => {});
       setSession(null);
-      setError('');
       return;
     }
     if (account && onBack) {
@@ -244,7 +240,6 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     }
     if (!account && step === 'configure') {
       form.resetFields();
-      setError('');
       setStep('pick');
     }
   }
@@ -260,7 +255,6 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     carried.current = { name, base_url: base_url || app?.default_base_url || '', proxy_id: proxy_id || '' };
     form.resetFields();
     setMode(next);
-    setError('');
   }
 
   useEffect(() => {
@@ -296,13 +290,12 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
       return;
     }
     setKeySubmitting(true);
-    setKeyError('');
     api(`/api/accounts/${keyChoice.account.id}/relay-keys`, {
       method: 'POST', body: { key_ids: keyChoice.selected },
     }).then((result) => {
       finished.current = true;
       savedRef.current(result.account, keyChoice.updated);
-    }).catch((err) => setKeyError(err.message)).finally(() => setKeySubmitting(false));
+    }).catch((err) => message.error(err.message)).finally(() => setKeySubmitting(false));
   }
 
   useEffect(() => {
@@ -329,7 +322,6 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   async function submit(values) {
     if (busy) return;
     setBusy(true);
-    setError('');
     try {
       if (manual) {
         const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
@@ -368,7 +360,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
       if (err.field && Object.hasOwn(values, err.field)) {
         form.setFields([{ name: err.field, errors: [err.message] }]);
         requestAnimationFrame(() => form.scrollToField(err.field, { focus: true }));
-      } else setError(err.message);
+      } else message.error(err.message);
     }
     finally { setBusy(false); }
   }
@@ -388,7 +380,6 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
           <RelayKeyTags keys={keyChoice.keys} selected={keyChoice.selected} disabled={keySubmitting}
             fallbackIcon={app?.icon} label="选择绑定 API Key"
             onChange={(selected) => setKeyChoice((prev) => ({ ...prev, selected }))} />
-          {keyError && <Alert type="error" showIcon message={keyError} />}
         </Flex>
       </Modal>
     );
@@ -492,7 +483,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
             base_url: account?.profile?.base_url || app?.default_base_url || '',
             proxy_id: account?.profile?.proxy_id || '',
           }}
-          onFinish={submit} scrollToFirstError={{ focus: true }} onValuesChange={() => setError('')}
+          onFinish={submit} scrollToFirstError={{ focus: true }} 
           disabled={busy} preserve={false} requiredMark={false} autoComplete="off">
           {session ? waiting ? <>
             <Flex vertical align="center" gap={12} className="authorization">
@@ -538,7 +529,6 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
             ) : manual ? <ManualFields app={app} account={account} proxies={proxies} /> :
               relay ? (relayKey ? <RelayKeyFields app={app} account={account} proxies={proxies} /> : <RelayFields app={app} />) : null}
           </>}
-          {error && <Alert type="error" showIcon message={error} style={{ marginTop: 12 }} />}
         </Form>
       )}
     </Modal>

@@ -13,7 +13,6 @@ export default function UserPermissions({ currentUserId, onAuditChange, asPage =
   const [meta, setMeta] = useState([]);
   const [loading, setLoading] = useState(true);
   const [savingId, setSavingId] = useState(null);
-  const [error, setError] = useState('');
   const [balUser, setBalUser] = useState(null);
   const [balDelta, setBalDelta] = useState(10);
   const [balReason, setBalReason] = useState('');
@@ -21,13 +20,12 @@ export default function UserPermissions({ currentUserId, onAuditChange, asPage =
 
   const load = useCallback(async () => {
     setLoading(true);
-    setError('');
     try {
       const res = await api('/api/users');
       setUsers(res.users || []);
       setMeta(res.permissions_meta || []);
     } catch (err) {
-      setError(err.message);
+      message.error(err.message);
     } finally {
       setLoading(false);
     }
@@ -172,7 +170,6 @@ export default function UserPermissions({ currentUserId, onAuditChange, asPage =
 
   const content = (
     <Flex vertical gap={12}>
-      {error && <Alert type="error" showIcon message={error} />}
       <Table
         rowKey="id"
         size="small"

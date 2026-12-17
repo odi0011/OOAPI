@@ -1,3 +1,4 @@
+import Inbox from './Inbox';
 import { useTestFeed, finishManual } from './TestLine';
 import { appGroup } from './GroupIcon';
 import { accountBalance } from './AccountFacts';
@@ -740,7 +741,8 @@ export default function ODAIApp() {
                 <div className="brand-slot">{brand}</div>
               </>
             )}
-            {activePage === 'accounts' && <Flex align="center" gap={8} className="header-account">
+            <Flex align="center" gap={8} className="header-account">
+              {activePage === 'accounts' && <>
                 <AccountFilters appById={appById} icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} canManageSettings={canManageSettings}
                   groups={memberships} setGroups={setMemberships} />
                 <Dropdown trigger={['click']} placement="bottomRight"
@@ -749,7 +751,9 @@ export default function ODAIApp() {
                     <SwapOutlined rotate={90} />
                   </button>
                 </Dropdown>
-            </Flex>}
+              </>}
+              <Inbox key={user.id} admin={isSuperadmin} reload={loadAuth}/>
+            </Flex>
           </Layout.Header>
         )}
         {user && !desktop && (
@@ -758,14 +762,6 @@ export default function ODAIApp() {
         )}
         <Layout.Content className="dashboard" aria-label="ODAI 控制台">
           {user ? <h1 ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</h1> : <h1 className="sr-only">ODAI</h1>}
-          {user?.content_audit === 'pending' && <Alert type="info" showIcon style={{marginBottom:12}}
-            message="管理员申请开启内容审计。确认后，全部 API Key 的请求、上下文、回复及客户端信息将由超管查看，最长保留 24 小时。"
-            action={<Button size="small" onClick={async()=>{
-              try { await api('/api/auth/audit-notice',{method:'POST'}); await loadAuth(); }
-              catch(err){ message.error(err.message); }
-            }}>同意并确认</Button>} />}
-          {user?.content_audit === 'active' && !isSuperadmin && <Alert type="info" style={{marginBottom:12}}
-            message="内容审计已开启 · 全部 API Key 的请求、上下文、回复与客户端信息最多保留 24 小时" />}
           {renderMainContent()}
         </Layout.Content>
       </Layout>
