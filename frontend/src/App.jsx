@@ -7,7 +7,7 @@ import {
   MenuOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined,
 } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
-import { DEFAULT_PROMPT, fmtOD } from './shared';
+import { DEFAULT_PROMPT } from './shared';
 import { RollingNumber, useWalletLive } from './wallet';
 import { AccountCard, Tools } from './Dashboard';
 import { useModels } from './Models';
@@ -397,14 +397,12 @@ export default function ODAIApp() {
           )}
           <div className="brand-slot">{brand}</div>
           <Flex align="center" className="header-account" gap={sm ? 10 : 6}>
-            <Tooltip getPopupContainer={headerContainer} title={`账户余额 ${fmtOD(balance)} OD · 点击前往兑换`}>
-              <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
-                <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
-                <span className="sr-only">OD币余额</span>
-                <RollingNumber className="wallet-number" value={balance} formatter={headerBalance} />
-                <span className="sr-only">前往兑换</span>
-              </Button>
-            </Tooltip>
+            <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
+              <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
+              <span className="sr-only">OD币余额</span>
+              <RollingNumber className="wallet-number" value={balance} formatter={headerBalance} />
+              <span className="sr-only">前往兑换</span>
+            </Button>
             <Tooltip getPopupContainer={headerContainer} title="进入个人中心">
               <Button type="text" className="profile-link" aria-label={`${user.username} 进入个人中心`}
                 onClick={() => navigate('profile')}>

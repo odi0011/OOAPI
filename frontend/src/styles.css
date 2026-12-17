@@ -43,10 +43,9 @@ body {
 .wallet-link.ant-btn {
   display: inline-flex; align-items: center; gap: 8px; height: 34px; line-height: 1;
   min-width: 0; padding: 0 6px 0 2px; border: 0; border-radius: 999px; color: var(--ink);
-  background: transparent; box-shadow: none; font-weight: 500; font-variant-numeric: tabular-nums;
-  transition: background .16s ease;
+  background: transparent !important; box-shadow: none !important; font-weight: 500; font-variant-numeric: tabular-nums;
 }
-.wallet-link.ant-btn:hover, .wallet-link.ant-btn:focus-visible { color: var(--ink); background: #f3f5f9; }
+.wallet-link.ant-btn:hover, .wallet-link.ant-btn:focus-visible, .wallet-link.ant-btn:active { color: var(--ink); background: transparent !important; box-shadow: none !important; }
 .wallet-link.ant-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .wallet-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; height: 20px; color: #475467; transition: color .16s ease; }
 .wallet-icon svg { display: block; width: 20px; height: 20px; }
