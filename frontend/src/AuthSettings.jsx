@@ -5,7 +5,10 @@ import {
 import { DeleteOutlined, PlusOutlined, SendOutlined, UndoOutlined, UploadOutlined } from '@ant-design/icons';
 import { api } from './api';
 
-const DEFAULT_AVATARS = Array.from({ length: 10 }, (_, idx) => `/static/avatars/anime-${String(idx + 1).padStart(2, '0')}.svg`);
+const DEFAULT_AVATARS = [
+  ...Array.from({ length: 48 }, (_, idx) => `/static/avatars/dicebear-${String(idx + 1).padStart(2, '0')}.svg`),
+  ...Array.from({ length: 10 }, (_, idx) => `/static/avatars/anime-${String(idx + 1).padStart(2, '0')}.svg`),
+];
 const VALID_AVATAR_RE = /^(\/static\/|https?:\/\/|data:image\/)/i;
 const DEFAULT_SMTP_PORTS = { ssl: 465, starttls: 587, none: 25 };
 
@@ -63,7 +66,7 @@ function AvatarLibraryField({ value = [], onChange }) {
     <Flex vertical gap={12}>
       <Flex align="center" justify="space-between" wrap gap={8}>
         <Typography.Text type="secondary">共 {list.length} 个头像（点击删除，支持上传图片或填写链接）</Typography.Text>
-        <Popconfirm title="恢复默认 10 张初始动漫头像？" onConfirm={() => onChange?.([...DEFAULT_AVATARS])}>
+        <Popconfirm title={`恢复默认 ${DEFAULT_AVATARS.length} 张头像？`} onConfirm={() => onChange?.([...DEFAULT_AVATARS])}>
           <Button size="small" icon={<UndoOutlined aria-hidden />}>恢复默认</Button>
         </Popconfirm>
       </Flex>
