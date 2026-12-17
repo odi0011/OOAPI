@@ -4,7 +4,7 @@ import {
 } from 'antd';
 import {
   AppstoreOutlined, AuditOutlined, ClusterOutlined, GiftOutlined, KeyOutlined,
-  MenuFoldOutlined, MenuOutlined, MenuUnfoldOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined, WalletFilled,
+  MenuFoldOutlined, MenuOutlined, MenuUnfoldOutlined, PlusOutlined, SettingOutlined, TagOutlined, TeamOutlined, UserOutlined, WalletOutlined,
 } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { DEFAULT_PROMPT, fmtOD } from './shared';
@@ -404,7 +404,7 @@ export default function ODAIApp() {
           <Flex align="center" className="header-account" gap={sm ? 14 : 8}>
             <Tooltip getPopupContainer={headerContainer} title={`账户余额 ${fmtOD(balance)} OD · 点击前往兑换`}>
               <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
-                <span className="wallet-orb" aria-hidden="true"><WalletFilled /></span>
+                <span className="wallet-orb" aria-hidden="true"><WalletOutlined /></span>
                 <span className="wallet-copy">
                   <span className="wallet-caption">OD币余额</span>
                   <span className="wallet-amount"><AnimatedNumber value={balance} formatter={headerBalance} /><small>OD</small></span>
@@ -434,7 +434,7 @@ export default function ODAIApp() {
           </Layout.Sider>
         ) : (
           <Drawer title={brand} open={drawerOpen} placement="left" width="min(280px, 86vw)" rootClassName="console-drawer"
-            styles={{ body: { padding: 0, background: '#0d1730' } }} onClose={() => setDrawerOpen(false)}>{menu}</Drawer>
+            styles={{ body: { padding: 0, background: '#fff' } }} onClose={() => setDrawerOpen(false)}>{menu}</Drawer>
         ))}
         <Layout.Content className="dashboard" aria-label="ODAI 控制台">
           {!user && <h1 className="sr-only">ODAI</h1>}
