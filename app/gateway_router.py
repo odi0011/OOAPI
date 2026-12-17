@@ -189,7 +189,8 @@ class HealthTracker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._states: dict[int, AccountHealth] = {}
-        self._rr_cursor: dict[int, int] = {}
+        self._routes = {}
+        self._rr_cursor: dict[int, dict[int, int]] = {}
 
     def get(self, account_id: int) -> AccountHealth:
         with self._lock:
@@ -214,11 +215,39 @@ class HealthTracker:
             if h.consecutive_errors >= max(1, threshold):
                 h.open_until = time.monotonic() + max(5, cooldown_sec)
 
-    def next_rr(self, group_id: int) -> int:
+    def route(self, aid, scope):
+        # Bound memory even when callers use many public model IDs.
         with self._lock:
-            idx = self._rr_cursor.get(group_id, 0)
-            self._rr_cursor[group_id] = idx + 1
-            return idx
+            key = (aid,scope)
+            if key not in self._routes and len(self._routes) >= 4096:
+                self._routes.pop(next(iter(self._routes)))
+            return self._routes.setdefault(key, AccountHealth())
+
+    def outcome(self, aid, scope, *, ok, latency=0, first=0, threshold=3, cooldown=60):
+        h = self.route(aid,scope)
+        with self._lock:
+            if ok:
+                alpha = 0.3 if h.success_count else 1.0
+                h.ewma_ms += alpha * (max(1,latency)-h.ewma_ms)
+                h.ewma_ttft_ms += alpha * (max(1,first or latency)-h.ewma_ttft_ms)
+                h.success_count += 1
+                h.open_until = h.consecutive_errors = 0
+            else:
+                h.error_count += 1
+                h.consecutive_errors += 1
+                if h.consecutive_errors >= max(1,threshold):
+                    h.open_until = time.monotonic()+max(5,cooldown)
+
+    def weighted_first(self, group_id: int, members: list[dict[str, Any]]) -> int:
+        """Smooth weighted round-robin without duplicating failover candidates."""
+        weights = {m["account_id"]: max(1, int(m["weight"])) for m in members}
+        with self._lock:
+            prev = self._rr_cursor.get(group_id, {})
+            scores = {aid: prev.get(aid, 0) + w for aid, w in weights.items()}
+            winner = max(scores, key=scores.get)
+            scores[winner] -= sum(weights.values())
+            self._rr_cursor[group_id] = scores
+            return winner
 
     def snapshot(self) -> dict[int, dict[str, Any]]:
         now = time.monotonic()
@@ -244,6 +273,8 @@ def select_candidates(
     model: str | None = None,
     strategy: str | None = None,
     key_prefs: dict[str, int] | None = None,
+    allowed_apps: set[str] | None = None,
+    scope: tuple | None = None,
 ) -> list[dict[str, Any]]:
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
@@ -257,11 +288,50 @@ def select_candidates(
 
     raw_model = registry.canonical(model or '')
     target_model = raw_model.lower()
-    members = [m for m in group['members'] if m['enabled'] and (not m.get('model_routes') or not target_model
-               or target_model in m['model_routes'])]
+    members = [dict(m) for m in group['members'] if m['enabled']]
     if not members:
         raise GatewayError("该分组尚未绑定任何可用上游账户", status_code=503, code="no_group_members")
 
+    # Explicit administrator mappings remain authoritative even on a cold cache.
+    confirmed, unknown = [], []
+    for m in members:
+        if not target_model:
+            confirmed.append(m)
+            continue
+        aid = m['account_id']
+        if not m.get('model_routes') and chat.cached_model_ids(aid) is None:
+            unknown.append(m)
+            continue
+        cmap = pricing.member_catalog(m)
+        meta = cmap.get(raw_model) or next((v for k,v in cmap.items() if k.lower() == target_model), None)
+        if meta:
+            m['upstream_model'] = meta['_native']
+            m['_multiplier'] = meta.get('multiplier')
+            confirmed.append(m)
+
+    # A failed catalogue refresh must never displace known compatible routes,
+    # even when a stale key preference or lower reference price points there.
+    if not confirmed and not unknown:
+        raise GatewayError('分组内没有支持该模型的账户', status_code=404, code='model_not_found')
+    if allowed_apps is not None:
+        confirmed = [m for m in confirmed if m['app'] in allowed_apps]
+        unknown = [m for m in unknown if m['app'] in allowed_apps]
+    members = confirmed or unknown
+    if not members:
+        raise GatewayError('当前可用渠道不支持指定工具或思考参数', status_code=400, code='unsupported_options')
+
+    now = time.monotonic()
+    pool = []
+    for m in members:
+        aid = m['account_id']
+        h = health_tracker.route(aid,scope) if scope else health_tracker.get(aid)
+        if h.open_until > now:
+            continue
+        if m['app'] in ('qoder', 'qoder_global') and db.model_backoff(aid):
+            continue
+        pool.append((m,h))
+    if not pool:
+        raise GatewayError('支持该模型的账户正在冷却，请稍后再试', status_code=503, code='group_cooling')
 
     unified_map = platform_db.list_group_unified_prices(group_id) if raw_model else {}
     u_row = unified_map.get(raw_model) or unified_map.get(target_model)
@@ -270,76 +340,43 @@ def select_candidates(
     if not is_unified and raw_model and key_prefs:
         preferred_aid = key_prefs.get(raw_model) or key_prefs.get(target_model)
 
-    billings = platform_db.list_account_billings() if raw_model else {}
-    cost_by_aid: dict[int, float] = {}
-    sale_by_aid: dict[int, float] = {}
-    if raw_model:
-        for m in members:
-            aid = int(m["account_id"])
-            cmap = pricing.member_catalog(m)
-            meta = cmap.get(raw_model) or next((v for k, v in cmap.items() if k.lower() == target_model), None)
-            if meta:
-                m['upstream_model'] = meta['_native']
-            mult = meta.get("multiplier") if isinstance(meta, dict) else None
-            q = pricing.compute_account_model_pricing(aid, raw_model, billing=billings.get(aid), credit_multiplier=mult)
-            cost_by_aid[aid] = q["composite_cost"]
-            sale_by_aid[aid] = q["composite_sale"]
-
-    def _affinity_tier(account_id: int) -> int:
-        if not target_model:
-            return 0
-        ids = chat.cached_model_ids(account_id)
-        if ids is None:
-            return 1  # uncached: neutral fallback
-        return 0 if target_model in ids else 2  # 0=confirmed supports, 2=known mismatch
-
-    now = time.monotonic()
-    healthy: list[tuple[dict[str, Any], AccountHealth, int]] = []
-    cooling: list[tuple[dict[str, Any], AccountHealth, int]] = []
-    for m in members:
-        if m['app'] in ('qoder', 'qoder_global') and db.model_backoff(m['account_id']):
-            continue
-        h = health_tracker.get(m["account_id"])
-        tier = 0 if m.get('upstream_model') else _affinity_tier(m["account_id"])
-        if h.open_until > now:
-            cooling.append((m, h, tier))
-        else:
-            healthy.append((m, h, tier))
-
-    pool = [p for p in healthy if p[2] < 2]
-    if not pool:
-        if healthy and not cooling:
-            raise GatewayError('分组内没有支持该模型的账户', status_code=404, code='model_not_found')
-        raise GatewayError('支持该模型的账户正在冷却，请稍后再试', status_code=503, code='group_cooling')
+    metrics = {}
+    if raw_model and strat not in ("lowest_latency","priority","weighted_rr"):
+        billings = platform_db.list_account_billings()
+        for m, _ in pool:
+            aid = m["account_id"]
+            q = pricing.compute_account_model_pricing(aid, raw_model, billing=billings.get(aid),
+                                                       credit_multiplier=m.get('_multiplier'))
+            metrics[aid] = q["composite_cost" if is_unified else "composite_sale"]
+    for m, _ in pool:
+        m.pop('_multiplier',None)
 
     def _pref_rank(aid: int) -> int:
         return 0 if (preferred_aid is not None and int(aid) == int(preferred_aid)) else 1
 
+    def delay(h):
+        return h.ewma_ttft_ms if scope and scope[1] else h.ewma_ms
+
     if strat == "lowest_latency":
-        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), pair[2], -pair[0]["priority"], pair[1].ewma_ms, -pair[0]["weight"]))
+        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), delay(pair[1]), -pair[0]["priority"], -pair[0]["weight"]))
     elif strat == "priority":
-        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), pair[2], -pair[0]["priority"], -pair[0]["weight"], pair[1].ewma_ms))
+        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), -pair[0]["priority"], -pair[0]["weight"], delay(pair[1])))
     elif strat == "weighted_rr":
-        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), pair[2], -pair[0]["priority"], -pair[0]["weight"], pair[0]["account_id"]))
-        top_tier = pool[0][2]
-        same_tier = [p for p in pool if p[2] == top_tier and _pref_rank(p[0]["account_id"]) == 1]
-        preferred_items = [p for p in pool if _pref_rank(p[0]["account_id"]) == 0]
-        others = [p for p in pool if p[2] != top_tier and _pref_rank(p[0]["account_id"]) == 1]
-        if len(same_tier) > 1:
-            offset = health_tracker.next_rr(group_id) % len(same_tier)
-            same_tier = same_tier[offset:] + same_tier[:offset]
-        pool = preferred_items + same_tier + others
+        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), -pair[0]["priority"], -pair[0]["weight"], pair[0]["account_id"]))
+        if len(pool) > 1 and _pref_rank(pool[0][0]['account_id']):
+            first = health_tracker.weighted_first(group_id, [m for m,_ in pool])
+            pool.sort(key=lambda pair: pair[0]['account_id'] != first)
     else:
         # smart:
         # 1) 若 Key 设定了首选价且非统一计价，首选账户置顶；
         # 2) 若开启分组统一计价（价格统一但底层各账户成本不统一），后台优先路由给真实成本最低且健康的账户；
         # 3) 否则默认优先路由给对外销售价最低的最优解账户。
-        def _smart_key(pair: tuple[dict[str, Any], AccountHealth, int]) -> tuple[bool, int, int, float, int, float]:
-            m, h, tier = pair
+        def _smart_key(pair: tuple[dict[str, Any], AccountHealth]) -> tuple[bool, int, bool, float, int, float]:
+            m, h = pair
             aid = int(m["account_id"])
-            price_metric = cost_by_aid.get(aid, 0.0) if is_unified else sale_by_aid.get(aid, 0.0)
-            score = (m["weight"] * h.success_rate) / (1.0 + h.ewma_ms / 1500.0)
-            return (bool(h.consecutive_errors), _pref_rank(aid), tier, round(price_metric, 6), -m["priority"], -score)
+            price_metric = metrics.get(aid, 0.0)
+            score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
+            return (bool(h.consecutive_errors), _pref_rank(aid), delay(h) > 10000, round(price_metric, 6), -m["priority"], -score)
 
         pool.sort(key=_smart_key)
 
