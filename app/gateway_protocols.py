@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from contextvars import ContextVar
 import json
 import time
 import uuid
@@ -74,6 +75,8 @@ def validate_tools(messages: list[dict[str, Any]]) -> None:
             continue
         if pending:
             raise ValueError('工具调用缺少对应结果')
+        if turn.get('tool_calls') and not isinstance(turn['tool_calls'],list):
+            raise ValueError('tool_calls 必须为数组')
         for call in turn.get('tool_calls') or []:
             key = call.get('id') if isinstance(call, dict) else None
             if turn.get('role') != 'assistant' or not isinstance(key, str) or not key or key in pending:
@@ -94,6 +97,8 @@ def merge_tool_deltas(calls: dict[int, dict], fragments: list[dict]) -> None:
         if fragment.get('id'):
             call['id'] = str(fragment['id'])
         fn = fragment.get('function') or {}
+        if not isinstance(fn,dict):
+            continue
         if fn.get('name') and not call['function']['name']:
             call['function']['name'] = str(fn['name'])
         if fn.get('arguments'):
@@ -198,6 +203,9 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
             if isinstance(item, str):
                 messages.append({"role": "user", "content": item})
             elif isinstance(item, dict):
+                if item.get('type') == 'reasoning':
+                    # Provider reasoning metadata is not a user turn.
+                    continue
                 if item.get('type') == 'function_call':
                     if not messages or not messages[-1].get('tool_calls'):
                         messages.append({'role': 'assistant', 'content': '', 'tool_calls': []})
@@ -500,18 +508,19 @@ def format_openai_chat(
     }
 
 
-def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str, int], *, tool_calls=None) -> dict[str, Any]:
+def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str, int], *, tool_calls=None, finish_reason="stop") -> dict[str, Any]:
     return {
         "id": req_id.replace("chatcmpl", "resp"),
         "object": "response",
+        "incomplete_details": {"reason":"max_output_tokens"} if finish_reason=="length" else None,
         "created_at": int(time.time()),
-        "status": "completed",
+        "status": "incomplete" if finish_reason=="length" else "completed",
         "model": model,
         "output": ([
             {
                 "type": "message",
                 "id": f"msg_{uuid.uuid4().hex[:16]}",
-                "status": "completed",
+                "status": "incomplete" if finish_reason=="length" else "completed",
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": text, "annotations": []}],
             }
@@ -652,6 +661,61 @@ def sse_event(event: str, payload: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+@dataclass
+class _ResponseStream:
+    req_id: str
+    model: str
+    created: int = field(default_factory=lambda: int(time.time()))
+    sequence: int = 0
+    text_open: bool = False
+
+    @property
+    def msg_id(self):
+        return 'msg_' + self.req_id
+
+    def event(self, kind, **fields):
+        name = 'response.' + kind
+        seq = self.sequence
+        self.sequence += 1
+        return sse_event(name, dict(type=name, sequence_number=seq, **fields))
+
+    def snapshot(self, status):
+        return dict(id=self.req_id.replace('chatcmpl','resp'), object='response',
+                    created_at=self.created, model=self.model, status=status, output=[],
+                    usage=None, error=None, incomplete_details=None)
+
+    def text_delta(self, text):
+        pos = dict(item_id=self.msg_id, output_index=0, content_index=0)
+        events = []
+        if not self.text_open:
+            self.text_open = True
+            msg = dict(type='message', id=self.msg_id, status='in_progress', role='assistant', content=[])
+            events.append(self.event('output_item.added', output_index=0, item=msg))
+            events.append(self.event('content_part.added', **pos,
+                                     part=dict(type='output_text', text='', annotations=[])))
+        events.append(self.event('output_text.delta', **pos, delta=text, logprobs=[]))
+        return ''.join(events)
+
+
+# One ASGI task per response. No shared request map or retained text buffers.
+_response_state: ContextVar[_ResponseStream | None] = ContextVar('response_state', default=None)
+
+
+def _response(req_id, model):
+    state = _response_state.get()
+    if state is None or state.req_id != req_id:
+        state = _ResponseStream(req_id, model)
+        _response_state.set(state)
+    return state
+
+
+def response_failure(req_id, model, message):
+    state = _response(req_id, model)
+    failed = state.snapshot('failed')
+    failed['error'] = dict(code='server_error', message=message)
+    return state.event('failed', response=failed)
+
+
 def stream_start_chunks(protocol: str, req_id: str, model: str, prompt_tokens: int = 0) -> list[str]:
     if protocol == "claude":
         msg_id = req_id.replace("chatcmpl", "msg")
@@ -678,12 +742,14 @@ def stream_start_chunks(protocol: str, req_id: str, model: str, prompt_tokens: i
             ),
         ]
     if protocol == "openai_responses":
-        return [
-            sse_event(
-                "response.created",
-                {"type": "response.created", "response": {"id": req_id.replace("chatcmpl", "resp"), "status": "in_progress", "model": model}},
-            )
-        ]
+        state = _ResponseStream(req_id, model)
+        _response_state.set(state)
+        return [state.event(kind, response=state.snapshot('in_progress'))
+                for kind in ('created','in_progress')]
+    if protocol == "openai":
+        return [sse_data(dict(id=req_id, object='chat.completion.chunk', created=int(time.time()),
+                              model=model, choices=[dict(index=0, delta=dict(role='assistant', content=''),
+                                                         finish_reason=None)]))]
     return []
 
 
@@ -696,7 +762,7 @@ def stream_delta_chunk(protocol: str, req_id: str, model: str, delta_text: str) 
     if protocol == "gemini":
         return sse_data({"candidates": [{"content": {"role": "model", "parts": [{"text": delta_text}]}, "index": 0}], "modelVersion": model})
     if protocol == "openai_responses":
-        return sse_event("response.output_text.delta", {"type": "response.output_text.delta", "delta": delta_text})
+        return _response(req_id, model).text_delta(delta_text)
     if protocol == "plain":
         return sse_data({"delta": delta_text})
     return sse_data(
@@ -727,7 +793,7 @@ def response_call(call: dict) -> dict:
 
 
 def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, usage: dict[str, int], cost_od: float,
-                      *, tool_calls: list[dict] | None = None) -> list[str]:
+                      *, tool_calls: list[dict] | None = None, finish_reason="stop") -> list[str]:
     if protocol == "claude":
         blocks = [sse_event('content_block_stop', {'type': 'content_block_stop', 'index': 0})]
         for i, call in enumerate(tool_calls or [], start=1):
@@ -742,7 +808,7 @@ def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, us
                 "message_delta",
                 {
                     "type": "message_delta",
-                    "delta": {"stop_reason": "tool_use" if tool_calls else "end_turn", "stop_sequence": None},
+                    "delta": {"stop_reason": "tool_use" if tool_calls else _claude_stop_reason(finish_reason), "stop_sequence": None},
                     "usage": {"output_tokens": usage.get("completion_tokens", 0)},
                 },
             ),
@@ -752,7 +818,7 @@ def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, us
         return [
             sse_data(
                 {
-                    "candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "STOP", "index": 0}],
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "MAX_TOKENS" if finish_reason=="length" else "STOP", "index": 0}],
                     "usageMetadata": {
                         "promptTokenCount": usage.get("prompt_tokens", 0),
                         "candidatesTokenCount": usage.get("completion_tokens", 0),
@@ -763,20 +829,29 @@ def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, us
             )
         ]
     if protocol == "openai_responses":
+        state = _response(req_id, model)
+        result = format_openai_responses(req_id, model, full_text, usage, tool_calls=tool_calls,finish_reason=finish_reason)
+        result.update(created_at=state.created, error=None)
         events = []
-        for i, call in enumerate(tool_calls or [], start=int(bool(full_text))):
-            item = response_call(call)
-            events += [sse_event('response.output_item.added', {'type': 'response.output_item.added', 'output_index': i,
-                       'item': {**item, 'status': 'in_progress', 'arguments': ''}}),
-                       sse_event('response.function_call_arguments.delta', {'type': 'response.function_call_arguments.delta',
-                       'item_id': item['id'], 'output_index': i, 'delta': item['arguments']}),
-                       sse_event('response.output_item.done', {'type': 'response.output_item.done', 'output_index': i, 'item': item})]
-        return events + [
-            sse_event(
-                "response.completed",
-                {"type": "response.completed", "response": format_openai_responses(req_id, model, full_text, usage, tool_calls=tool_calls)},
-            )
-        ]
+        if full_text:
+            msg = result['output'][0]
+            msg['id'] = state.msg_id
+            if not state.text_open:
+                events.append(state.text_delta(full_text))
+            pos = dict(item_id=state.msg_id, output_index=0, content_index=0)
+            events += [state.event('output_text.done', **pos, text=full_text, logprobs=[]),
+                       state.event('content_part.done', **pos, part=msg['content'][0]),
+                       state.event('output_item.done', output_index=0, item=msg)]
+        for i, item in enumerate(result['output']):
+            if item['type'] != 'function_call':
+                continue
+            pos = dict(item_id=item['id'], output_index=i)
+            events += [state.event('output_item.added', output_index=i,
+                                   item={**item, 'status':'in_progress', 'arguments':''}),
+                       state.event('function_call_arguments.delta', **pos, delta=item['arguments']),
+                       state.event('function_call_arguments.done', **pos, name=item['name'], arguments=item['arguments']),
+                       state.event('output_item.done', output_index=i, item=item)]
+        return events + [state.event(result['status'], response=result)]
     if protocol == "plain":
         return [sse_data({"done": True, "usage": usage, "cost_od": cost_od, "currency": "OD币"})]
     return [
@@ -786,7 +861,7 @@ def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, us
                 "object": "chat.completion.chunk",
                 "created": int(time.time()),
                 "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tool_calls else "stop"}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tool_calls else finish_reason}],
                 "usage": {
                     "prompt_tokens": usage.get("prompt_tokens", 0),
                     "completion_tokens": usage.get("completion_tokens", 0),
