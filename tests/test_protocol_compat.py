@@ -45,3 +45,22 @@ class ProtocolTest(unittest.TestCase):
     def test_reasoning_not_user(self):
         req = p.parse_openai_responses(dict(model='m',input=[dict(type='reasoning'), 'hello']))
         self.assertEqual(req.messages,[dict(role='user',content='hello')])
+
+    def test_responses_tool_projection_and_adaptive_thinking(self):
+        from app import model_registry
+        req = p.parse_openai_responses(dict(model='deepseek-flash',input='test',tools=[
+            dict(type='web_search'),
+            dict(type='function',name='read_fixture',parameters={'type':'object'})
+        ]))
+        self.assertEqual([x['function']['name'] for x in req.to_openai_body()['tools']],['read_fixture'])
+        self.assertEqual(model_registry.reasoning_options('deepseek-flash',{'thinking':{'type':'adaptive'}}),
+                         {'thinking':{'type':'enabled'}})
+
+    def test_gemini_tool_roundtrip(self):
+        body=p.format_gemini_response('m','',{},tool_calls=[self.call])
+        model=body['candidates'][0]['content']
+        call,=model['parts']
+        returned={'role':'user','parts':[{'functionResponse':{'name':call['functionCall']['name'],'response':{'ok':True}}}]}
+        request=p.parse_gemini_generate('m',{'contents':[model,returned]})
+        p.validate_tools(request.messages)
+        self.assertEqual(request.messages[-1]['tool_call_id'],self.call['id'])
