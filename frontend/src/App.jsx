@@ -8,7 +8,8 @@ import {
 } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { DEFAULT_PROMPT } from './shared';
-import { RollingNumber, useWalletLive } from './wallet';
+import { useWalletLive } from './wallet';
+import NumberTicker from './NumberTicker';
 import { AccountCard, Tools } from './Dashboard';
 import { useModels } from './Models';
 import AuthView from './AuthView';
@@ -403,7 +404,7 @@ export default function ODAIApp() {
             <Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
               <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
               <span className="sr-only">OD币余额</span>
-              <RollingNumber className="wallet-number" value={balance} formatter={headerBalance} />
+              <NumberTicker className="wallet-number" value={balance} format={headerBalance} blur />
               <span className="sr-only">前往兑换</span>
             </Button>
           </Flex>

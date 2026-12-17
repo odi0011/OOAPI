@@ -50,7 +50,7 @@ body {
 .wallet-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; height: 20px; color: #475467; transition: color .16s ease; }
 .wallet-icon svg { display: block; width: 20px; height: 20px; }
 .wallet-link.ant-btn:hover .wallet-icon, .wallet-link.ant-btn:focus-visible .wallet-icon { color: var(--primary); }
-.wallet-number { font-family: 'Oxanium', 'Segoe UI', sans-serif; font-size: 18px; font-weight: 600; letter-spacing: .015em; color: #101828; line-height: 1; transform: translateY(.11em); }
+.wallet-number { font-family: 'Oxanium', 'Segoe UI', sans-serif; font-size: 18px; font-weight: 600; letter-spacing: .015em; color: #101828; line-height: 1; transform: translateY(.065em); }
 
 .app-sider.ant-layout-sider {
   position: sticky; top: var(--header-height); height: calc(100dvh - var(--header-height)); overflow-y: auto;
@@ -564,35 +564,18 @@ body {
   .profile-metric .ant-card-body { padding: 13px; }
 }
 
-/* Rolling balance digits */
-.rolling-number { display: inline-flex; align-items: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.roll-cell { position: relative; display: inline-flex; align-items: center; justify-content: center; height: 1.22em; overflow: hidden; vertical-align: bottom; }
-.roll-cell.is-digit { min-width: .58em; }
-.roll-char { display: block; line-height: 1; }
-.roll-old { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
-.roll-new.roll-up { animation: roll-in-up var(--roll-duration, 560ms) cubic-bezier(.22, 1, .36, 1) both; animation-delay: var(--roll-delay, 0ms); }
-.roll-old.roll-up { animation: roll-out-up var(--roll-duration, 560ms) cubic-bezier(.22, 1, .36, 1) both; animation-delay: var(--roll-delay, 0ms); }
-.roll-new.roll-down { animation: roll-in-down var(--roll-duration, 560ms) cubic-bezier(.22, 1, .36, 1) both; animation-delay: var(--roll-delay, 0ms); }
-.roll-old.roll-down { animation: roll-out-down var(--roll-duration, 560ms) cubic-bezier(.22, 1, .36, 1) both; animation-delay: var(--roll-delay, 0ms); }
-@keyframes roll-in-up {
-  from { transform: translateY(110%); opacity: .35; filter: blur(1.5px); }
-  to { transform: translateY(0); opacity: 1; filter: blur(0); }
+/* Number ticker (Spectrum UI) */
+.number-ticker { display: inline-flex; align-items: center; font-variant-numeric: tabular-nums; }
+.number-ticker-view { display: inline-flex; align-items: center; }
+.number-ticker-punct { display: inline-block; }
+.number-ticker-digit { position: relative; display: inline-block; width: 1ch; overflow: hidden; }
+.number-ticker-column {
+  position: absolute; left: 0; right: 0; top: 0; display: flex; flex-direction: column; align-items: center;
+  will-change: transform, filter;
 }
-@keyframes roll-out-up {
-  from { transform: translateY(0); opacity: 1; }
-  to { transform: translateY(-110%); opacity: 0; }
-}
-@keyframes roll-in-down {
-  from { transform: translateY(-110%); opacity: .35; filter: blur(1.5px); }
-  to { transform: translateY(0); opacity: 1; filter: blur(0); }
-}
-@keyframes roll-out-down {
-  from { transform: translateY(0); opacity: 1; }
-  to { transform: translateY(110%); opacity: 0; }
-}
+.number-ticker-glyph { display: flex; align-items: center; justify-content: center; height: 1.1em; line-height: 1; }
 @media (prefers-reduced-motion: reduce) {
-  .roll-new, .roll-old { animation: none !important; }
-  .roll-old { display: none; }
+  .number-ticker-column { transition: none !important; }
 }
 
 /* Pixel Prompt Button */
