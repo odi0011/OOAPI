@@ -38,6 +38,7 @@ export default function LogDetail({row:r, group, avatar, icons, onClose}) {
     ['分组',<>{group && <GroupIcon apps={group.apps} size={23}/>}{r.group_name || '—'}</>],
     ['上游账户',r.account_name],['KEY',r.key_name],
     ['模型',<><ModelIcon app={{id:r.native_app,icon:r.native_icon}} model={{id:r.model || ''}} icons={icons}/>{r.model}</>],
+    ...(r.error ? [['失败原因',r.error]] : []),
     ['上游模型 ID',r.native_model ? <NativeModel row={r}/> : '—'],
   ];
   const tabs = [

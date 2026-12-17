@@ -140,7 +140,12 @@ export function LogsPage({ groupsByAccount, icons, isAdminView = false, isSupera
   const fee = r => <div className="log-pair log-charge"><b>{fmtOD(r.cost_od)}</b>
     {showSensitive && <><small>成本 {fmtOD(r.upstream_cost_od)}</small>
       <small>毛利 {fmtOD(r.profit_od)}</small></>}</div>;
-  const status = r => <Tag bordered={false} color={r.status_code >= 200 && r.status_code < 300 ? 'success':'error'}>{r.status_code}</Tag>;
+  const status = r => {
+    if (r.status_code >= 200 && r.status_code < 300) return <Tag bordered={false} color="success">{r.status_code}</Tag>;
+    const reason = r.error?.includes('11128') ? '渠道未经上游授权 · 11128'
+      : r.error?.includes('11148') ? '工具调用与结果不匹配 · 11148' : r.error || '请求失败';
+    return <Tooltip title={reason}><Tag tabIndex={0} aria-label={reason} bordered={false} color="error">{r.status_code}</Tag></Tooltip>;
+  };
   const effort = r => effortNames[r.reasoning_effort] || r.reasoning_effort || '—';
   const col = (title, render, width, fixed) => ({title,key:title,width,fixed,render:(_,r)=>render(r)});
   const usageColumns = [
