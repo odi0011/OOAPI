@@ -96,7 +96,7 @@ export function ModelIcon({ app, model, icons, size = 16 }) {
   return <LoadingIcon size={size} className="model-icon" src={modelIcon(app, model, icons)} fallback={model.name || model.id} />;
 }
 
-function ModelTag({ app, model, icons, hold, onResume }) {
+export function ModelTag({ app, model, icons, hold, onResume }) {
   const label = model.name || model.id;
   const time = hold && new Date(hold.until * 1000).toLocaleString('zh-CN', {
     month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'

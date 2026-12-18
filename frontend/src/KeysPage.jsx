@@ -1,3 +1,4 @@
+import { GroupRail } from './GroupRail';
 import { KeyCopy } from './KeyCopy';
 import { GroupIcon } from './GroupIcon';
 import { ModelIcon } from './Models';
@@ -23,6 +24,7 @@ const routeSummary = x => x ? `入 ${x.sale.input_per_m} · 出 ${x.sale.output_
 export function KeysPage({ icons, isSuperadmin = false }) {
   const { message } = App.useApp();
   const [keys, setKeys] = useState([]);
+  const [selected,setSelected] = useState(null);
   const [groups, setGroups] = useState([]);
   const [gwInfo, setGwInfo] = useState({});
   const [loading, setLoading] = useState(true);
@@ -171,6 +173,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
     createResolve.current = null;
   };
 
+  const railGroup = groups.find(g=>g.id===selected);
   const groupMap = Object.fromEntries(groups.map((g) => [g.id, groupLabel(g)]));
   const compact = !Grid.useBreakpoint().md;
   const actions = r => (
@@ -191,6 +194,8 @@ export function KeysPage({ icons, isSuperadmin = false }) {
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       {!loading && !groups.length && <Alert type="info" showIcon
         message={isSuperadmin ? '请先在「分组管理」创建并启用分组，再创建 API Key。' : '暂无可用分组，请联系管理员分配分组。'} />}
+      <div className="key-layout">
+      <GroupRail {...{groups,groupApps,icons,loading,selected,setSelected}}/>
       <Card
         size="small"
         className="key-panel"
@@ -215,7 +220,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
           size="small"
           rowKey="id"
           loading={loading}
-          dataSource={keys}
+          dataSource={railGroup ? keys.filter(k=>k.group_id===railGroup.id) : keys}
           scroll={compact ? undefined : { x: 'max-content' }}
           showHeader={!compact}
           pagination={{ pageSize: 15, showSizeChanger: false, hideOnSinglePage:true }}
@@ -269,6 +274,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
           ]}
         />
       </Card>
+      </div>
 
       <Modal
         open={createOpen}
@@ -282,7 +288,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
       >
         <Form form={form} layout="vertical" onFinish={handleCreate} clearOnDestroy
           initialValues={editing ? { ...editing, quota_limit_od:editing.quota_limit_od ?? 0, rpm_limit:editing.rpm_limit ?? 0 }
-            : { smart_adapt:false, group_id: groups[0]?.id, allowed_models:[], quota_limit_od: 0, rpm_limit: 0 }}>
+            : { smart_adapt:false, group_id: railGroup?.id ?? groups[0]?.id, allowed_models:[], quota_limit_od: 0, rpm_limit: 0 }}>
           <Form.Item label="Key 名称" name="name" rules={[{ required: true, whitespace: true, message: '请输入名称' }]}>
             <Input placeholder="例如：开发机 / Cursor" maxLength={60} />
           </Form.Item>

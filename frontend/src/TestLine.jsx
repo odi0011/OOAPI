@@ -12,7 +12,7 @@ export function updateActivity(rows) {
   notify();
 }
 
-function Faces({id}) {
+export function Faces({id}) {
   const data = useSyncExternalStore(subscribe, () => active[id]);
   if (!data) return null;
   return <span className="live-faces" aria-label={data.count+' 人正在调用'}>

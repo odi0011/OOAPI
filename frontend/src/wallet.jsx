@@ -2,6 +2,12 @@ import { updateActivity } from './TestLine';
 import { useEffect, useRef, useState } from 'react';
 import { fmtOD } from './shared';
 
+let watching = false;
+export function watchGroups(value) {
+  watching = value;
+  window.dispatchEvent(new Event('odai-group-watch'));
+}
+
 export function AnimatedNumber({ value, formatter = fmtOD, duration = 650 }) {
   const target = Number.isFinite(Number(value)) ? Number(value) : 0;
   const [shown, setShown] = useState(target);
@@ -52,6 +58,10 @@ export function useWalletLive(userId, onBalance, onExpired) {
     let attempt = 0;
     let disposed = false;
 
+    const syncGroups = () => {
+      if (socket?.readyState === 1) socket.send(watching ? 'groups:on' : 'groups:off');
+    };
+    window.addEventListener('odai-group-watch',syncGroups);
     const connect = () => {
       if (disposed || document.hidden || (socket && socket.readyState < 2)) return;
       try {
@@ -60,6 +70,7 @@ export function useWalletLive(userId, onBalance, onExpired) {
         return schedule();
       }
       socket.onopen = () => {
+        if (watching) syncGroups();
         attempt = 0;
         setState((prev) => ({ ...prev, connected: true }));
       };
@@ -105,6 +116,8 @@ export function useWalletLive(userId, onBalance, onExpired) {
     document.addEventListener('visibilitychange', visibility);
     return () => {
       disposed = true;
+      window.removeEventListener('odai-group-watch',syncGroups);
+      updateActivity({});
       clearTimeout(retry);
       document.removeEventListener('visibilitychange', visibility);
       if (socket) {

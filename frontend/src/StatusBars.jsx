@@ -82,7 +82,7 @@ function RunDetail({ run, name, app, catalog, icons }) {
 }
 
 // A single keyboard stop and a single movable hover tip for the entire strip.
-function DailyUsage({ usage = {} }) {
+export function DailyUsage({ usage = {} }) {
   const { calls=0, input=0, output=0, read=0, write=0 } = usage;
   const ratio = input ? Math.min(100, 100 * read / input) : null;
   const hit = ratio == null ? '—' : ratio.toFixed(1)+'%';
