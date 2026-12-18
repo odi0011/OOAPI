@@ -1296,3 +1296,9 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .daily-usage>span:nth-child(2) svg{color:#805ac0}
 @container (max-width:335px){.daily-usage{font-size:10.5px;gap:5px}.status-label .uptime-help .ant-typography:first-child{display:none}}
 @container (max-width:270px){.daily-usage>span:nth-child(-n+2) svg{display:none}}
+
+.route-model{display:flex;align-items:center;gap:7px;min-width:0}
+.route-model b{max-width:137px;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.route-pair{display:grid;gap:3px;justify-items:start;font-size:12px;font-variant-numeric:tabular-nums}
+.route-pair small{color:#65748c;font-size:11px}
+.route-pair b,.route-model b{font-weight:550}

@@ -4,7 +4,7 @@ import { ModelIcon } from './Models';
 import { EditOutlined } from '@ant-design/icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Alert, App, Checkbox, Button, Card, Grid, Form, Input, InputNumber, Modal, Popconfirm, Radio,
+  Alert, App, Checkbox, Button, Card, Grid, Flex, Form, Input, InputNumber, Modal, Popconfirm,
   Select, Space, Switch, Table, Tag, Tooltip, Typography,
 } from 'antd';
 import {
@@ -16,6 +16,9 @@ import { fmtOD } from './shared';
 import PixelPromptButton from './PixelButton';
 
 const { Text } = Typography;
+const routes = [['balanced','综合推荐'],['cache','缓存优先'],['price','价格优先'],['speed','速度优先'],['stable','稳定优先']];
+const percent = n => n == null ? '—' : (n*100).toFixed(1)+'%';
+const routeSummary = x => x ? `入 ${x.sale.input_per_m} · 出 ${x.sale.output_per_m}` : '暂无可用报价';
 
 export function KeysPage({ icons, isSuperadmin = false }) {
   const { message } = App.useApp();
@@ -57,6 +60,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
   });
   const groupLabel = g => <span className="key-group"><GroupIcon size={26} apps={groupApps[g.id] || []} /><span title={g.name}>{g.name}</span></span>;
 
+  const [modelQuery,setModelQuery] = useState('');
   const [prefKey, setPrefKey] = useState(null);
   const [catalog, setCatalog] = useState([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
@@ -122,6 +126,8 @@ export function KeysPage({ icons, isSuperadmin = false }) {
   };
 
   const openPricePrefs = async (record) => {
+    setModelQuery('');
+    setCatalog([]);
     setPrefKey(record);
     setDraftPrefs({ ...(record.model_price_prefs || {}) });
     setCatalogLoading(true);
@@ -144,7 +150,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
         method: 'PUT',
         body: { model_price_prefs: draftPrefs },
       });
-      message.success('该 Key 的模型首选计价已保存（仅对当前 Key 生效）');
+      message.success('该 Key 的路线偏好已保存');
       setPrefKey(null);
       load();
     } catch (err) {
@@ -171,8 +177,8 @@ export function KeysPage({ icons, isSuperadmin = false }) {
                 <Space size={4}>
                   <Button type="text" size="small" icon={<EditOutlined />} aria-label={`编辑 ${r.name}`}
                     onClick={() => { setEditing(r); setCreateOpen(true); }} />
-                  <Tooltip title="查看分组模型计价并设置该 Key 的个人首选价">
-                    <Button type="text" size="small" aria-label="模型计价" icon={<DollarOutlined />} onClick={() => openPricePrefs(r)} />
+                  <Tooltip title="查看分组模型计价并设置该 Key 的路线偏好">
+                    <Button type="text" size="small" aria-label="模型路线与计价" icon={<DollarOutlined />} onClick={() => openPricePrefs(r)} />
                   </Tooltip>
                   <Popconfirm title="确认删除此 API Key？" onConfirm={() => deleteKey(r.id)}>
                     <Button size="small" aria-label={`删除 ${r.name}`} danger type="text" icon={<DeleteOutlined aria-hidden />} />
@@ -239,11 +245,11 @@ export function KeysPage({ icons, isSuperadmin = false }) {
               ),
             },
             {
-              title: '个人首选价',
+              title: '路线偏好',
               width: 110,
               render: (_, r) => {
                 const cnt = Object.keys(r.model_price_prefs || {}).length;
-                return cnt > 0 ? <Tag color="blue">已选 {cnt} 项</Tag> : <Tag>默认最优价</Tag>;
+                return cnt > 0 ? <Tag color="blue">已选 {cnt} 项</Tag> : <Tag>跟随分组</Tag>;
               },
             },
             {
@@ -311,90 +317,58 @@ export function KeysPage({ icons, isSuperadmin = false }) {
         title={
           <Space>
             <SettingOutlined />
-            <span>模型计价与首选设置 · {prefKey?.name}</span>
+            <span>模型路线与计价 · {prefKey?.name}</span>
           </Space>
         }
         width={840}
         onCancel={() => setPrefKey(null)}
         onOk={savePricePrefs}
-        okText="保存该 Key 首选价"
+        okText="保存路线"
+        okButtonProps={{disabled:catalogLoading || !catalog.length}}
         confirmLoading={savingPrefs}
         destroyOnHidden
       >
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 12 }}
-          message="默认优先选用该分组内最低销售价；你可以为当前 Key 手动指定某模型的首选价（不影响系统默认）。若管理员开启了「分组统一计价」，则锁定单一价格不可切换。"
-        />
-        <Table
-          size="small"
-          rowKey="model_id"
-          loading={catalogLoading}
-          dataSource={catalog}
-          scroll={{ x: 'max-content', y: 380 }}
-          pagination={false}
+        <Flex align="center" justify="space-between" wrap gap={10} style={{marginBottom:14}}>
+          <Input allowClear placeholder="搜索模型" aria-label="搜索计价模型" style={{width:210}}
+            value={modelQuery} onChange={e=>setModelQuery(e.target.value)}/>
+          <Text type="secondary">近 24 小时参考 · 单价为 OD币 / 百万词元</Text>
+        </Flex>
+        <Table size="small" rowKey="model_id" loading={catalogLoading}
+          dataSource={catalog.filter(r=>r.model_id.toLowerCase().includes(modelQuery.trim().toLowerCase()))}
+          scroll={{x:740,y:390}} pagination={{pageSize:10,hideOnSinglePage:true,showSizeChanger:false}}
           columns={[
-            { title: '模型', dataIndex: 'name', width: 170, render: (v, r) => <Text code>{v || r.model_id}</Text> },
-            {
-              title: '生效销售价 (OD币 / 1M Tokens)',
-              width: 240,
-              render: (_, r) => {
-                const s = r.effective_sale || {};
-                return (
-                  <Space direction="vertical" size={0}>
-                    <Text strong style={{ fontSize: 12 }}>
-                      入 {s.input_per_m} / 出 {s.output_per_m}
-                    </Text>
-                    <Text type="secondary" style={{ fontSize: 11 }}>
-                      缓存读 {s.cache_read_per_m} / 写 {s.cache_write_per_m}
-                    </Text>
-                  </Space>
-                );
-              },
-            },
-            {
-              title: '选择该 Key 的首选计价',
-              render: (_, r) => {
-                if (r.unified) {
-                  return <Tag color="gold">分组统一计价（管理员已锁定）</Tag>;
-                }
-                const opts = r.options || [];
-                if (opts.length <= 1) {
-                  return <Tag color="green">唯一最优价</Tag>;
-                }
-                const cur = draftPrefs[r.model_id] || 0;
-                return (
-                  <Radio.Group
-                    size="small"
-                    value={cur}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setDraftPrefs((prev) => {
-                        const next = { ...prev };
-                        if (!val) delete next[r.model_id];
-                        else next[r.model_id] = val;
-                        return next;
-                      });
-                    }}
-                  >
-                    <Space direction="vertical" size={4}>
-                      <Radio value={0}>系统默认最优（最低价）</Radio>
-                      {opts.map((o) => (
-                        <Radio key={o.option_id} value={o.option_id}>
-                          <Text style={{ fontSize: 12 }}>
-                            {o.label}：入 {o.sale?.input_per_m} / 出 {o.sale?.output_per_m}
-                            {isSuperadmin && o.account_name ? ` [${o.account_name}]` : ''}
-                          </Text>
-                        </Radio>
-                      ))}
-                    </Space>
-                  </Radio.Group>
-                );
-              },
-            },
-          ]}
-        />
+            {title:'模型',width:184,render:(_,r)=><div className="route-model">
+              <ModelIcon app={{id:r.icon_app || 'gateway'}} model={{id:r.model_id,name:r.name}} icons={icons} size={19}/>
+              <b title={r.model_id}>{r.model_id}</b></div>},
+            {title:'调度偏好',width:154,render:(_,r)=><Select style={{width:'100%'}}
+              aria-label={r.model_id+' 调度偏好'} value={draftPrefs[r.model_id] || 'default'}
+              popupMatchSelectWidth={310} optionLabelProp="label"
+              onChange={mode=>setDraftPrefs(prev=>{
+                const next={...prev};
+                if(mode==='default') delete next[r.model_id]; else next[r.model_id]=mode;
+                return next;
+              })}
+              options={[{value:'default',label:'跟随分组'},...routes.map(([value,label])=>({value,label}))]}
+              optionRender={({value,label})=>{
+                const x=r.routes?.[value];
+                const hint={cache:'命中 '+percent(x?.hit),price:routeSummary(x),
+                  speed:x?.ms ? '首字 '+Math.round(x.ms)+' ms':'暂无测速',
+                  stable:'成功 '+percent(x?.success),balanced:'兼顾稳定、速度、价格和缓存',default:'使用分组调度规则'};
+                return <Flex justify="space-between" align="center">{label}<Text type="secondary" style={{fontSize:11}}>{hint[value]}</Text></Flex>;
+              }}/>},
+            {title:'参考单价',width:204,render:(_,r)=>{
+              const x=r.routes?.[draftPrefs[r.model_id] || 'price'];
+              return <div className="route-pair"><b>{routeSummary(x)}</b>
+                {x && <small>读 {x.sale.cache_read_per_m} · 写 {x.sale.cache_write_per_m}</small>}
+                {r.unified && <Tag>统一价</Tag>}</div>;
+            }},
+            {title:'命中率 / 成功率',render:(_,r)=>{
+              const x=r.routes?.[draftPrefs[r.model_id] || 'price'];
+              return <div className="route-pair"><b>{percent(x?.hit)} / {percent(x?.success)}</b>
+                <small>{x?.n ? `${x.n} 次 · ${x.ms ? Math.round(x.ms)+' ms':'—'}`:'暂无样本'}</small></div>;
+            }},
+          ]}/>
+        <Text type="secondary" style={{fontSize:12}}>跟随分组时展示最低参考价。实际按可用路线结算，分组统一价不变。</Text>
       </Modal>
     </Space>
   );
