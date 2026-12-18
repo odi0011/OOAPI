@@ -494,14 +494,14 @@ export function SubscriptionCalendar({
             style={{ borderRadius: SHEET_RADIUS, transformOrigin: origin }}
             className="absolute -inset-2 z-20 overflow-hidden bg-[var(--tile)] shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_24px_48px_-16px_rgba(0,0,0,0.25)] dark:shadow-[0_0_0_1px_rgba(255,255,255,0.07),0_24px_48px_-16px_rgba(0,0,0,0.8)]"
           >
-            <div className="flex h-full flex-col p-5">
+            <div className="flex h-full flex-col p-3">
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <p className="text-xs font-medium text-black/45 dark:text-white/45">
                     {expanded.toLocaleDateString("zh-CN", { weekday: "long" })}
                   </p>
                   <p className="mt-2 flex items-baseline gap-2">
-                    <span className="block text-[44px] font-bold leading-none tracking-[-0.04em] tabular-nums">
+                    <span className="block text-[28px] font-bold leading-none tracking-[-0.04em] tabular-nums">
                       {String(expanded.getDate()).padStart(2, "0")}
                     </span>
                     <span className="text-[15px] font-semibold tracking-[-0.01em] text-black/40 dark:text-white/40">
@@ -524,17 +524,13 @@ export function SubscriptionCalendar({
                 </button>
               </div>
 
-              <p className="mb-2.5 mt-5 text-[11px] font-semibold uppercase tracking-[0.05em] text-black/40 dark:text-white/40">
-                {activeCount === 0
-                  ? "Renewals"
-                  : activeCount === 1
-                    ? "1 renewal"
-                    : `${activeCount} renewals`}
+              <p className="mb-1 mt-1 text-[11px] font-semibold uppercase tracking-[0.05em] text-black/40 dark:text-white/40">
+                {activeCount} 个分组
               </p>
 
               {expandedRenewals.length === 0 ? (
                 <p className="grid flex-1 place-items-center rounded-2xl bg-black/[0.03] text-[13px] text-black/45 dark:bg-white/[0.03] dark:text-white/45">
-                  Nothing renews this day.
+                  当天暂无调用
                 </p>
               ) : (
                 <ul className="-mx-1 flex min-h-0 flex-col gap-1.5 overflow-y-auto px-1 pb-1">
@@ -565,7 +561,7 @@ export function SubscriptionCalendar({
                           }
                           transition={{ layout: motionOf(SLIDE) }}
                           className={cn(
-                            "relative flex h-[60px] shrink-0 items-center gap-3 rounded-2xl pl-2.5 pr-2 transition-[background-color] duration-200 ease-out",
+                            "relative flex min-h-[110px] py-2 shrink-0 items-center gap-2 rounded-2xl pl-2.5 pr-2 transition-[background-color] duration-200 ease-out",
                             state === "confirm" || state === "cancelling"
                               ? "bg-[#ff3b30]/[0.07] dark:bg-[#ff453a]/[0.1]"
                               : "bg-black/[0.03] dark:bg-white/[0.04]",
@@ -582,7 +578,7 @@ export function SubscriptionCalendar({
                             </span>
                           </span>
 
-                          <div className="relative flex h-full min-w-0 flex-1 items-center">
+                          <div className="relative flex min-w-0 flex-1 items-center">
                             <AnimatePresence initial={false} mode="popLayout">
                               {state === "idle" || state === "cancelled" ? (
                                 <motion.div

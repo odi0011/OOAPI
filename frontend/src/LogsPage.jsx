@@ -83,12 +83,12 @@ function GroupDetail({ group }) {
   const models = (group.models || []).join('、') || '—';
   return (
     <span className="cal-group-detail">
-      <span className="cal-kv"><small>分组</small><b>{group.name}</b></span>
-      <span className="cal-kv"><small>KEY</small><b title={keys}>{keys}</b></span>
+
+      <span className="cal-kv"><small>密钥</small><b title={keys}>{keys}</b></span>
       <span className="cal-kv"><small>模型</small><b title={models}>{models}</b></span>
       <span className="cal-kv-pair">
         <span><small>总词元</small><b>{formatTokens(group.tokens)}</b></span>
-        <span><small>总消耗OD币</small><b title={`${fmtOD(group.cost)} OD币`}>{fmtOD(group.cost)}</b></span>
+        <span><small>消耗（OD币）</small><b title={`${fmtOD(group.cost)} OD币`}>{fmtOD(group.cost)}</b></span>
       </span>
     </span>
   );
