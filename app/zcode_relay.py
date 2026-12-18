@@ -567,6 +567,7 @@ def chat_stream(
                         yield {"type": "delta", "text": text}
                     _anthropic_usage(data, usage)
                 else:
+                    ended = False
                     event = ""
                     for line in resp.iter_lines():
                         if not line:
@@ -586,6 +587,10 @@ def chat_stream(
                         if chunk.get("type") == "error" or chunk.get("error"):
                             err = chunk.get("error") if isinstance(chunk.get("error"), dict) else chunk
                             raise ZcodeError(f"ZCode 上游错误：{str(err.get('message') or err)[:160]}")
+                        if chunk.get("type") == "message_stop":
+                            ended = True
+                        if isinstance(chunk.get("message"), dict):
+                            _anthropic_usage(chunk["message"], usage)
                         _anthropic_usage(chunk, usage)
                         if event == "content_block_delta" or chunk.get("type") == "content_block_delta":
                             delta = chunk.get("delta") or {}
@@ -594,12 +599,18 @@ def chat_stream(
                                     yield {"type": "delta", "text": delta["text"]}
                                 elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
                                     yield {"type": "reasoning", "text": delta["thinking"]}
+                    if not ended:
+                        raise ZcodeError("上游流缺少 message_stop")
                 break
+    read = usage.get("cache_read_input_tokens", 0)
+    write = usage.get("cache_creation_input_tokens", 0)
+    usage["input_tokens"] = usage.get("input_tokens", 0) + read + write
     total = int(usage.get("input_tokens", 0)) + int(usage.get("output_tokens", 0))
     yield {
         "type": "usage",
         "tokens": total,
         "prompt_tokens": int(usage.get("input_tokens", 0)),
+        "cache_read_tokens": read, "cache_write_tokens": write,
         "completion_tokens": int(usage.get("output_tokens", 0)),
         "credits": None,
     }

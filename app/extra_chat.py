@@ -101,6 +101,8 @@ def _stream_anthropic_sse(
     resp: httpx.Response,
     label: str,
 ) -> Iterator[dict[str, Any]]:
+    read = write = 0
+    ended = False
     prompt_tokens = 0
     completion_tokens = 0
     for raw_line in resp.iter_lines():
@@ -116,7 +118,7 @@ def _stream_anthropic_sse(
         try:
             data = json.loads(line)
         except ValueError:
-            continue
+            raise ExtraChatError("上游流数据损坏") from None
         if not isinstance(data, dict):
             continue
         ev_type = data.get("type")
@@ -124,9 +126,13 @@ def _stream_anthropic_sse(
             err = data.get("error")
             msg = err.get("message") if isinstance(err, dict) else str(err or data)
             raise ExtraChatError(f"{label} 错误：{msg[:240]}")
+        if ev_type == "message_stop":
+            ended = True
         if ev_type == "message_start":
             u = (data.get("message") or {}).get("usage")
             if isinstance(u, dict):
+                read = int(u.get("cache_read_input_tokens") or 0)
+                write = int(u.get("cache_creation_input_tokens") or 0)
                 prompt_tokens = int(u.get("input_tokens") or prompt_tokens)
                 completion_tokens = int(u.get("output_tokens") or completion_tokens)
         elif ev_type == "message_delta":
@@ -146,8 +152,11 @@ def _stream_anthropic_sse(
                 text = delta.get("text")
                 if isinstance(text, str) and text:
                     yield {"type": "delta", "text": text}
+    if not ended:
+        raise ExtraChatError("缺少 message_stop，上游提前断开")
+    prompt_tokens += read + write
     yield {
-        "type": "usage",
+        "type": "usage", "cache_read_tokens": read, "cache_write_tokens": write,
         "tokens": prompt_tokens + completion_tokens,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
@@ -158,6 +167,7 @@ def _stream_openai_sse(
     resp: httpx.Response,
     label: str,
 ) -> Iterator[dict[str, Any]]:
+    ended = False
     usage: dict[str, Any] = {}
     for raw_line in resp.iter_lines():
         if not raw_line:
@@ -170,11 +180,12 @@ def _stream_openai_sse(
         if not line:
             continue
         if line == "[DONE]":
+            ended = True
             break
         try:
             data = json.loads(line)
         except ValueError:
-            continue
+            raise ExtraChatError("上游流数据损坏") from None
         if not isinstance(data, dict):
             continue
         if data.get("error"):
@@ -186,6 +197,7 @@ def _stream_openai_sse(
         for choice in data.get("choices") or []:
             if not isinstance(choice, dict):
                 continue
+            ended |= bool(choice.get("finish_reason"))
             delta = choice.get("delta") or {}
             if not isinstance(delta, dict):
                 continue
@@ -195,6 +207,8 @@ def _stream_openai_sse(
             content = delta.get("content")
             if isinstance(content, str) and content:
                 yield {"type": "delta", "text": content}
+    if not ended:
+        raise ExtraChatError("上游流缺少结束标记")
     pt = int(usage.get("prompt_tokens") or 0)
     ct = int(usage.get("completion_tokens") or 0)
     total = int(usage.get("total_tokens") or (pt + ct))
@@ -202,6 +216,8 @@ def _stream_openai_sse(
         "type": "usage",
         "tokens": total,
         "prompt_tokens": pt,
+        "cache_read_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+        "credits": usage.get("credits"),
         "completion_tokens": ct,
     }
 

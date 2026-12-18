@@ -1,0 +1,33 @@
+import unittest
+from unittest.mock import patch
+import httpx
+from app import gateway_api as api, chat, extra_chat
+
+
+class Observations(unittest.TestCase):
+    def test_trae_isolation(self):
+        a,b = {},{}
+        list(chat._trae_dispatch('token_usage','{"prompt_tokens":7}',a))
+        list(chat._trae_dispatch('token_usage','{"prompt_tokens":9}',b))
+        self.assertEqual(a['last_usage']['prompt_tokens'],7)
+
+    def test_incomplete_and_cache(self):
+        raw = 'data: {"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":4}}}\n'
+        with self.assertRaises(extra_chat.ExtraChatError):
+            list(extra_chat._stream_anthropic_sse(httpx.Response(200,text=raw),'test'))
+        raw += 'data: {"type":"message_stop"}\n'
+        usage = list(extra_chat._stream_anthropic_sse(httpx.Response(200,text=raw),'test'))[-1]
+        self.assertEqual((usage['prompt_tokens'], usage['cache_read_tokens']),(9,4))
+
+    def test_no_sale_on_failure(self):
+        req = api.proto.CanonicalRequest('openai','m',[])
+        with patch.object(api.pricing,'calculate_request_billing',return_value={'upstream_cost_od':0.4}):
+            result = api._failed_usage(req,dict(group_id=2),1,req,{'completion_tokens':3},None)
+        self.assertEqual((result['cost_od'], result['upstream_cost_od']),(0,0.4))
+
+    def test_session_isolation(self):
+        req = api.proto.CanonicalRequest('openai','m',[])
+        def sid(key):
+            return api._session_key({'session_id':'private'},dict(user_id=2,id=key,group_id=1),req)
+        self.assertNotEqual(sid(1),sid(2))
+        self.assertNotIn('private',str(sid(1)))

@@ -310,6 +310,21 @@ def _note_rejection(aid, req, exc):
         router.health_tracker.deny_channel(aid, _scope(req))
 
 
+def _failed_usage(req, key, aid, native, usage, credits):
+    # Never estimate missing tokens on a failed call. Only account for reported usage.
+    result = dict(_extract_usage(usage), cost_od=0.0)
+    if any(result.values()) or credits:
+        try:
+            quote = pricing.calculate_request_billing(
+                key["group_id"], aid, req.model, upstream_model=native.model,
+                key_prefs=key.get("model_price_prefs"), price_at=key.get("_price_time"),
+                upstream_credits=credits, **_extract_usage(usage))
+            result["upstream_cost_od"] = quote["upstream_cost_od"]
+        except Exception:
+            key["_route"]["steps"].append(dict(account=aid, reason="上游成本待核算"))
+    return result
+
+
 def _record_output(bill, req, text, calls, finish):
     snapshot = bill.get("price_snapshot")
     if snapshot is not None:
@@ -404,7 +419,7 @@ async def _execute_nonstream(
     candidates = await _candidates(req, key_info)
     last_err: Exception | None = None
     req_id = proto.new_req_id()
-    last_route = {"account_id": None, "latency_ms":0}
+    last_route = {"account_id": None, "latency_ms":0, "prompt_tokens":0, "completion_tokens":0}
 
     for member in candidates:
         aid = member["account_id"]
@@ -415,9 +430,15 @@ async def _execute_nonstream(
         pending = False
         native = _upstream_request(req, member)
         key_info.setdefault("_route", {"steps":[]})["steps"].append(dict(account=aid, reason="调用", model=native.model))
+        if last_route.get("upstream_cost_od"):
+            gateway_db.record_usage(
+                **last_route, key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+                protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
+                status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
         last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"])
         credits = None
         reasoning = ''
+        usage = {}
         try:
             _reserve(req, key_info, aid, req_id, upstream_model=native.model)
             pending = True
@@ -508,6 +529,7 @@ async def _execute_nonstream(
             last_err = exc
             last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
             _note_rejection(aid, req, exc)
+            last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
             key_info["_route"]["steps"].append(dict(account=aid, reason=getattr(exc, "code", "transport_error")))
             if _terminal(exc):
                 break
@@ -526,8 +548,6 @@ async def _execute_nonstream(
         **last_route, price_snapshot={"route":key_info.get("_route")},
         protocol=req.protocol,
         model=req.model,
-        prompt_tokens=0,
-        completion_tokens=0,
         status_code=status,
         error=msg,
         client_ip=client_ip,
@@ -559,7 +579,7 @@ async def _execute_stream(
     async def _gen() -> AsyncIterator[str]:
         nonlocal early_error
         last_err: Exception | None = None
-        last_route = {"account_id": None, "latency_ms":0}
+        last_route = {"account_id": None, "latency_ms":0, "prompt_tokens":0, "completion_tokens":0}
         for member in candidates:
             aid = member["account_id"]
             secret = db.get_account_secret(aid)
@@ -573,6 +593,11 @@ async def _execute_stream(
             calls = {}
             native = _upstream_request(req, member)
             key_info.setdefault("_route", {"steps":[]})["steps"].append(dict(account=aid, reason="调用", model=native.model))
+            if last_route.get("upstream_cost_od"):
+                gateway_db.record_usage(
+                    **last_route, key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+                    protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
+                    status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
             last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"])
             credits = None
             chunks: list[str] = []
@@ -675,6 +700,15 @@ async def _execute_stream(
                                                         tool_calls=list(calls.values()),finish_reason=finish):
                     yield end_chunk
                 return
+            except (GeneratorExit, asyncio.CancelledError):
+                if pending:
+                    gateway_db.record_usage(
+                        key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+                        **last_route, **_failed_usage(req,key_info,aid,native,usage,credits),
+                        endpoint=req.endpoint, protocol=req.protocol, model=req.model, is_stream=True,
+                        latency_ms=int((time.monotonic()-t0)*1000), ttft_ms=ttft_ms, client_ip=client_ip,
+                        price_snapshot={"route":key_info.get("_route")}, status_code=499, error="客户端取消")
+                raise
             except gateway_db.SettlementError as exc:
                 yield _sse_err(str(exc), exc.status_code)
                 return
@@ -682,6 +716,7 @@ async def _execute_stream(
                 last_err = exc
                 last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
                 _note_rejection(aid, req, exc)
+                last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
                 key_info["_route"]["steps"].append(dict(account=aid, reason=getattr(exc, "code", "transport_error")))
                 if _terminal(exc) and not started:
                     break
@@ -693,9 +728,8 @@ async def _execute_stream(
                     key_info["_log_id"] = gateway_db.record_usage(
                         endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                         key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
-                        native_model=native.model, native_app=secret["app"],
-                        account_id=aid, protocol=req.protocol, model=req.model, latency_ms=last_route["latency_ms"],ttft_ms=ttft_ms,
-                        price_snapshot={"route":key_info.get("_route")}, prompt_tokens=0, completion_tokens=0, status_code=status, error=err_msg, client_ip=client_ip,
+                        **last_route, protocol=req.protocol, model=req.model, ttft_ms=ttft_ms,
+                        price_snapshot={"route":key_info.get("_route")}, status_code=status, error=err_msg, client_ip=client_ip,
                     )
                     yield _sse_err(err_msg, status)
                     return
@@ -709,7 +743,7 @@ async def _execute_stream(
             endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
             key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
             **last_route, price_snapshot={"route":key_info.get("_route")}, protocol=req.protocol, model=req.model,
-            prompt_tokens=0, completion_tokens=0, status_code=status, error=msg, client_ip=client_ip,
+            status_code=status, error=msg, client_ip=client_ip,
         )
         code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
         early_error = JSONResponse(

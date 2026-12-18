@@ -1345,8 +1345,7 @@ def _trae_chat_stream(
     }
     headers = _trae_headers(app, credential, profile, chat=True)
     proxy = _proxy_for(app, profile)
-    usage = 0
-    credits = None
+    state_trae_usage = {}
     last_error = ""
     for host in _trae_hosts(global_region):
         url = host + "/api/ide/v1/llm_raw_chat"
@@ -1369,11 +1368,7 @@ def _trae_chat_stream(
                         line = raw_line.strip()
                         if not line:
                             if data_lines:
-                                yield from _trae_dispatch(event, "\n".join(data_lines))
-                                usage_box = state_trae_usage.get("last_usage")
-                                if usage_box:
-                                    usage = usage_box.get("tokens", usage)
-                                    credits = usage_box.get("credits", credits)
+                                yield from _trae_dispatch(event, "\n".join(data_lines), state_trae_usage)
                                 event = None
                                 data_lines = []
                             continue
@@ -1387,29 +1382,27 @@ def _trae_chat_stream(
                         elif field == "data":
                             data_lines.append(value)
                     if data_lines:
-                        yield from _trae_dispatch(event, "\n".join(data_lines))
-                        usage_box = state_trae_usage.get("last_usage")
-                        if usage_box:
-                            usage = usage_box.get("tokens", usage)
-                            credits = usage_box.get("credits", credits)
+                        yield from _trae_dispatch(event, "\n".join(data_lines), state_trae_usage)
             break
         except httpx.HTTPError as exc:
+            if state_trae_usage:
+                raise ChatError("Trae 上游流中断") from exc
             last_error = f"{type(exc).__name__}"
             continue
         except ChatError as exc:
-            if "登录态" in exc.message:
+            if state_trae_usage or "登录态" in exc.message:
                 raise
             last_error = exc.message
             continue
     else:
         raise ChatError(f"Trae 对话请求失败：{last_error or '连接失败'}")
-    yield {"type": "usage", "tokens": int(usage or 0), "credits": credits}
+    yield {"type": "usage", **state_trae_usage.get("last_usage", {"tokens":0})}
 
 
-state_trae_usage: dict[str, Any] = {"last_usage": None}
 
 
-def _trae_dispatch(event: str | None, raw: str) -> Iterator[dict[str, Any]]:
+
+def _trae_dispatch(event: str | None, raw: str, state_trae_usage) -> Iterator[dict[str, Any]]:
     text = raw.strip()
     if text == "[DONE]":
         return
@@ -1420,6 +1413,7 @@ def _trae_dispatch(event: str | None, raw: str) -> Iterator[dict[str, Any]]:
     if event == "error":
         raise ChatError(f"Trae 上游错误：{str(payload)[:240]}")
     if event == "output" and isinstance(payload, dict):
+        state_trae_usage["started"] = True
         response = payload.get("response")
         if isinstance(response, str) and response:
             yield {"type": "delta", "text": response}
@@ -1431,7 +1425,7 @@ def _trae_dispatch(event: str | None, raw: str) -> Iterator[dict[str, Any]]:
         completion = int(payload.get("completion_tokens") or 0)
         total = int(payload.get("total_tokens") or (prompt + completion))
         credit = payload.get("credit") or payload.get("credits") or payload.get("extra_credits")
-        state_trae_usage["last_usage"] = {"tokens": total, "credits": credit}
+        state_trae_usage["last_usage"] = dict(tokens=total, credits=credit, prompt_tokens=prompt, completion_tokens=completion)
 
 
 # ---------------------------------------------------------------------------
