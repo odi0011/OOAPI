@@ -3,8 +3,8 @@ import './communityLobbyLayout.css';
 import {Avatar, Skeleton} from 'antd';
 import {UserOutlined, TeamOutlined, ClockCircleOutlined, RightOutlined, QuestionCircleOutlined, CalendarOutlined, EyeOutlined} from '@ant-design/icons';
 const nf=new Intl.NumberFormat('zh-CN');
-const localIcon=v=>typeof v==='string'&&/^\/static\/avatars\/[\w.-]+$/.test(v)?v:undefined;
-export function PlayerIcon({player,user,size=28}){const src=localIcon(player?.mine?user?.avatar||player?.avatar:player?.avatar);return <Avatar size={size} className={'hub-avatar'+(player?.bot?' system':'')} src={player?.bot?undefined:src} icon={player?.bot?<TeamOutlined/>:<UserOutlined/>} aria-hidden/>}
+import { avatarSource } from './communityIdentity.mjs';
+export function PlayerIcon({player,user,size=28}){const src=avatarSource(player,user);return <Avatar size={size} className={'hub-avatar'+(player?.bot?' system':'')} src={player?.bot?undefined:src} icon={player?.bot?<TeamOutlined/>:<UserOutlined/>} aria-hidden/>}
 export function roomIntent(r){if(r.position>0)return 'queued';if(r.seated)return r.phase==='playing'?'play':'matching';return r.phase==='waiting'&&r.occupied<r.capacity?'join':'queue'}
 function prettyDate(day){const v=/^\d{4}-(\d\d)-(\d\d)$/.exec(day||'');return v?Number(v[1])+'月'+Number(v[2])+'日':''}
 function Ranking({data,err,user,retry}){

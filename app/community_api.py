@@ -62,8 +62,8 @@ def val(c,k):
 def save(c,k,v):
     c.execute("UPDATE kv SET v=? WHERE k=?",(json.dumps(v,ensure_ascii=False),k))
 
-def alias(salt,uid,day):
-    code=hmac.new(salt.encode(),f"{day}:{uid}".encode(),hashlib.sha256).hexdigest()[:8].upper()
+def alias(salt,uid,day,*,scope):
+    code=hmac.new(salt.encode(),f"community:{scope}:{day}:{uid}".encode(),hashlib.sha256).hexdigest()[:8].upper()
     return "牌友·"+code
 
 def advance(c,s,now,cfg):
@@ -130,7 +130,7 @@ def project(c,s,cfg,uid,now):
     for i,u in enumerate(s["seats"]):
         if u<0:
             name=s["botnames"][bots%len(s["botnames"])];bots+=1
-        else:name=alias(salt,u,day)
+        else:name=alias(salt,u,day,scope="table")
         cards=s["hands"][i] if detail else []
         if stage=="deal":cards=sorted(s["fullhands"][i][:6*s["deal_round"]])
         if u==uid:hand=cards
@@ -245,7 +245,7 @@ def lobby(response:Response,user=Depends(auth.get_current_user)):
     with session() as c:
         s,cfg=roomscope(c,uid,now,True);salt=val(c,"salt")
         return dict(now=now,date=day,timezone="Asia/Shanghai",
-            ranking=ranking,rooms=[summary(s,cfg,uid,now)],leaders=[dict(rank=i+1,name=alias(salt,u,day),mine=u==uid,tokens=n) for i,(u,n) in enumerate(rows)])
+            ranking=ranking,rooms=[summary(s,cfg,uid,now)],leaders=[dict(rank=i+1,name=alias(salt,u,day,scope="rank"),mine=u==uid,tokens=n) for i,(u,n) in enumerate(rows)])
 
 @router.get("/rooms/ddz")
 def room(response:Response,user=Depends(auth.get_current_user)):

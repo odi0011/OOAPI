@@ -3,6 +3,7 @@ import {Modal} from 'antd';
 import {api} from './api';
 import {CardArt,Cover} from './CommunityArt';
 import CommunityLobby,{PlayerIcon,roomIntent} from './CommunityLobby';
+import { seatName } from './communityIdentity.mjs';
 import './community.css';
 import './communityHub.css';
 import './communityVisual.css';
@@ -26,10 +27,11 @@ function Status({room,error}){return <span className={'odc-status '+(error?'offl
 const phaseName={waiting:'匹配候场',deal:'发牌',bid:'叫地主',rob:'抢地主',double:'选择加倍',play:'出牌',settling:'本局结束',done:'局间休息'};
 const roleName=v=>({landlord:'地主',farmer:'农民',地主:'地主',农民:'农民'})[v]||'';
 function Cards({values=[],back=false,className=''}){return <div className={className} aria-hidden="true">{values.map((c,i)=><CardArt key={String(c)+'_'+i} {...(!back?card(c):{})} back={back}/>)}</div>}
-function Pill({p,active,self,role,stage,roundMult}){const user=React.useContext(SiteUser);return <div className={'odc-pill '+(active?'odc-turn':'')}><PlayerIcon player={p} user={user} size={32}/><div><b>{p?.mine?(user?.username||p.name):p?.name||'空座'}{p?.bot?' · 系统':''}</b><small>{p?.mine&&p.tokens!=null?'Token '+compact(p.tokens):p?.bot?'系统补位':p?'牌桌玩家':'等待玩家'}</small>{p&&<small className="odc-role">{role?roleName(p.role)+' · ':''}{self?('本局 ×'+(roundMult||1)+(p.mult>1?' · 个人加倍 ×'+p.mult:'')):stage==='waiting'?'已入座':(p.count??0)+' 张'}{p.auto?' · 托管':''}</small>}</div></div>}
+function Pill({p,active,self,role,stage,roundMult}){const user=React.useContext(SiteUser);return <div className={'odc-pill '+(active?'odc-turn':'')}><PlayerIcon player={p} user={user} size={32}/><div><b>{seatName(p,user)}</b><small>{p?.mine&&p.tokens!=null?'Token '+compact(p.tokens):p?.bot?'系统补位':p?'牌桌玩家':'等待玩家'}</small>{p&&<small className="odc-role">{role?roleName(p.role)+' · ':''}{self?('本局 ×'+(roundMult||1)+(p.mult>1?' · 个人加倍 ×'+p.mult:'')):stage==='waiting'?'已入座':(p.count??0)+' 张'}{p.auto?' · 托管':''}</small>}</div></div>}
 function lineText(v){return ({pass:'不出',no_rob:'不抢',rob:'抢地主',call:'叫地主',decline:'不叫',double0:'不加倍',double2:'加倍',double4:'超级加倍'})[v]||v||''}
 function Slot({p,active,seconds,role,stage,right}){return <div className={'odc-slot '+(right?'right':'')}>{p?.revealed&&p?.public_hand?.length>0&&<Cards className="odc-mini" values={p.public_hand}/>}<Pill p={p} role={role} active={active} stage={stage}/><div className="odc-line">{p?.played?.length>0?<Cards className="odc-playcards" values={p.played}/>:<span className={'odc-utter '+(['pass','no_rob','decline','不出','不抢','不叫'].includes(p?.label)?'muted':'')}>{lineText(p?.label)}</span>}{active&&<span className={'odc-delay '+(seconds<=3?'urgent':'')}>{seconds}s</span>}</div></div>}
 function Table({id,close,onUpdate,onMini,wake}){
+ const user=React.useContext(SiteUser);
  const [mini,minimize]=useState(false),[hint,showHint]=useState(''),[busy,wait]=useState(false),[sel,choose]=useState([]),[note,say]=useState(''),[clock,time]=useState(Date.now()/1000),[confirm,confirmLeave]=useState(false),[hiddenEnd,hideEnd]=useState(null),[flash,setFlash]=useState('');
  useEffect(()=>{minimize(false)},[wake]);useEffect(()=>{onMini(mini)},[mini,onMini]);
  const feed=useFeed('/api/community/rooms/'+encodeURIComponent(id),1000,!busy),r=feed.value,locks=useRef(false),drag=useRef(null),offset=useRef(0),lastBomb=useRef(null),mounted=useRef(true);
@@ -63,7 +65,7 @@ function Table({id,close,onUpdate,onMini,wake}){
  {feed.error&&r&&<div className="odc-warn" role="alert">同步中断，当前是上次牌局。<button onClick={feed.refresh}>重新连接</button></div>}
  {r&&<div className="odc-control"><div><small>我的位置</small><b>{queued?'排队第 '+r.position+' 位':member?'已入座':'旁观中'}</b></div><span className="odc-scoreline">仅记录本局分数，不影响 OD 币余额。</span><div className="odc-menu">{(!playing||!member)&&<button className={queued||member?'odc-secondary':'odc-primary'} disabled={busy||!!feed.error||!acts.includes(queued||member?'leave':'join')} onClick={()=>act(queued||member?'leave':'join')}>{entry}</button>}{acts.filter(a=>a.startsWith('auto_')).map(a=><button key={a} className="odc-secondary" disabled={busy||!!feed.error} onClick={()=>act(a)}>{labels[a]}</button>)}{playing&&member&&acts.includes('leave')&&<button className="odc-discreet" disabled={busy||!!feed.error} onClick={()=>confirm?act('leave'):confirmLeave(true)}>{confirm?'确认离开':'离开牌桌'}</button>}</div></div>}
  {note&&<div role="status" className="odc-note">{note}</div>}<details className="odc-rules"><summary>玩法与系统补位</summary><p>先叫地主，再抢地主，地主独自对抗两位农民。轮到你时出牌或选择不出；率先出完手牌的一方获胜。{r?.bot_enabled===false?'本桌仅限真人匹配。':'匹配超过 '+(r?.fill_seconds||15)+' 秒后，空位由标记为「系统」的玩家补齐。'}关闭窗口不等于离座。</p><p>局分按本局的公共倍率及个人加倍计算，只记本局结果，不涉及 OD 币或 API 余额。</p></details>
- <Modal zIndex={950} open={!!(!mini&&r&&cool&&r.settlement?.some(p=>p.mine)&&hiddenEnd!==endID)} onCancel={()=>hideEnd(endID)} title="本局结算" footer={<button className="odc-primary" onClick={close}>返回大厅</button>}><div className="odc-end"><h3>{r?.settlement?.find(x=>x.mine)?.delta>0?'本局获胜':r?.result||'本局结束'}</h3><p>总倍率 ×{r?.multiplier??1}</p></div><ol className="odc-scores">{r?.settlement?.map(x=><li key={x.seat}><b>{x.name}{x.mine?'（我）':''}</b><span>{x.delta>0?'+':''}{x.delta} 分</span></li>)}</ol></Modal>
+ <Modal zIndex={950} open={!!(!mini&&r&&cool&&r.settlement?.some(p=>p.mine)&&hiddenEnd!==endID)} onCancel={()=>hideEnd(endID)} title="本局结算" footer={<button className="odc-primary" onClick={close}>返回大厅</button>}><div className="odc-end"><h3>{r?.settlement?.find(x=>x.mine)?.delta>0?'本局获胜':r?.result||'本局结束'}</h3><p>总倍率 ×{r?.multiplier??1}</p></div><ol className="odc-scores">{r?.settlement?.map(x=><li key={x.seat}><b>{seatName(x,user)}{x.mine?'（我）':''}</b><span>{x.delta>0?'+':''}{x.delta} 分</span></li>)}</ol></Modal>
  </div></Modal></>}
 export default function CommunityPage({user}){
  const [game,open]=useState(null),[mini,setMini]=useState(false),[wake,restore]=useState(0),[info,showInfo]=useState(false),[pending,setPending]=useState(''),[notice,say]=useState('');

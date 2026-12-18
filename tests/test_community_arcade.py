@@ -120,6 +120,19 @@ class Arcade(unittest.TestCase):
         for _ in range(2):self.assertFalse(self.q(4,"rooms/ddz/action","POST",cancel).json()["seated"])
         self.assertTrue(self.q(5).json()["seated"])
         self.assertEqual(self.q(6,"rooms/ddz/action","POST",dict(action="join",membership_intent="cancel_seat",round_id=7)).status_code,400)
+    def test_identity_changes_and_private_alias_scope(self):
+        self.act(3,"join")
+        # Email-like handle is hidden on both surfaces with unrelated names.
+        table=self.q(2).json()["players"][0]
+        rank=next(r for r in self.q(3,"lobby").json()["leaders"] if r["mine"])
+        self.assertNotEqual(table["name"],rank["name"])
+        self.assertTrue(all(n.startswith("牌友·") for n in (table["name"],rank["name"])))
+        avatar="/static/avatars/lorelei-03.svg"
+        with closing(sqlite3.connect(db.DB_PATH)) as c:
+            c.execute("UPDATE users SET username=?,avatar=? WHERE id=3",("NewName",avatar));c.commit()
+        live=self.q(2).json()["players"][0]
+        self.assertEqual((live["name"],live["avatar"]),("NewName",avatar))
+        self.assertFalse({"id","uid","user_id","email","balance","balance_od","tokens"} & live.keys())
 
     def test_admin(self):
         self.assertEqual(self.q(3,"settings").status_code,403)
