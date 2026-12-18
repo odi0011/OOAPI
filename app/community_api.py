@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager, closing
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
@@ -156,25 +157,39 @@ def project(c,s,cfg,uid,now):
         multiplier=s.get("multiplier",15),bombs=s.get("bombs",0),settlement=settled,
         my_delta=next((x["delta"] for x in settled if x["mine"]),0))
 
-_own_cache={}
+_own_cache=OrderedDict()
 _own_lock=threading.Lock()
+_own_refresh_lock=threading.Lock()
+
+
+def _own_read(key):
+    with _own_lock:
+        hit=_own_cache.get(key)
+        if hit and time.monotonic()-hit[0]<20:
+            _own_cache.move_to_end(key)
+            return hit[1]
+    return None
 
 
 def own_tokens(uid,day):
-    # Only the caller can see this aggregate. Bound and expire per-worker cache.
+    # Hits are independent of unrelated cold reads. Bound DB scans to one
+    # per worker, and refresh the same cold key only once.
     key=(db.DB_PATH,day,uid)
-    with _own_lock:
-        hit=_own_cache.get(key)
-        if hit and time.monotonic()-hit[0]<20:return hit[1]
+    hit=_own_read(key)
+    if hit is not None:return hit
+    with _own_refresh_lock:
+        hit=_own_read(key)
+        if hit is not None:return hit
         end=(datetime.fromisoformat(day)+timedelta(days=1)).date().isoformat()
         with closing(sqlite3.connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as c:
             total=c.execute("""SELECT coalesce(sum(prompt_tokens+completion_tokens),0)
              FROM gateway_usage_logs WHERE user_id=? AND created_at>=? AND created_at<?
              AND status_code BETWEEN 200 AND 299 AND error=''""",(uid,day,end)).fetchone()[0]
-        if len(_own_cache)>=512:_own_cache.clear()
-        _own_cache[key]=(time.monotonic(),total)
+        with _own_lock:
+            _own_cache[key]=(time.monotonic(),total)
+            _own_cache.move_to_end(key)
+            if len(_own_cache)>512:_own_cache.popitem(last=False)
         return total
-
 
 def public_profiles(seats):
     """Return only safe on-site identity for people actually seated, never wallet or email."""
