@@ -104,7 +104,13 @@ try:
         assert pinned.execute("SELECT v FROM kv WHERE k='cfg'").fetchone()[0]==prior
         assert json.loads(kv("cfg"))==cfg2 and Path(str(raw)+"-wal").stat().st_size>0
         backup(raw,copied/"community.sqlite");backup(panel,copied/"panel.db")
-    b=launch(dir=copied);assert req(b,2)["hand"]==req(w,2)["hand"] and req(b,4)["position"]==1 and req(b,99,CFG)==cfg2;stop(b)
+    b=launch(dir=copied)
+    # Independent processes may straddle a live deal deadline; compare the persisted
+    # deck/seat, not the time-dependent count of cards already animated into view.
+    saved=json.loads(kv("room2",copied)); i=saved["seats"].index(2)
+    assert saved["fullhands"]==s2["fullhands"] and saved["seats"]==s2["seats"]
+    assert set(req(b,2)["hand"])<=set(saved["hands"][i])
+    assert req(b,4)["position"]==1 and req(b,99,CFG)==cfg2;stop(b)
     for dir in [d,copied]:
         with closing(sqlite3.connect(dir/"community.sqlite")) as c:assert c.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
     assert people()==ppl
