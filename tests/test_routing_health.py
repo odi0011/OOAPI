@@ -79,6 +79,50 @@ class Routing(unittest.TestCase):
             self.h.deny_channel(2,self.scope)
             self.assertEqual(self.first(strategy="smart",affinity=2),1)
 
+    def test_variant_length_trace_and_candidates(self):
+        self.members[:] = self.members[:1]
+        boundary = dict(_native='boundary', context_length=101, max_output_tokens=51)
+        cases = [
+            (dict(context_length=100, max_output_tokens=51), '输入超限', '100', '51'),
+            (dict(context_length=101, max_output_tokens=50), '输出超限', '101', '50'),
+            (dict(context_length=100, max_output_tokens=50), '输入和输出均超限', '100', '50'),
+            (dict(context_length=100), '输入超限', '100', '未设置'),
+            (dict(context_length='invalid', max_output_tokens=50), '输出超限', '未设置', '50'),
+        ]
+        for limits, cause, ctx, cap in cases:
+            with self.subTest(limits=limits):
+                variants = [dict(_native='small', **limits), boundary]
+                catalog = {'model': {'_variants': variants}}
+                args = dict(model='model', input_estimate=101, output_limit=51)
+                with patch.object(pricing, 'member_catalog', return_value=catalog):
+                    trace = []
+                    candidates = router.select_candidates(1, **args, trace=trace)
+                    self.assertEqual(candidates, router.select_candidates(1, **args))
+                    self.assertEqual([m['upstream_model'] for m in candidates], ['boundary'])
+                    self.assertEqual(trace[0], dict(account=1, reason=(
+                        f'超出目录长度限制 · small · {cause} · 估算输入 101 / 上下文上限 {ctx} · '
+                        f'请求输出 51 / 输出上限 {cap}')))
+                    variants.pop()
+                    with self.assertRaises(router.GatewayError) as caught:
+                        router.select_candidates(1, **args)
+                    self.assertEqual((caught.exception.status_code, caught.exception.code),
+                                     (400, 'context_length_exceeded'))
+
+    def test_variant_length_trace_sentinels(self):
+        self.members[:] = self.members[:1]
+        for limit in (None, 0, -1, True, 'invalid'):
+            with self.subTest(limit=limit):
+                catalog = {'model': dict(_native='v', context_length=limit, max_output_tokens=limit)}
+                with patch.object(pricing, 'member_catalog', return_value=catalog):
+                    self.assertEqual(self.first(input_estimate=101, output_limit=51), 1)
+        catalog = {'model': dict(_native='v', context_length=100, max_output_tokens=50)}
+        with patch.object(pricing, 'member_catalog', return_value=catalog):
+            for inp, out, label in [(0, 51, '估算输入 未估算'), (101, 0, '请求输出 未指定')]:
+                trace = []
+                with self.subTest(inp=inp, out=out), self.assertRaises(router.GatewayError):
+                    self.first(input_estimate=inp, output_limit=out, trace=trace)
+                self.assertIn(label, trace[0]['reason'])
+
     def test_known_compatible_scope(self):
         scope=('openai_responses',True,'model',True,'low',True,False,None,None)
         self.h.outcome(2,scope,ok=True,latency=8000,first=6000)

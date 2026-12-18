@@ -330,11 +330,18 @@ def select_candidates(
                         trace.append(dict(account=aid, reason=f"{exc} · {native_id}"))
                     continue
             context, maximum = variant.get('context_length'), variant.get('max_output_tokens')
-            if ((type(context) is int and 0 < context < input_estimate) or
-                    (type(maximum) is int and 0 < maximum < output_limit)):
+            context = context if type(context) is int and context > 0 else None
+            maximum = maximum if type(maximum) is int and maximum > 0 else None
+            over_input = context is not None and input_estimate > context
+            over_output = maximum is not None and output_limit > maximum
+            if over_input or over_output:
                 oversized.append(cand)
                 if trace is not None:
-                    trace.append(dict(account=aid, reason=f"超出目录长度限制 · {native_id}"))
+                    cause = "输入和输出均超限" if over_input and over_output else ("输入超限" if over_input else "输出超限")
+                    reason = (f"超出目录长度限制 · {native_id} · {cause} · "
+                              f"估算输入 {input_estimate or '未估算'} / 上下文上限 {context or '未设置'} · "
+                              f"请求输出 {output_limit or '未指定'} / 输出上限 {maximum or '未设置'}")
+                    trace.append(dict(account=aid, reason=reason))
                 continue
             cand['upstream_model'] = native_id
             cand['_multiplier'] = variant.get('multiplier')
