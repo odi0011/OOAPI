@@ -1312,26 +1312,25 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .fine-grid .wide{grid-column:1/-1}
 @media(max-width:620px){.fine-grid{grid-template-columns:1fr}}
 
-.key-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,9fr);gap:12px;align-items:start}
+.key-layout{display:grid;grid-template-columns:minmax(160px,3fr) minmax(0,17fr);gap:12px;align-items:start}
 .key-layout .key-panel{min-width:0;grid-column:2}
 .key-layout .key-panel:only-child{grid-column:1/-1}
 .group-rail{display:grid;gap:10px;grid-template-columns:minmax(0,1fr)}
 .rail-card{background:white;border:1px solid #dfe6f2;border-radius:13px;padding:10px;display:grid;gap:9px;grid-template-columns:minmax(0,1fr);container-type:inline-size;content-visibility:auto;contain-intrinsic-size:auto 145px}
 .rail-card[data-selected=true]{border-color:#7194fb;box-shadow:inset 0 0 0 1px #7194fb}
 .rail-card button{border:0;background:none;padding:0;font:inherit;color:inherit;cursor:pointer;text-align:left}
-.rail-head,.rail-tags{display:flex;align-items:center;gap:6px;min-width:0}
-.rail-head>span:last-child,.rail-tags .model-tag{min-width:0}
+.rail-head{display:flex;align-items:center;gap:6px;min-width:0}
+.rail-head>span:last-child{min-width:0}
 .rail-head b,.rail-head small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rail-head b{font-size:13px}
 .rail-card small{font-size:11px;color:#607290}
-.rail-tags{flex-wrap:wrap;gap:4px}
-.rail-tags .model-tag{max-width:100%;padding:0 5px;height:23px;font-size:11px}
-.rail-tags:has(small) .model-tag:nth-child(2){max-width:calc(100% - 35px)}
+.rail-card .model-line{position:relative;display:flex;align-items:center;min-width:0;overflow:hidden;height:28px;cursor:pointer}
+.rail-card .model-tag{max-width:100%}
 .rail-head .live-faces{margin:3px 0 0;vertical-align:middle}
 .rail-card .daily-usage{border-top:1px solid #edf1f8;padding-top:8px}
 .rail-card .daily-usage{display:grid;grid-template-columns:1fr 1fr;gap:5px 3px;font-size:11px}
 .rail-card .daily-usage>span svg{display:block}
 .group-rail .ant-skeleton-paragraph{margin:0}
 .model-list>.model-cloud{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-@media(max-width:1650px){.key-layout{grid-template-columns:150px minmax(0,1fr)}}
-@media(max-width:1100px){.key-layout{display:flex;flex-direction:column;align-items:stretch}.group-rail{display:flex;overflow-x:auto;scrollbar-width:none}.rail-card{flex:0 0 167px}}
+
+@media(max-width:1100px){.key-layout{display:flex;flex-direction:column;align-items:stretch}.group-rail{display:flex;overflow-x:auto;scrollbar-width:none}.rail-card{flex:0 0 min(240px,78vw)}}

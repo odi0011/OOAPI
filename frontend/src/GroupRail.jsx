@@ -1,27 +1,17 @@
 import {useState,useEffect} from 'react';
-import {Popover,Skeleton,Input} from 'antd';
+import {Skeleton} from 'antd';
 import {GroupIcon} from './GroupIcon';
-import {ModelTag} from './Models';
+import {ModelRow} from './Models';
 import {Faces} from './TestLine';
 import {DailyUsage} from './StatusBars';
 import {watchGroups} from './wallet';
 import {api} from './api';
 
 function Tags({models,apps,icons}) {
-  const [open,setOpen]=useState(false);
-  const [q,setQ]=useState('');
-  const ids=Object.keys(models);
-  const tag=id=><ModelTag key={id} app={apps.find(a=>a.id===models[id]) || {id:models[id]}} model={{id,name:id}} icons={icons}/>;
-  if(!ids.length) return <small>无匹配模型</small>;
-  return <Popover trigger="click" placement="bottom" open={open} onOpenChange={setOpen} destroyOnHidden
-    content={() => <div className="model-list">
-      <Input value={q} onChange={e=>setQ(e.target.value)} allowClear placeholder={'搜索模型（'+ids.length+'）'}/>
-      <div className="model-cloud">{ids.filter(id=>id.toLowerCase().includes(q.trim().toLowerCase())).map(tag)}</div>
-    </div>}>
-    <button type="button" className="rail-tags" aria-expanded={open} aria-label={'查看全部 '+ids.length+' 个模型'}>
-      {ids.slice(0,2).map(tag)}{ids.length>2 && <small>+{ids.length-2}</small>}
-    </button>
-  </Popover>;
+  const list=Object.entries(models).map(([id,appId])=>({
+    id,name:id,iconApp:apps.find(a=>a.id===appId) || {id:appId}
+  }));
+  return <ModelRow app={{id:'group',short:'分组'}} account={{}} icons={icons} catalog={{models:list}}/>;
 }
 
 export function GroupRail({groups,groupApps,icons,loading,selected,setSelected}) {

@@ -103,7 +103,7 @@ export function ModelTag({ app, model, icons, hold, onResume }) {
   });
   const title = hold ? `${label} · ${hold.reason} · ${time} 恢复` : `${label} · ${model.id}`;
   const tag = <Tag className={`model-tag${hold ? ' is-cooling' : ''}`} title={title}>
-    <ModelIcon {...{ app, model, icons }} />
+    <ModelIcon app={model.iconApp || app} model={model} icons={icons} />
     <span className="model-name">{label}</span>
     {model.multiplier != null && <span className={`model-factor factor-text ${factorClass(model.multiplier)}`}>{fmtFactor(model.multiplier)}</span>}
   </Tag>;
@@ -126,7 +126,7 @@ export function ModelList({ app, icons, catalog, onReload, onTest, account, onRe
     <Flex gap={8}>
       <Input allowClear aria-label="搜索模型" placeholder={`搜索模型（${models.length}）`} value={q}
         prefix={<SearchOutlined aria-hidden />} onChange={(e) => setQ(e.target.value)} />
-      <Button aria-label="刷新模型" loading={catalog?.loading} icon={<ReloadOutlined aria-hidden />} onClick={() => onReload?.()} />
+      {onReload && <Button aria-label="刷新模型" loading={catalog?.loading} icon={<ReloadOutlined aria-hidden />} onClick={() => onReload?.()} />}
     </Flex>
     {catalog?.error && <Typography.Text type="danger">{catalog.error}</Typography.Text>}
     {catalog?.warning && <Typography.Text type="warning">{catalog.warning}</Typography.Text>}
