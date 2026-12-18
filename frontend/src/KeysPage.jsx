@@ -1,6 +1,6 @@
 import { GroupRail } from './GroupRail';
 import { KeyCopy } from './KeyCopy';
-import { GroupIcon } from './GroupIcon';
+import { GroupIcon, GroupAccessBadge } from './GroupIcon';
 import { ModelIcon } from './Models';
 import { EditOutlined } from '@ant-design/icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -60,7 +60,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
     return {value:m.model_id, keywords:[m.name,m.model_id].join(' '),
       label:<Space size={6}><ModelIcon app={app} model={model} icons={icons} />{m.model_id}</Space>};
   });
-  const groupLabel = g => <span className="key-group"><GroupIcon size={26} apps={groupApps[g.id] || []} /><span title={g.name}>{g.name}</span></span>;
+  const groupLabel = g => <span className="key-group"><GroupIcon size={26} apps={groupApps[g.id] || []} /><span className="key-group-name" title={g.name}>{g.name}</span><GroupAccessBadge visibility={g.visibility}/></span>;
 
   const [modelQuery,setModelQuery] = useState('');
   const [prefKey, setPrefKey] = useState(null);

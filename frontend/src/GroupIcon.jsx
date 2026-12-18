@@ -1,6 +1,14 @@
+import { LockOutlined } from '@ant-design/icons';
 import LoadingIcon from './LoadingIcon';
 import React from 'react';
 
+
+export function GroupAccessBadge({ visibility }) {
+  if (visibility !== 'exclusive') return null;
+  return <span className="key-exclusive" title="仅授权用户及超级管理员可用">
+    <LockOutlined aria-hidden="true" />专属
+  </span>;
+}
 
 export function appGroup(id) {
   return id === 'workbuddy_ai' ? 'workbuddy' : id.replace(/_global$/, '');

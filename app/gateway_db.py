@@ -379,7 +379,7 @@ def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> li
         else:
             rows = conn.execute(
                 """
-                SELECT g.id, g.name, g.description,
+                SELECT g.id, g.name, g.description, g.visibility,
                        (SELECT COUNT(*) FROM account_group_members m
                         WHERE m.group_id = g.id AND m.enabled = 1) AS member_count
                 FROM account_groups g

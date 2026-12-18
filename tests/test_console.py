@@ -353,8 +353,21 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(preview['weighted_cost']['input_per_m'], 2)
         self.assertEqual(len(preview['weighted_cost']), 4)
         group, = gateway_db.list_groups(user_id=self.uid, is_superadmin=False)
-        self.assertEqual(set(group), {'id', 'name', 'description', 'member_count'})
+        self.assertEqual(set(group), {'id', 'name', 'description', 'member_count', 'visibility'})
+        self.assertEqual(group['visibility'], 'public')
         self.assertEqual(group['member_count'], 1)
+
+    def test_my_groups_visibility_is_scoped(self):
+        assigned = gateway_db.create_group({'name': 'assigned', 'visibility': 'exclusive',
+                                            'allowed_user_ids': [self.uid]})['id']
+        gateway_db.create_group({'name': 'not assigned', 'visibility': 'exclusive'})
+        gateway_db.create_group({'name': 'disabled', 'enabled': False})
+        payload = main.api_my_groups({'id': self.uid, 'role': 'viewer'})
+        self.assertEqual({g['id']: g['visibility'] for g in payload['groups']},
+                         {self.gid: 'public', assigned: 'exclusive'})
+        self.assertEqual(set(payload['group_apps']), {self.gid, assigned})
+        for g in payload['groups']:
+            self.assertEqual(set(g), {'id', 'name', 'description', 'member_count', 'visibility'})
 
     def test_lifetime_totals(self):
         codes = platform_db.create_redeem_codes({'count': 25, 'amount_od': 1}, created_by=self.admin['id'])
