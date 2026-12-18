@@ -281,7 +281,7 @@ def select_candidates(
     key_prefs: dict[str, int] | None = None,
     allowed_apps: set[str] | None = None,
     scope: tuple | None = None, affinity=None, trace=None, input_estimate=0, output_limit=0,
-    options=None, requested_effort="",
+    options=None, requested_effort="", smart_adapt=False,
 ) -> list[dict[str, Any]]:
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
@@ -301,6 +301,7 @@ def select_candidates(
 
     # Explicit administrator mappings remain authoritative even on a cold cache.
     confirmed, unknown, oversized, incompatible = [], [], [], []
+    input_errors = []
     for m in members:
         if not target_model:
             confirmed.append(m)
@@ -332,17 +333,33 @@ def select_candidates(
             context, maximum = variant.get('context_length'), variant.get('max_output_tokens')
             context = context if type(context) is int and context > 0 else None
             maximum = maximum if type(maximum) is int and maximum > 0 else None
-            over_input = context is not None and input_estimate > context
-            over_output = maximum is not None and output_limit > maximum
-            if over_input or over_output:
+            # A separate input ceiling alone says nothing about a shared window.
+            total = variant.get("shared_context_tokens")
+            total = total if type(total) is int and total > 0 else None
+            remaining = total - input_estimate if total and input_estimate else None
+            over_input = (context is not None and input_estimate > context) or (
+                remaining is not None and remaining <= 0)
+            if over_input:
+                input_errors.append(min(v for v in (context, total) if v))
+            effective = min(v for v in (output_limit, maximum, remaining) if v is not None)
+            over_output = bool(output_limit and effective < output_limit)
+            if over_input or (over_output and not smart_adapt):
                 oversized.append(cand)
                 if trace is not None:
                     cause = "输入和输出均超限" if over_input and over_output else ("输入超限" if over_input else "输出超限")
                     reason = (f"超出目录长度限制 · {native_id} · {cause} · "
                               f"估算输入 {input_estimate or '未估算'} / 上下文上限 {context or '未设置'} · "
                               f"请求输出 {output_limit or '未指定'} / 输出上限 {maximum or '未设置'}")
+                    if total:
+                        reason += f" · 共享窗口 {total} / 剩余 {remaining}"
                     trace.append(dict(account=aid, reason=reason))
                 continue
+            if output_limit:
+                cause = "原样" if not over_output else (
+                    "共享窗口剩余空间" if effective == remaining else "变体输出上限")
+                cand["_output_plan"] = dict(requested=output_limit, effective=effective,
+                    maximum=maximum, shared=total, remaining=remaining, input_limit=context,
+                    estimated_input=input_estimate, reason=cause)
             cand['upstream_model'] = native_id
             cand['_multiplier'] = variant.get('multiplier')
             cand['_variant_rank'] = variant.get('_rank', (float('inf'), False, native_id))
@@ -353,7 +370,11 @@ def select_candidates(
     if not confirmed and not unknown and incompatible:
         raise GatewayError("；".join(dict.fromkeys(incompatible)),status_code=400,code="unsupported_options")
     if not confirmed and not unknown and oversized:
-        raise GatewayError("请求超过当前分组模型目录的输入或输出限制",status_code=400,code="context_length_exceeded")
+        if len(input_errors) == len(oversized):
+            message = f"估算输入 {input_estimate} 词元超出可用空间（最大窗口 {max(input_errors)}），请在客户端压缩或缩短上下文"
+        else:
+            message = f"没有变体可满足请求长度（估算输入 {input_estimate}，请求输出 {output_limit}），请降低输出上限或在客户端缩短上下文"
+        raise GatewayError(message, status_code=400, code="context_length_exceeded")
     if not confirmed and not unknown:
         raise GatewayError('分组内没有支持该模型的账户', status_code=404, code='model_not_found')
     def note(member, reason):
@@ -426,6 +447,12 @@ def select_candidates(
             status_code=400, code='policy_denied')
     if not pool:
         raise GatewayError('支持该模型的账户正在冷却，请稍后再试', status_code=503, code='group_cooling')
+
+    # Freeze the eligible tier before attempting any request. Runtime errors
+    # must never cause a second pass with a relaxed output budget.
+    exact = [pair for pair in pool if pair[0].get("_output_plan", {}).get("effective", output_limit) == output_limit]
+    if exact:
+        pool = exact
 
     unified_map = platform_db.list_group_unified_prices(group_id) if raw_model else {}
     u_row = unified_map.get(raw_model) or unified_map.get(target_model)

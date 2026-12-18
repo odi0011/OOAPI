@@ -129,12 +129,20 @@ def merge_model_catalog(
                     "name": str(row.get("name") or mid),
                     "context_length": row.get("context_length"),
                 }
+                for field in ("max_output_tokens", "shared_context_tokens"):
+                    if row.get(field):
+                        current[field] = row[field]
                 merged[merge_key] = current
             else:
                 if row.get("name") and (not current.get("name") or current["name"] == current["id"]):
                     current["name"] = str(row["name"])
                 if current.get("context_length") in (None, 0) and row.get("context_length"):
                     current["context_length"] = row["context_length"]
+            # A relay may rotate several keys for one native ID. A conflicting
+            # limit cannot be treated as a known property of that ID.
+            for field in ("max_output_tokens", "shared_context_tokens"):
+                if row.get(field) != current.get(field):
+                    current.pop(field, None)
             ids = supported.setdefault(mid.lower(), [])
             if cid not in ids:
                 ids.append(cid)

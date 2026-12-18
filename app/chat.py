@@ -246,6 +246,20 @@ def probe_relay_key_meta(
     return {"values": merged["values"], "key_multiplier": merged["multiplier"]}
 
 
+def _catalog_limits(item):
+    limits = {}
+    for name, fields in {
+        "max_output_tokens": ("max_output_tokens", "maxOutputTokens", "max_completion_tokens"),
+        "shared_context_tokens": ("shared_context_tokens", "max_total_tokens", "maxTotalTokens", "total_context_window"),
+    }.items():
+        for field in fields:
+            value = item.get(field)
+            if type(value) is int and value > 0:
+                limits[name] = value
+                break
+    return limits
+
+
 def _relay_model_rows(body: Any) -> list[dict[str, Any]]:
     rows = body.get("data") if isinstance(body, dict) else body
     if not isinstance(rows, list):
@@ -261,7 +275,8 @@ def _relay_model_rows(body: Any) -> list[dict[str, Any]]:
                 models.append({
                     "id": mid,
                     "name": _clean(item.get("display_name")) or _clean(item.get("name")) or mid,
-                    "context_length": item.get("context_length") or item.get("context_window"),
+                    **_catalog_limits(item),
+                    "context_length": item.get("max_input_tokens") or item.get("context_length") or item.get("context_window"),
                 })
     return models
 
@@ -422,7 +437,7 @@ def _wb_limits(item):
         cap["default"] = default
     if isinstance(raw.get("canDisableThinking"), bool):
         cap["switch"] = raw["canDisableThinking"]
-    result = {"wb_reasoning": cap}
+    result = {"wb_reasoning": cap, **_catalog_limits(item)}
     for key, field in (("supportsToolCall","supports_tools"), ("supportsImages","supports_images"),
                        ("supportsReasoning","supports_reasoning")):
         if isinstance(item.get(key), bool):
@@ -992,6 +1007,7 @@ def _qoder_models(
                         "name": _clean(entry.get("display_name")) or key,
                         "multiplier": _multiplier(entry),
                         "is_reasoning": bool(entry.get("is_reasoning")),
+                        **_catalog_limits(entry),
                         "context_length": entry.get("max_input_tokens") or entry.get("context_length"),
                     }
                 )
@@ -1322,6 +1338,7 @@ def _trae_catalog_models(global_region: bool) -> list[dict[str, Any]]:
                 "id": name,
                 "name": _clean(item.get("display_name")) or name,
                 "multiplier": _multiplier(item),
+                **_catalog_limits(item),
                 "context_length": (
                     item.get("context_window_size", {}).get("max")
                     if isinstance(item.get("context_window_size"), dict)
@@ -1370,6 +1387,7 @@ def _trae_models(
                         "id": name,
                         "name": _clean(item.get("display_name")) or _clean(item.get("label")) or name,
                         "multiplier": _multiplier(item),
+                        **_catalog_limits(item),
                         "context_length": item.get("context_window")
                         or item.get("context_window_size", {}).get("default")
                         if isinstance(item.get("context_window_size"), dict)
@@ -1821,13 +1839,14 @@ def _zcode_credential_patcher(account_id: int, secret: dict[str, Any]):
 def _zcode_chat_stream(
     app: str, credential: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any],
     model: str, messages: list[dict[str, Any]],
+    *, max_tokens: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     from . import zcode_relay
     proxy = _proxy_for(app, profile)
     account_id = int(profile.get("_account_id") or 0)
     try:
         yield from zcode_relay.chat_stream(
-            account_id, credential, profile, model, messages, proxy,
+            account_id, credential, profile, model, messages, proxy, max_tokens=max_tokens,
             on_credential=_zcode_credential_patcher(account_id, {"credential": credential, "profile": profile}) if account_id else None,
         )
     except zcode_relay.ZcodeError as exc:
@@ -1894,6 +1913,7 @@ def _extra_chat_stream(
     profile: dict[str, Any],
     model: str,
     messages: list[dict[str, Any]],
+    *, max_tokens: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     from . import extra_chat
 
@@ -1902,19 +1922,19 @@ def _extra_chat_stream(
     patcher = _extra_patcher(account_id, {"credential": credential, "profile": profile}) if account_id else None
     try:
         if app == "minimax_code":
-            yield from extra_chat.minimax_chat_stream(credential, proxy, model, messages, patcher)
+            yield from extra_chat.minimax_chat_stream(credential, proxy, model, messages, patcher, max_tokens=max_tokens)
             return
         if app == "codearts":
-            yield from extra_chat.codearts_chat_stream(credential, proxy, model, messages)
+            yield from extra_chat.codearts_chat_stream(credential, proxy, model, messages, max_tokens=max_tokens)
             return
         if app == "dumate":
-            yield from extra_chat.dumate_chat_stream(credential, proxy, model, messages)
+            yield from extra_chat.dumate_chat_stream(credential, proxy, model, messages, max_tokens=max_tokens)
             return
         if app in ("monkeycode", "monkeycode_global"):
-            yield from extra_chat.monkeycode_chat_stream(app, credential, proxy, model, messages, patcher)
+            yield from extra_chat.monkeycode_chat_stream(app, credential, proxy, model, messages, patcher, max_tokens=max_tokens)
             return
         if app == "modelscope":
-            yield from extra_chat.modelscope_chat_stream(credential, proxy, model, messages)
+            yield from extra_chat.modelscope_chat_stream(credential, proxy, model, messages, max_tokens=max_tokens)
             return
     except extra_chat.ExtraChatError as exc:
         raise ChatError(exc.message) from None
@@ -2015,9 +2035,9 @@ def chat_stream_for_account_messages(
     elif app in ("trae", "trae_global"):
         yield from _trae_chat_stream(app, credential, profile, settings, model, messages, max_tokens=(options or {}).get("max_tokens"))
     elif app in ("zcode", "zcode_global"):
-        yield from _zcode_chat_stream(app, credential, profile, settings, model, messages)
+        yield from _zcode_chat_stream(app, credential, profile, settings, model, messages, max_tokens=(options or {}).get("max_tokens"))
     elif app in _EXTRA_CHAT_APPS:
-        yield from _extra_chat_stream(app, credential, profile, model, messages)
+        yield from _extra_chat_stream(app, credential, profile, model, messages, max_tokens=(options or {}).get("max_tokens"))
     elif app in db.RELAY_APPS:
         yield from _relay_chat_stream(app, credential, profile, settings, model, messages, options)
     else:

@@ -276,6 +276,8 @@ def minimax_models(
                     live_models.append({
                         "id": mid,
                         "name": str(item.get("display_name") or item.get("name") or mid).strip(),
+                        "max_output_tokens": item.get("max_output_tokens") or item.get("maxOutputTokens"),
+                        "shared_context_tokens": item.get("max_total_tokens") or item.get("maxTotalTokens"),
                         "context_length": item.get("context_length") or base.get("context_length"),
                         "is_reasoning": True,
                     })
@@ -292,6 +294,7 @@ def minimax_chat_stream(
     model: str,
     messages: list[dict[str, Any]],
     patch_fn: Callable[[dict[str, Any], dict[str, Any] | None], None] | None = None,
+    *, max_tokens: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     token = _minimax_token(credential, proxy, patch_fn)
     headers = {
@@ -303,7 +306,7 @@ def minimax_chat_stream(
         "User-Agent": _WEB_UA,
         **(credential.get("headers") or {}),
     }
-    body = _to_anthropic_payload(model, messages, max_tokens=2048)
+    body = _to_anthropic_payload(model, messages, max_tokens=max_tokens or 2048)
     url = f"{_MINIMAX_LLM_BASE}/messages"
     try:
         with _client(180.0, proxy) as client:
@@ -416,6 +419,8 @@ def codearts_models(credential: dict[str, Any], proxy: str | None) -> list[dict[
                 "id": mid,
                 "name": name,
                 "multiplier": mult,
+                "max_output_tokens": item.get("max_output_tokens") or item.get("maxOutputTokens"),
+                "shared_context_tokens": item.get("max_total_tokens") or item.get("maxTotalTokens"),
                 "context_length": item.get("context_window") or item.get("context_length") or item.get("contextLength"),
                 "is_reasoning": bool(item.get("supports_reasoning") or item.get("supportsReasoning")),
             }
@@ -447,6 +452,7 @@ def codearts_chat_stream(
     proxy: str | None,
     model: str,
     messages: list[dict[str, Any]],
+    *, max_tokens: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     session_id = uuid.uuid4().hex
     affinity_seed = json.dumps(messages[:2], ensure_ascii=False, sort_keys=True)
@@ -455,7 +461,7 @@ def codearts_chat_stream(
         "model": model,
         "messages": messages,
         "stream": True,
-        "max_tokens": 2048,
+        "max_tokens": max_tokens or 2048,
     }
     body_bytes = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     url = f"{_CODEARTS_BASE}/api/v2/chat/completions"
@@ -579,12 +585,13 @@ def dumate_chat_stream(
     proxy: str | None,
     model: str,
     messages: list[dict[str, Any]],
+    *, max_tokens: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     body = {
         "model": model,
         "messages": messages,
         "stream": True,
-        "max_tokens": 2048,
+        "max_tokens": max_tokens or 2048,
     }
     for attempt in range(2):
         token = _dumate_app_token(credential, proxy, force=attempt > 0)
@@ -705,6 +712,8 @@ def monkeycode_models(app: str, credential: dict[str, Any], proxy: str | None) -
                     {
                         "id": mid,
                         "name": _monkeycode_pretty_name(raw_name) or mid,
+                        "max_output_tokens": item.get("max_output_tokens") or item.get("maxOutputTokens"),
+                        "shared_context_tokens": item.get("max_total_tokens") or item.get("maxTotalTokens"),
                         "context_length": item.get("context_limit") or item.get("context_length"),
                         "is_reasoning": bool(item.get("thinking_enabled")),
                     }
@@ -762,11 +771,12 @@ def monkeycode_chat_stream(
     model: str,
     messages: list[dict[str, Any]],
     patch_fn: Callable[[dict[str, Any], dict[str, Any] | None], None] | None = None,
+    *, max_tokens: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     api_key, signing_secret = _monkeycode_ensure_gateway_key(app, credential, proxy, patch_fn)
     _, gateway_base = _monkeycode_bases(app)
     body = _to_anthropic_payload(
-        model, messages, fallback_system="You are a helpful assistant.", max_tokens=2048
+        model, messages, fallback_system="You are a helpful assistant.", max_tokens=max_tokens or 2048
     )
     prompt = str(body.get("system") or "")
     sig = "v1=" + hmac.new(signing_secret.encode("utf-8"), prompt.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -855,6 +865,7 @@ def modelscope_chat_stream(
     proxy: str | None,
     model: str,
     messages: list[dict[str, Any]],
+    *, max_tokens: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     key = _modelscope_api_key(credential)
     headers = {
@@ -867,7 +878,7 @@ def modelscope_chat_stream(
         "model": model,
         "messages": messages,
         "stream": True,
-        "max_tokens": 2048,
+        "max_tokens": max_tokens or 2048,
     }
     url = f"{_MODELSCOPE_API_BASE}/chat/completions"
     try:

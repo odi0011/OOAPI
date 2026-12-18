@@ -182,12 +182,12 @@ class OutboundTest(unittest.TestCase):
         self.assertNotEqual(same_ids["conversation_id"], wb_compat.trace_ids(
             "workbuddy", credential, [{"role": "user", "content": "another"}])["conversation_id"])
 
-    def test_gpt_clamp_and_tool_choice_none(self):
+    def test_gpt_preserves_small_limit_and_tool_choice_none(self):
         payload, _, _ = wb_compat.prepare_chat_payload(
             "workbuddy", {"uid": "u"}, "gpt-5.4", [{"role": "user", "content": "hi"}],
             {"max_tokens": 10, "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "none"},
         )
-        self.assertEqual(payload["max_tokens"], 16)
+        self.assertEqual(payload["max_tokens"], 10)
         self.assertNotIn("tool_choice", payload)
         self.assertNotIn("tools", payload)
 

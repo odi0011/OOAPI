@@ -21,6 +21,9 @@ def verified(aid, req):
 
 def payload(req):
     data = dict(req.native_input,model=req.model,stream=True)
+    if req.max_tokens is not None:
+        field = 'max_output_tokens' if req.protocol == 'openai_responses' else 'max_tokens'
+        data[field] = req.max_tokens
     if req.protocol=='openai_responses':
         data['store'] = False
     return data

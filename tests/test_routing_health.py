@@ -187,6 +187,49 @@ class Routing(unittest.TestCase):
             self.assertEqual(wins, 30)
 
 
+    def test_smart_output_pool(self):
+        self.members[:] = self.members[:1]
+        variants = [dict(_native="short", max_output_tokens=128000),
+                    dict(_native="long", max_output_tokens=500000)]
+        self.enterContext(patch.object(pricing, "member_catalog", return_value={"model":{"_variants":variants}}))
+        def select(limit=384000):
+            return router.select_candidates(1, model="model", scope=self.scope, input_estimate=100,
+                                            output_limit=limit, smart_adapt=True)
+        self.assertEqual([m["upstream_model"] for m in select()], ["long"])
+        self.h.outcome(1, self.scope, native="long", ok=False, threshold=1)
+        self.assertEqual(select()[0]["_output_plan"]["effective"], 128000)
+        self.assertEqual(select(8192)[0]["_output_plan"]["effective"], 8192)
+        self.h.outcome(1, self.scope, native="short", ok=False, threshold=1)
+        with self.assertRaises(router.GatewayError) as exc:
+            select()
+        self.assertEqual(exc.exception.status_code, 503)
+
+    def test_shared_window_and_unknown(self):
+        self.members[:] = self.members[:1]
+        meta = dict(_native="one", max_output_tokens=128000, shared_context_tokens=1000)
+        self.enterContext(patch.object(pricing, "member_catalog", return_value={"model":meta}))
+        args = dict(model="model", smart_adapt=True, output_limit=384000)
+        self.assertEqual(router.select_candidates(1, input_estimate=750, **args)[0]["_output_plan"]["effective"], 250)
+        with self.assertRaises(router.GatewayError) as exc:
+            router.select_candidates(1, input_estimate=1000, **args)
+        self.assertIn("客户端", exc.exception.message)
+        meta.clear()
+        meta.update(_native="one", context_length=1000)
+        self.assertEqual(router.select_candidates(1, input_estimate=750, **args)[0]["_output_plan"]["effective"], 384000)
+        self.assertEqual(chat._relay_model_rows([dict(id="x", max_total_tokens=700)])[0]["shared_context_tokens"], 700)
+
+    def test_native_limits(self):
+        from app import gateway_protocols as proto, gateway_api, native_stream
+        for protocol, field in (("claude","max_tokens"), ("openai_responses","max_output_tokens")):
+            req = proto.parse_openai_chat(dict(model="m", messages=[dict(role="user", content="hi")], max_tokens=384000))
+            req.protocol = protocol
+            req.native_input = {field:384000}
+            native = gateway_api._upstream_request(req, {"_output_plan":dict(requested=384000, effective=128000)})
+            self.assertEqual(native_stream.payload(native)[field], 128000)
+            self.assertEqual(req.native_input[field], 384000)
+            self.assertEqual(req.max_tokens, 384000)
+
+
 class InAccountVariantFailoverTest(unittest.TestCase):
     def test_in_account_variant_failover_end_to_end(self):
         import asyncio, secrets, tempfile, time
@@ -252,3 +295,45 @@ class InAccountVariantFailoverTest(unittest.TestCase):
                     self.assertEqual(row['status_code'], 200)
                     self.assertEqual(row['native_model'], 'deepseek-v4.1-flash-sg')
                     self.assertEqual(row['native_multiplier'], 0.11)
+
+
+                self.assertFalse(key['smart_adapt'])
+                gateway_db.update_gateway_key(key['id'], {'smart_adapt': True}, user_id=uid)
+                gateway_db.update_gateway_key(key['id'], {'name': 'updated'}, user_id=uid)
+                self.assertTrue(gateway_db.lookup_gateway_key(raw)['smart_adapt'])
+                with self.assertRaises(ValueError):
+                    gateway_db.update_gateway_key(key['id'], {'smart_adapt':'false'}, user_id=uid)
+                for model, cap in zip(cache[aid][1], (128, 256)):
+                    model['max_output_tokens'] = cap
+                for stream in (True, False):
+                    calls.clear()
+                    budgets = []
+                    original = gateway_api._reserve
+                    def reserve(request, *args, **kwargs):
+                        value = original(request, *args, **kwargs)
+                        budgets.append(value)
+                        return value
+                    async def capture(account_id, request):
+                        calls.append(request.max_tokens)
+                        if request.max_tokens == 128:
+                            raise router.GatewayError('limited', status_code=429)
+                        yield {'type':'delta', 'text':'ok'}
+                    with (patch.object(chat, '_models_cache', cache),
+                          patch.object(chat, 'wb_catalog_fresh', return_value=True),
+                          patch.object(router, 'health_tracker', router.HealthTracker()),
+                          patch.object(gateway_api, '_reserve', reserve),
+                          patch.object(gateway_api, '_stream_ide_bridge', capture)):
+                        request = gateway_protocols.parse_openai_chat(dict(model='deepseek-flash', stream=stream,
+                            max_tokens=384000, messages=[dict(role='user', content='hi')]))
+                        info = router.validate_gateway_request(raw, client_ip='127.0.0.1', model=request.model)
+                        async def execute():
+                            if stream:
+                                result = await gateway_api._execute_stream(request, info, '127.0.0.1')
+                                return ''.join([part async for part in result.body_iterator])
+                            return (await gateway_api._execute_nonstream(request, info, '127.0.0.1')).body.decode()
+                        self.assertIn('ok', asyncio.run(execute()))
+                        self.assertEqual(calls, [128, 256])
+                        self.assertEqual(budgets, calls)
+                        self.assertEqual(request.max_tokens, 384000)
+                        self.assertEqual([s['output_plan']['effective'] for s in info['_route']['steps']
+                                          if 'output_plan' in s], calls)

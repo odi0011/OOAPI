@@ -295,9 +295,24 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
 def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> proto.CanonicalRequest:
     native = member.get('upstream_model') or (member.get('model_routes') or {}).get(req.model.lower())
     upstream = replace(req, model=native) if native else req
+    plan = member.get("_output_plan")
+    if plan and plan["effective"] < plan["requested"]:
+        upstream = replace(upstream, max_tokens=plan["effective"])
     if "_wb_options" in member:
         upstream = replace(upstream, extra=member["_wb_options"])
     return upstream
+
+
+def _attempt_step(aid, native, app, member):
+    step = _attempt(aid, native, app)
+    plan = member.get("_output_plan")
+    if plan:
+        step["output_plan"] = plan
+        step["reason"] += (f" · 请求 {plan['requested']} → 实际 {plan['effective']}"
+                           f" · 目录上限 {plan['maximum'] or '未知'} · {plan['reason']}")
+        if plan["shared"]:
+            step["reason"] += f" · 共享窗口 {plan['shared']} / 剩余 {plan['remaining']}"
+    return step
 
 
 def _member_multiplier(member: dict[str, Any], aid: int, native_model: str) -> float | None:
@@ -444,6 +459,16 @@ async def _with_keepalive(source, timeout):
                 await asyncio.gather(task,return_exceptions=True)
 
 
+def _input_estimate(req):
+    # Count text and tools, never mistake encoded image bytes for text tokens.
+    messages = req.messages
+    if _scope(req)[6]:
+        messages = [dict(m, content=[part for part in m["content"]
+                    if not isinstance(part, dict) or part.get("type") != "image_url"])
+                    if isinstance(m.get("content"), list) else m for m in messages]
+    return proto.estimate_tokens(json.dumps([messages, req.tools], ensure_ascii=False))
+
+
 async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[dict]:
     group = gateway_db.get_group(key['group_id'])
     if not group or not group['enabled']:
@@ -477,9 +502,8 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
         return await asyncio.to_thread(router.select_candidates, key['group_id'], trace=key["_route"]["steps"],
                                    affinity=preferred if expires > time.monotonic() else None, model=req.model,
                                    strategy=key['group_strategy'], key_prefs=key.get('model_price_prefs'),
-                                   input_estimate=0 if _scope(req)[6] else proto.estimate_tokens(json.dumps(
-                                       [req.messages,req.tools],ensure_ascii=False)),
-                                   output_limit=req.max_tokens or 0,
+                                   input_estimate=_input_estimate(req),
+                                   output_limit=req.max_tokens or 0, smart_adapt=key.get("smart_adapt") is True,
                                    allowed_apps=allowed, scope=_scope(req),
                                    options=req.extra, requested_effort=req.reasoning_effort)
     except router.GatewayError as exc:
@@ -502,6 +526,8 @@ def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request
         if limit is not None and (type(limit) is not int or limit <= 0):
             raise gateway_db.SettlementError(400, "输出 Token 上限应为正整数")
         output = min(limit or 512, 512)
+    elif req.max_tokens:
+        output = min(output, req.max_tokens)
     prompt = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
     if req.tools:
         prompt += proto.estimate_tokens(json.dumps(req.tools, ensure_ascii=False))
@@ -536,7 +562,8 @@ async def _execute_nonstream(
         t0 = time.monotonic()
         pending = False
         native = _upstream_request(req, member)
-        key_info.setdefault("_route", {"steps":[]})["steps"].append(_attempt(aid,native,secret["app"]))
+        budget_req = replace(req, max_tokens=native.max_tokens)
+        key_info.setdefault("_route", {"steps":[]})["steps"].append(_attempt_step(aid,native,secret["app"],member))
         if last_route.get("upstream_cost_od"):
             gateway_db.record_usage(
                 **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
@@ -550,7 +577,7 @@ async def _execute_nonstream(
         reasoning = ''
         usage = {}
         try:
-            _reserve(req, key_info, aid, req_id, upstream_model=native.model)
+            _reserve(budget_req, key_info, aid, req_id, upstream_model=native.model)
             pending = True
             activity.change(aid, key_info, 1)
             tracking = True
@@ -712,10 +739,11 @@ async def _execute_stream(
             chars = 0
             calls = {}
             native = _upstream_request(req, member)
+            budget_req = replace(req, max_tokens=native.max_tokens)
             if secret["app"] in db.RELAY_APPS and native_stream.verified(aid,native):
                 native = replace(native,use_native=True)
                 key_info["_route"]["steps"].append(dict(account=aid,reason="原生 "+native_stream.PATHS[req.protocol]))
-            key_info.setdefault("_route", {"steps":[]})["steps"].append(_attempt(aid,native,secret["app"]))
+            key_info.setdefault("_route", {"steps":[]})["steps"].append(_attempt_step(aid,native,secret["app"],member))
             if last_route.get("upstream_cost_od"):
                 gateway_db.record_usage(
                     **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
@@ -730,7 +758,7 @@ async def _execute_stream(
             reasoning_parts: list[str] = []
             usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
             try:
-                reserved_tokens = _reserve(req, key_info, aid, req_id, upstream_model=native.model)
+                reserved_tokens = _reserve(budget_req, key_info, aid, req_id, upstream_model=native.model)
                 pending = True
                 activity.change(aid, key_info, 1)
                 tracking = True
@@ -758,8 +786,8 @@ async def _execute_stream(
                         reasoning_parts.append(ev['text'])
                         if req.protocol == 'openai':
                             chars += len(ev['text'])
-                            if chars > reserved_tokens * 3:
-                                reserved_tokens = _reserve(req, key_info, aid, req_id, chars // 3 + 256, upstream_model=native.model)
+                            if chars > reserved_tokens * 3 and (not native.max_tokens or reserved_tokens < native.max_tokens):
+                                reserved_tokens = _reserve(budget_req, key_info, aid, req_id, chars // 3 + 256, upstream_model=native.model)
                             if not started:
                                 started = True
                                 ttft_ms = int((time.monotonic() - t0) * 1000)
@@ -769,8 +797,8 @@ async def _execute_stream(
                         continue
                     if ev['type'] in ('tool_calls', 'delta'):
                         chars += len(ev['text']) if ev['type'] == 'delta' else len(json.dumps(ev['calls']))
-                        if chars > reserved_tokens * 3:
-                            reserved_tokens = _reserve(req, key_info, aid, req_id, chars // 3 + 256, upstream_model=native.model)
+                        if chars > reserved_tokens * 3 and (not native.max_tokens or reserved_tokens < native.max_tokens):
+                            reserved_tokens = _reserve(budget_req, key_info, aid, req_id, chars // 3 + 256, upstream_model=native.model)
                         if not started:
                             started = True
                             ttft_ms = int((time.monotonic() - t0) * 1000)

@@ -500,7 +500,7 @@ def _to_anthropic(messages: list[dict[str, Any]], model: str, max_tokens: int | 
         out_messages.insert(0, {"role": "user", "content": "."})
     body: dict[str, Any] = {
         "model": model,
-        "max_tokens": max(1, min(int(max_tokens or 4096), 131072)),
+        "max_tokens": max(1, int(max_tokens or 4096)),
         "messages": out_messages,
     }
     if system_parts:

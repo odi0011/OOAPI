@@ -502,16 +502,6 @@ def _normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return normalized
 
 
-def _normalize_gpt_min_max_tokens(payload: dict[str, Any], model: str) -> None:
-    if "gpt-" not in (model or "").lower():
-        return
-    value = payload.get("max_tokens")
-    if isinstance(value, bool):
-        return
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and value < 16:
-        payload["max_tokens"] = 16
-
-
 def _normalize_tool_choice(payload: dict[str, Any]) -> None:
     if "tool_choice" not in payload:
         return
@@ -642,7 +632,6 @@ def _official_body_fields(payload: dict[str, Any], app: str) -> None:
         elif isinstance(alias, float) and alias.is_integer() and alias > 0:
             payload["max_tokens"] = int(alias)
     model = str(payload.get("model") or "")
-    _normalize_gpt_min_max_tokens(payload, model)
     payload.pop("store", None)
     payload.pop("prompt_cache_retention", None)
     payload["stream"] = True
