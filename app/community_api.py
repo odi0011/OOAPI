@@ -17,7 +17,8 @@ router=APIRouter(prefix="/api/community")
 _init_lock=threading.Lock()
 _initialized=None
 _cache_lock=threading.Lock()
-_rank_cache=(None,None,0,[])
+_rank_cache=(None,None,0,0,[])
+_RANK_LIMIT=20
 
 def schema(c):
     c.execute("PRAGMA journal_mode=WAL")
@@ -196,23 +197,43 @@ def personalize(ret,uid,seats):
         profile=public.get(seats[row["seat"]])
         if profile:row["name"],row["avatar"]=profile
     for pl in ret["players"]:
-        if pl["mine"]:pl["tokens"]=own_tokens(uid,db.today_str())
+        if pl["mine"]:
+            try:pl["tokens"]=own_tokens(uid,db.today_str())
+            except sqlite3.Error:pass  # Missing usage stats must not block a table update.
     return ret
 
 
 def day_leaders(day):
     global _rank_cache
     with _cache_lock:
-        key,dt,stamp,cached=_rank_cache
-        if key==db.DB_PATH and dt==day and time.monotonic()-stamp<15:return cached
+        key,dt,stamp,as_of,cached=_rank_cache
+        if key==db.DB_PATH and dt==day and time.monotonic()-stamp<15:return cached,as_of
         end=(datetime.fromisoformat(day)+timedelta(days=1)).date().isoformat()
         with closing(sqlite3.connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as c:
             rows=c.execute("""SELECT user_id,sum(prompt_tokens+completion_tokens) AS n FROM gateway_usage_logs
             WHERE created_at>=? AND created_at<? AND user_id IS NOT NULL AND user_id>0
             AND status_code BETWEEN 200 AND 299 AND error='' GROUP BY user_id HAVING n>0
-            ORDER BY n DESC,user_id ASC LIMIT 20""",(day,end)).fetchall()
-        _rank_cache=db.DB_PATH,day,time.monotonic(),rows
-        return rows
+            ORDER BY n DESC,user_id ASC LIMIT ?""",(day,end,_RANK_LIMIT)).fetchall()
+        as_of=time.time()
+        _rank_cache=db.DB_PATH,day,time.monotonic(),as_of,rows
+        return rows,as_of
+
+def rank_snapshot(uid,day):
+    # Keep the top-N cache shared and bounded. A user outside the published
+    # range gets ONLY their own aggregate, never a guessed rank or another ID.
+    meta=dict(state="unavailable",limit=_RANK_LIMIT,as_of=None,my_tokens=None)
+    try:
+        rows,as_of=day_leaders(day)
+    except sqlite3.Error:
+        return [],meta
+    meta.update(state="ready",as_of=as_of)
+    mine=next((n for u,n in rows if u==uid),None)
+    if mine is None and len(rows)==_RANK_LIMIT:
+        try:mine=own_tokens(uid,day)
+        except sqlite3.Error:pass
+    elif mine is None:mine=0
+    meta["my_tokens"]=mine
+    return rows,meta
 
 def header(resp):
     resp.headers["Cache-Control"]="private, no-store"
@@ -220,11 +241,11 @@ def header(resp):
 @router.get("/lobby")
 def lobby(response:Response,user=Depends(auth.get_current_user)):
     header(response);uid=user["id"];now=time.time();day=db.today_str()
-    rows=day_leaders(day)
+    rows,ranking=rank_snapshot(uid,day)
     with session() as c:
         s,cfg=roomscope(c,uid,now,True);salt=val(c,"salt")
         return dict(now=now,date=day,timezone="Asia/Shanghai",
-            rooms=[summary(s,cfg,uid,now)],leaders=[dict(rank=i+1,name=alias(salt,u,day),mine=u==uid,tokens=n) for i,(u,n) in enumerate(rows)])
+            ranking=ranking,rooms=[summary(s,cfg,uid,now)],leaders=[dict(rank=i+1,name=alias(salt,u,day),mine=u==uid,tokens=n) for i,(u,n) in enumerate(rows)])
 
 @router.get("/rooms/ddz")
 def room(response:Response,user=Depends(auth.get_current_user)):
