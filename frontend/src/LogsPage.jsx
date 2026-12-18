@@ -133,9 +133,9 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       {showSensitive && <small title={r.account_name}>{r.account_name || '—'}</small>}</div></div>;
   const key = r => <div className="log-pair"><b title={r.backfilled ? '旧记录，按迁移时可查信息补录' : r.key_name}>{r.key_name || '历史未留存'}</b>
     <small title={r.key_prefix} className="log-prefix">{r.key_prefix || '—'}</small></div>;
-  const fee = r => <div className="log-pair log-charge"><b>{fmtOD(r.cost_od)}</b>
-    {showSensitive && <><small>成本 {fmtOD(r.upstream_cost_od)}</small>
-      <small>毛利 {fmtOD(r.profit_od)}</small></>}</div>;
+  const fee = r => showSensitive
+    ? <b style={{color:r.profit_od < 0 ? '#cf3646' : r.profit_od > 0 ? '#00865f' : undefined}}>{r.profit_od == null ? '—' : fmtOD(r.profit_od)}</b>
+    : <div className="log-pair log-charge"><b>{fmtOD(r.cost_od)}</b></div>;
   const status = r => {
     if (r.status_code >= 200 && r.status_code < 300) return <Tag bordered={false} color="success">{r.status_code}</Tag>;
     const reason = r.error?.includes('11128') ? '渠道未经上游授权 · 11128'
@@ -151,7 +151,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     col('KEY',key,168),
     col(showSensitive?'分组 / 上游':'分组',group,145),
     col('Token',r=><Tokens row={r}/>,188),
-    col('扣费 (OD币)',fee,showSensitive ? 148 : 115),
+    col(showSensitive ? '毛利 (OD币)' : '扣费 (OD币)',fee,115),
     col('耗时',r=><Timing row={r}/>,155),
     col('端点',r=><div className="log-pair"><small title={r.endpoint || '按协议推断'}>{pathFor(r)}</small><small>{protocols[r.protocol] || r.protocol}</small></div>,168),
     col('类型',r=><RequestTags row={r}/>,122),

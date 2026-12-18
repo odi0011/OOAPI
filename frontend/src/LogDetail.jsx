@@ -1,15 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Empty, Modal, Skeleton, Tabs, Tag } from 'antd';
+import { Modal, Skeleton, Tabs, Tag } from 'antd';
 import { api } from './api';
 import { GroupIcon } from './GroupIcon';
 import LoadingIcon from './LoadingIcon';
 import { ModelIcon } from './Models';
 import { fmtOD } from './shared';
 
-function Body({ value }) {
-  if (value == null || value === '') return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="无内容" />;
-  return <pre className="trace-body">{typeof value === 'string' ? value : JSON.stringify(value,null,2)}</pre>;
-}
+import { Billing, Client, Conversation } from './TracePanels';
 
 export function NativeModel({row}) {
   if (!row.native_model) return null;
@@ -36,7 +33,7 @@ export default function LogDetail({row:r, onClose}) {
   const fields = [
     ['用户',<><LoadingIcon className="trace-user" size={22} src={r.avatar} fallback={r.username}/>{r.username}</>],
     ['分组',<>{!!r.group_apps?.length && <GroupIcon apps={r.group_apps} size={23}/>}{r.group_name || '—'}</>],
-    ['上游账户',r.account_name],['KEY',[r.key_name,r.key_prefix].filter(Boolean).join(' · ') || '历史未留存'],
+    ['上游账户',<><LoadingIcon size={20} src={r.native_icon} fallback={r.native_label || r.native_app}/>{r.account_name || r.native_label || '—'}</>],['KEY',[r.key_name,r.key_prefix].filter(Boolean).join(' · ') || '历史未留存'],
     ['模型',<><ModelIcon app={{id:r.native_app,icon:r.native_icon}} model={{id:r.model || ''}} icons={r.model_icons}/>{r.model}</>],
     ...(r.error ? [['失败原因',r.error]] : []),
     ['上游模型 ID',r.native_model ? <NativeModel row={r}/> : '—'],
@@ -50,14 +47,12 @@ export default function LogDetail({row:r, onClose}) {
     ].map(([k,v])=><div key={k}><small>{k}</small><div>{v || '—'}</div></div>)}</div>],
     ...(r.price_snapshot?.route?.steps ? [['route','调度过程',<ol>{r.price_snapshot.route.steps.map((step,i)=>
       <li key={i} style={{paddingBlock:6}}>账户 #{step.account} · {step.reason} {step.app || step.model || ''}</li>)}</ol>]] : []),
-    ...(r.price_snapshot ? [['price','计费快照',<Body value={r.price_snapshot}/>]] : []),
-    ['client','客户端',<Body value={client}/>],
+    ['price','计费快照',<Billing r={r}/>],
+    ['client','客户端',<Client r={r} client={client}/>],
     ...(trace ? [
-      ['context','上下文',<Body value={{system:body.system || body.instructions || body.systemInstruction,messages,tools:body.tools}}/>],
-      ['sent','用户发送',<Body value={latest || messages}/>],
-      ['reply','回复',<Body value={trace.reply || trace.response}/>],
-      ['request','请求 JSON',<Body value={body}/>],
-      ['response','响应数据',<Body value={trace.response}/>],
+      ['context','上下文',<Conversation r={r} body={body} messages={messages}/>],
+      ['sent','用户发送',<Conversation r={r} messages={latest} mode="sent"/>],
+      ['reply','回复',<Conversation r={r} trace={trace} mode="reply"/>],
     ] : [])
   ];
   return <Modal open centered width={820} footer={null} onCancel={onClose} className="trace-modal"
