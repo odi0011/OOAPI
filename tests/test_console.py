@@ -326,6 +326,8 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(platform_db.user_totals(self.uid)['total_spent_od'], 0.6)
 
     def test_stream_budget_and_release(self):
+        gateway_db.update_group(self.gid, {"members": [
+            {"account_id": self.aid, "model_routes": {"example": "example-native"}}]})
         platform_db.adjust_user_balance(self.uid, 1)
         key = {**self.key(quota_limit_od=0.002), 'group_strategy': 'smart'}
         request = gateway_protocols.parse_plain_chat({'prompt': 'test', 'model': 'example', 'stream': True})

@@ -42,6 +42,33 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.first(),2)
         self.assertEqual(sum(self.first(strategy='weighted_rr')==1 for _ in range(40)),30)
 
+    def test_missing_ide_directory_never_forwards_public_alias(self):
+        self.members[:] = self.members[:1]
+        self.members[0].update(app="workbuddy_ai", model_routes={})
+        with patch.object(chat, "cached_model_ids", return_value=None):
+            with self.assertRaises(router.GatewayError) as error:
+                self.first()
+            self.assertEqual(error.exception.code, "catalog_unavailable")
+
+    def test_mixed_limits_and_holds_status(self):
+        self.members[:] = self.members[:1]
+        self.members[0]["_holds"] = {"large": dict(until=9999999999, reason="模型冷却")}
+        variants = [dict(_native="small", max_output_tokens=128000), dict(_native="large", max_output_tokens=500000)]
+        trace = []
+        with patch.object(pricing, "member_catalog", return_value={"model":{"_variants":variants}}):
+            with self.assertRaises(router.GatewayError) as err:
+                self.first(output_limit=384000, trace=trace)
+            self.assertEqual(err.exception.code, "length_and_cooling")
+            self.assertEqual(self.first(output_limit=384000, smart_adapt=True), 1)
+        row = dict(status_code=503, account_id=None, error="正在冷却")
+        for code in ("group_cooling", "length_and_cooling"):
+            label, hint = gateway_db._status_summary(row, {"route":{"steps":trace+[dict(reason=code)]}})
+            self.assertEqual(label, "参数不匹配")
+            self.assertIn("128,000", hint)
+            self.assertIn("冷却", hint)
+        self.assertEqual(gateway_db._status_summary(row, {})[0], "模型冷却")
+        self.assertEqual(gateway_db._status_summary(dict(row,status_code=429), {})[0], "请求限流")
+
     def test_unknown_does_not_displace_confirmed(self):
         self.members[0]['model_routes']={}
         with patch.object(chat,'cached_model_ids',return_value=None):
@@ -291,6 +318,10 @@ class InAccountVariantFailoverTest(unittest.TestCase):
 
                 rows = gateway_db.list_usage_logs(key_id=key['id'], is_superadmin=True)
                 self.assertEqual(len(rows), 3)
+                stats = gateway_db.account_usage_today(db.today_str())[aid]
+                self.assertEqual(stats["calls"], 3)
+                self.assertEqual(stats["input"], sum(r["prompt_tokens"] for r in rows))
+                self.assertEqual(stats["output"], sum(r["completion_tokens"] for r in rows))
                 for row in rows:
                     self.assertEqual(row['status_code'], 200)
                     self.assertEqual(row['native_model'], 'deepseek-v4.1-flash-sg')

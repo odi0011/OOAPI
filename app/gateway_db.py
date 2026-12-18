@@ -126,6 +126,7 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
             created_at         TEXT    NOT NULL,
             archive_json TEXT NOT NULL DEFAULT '{}'
         );
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_time_account ON gateway_usage_logs(created_at,account_id);
         CREATE INDEX IF NOT EXISTS idx_gw_logs_key_time ON gateway_usage_logs(key_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_gw_logs_group_time ON gateway_usage_logs(group_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_gw_logs_user_time ON gateway_usage_logs(user_id, created_at DESC);
@@ -1175,6 +1176,54 @@ def record_usage(
     return usage_id
 
 
+def account_usage_today(day):
+    with db.db() as conn:
+        rows = conn.execute("""SELECT account_id, COUNT(*) calls, SUM(prompt_tokens) input,
+            SUM(completion_tokens) output, SUM(cache_read_tokens) read, SUM(cache_write_tokens) write
+            FROM gateway_usage_logs WHERE created_at>=? AND created_at<? AND account_id IS NOT NULL
+            GROUP BY account_id""", (day, day+" 24:00:00"))
+        return {r["account_id"]:dict(r) for r in rows}
+
+
+def _status_summary(item, snapshot):
+    """Use the historical decision, without disclosing the private route trace."""
+    status = item["status_code"]
+    error = item.get("error") or ""
+    if status == 429:
+        return "请求限流", error
+    if status == 402:
+        return "额度不足", error
+    if "11102" in error and "model" in error.lower():
+        return "模型不匹配", "上游未识别请求中的模型 ID（11102）"
+    if status not in (400, 503) or item.get("account_id") is not None:
+        return None, None
+    steps = ((snapshot or {}).get("route") or {}).get("steps") or []
+    reasons = [step.get("reason", "") for step in steps if isinstance(step, dict)]
+    if "policy_denied" in reasons or "11128" in error:
+        return "渠道未授权", error
+    limits = [r for r in reasons if r.startswith("超出目录长度限制")]
+    if limits or "context_length_exceeded" in reasons or "unsupported_options" in reasons:
+        if not limits:
+            return "参数不匹配", error
+        import re
+        pairs = [re.search(r"请求输出 (\d+) / 输出上限 (\d+)", r) for r in limits if "输出超限" in r]
+        pairs = [(int(m[1]), int(m[2])) for m in pairs if m and int(m[1]) > int(m[2])]
+        if pairs:
+            msg = f"请求输出 {pairs[0][0]:,}，超限变体最高支持 {max(n for _, n in pairs):,}。请降低输出上限或开启 Key 智能适配。"
+        elif any("输入超限" in r or "均超限" in r for r in limits):
+            msg = "输入超出模型窗口，请在客户端缩短上下文。"
+        else:
+            msg = "请求长度超出模型限制，请检查输入和输出上限。"
+        if "group_cooling" in reasons or "length_and_cooling" in reasons:
+            msg += "其他候选正在冷却或暂不可用。"
+        return "参数不匹配", msg + "本次未发送至上游。"
+    if "group_cooling" in reasons or "正在冷却" in error:
+        return "模型冷却", error
+    if "catalog_unavailable" in reasons:
+        return "目录未就绪", error
+    return None, None
+
+
 def list_usage_logs(
     *,
     user_id: int | None = None,
@@ -1209,8 +1258,11 @@ def list_usage_logs(
     for r in rows:
         item = dict(r)
         snapshot = item.pop("price_snapshot",None)
+        parsed = json.loads(snapshot) if snapshot and (is_superadmin or item["status_code"] >= 400) else {}
         if is_superadmin and snapshot:
-            item["price_snapshot"] = json.loads(snapshot)
+            item["price_snapshot"] = parsed
+        if item["status_code"] >= 400:
+            item["status_label"], item["status_hint"] = _status_summary(item, parsed)
         item.update(json.loads(item.pop("archive_json") or "{}"))
         for field in ("key_name","key_prefix","group_name","account_name","username","icon_app"):
             item.setdefault(field,None)

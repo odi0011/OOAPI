@@ -302,12 +302,19 @@ def select_candidates(
     # Explicit administrator mappings remain authoritative even on a cold cache.
     confirmed, unknown, oversized, incompatible = [], [], [], []
     input_errors = []
+    missing_directory = False
     for m in members:
         if not target_model:
             confirmed.append(m)
             continue
         aid = m['account_id']
         if not m.get('model_routes') and chat.cached_model_ids(aid) is None:
+            # Public aliases on IDE channels are not necessarily native IDs.
+            if m["app"] not in db.RELAY_APPS:
+                missing_directory = True
+                if trace is not None:
+                    trace.append(dict(account=aid, reason="目录未就绪，未确认上游模型 ID"))
+                continue
             unknown.append(m)
             continue
         cmap = pricing.member_catalog(m)
@@ -376,6 +383,9 @@ def select_candidates(
             message = f"没有变体可满足请求长度（估算输入 {input_estimate}，请求输出 {output_limit}），请降低输出上限或在客户端缩短上下文"
         raise GatewayError(message, status_code=400, code="context_length_exceeded")
     if not confirmed and not unknown:
+        if missing_directory:
+            raise GatewayError("模型目录尚未就绪，无法确认上游模型 ID，请稍后重试",
+                               status_code=503, code="catalog_unavailable")
         raise GatewayError('分组内没有支持该模型的账户', status_code=404, code='model_not_found')
     def note(member, reason):
         if trace is not None:
@@ -450,6 +460,11 @@ def select_candidates(
             f'当前分组匹配渠道均已拒绝该类请求（11128）。请核实上游 API 授权。约 {minutes} 分钟后解除本地暂停。',
             status_code=400, code='policy_denied')
     if not pool:
+        if oversized:
+            advice = ("请在客户端缩短输入" if len(input_errors) == len(oversized) else
+                      "请降低最大输出词元数或开启 Key 智能适配")
+            raise GatewayError(f"参数不匹配：部分变体超出长度限制，其余暂不可用。{advice}",
+                               status_code=503, code="length_and_cooling")
         raise GatewayError('支持该模型的账户正在冷却，请稍后再试', status_code=503, code='group_cooling')
 
     # Freeze the eligible tier before attempting any request. Runtime errors

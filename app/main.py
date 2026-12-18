@@ -430,10 +430,12 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
     accounts = db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"), applicant=user and user["id"])
     settings = db.load_settings()
     today = db.today_str()
+    usage_today = gateway_db.account_usage_today(today)
     failed_today = 0
     can_edit_accounts = bool(user and auth.has_permission(user, "accounts:update"))
     can_manage_settings = bool(user and auth.has_permission(user, "settings:manage"))
     for account in accounts:
+        account["daily_usage"] = usage_today.get(account["id"], {})
         profile = account.get("profile") or {}
         proxy_item = db.find_proxy(settings, profile.get("proxy_id"))
         account["proxy_route"] = db.proxy_label(settings, profile)
