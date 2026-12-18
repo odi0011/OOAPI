@@ -102,6 +102,13 @@ def start(s,now,cfg,botnames):
 def start_double(s,now,cfg):
     s.update(stage="double",turn=-1)
     deadline(s,now,5,cfg)
+    # Parallel phase: system seats still make a visible decision at their
+    # configured time. A human's choice and 5s decision window are unaffected.
+    s["double_bot_at"] = [
+        min(s["deadline"], now + RNG.uniform(cfg["bot_min_ms"]/1000, cfg["bot_max_ms"]/1000))
+        if uid < 0 else 0 for uid in s["seats"]
+    ]
+    s["bot_at"] = min((ts for ts in s["double_bot_at"] if ts), default=0)
 
 def start_play(s,now,cfg):
     s["doubles"]=[v or 1 for v in s["doubles"]]
@@ -247,7 +254,15 @@ def tick(s,now,cfg):
         if s["deal_round"]<3:s["deal_round"]+=1;deadline(s,now,2,cfg)
         else:
             s["stage"]="bid";take_bid_turn(s,s["first"],now,cfg)
-    elif stage=="double" and now>=s["deadline"]:start_play(s,now,cfg)
+    elif stage=="double":
+        schedule=s.get("double_bot_at",())  # older live snapshots finish at the original deadline
+        due=[i for i,ts in enumerate(schedule) if ts and ts<=now and not s["doubles"][i]]
+        for i in due:
+            act(s,s["seats"][i],"double0",now,cfg)
+        if s["stage"]=="double":
+            if now>=s["deadline"]:start_play(s,now,cfg)
+            elif due:s["bot_at"]=min((ts for i,ts in enumerate(schedule) if ts and not s["doubles"][i]),default=0)
+            else:return False
     elif stage=="settling" and now>=s["deadline"]:
         s.update(phase="cooldown",stage="done",deadline=now+COOLDOWN)
     elif t>=0 and (now>=s["deadline"] or 0<s["bot_at"]<=now):

@@ -1,3 +1,4 @@
+import useCommunityClock from './useCommunityClock';
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {Modal} from 'antd';
 import {communityRequest as api} from './communityRequest';
@@ -34,14 +35,14 @@ function lineText(v){return ({'不出':'过',pass:'过',no_rob:'不抢',rob:'抢
 function Slot({p,active,seconds,role,stage,right}){return <div className={'odc-slot '+(right?'right':'')}>{p?.revealed&&p?.public_hand?.length>0&&<Cards className="odc-mini" values={p.public_hand}/>}<Pill p={p} role={role} active={active} stage={stage}/><div className="odc-line">{p?.played?.length>0?<Cards className="odc-playcards" values={p.played}/>:<span className={'odc-utter '+(['不出','过','pass','no_rob','decline','不出','不抢','不叫'].includes(p?.label)?'muted':'')}>{lineText(p?.label)}</span>}{active&&<span className={'odc-delay '+(seconds<=3?'urgent':'')}>{seconds}s</span>}</div></div>}
 function Table({id,close,onUpdate,onMini,wake,visible}){
  const user=React.useContext(SiteUser);
- const [mini,minimize]=useState(false),[hint,showHint]=useState(''),[busy,wait]=useState(false),[sel,choose]=useState([]),[note,say]=useState(''),[clock,time]=useState(Date.now()/1000),[confirm,confirmLeave]=useState(false),[hiddenEnd,hideEnd]=useState(null),[flash,setFlash]=useState('');
+ const [mini,minimize]=useState(false),[hint,showHint]=useState(''),[busy,wait]=useState(false),[sel,choose]=useState([]),[note,say]=useState(''),[confirm,confirmLeave]=useState(false),[hiddenEnd,hideEnd]=useState(null),[flash,setFlash]=useState('');
  useEffect(()=>{minimize(false)},[wake]);
  useEffect(()=>{if(!visible)minimize(true)},[visible]);useEffect(()=>{onMini(mini)},[mini,onMini]);
- const feed=useFeed('/api/community/rooms/'+encodeURIComponent(id),1000,!busy),r=feed.value,locks=useRef(false),drag=useRef(null),offset=useRef(0),lastBomb=useRef(null),mounted=useRef(true);
- useEffect(()=>{mounted.current=true;const end=()=>{drag.current=null},t=setInterval(()=>time(Date.now()/1000),260);window.addEventListener('pointerup',end);window.addEventListener('pointercancel',end);window.addEventListener('blur',end);return()=>{mounted.current=false;clearInterval(t);window.removeEventListener('pointerup',end);window.removeEventListener('pointercancel',end);window.removeEventListener('blur',end)}},[]);
- useEffect(()=>{if(r?.now!=null)offset.current=r.now-Date.now()/1000},[r]);
+ const feed=useFeed('/api/community/rooms/'+encodeURIComponent(id),1000,!busy),r=feed.value,locks=useRef(false),drag=useRef(null),lastBomb=useRef(null),mounted=useRef(true);
+ useEffect(()=>{mounted.current=true;const end=()=>{drag.current=null};window.addEventListener('pointerup',end);window.addEventListener('pointercancel',end);window.addEventListener('blur',end);return()=>{mounted.current=false;window.removeEventListener('pointerup',end);window.removeEventListener('pointercancel',end);window.removeEventListener('blur',end)}},[]);
+ const clock=useCommunityClock(r?.now,!!r,250);
  useEffect(()=>{if(!note)return;const t=setTimeout(()=>say(''),2600);return()=>clearTimeout(t)},[note]);
- const seats=r?.players||[],me=seats.find(x=>x.mine),base=me?.seat??0,prev=seats.find(x=>x.seat===(base+1)%3),next=seats.find(x=>x.seat===(base+2)%3),stage=r?.stage||'waiting',showRole=['double','play','settling','done'].includes(stage),playing=r?.phase==='playing',queued=Number(r?.position)>0,member=!!r?.seated,cool=r?.phase==='cooldown',acts=r?.valid_actions||[],cards=(r?.hand||[]),picks=sel.filter(c=>cards.includes(c)),now=clock+offset.current,seconds=Math.max(0,Math.ceil((r?.deadline||now)-now)),mine=r?.turn!=null&&r.turn===me?.seat,dealing=stage==='deal',free=r?.phase==='waiting',endID=r?.round_id??r?.cooldown_until;
+ const seats=r?.players||[],me=seats.find(x=>x.mine),base=me?.seat??0,prev=seats.find(x=>x.seat===(base+1)%3),next=seats.find(x=>x.seat===(base+2)%3),stage=r?.stage||'waiting',showRole=['double','play','settling','done'].includes(stage),playing=r?.phase==='playing',queued=Number(r?.position)>0,member=!!r?.seated,cool=r?.phase==='cooldown',acts=r?.valid_actions||[],cards=(r?.hand||[]),picks=sel.filter(c=>cards.includes(c)),now=clock,seconds=Math.max(0,Math.ceil((r?.deadline||now)-now)),mine=r?.turn!=null&&r.turn===me?.seat,dealing=stage==='deal',free=r?.phase==='waiting',endID=r?.round_id??r?.cooldown_until;
  useEffect(()=>{showHint('')},[r?.round_id,r?.turn,stage]);useEffect(()=>{if(stage==='waiting'||stage==='deal'){choose([]);confirmLeave(false);hideEnd(null)}},[stage]);
  // Only animate newly dealt cards; slide the existing, keyed cards into their
  // sorted positions. Snapshot polling must never replay a deal animation.
