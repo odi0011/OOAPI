@@ -5,10 +5,7 @@ import {
 import { DeleteOutlined, PlusOutlined, SendOutlined, UndoOutlined, UploadOutlined } from '@ant-design/icons';
 import { api } from './api';
 
-const DEFAULT_AVATARS = [
-  ...Array.from({ length: 48 }, (_, idx) => `/static/avatars/dicebear-${String(idx + 1).padStart(2, '0')}.svg`),
-  ...Array.from({ length: 10 }, (_, idx) => `/static/avatars/anime-${String(idx + 1).padStart(2, '0')}.svg`),
-];
+const DEFAULT_AVATARS = Array.from({ length: 24 }, (_, idx) => `/static/avatars/lorelei-${String(idx + 1).padStart(2, '0')}.svg`);
 const VALID_AVATAR_RE = /^(\/static\/|https?:\/\/|data:image\/)/i;
 const DEFAULT_SMTP_PORTS = { ssl: 465, starttls: 587, none: 25 };
 

@@ -55,8 +55,7 @@ DEFAULT_PROMPT = "ciallo~"
 OLD_DEFAULT_PROMPT = "你好，请用一句话介绍你自己"
 
 DEFAULT_AVATARS: list[str] = [
-    *[f"/static/avatars/dicebear-{index:02d}.svg" for index in range(1, 49)],
-    *[f"/static/avatars/anime-{index:02d}.svg" for index in range(1, 11)],
+    f"/static/avatars/lorelei-{index:02d}.svg" for index in range(1, 25)
 ]
 
 DEFAULT_AUTH_SETTINGS: dict[str, Any] = {
