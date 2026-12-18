@@ -1,0 +1,38 @@
+/* Special moves stay on the table badge; never shake or flash the table. */
+.odc-window .odc-stamp.bomb,
+.odc-window .odc-stamp.rocket {
+  position: relative;
+  display: inline-block;
+  border: 1px solid var(--odc-mark-edge);
+  box-shadow: inset 0 0 0 1px #ffffff63;
+}
+.odc-window .odc-stamp.bomb {
+  --odc-mark-edge: #dcad56;
+  background: #f9d991;
+  color: #593a13;
+}
+.odc-window .odc-stamp.rocket {
+  --odc-mark-edge: #8fbbe9;
+  background: #d4e8fb;
+  color: #254c73;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .odc-window .odc-stamp.bomb::after,
+  .odc-window .odc-stamp.rocket::after {
+    content: '';
+    position: absolute;
+    inset: -1px;
+    border: 2px solid var(--odc-mark-edge);
+    border-radius: inherit;
+    pointer-events: none;
+    animation: odc-mark-ring 460ms ease-out both;
+  }
+  @keyframes odc-mark-ring {
+    from { opacity: .85; transform: scale(1); }
+    to { opacity: 0; transform: scale(1.40, 1.52); }
+  }
+}
+@media (max-width: 600px) {
+  /* Keep the compact number visible rather than ellipsizing the only digits. */
+  .odc-window .odc-person-usage .odc-usage-today { display: none; }
+}
