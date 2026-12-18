@@ -139,7 +139,7 @@ def act(s,uid,action,now,cfg,cards=()):
     if action.startswith("double"):
         v={"double0":1,"double2":2,"double4":4}[action]
         s["doubles"][i]=v
-        s["label"][i]="不加倍" if v==1 else f"加倍 ×{v}"
+        s["label"][i]={1:"不加倍",2:"加倍 ×2",4:"超级加倍 ×4"}[v]
         if all(s["doubles"]):start_play(s,now,cfg)
         return
     if s["stage"]=="bid":
