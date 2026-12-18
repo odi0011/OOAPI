@@ -1,6 +1,6 @@
 import LoadingIcon from './LoadingIcon';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Button, Flex, Input, Popover, Tag, Tooltip, Typography } from 'antd';
+import { Button, Flex, Input, Popconfirm, Popover, Tag, Tooltip, Typography } from 'antd';
 import { EllipsisOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { factorClass, fmtFactor } from './shared';
@@ -96,15 +96,29 @@ export function ModelIcon({ app, model, icons, size = 16 }) {
   return <LoadingIcon size={size} className="model-icon" src={modelIcon(app, model, icons)} fallback={model.name || model.id} />;
 }
 
-function ModelTag({ app, model, icons }) {
-  return <Tag className="model-tag" title={`${model.name || model.id} · ${model.id}`}>
+function ModelTag({ app, model, icons, hold, onResume }) {
+  const label = model.name || model.id;
+  const time = hold && new Date(hold.until * 1000).toLocaleString('zh-CN', {
+    month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'
+  });
+  const title = hold ? `${label} · ${hold.reason} · ${time} 恢复` : `${label} · ${model.id}`;
+  const tag = <Tag className={`model-tag${hold ? ' is-cooling' : ''}`} title={title}>
     <ModelIcon {...{ app, model, icons }} />
-    <span className="model-name">{model.name || model.id}</span>
+    <span className="model-name">{label}</span>
     {model.multiplier != null && <span className={`model-factor factor-text ${factorClass(model.multiplier)}`}>{fmtFactor(model.multiplier)}</span>}
   </Tag>;
+  if (!hold || !onResume) return tag;
+  return <Popconfirm title="取消此模型的冷却？" description={title}
+    okText="取消冷却" cancelText="保持冷却" onConfirm={e => {
+      e?.stopPropagation();
+      return onResume(model.id, hold.until);
+    }} onCancel={e => e?.stopPropagation()}>
+    <button type="button" className="resume-model" aria-label={`取消冷却 ${title}`}
+      onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>{tag}</button>
+  </Popconfirm>;
 }
 
-export function ModelList({ app, icons, catalog, onReload, onTest }) {
+export function ModelList({ app, icons, catalog, onReload, onTest, account, onResume }) {
   const [q, setQ] = useState('');
   const models = catalog?.models || [];
   const filtered = models.filter((m) => `${m.name} ${m.id}`.toLowerCase().includes(q.trim().toLowerCase()));
@@ -117,12 +131,12 @@ export function ModelList({ app, icons, catalog, onReload, onTest }) {
     {catalog?.error && <Typography.Text type="danger">{catalog.error}</Typography.Text>}
     {catalog?.warning && <Typography.Text type="warning">{catalog.warning}</Typography.Text>}
     <Flex wrap gap={8} className="model-cloud">
-      {filtered.map((model) => (onTest ? (
+      {filtered.map((model) => (onTest && !account?.model_cooldowns?.[model.id] ? (
         <Button type="text" size="small" key={model.id} onClick={() => onTest(model.id)}>
           <ModelTag {...{ app, icons, model }} />
         </Button>
       ) : (
-        <ModelTag key={model.id} {...{ app, icons, model }} />
+        <ModelTag key={model.id} hold={account?.model_cooldowns?.[model.id]} {...{ app, icons, model, onResume }} />
       )))}
       {!filtered.length && !catalog?.loading && !catalog?.error && <Typography.Text type="secondary">暂无匹配模型</Typography.Text>}
     </Flex>
@@ -160,12 +174,12 @@ export function ModelRow(props) {
   </Flex>;
   return <Popover trigger="click" open={open} onOpenChange={setOpen} placement="bottom" autoAdjustOverflow={{ shiftX: true }}
     destroyOnHidden content={<ModelList {...props} onTest={props.onTest ? (id) => { setOpen(false); props.onTest(id); } : null} />}>
-    <Button type="text" className={`model-line${overflow ? ' has-overflow' : ''}`} block aria-expanded={open}>
+    <div role="button" tabIndex={0} onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(v=>!v); } }} className={`model-line${overflow ? ' has-overflow' : ''}`} aria-expanded={open}>
       <span className="sr-only">查看全部 {models.length} 个模型：</span>
       <span className="model-track" ref={track}>
-        {models.map((model) => <ModelTag key={model.id} {...{ model, app, icons }} />)}
+        {models.map((model) => <ModelTag key={model.id} hold={account.model_cooldowns?.[model.id]} onResume={props.onResume} {...{ model, app, icons }} />)}
       </span>
       {overflow && <span className="model-more" aria-hidden="true"><EllipsisOutlined /></span>}
-    </Button>
+    </div>
   </Popover>;
 }

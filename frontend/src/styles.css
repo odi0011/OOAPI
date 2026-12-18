@@ -1282,3 +1282,8 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .sub-cal-shell [role=grid]:has(>div:nth-child(36)) button>span>span:last-child:not(:first-child){left:10px;bottom:4px;font-size:9px}
 .sub-cal-shell [role=grid]:has(>div:nth-child(36)) button>span>span:nth-child(2):not(:last-child){display:none}
 .sub-cal-shell [role=grid] button{min-height:0;padding:0;height:100%;vertical-align:top}.sub-cal-shell [role=grid] button>span>span:first-child:not(:last-child)>*{position:absolute!important;inset:0!important;width:100%!important;height:100%!important}
+
+.account-card .model-line[role=button]{display:flex;align-items:center;cursor:pointer}
+.model-tag.ant-tag.is-cooling{background:#fff1f0;border-color:#ffc9c7;color:#a83232}
+.resume-model{display:inline-flex;flex:none;border:0;background:none;padding:0;cursor:pointer;border-radius:7px}
+.resume-model:focus-visible,.model-line[role=button]:focus-visible{outline:2px solid #315fde;outline-offset:-2px}

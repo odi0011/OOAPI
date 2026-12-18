@@ -665,7 +665,13 @@ export default function ODAIApp() {
         </Suspense>}
         <div className="account-grid">
           {shown.map((account) => (
-            <AccountCard onReview={isSuperadmin && account.pending ? pass=>review(account.id,pass) : null} onGroup={isSuperadmin && !account.pending ? groupId => setQuickGroup({groupId, accountId:account.id}) : undefined}
+            <AccountCard onResume={isSuperadmin ? async (model, until) => {
+              try {
+                await api(`/api/accounts/${account.id}/resume-model`, {method:'POST',body:{model,until}});
+                message.success('已取消模型冷却');
+              } catch (err) { message.error(err.message); }
+              await refresh();
+            } : null} onReview={isSuperadmin && account.pending ? pass=>review(account.id,pass) : null} onGroup={isSuperadmin && !account.pending ? groupId => setQuickGroup({groupId, accountId:account.id}) : undefined}
               groups={groupsByAccount.get(account.id)} key={account.id} account={account} app={appById.get(account.app)} today={data.today}
               row={runsById.get(account.id)} stream={streams[account.id]} catalog={catalogs[account.id]}
               icons={data.settings.model_icons} onReload={() => load(account.id, true)}

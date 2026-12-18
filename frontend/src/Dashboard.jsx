@@ -131,7 +131,7 @@ function AccountGroups({ groups, onGroup }) {
   </Flex>;
 }
 
-export function AccountCard({ onReview, onGroup, groups = [], account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
+export function AccountCard({ onResume, onReview, onGroup, groups = [], account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
   const latestRun = row?.runs?.length ? row.runs[row.runs.length - 1] : null;
   const failedPulse = !stream && latestRun?.status === 'failed';
   const [label, value] = accountBalance(account, app.login_mode === 'relay', catalog?.balance);
@@ -177,7 +177,7 @@ export function AccountCard({ onReview, onGroup, groups = [], account, app, toda
           <Button size="small" type="primary" onClick={()=>onReview(true)}>通过</Button>
         </> : <Text type="secondary">{account.name}</Text>}
       </Flex> : <AccountGroups groups={groups} onGroup={onGroup} />}
-      {(!account.pending || onReview) && <ModelRow {...{ account, app, icons, catalog, onReload }} onManageKeys={canManageAccount ? () => onOpen('overview') : null}
+      {(!account.pending || onReview) && <ModelRow {...{ onResume, account, app, icons, catalog, onReload }} onManageKeys={canManageAccount ? () => onOpen('overview') : null}
         onTest={canExecute ? (model) => onOpen('test', model) : null} />}
       <StatusBars name={account.name} row={row} app={app} catalog={catalog} icons={icons} />
       <TestLine {...{account, app, catalog, icons, stream, latestRun}} />
