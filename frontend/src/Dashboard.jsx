@@ -179,7 +179,7 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
       </Flex> : <AccountGroups groups={groups} onGroup={onGroup} />}
       {(!account.pending || onReview) && <ModelRow {...{ onResume, account, app, icons, catalog, onReload }} onManageKeys={canManageAccount ? () => onOpen('overview') : null}
         onTest={canExecute ? (model) => onOpen('test', model) : null} />}
-      <StatusBars name={account.name} row={row} app={app} catalog={catalog} icons={icons} />
+      <StatusBars usage={account.daily_usage} name={account.name} row={row} app={app} catalog={catalog} icons={icons} />
       <TestLine {...{account, app, catalog, icons, stream, latestRun}} />
     </Flex>
   </Card>;

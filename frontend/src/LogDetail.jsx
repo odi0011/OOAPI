@@ -39,7 +39,7 @@ export default function LogDetail({row:r, onClose}) {
     ['分组',<>{!!r.group_apps?.length && <GroupIcon apps={r.group_apps} size={23}/>}{r.group_name || '—'}</>],
     ['上游账户',<><LoadingIcon size={20} src={r.native_icon} fallback={r.native_label || r.native_app}/>{r.account_name || r.native_label || '—'}</>],['KEY',[r.key_name,r.key_prefix].filter(Boolean).join(' · ') || '历史未留存'],
     ['模型',<><ModelIcon app={{id:r.native_app,icon:r.native_icon}} model={{id:r.model || ''}} icons={r.model_icons}/>{r.model}</>],
-    ...(r.error ? [['失败原因',r.error]] : []),
+    ...(r.error ? [['失败原因',r.status_hint || r.error]] : []),
     ['上游模型 ID',r.native_model ? <NativeModel row={r}/> : '—'],
   ];
   const tabs = [
@@ -60,7 +60,7 @@ export default function LogDetail({row:r, onClose}) {
     ] : [])
   ];
   return <Modal open centered width={820} footer={null} onCancel={onClose} className="trace-modal"
-    title={<span>调用详情　<Tag color={r.status_code<300?'success':'error'}>{r.status_code}</Tag></span>}>
+    title={<span>调用详情　<Tag color={r.status_code<300?'success':'error'} title={`HTTP ${r.status_code}`}>{r.status_label || r.status_code}</Tag></span>}>
     <div className="trace-grid trace-summary">
       {fields.map(([k,v])=><div key={k}><small>{k}</small><div>{v || '—'}</div></div>)}
     </div>

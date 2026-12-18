@@ -1,6 +1,9 @@
 import React, { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Badge, Button, Descriptions, Flex, Modal, Popover, Tooltip, Typography } from 'antd';
 import { fmtCredits, fmtDuration } from './shared';
+import { Activity, Database, Layers } from 'lucide-react';
+import CacheRing from './CacheRing';
+import { formatTokens } from './logAnalytics';
 import { ModelIcon } from './Models';
 
 const labels = { success: '成功', already: '已签到', info: '提示', failed: '失败', unknown: '无记录' };
@@ -79,7 +82,23 @@ function RunDetail({ run, name, app, catalog, icons }) {
 }
 
 // A single keyboard stop and a single movable hover tip for the entire strip.
-function StatusBars({ name, row, app, catalog, icons }) {
+function DailyUsage({ usage = {} }) {
+  const { calls=0, input=0, output=0, read=0, write=0 } = usage;
+  const ratio = input ? Math.min(100, 100 * read / input) : null;
+  const hit = ratio == null ? '—' : ratio.toFixed(1)+'%';
+  const tone = ratio == null ? undefined : ratio < 30 ? 'bad' : ratio < 80 ? 'warn' : 'good';
+  const detail = `今日调用 ${formatTokens(calls)} 次 · 总词元 ${formatTokens(input+output)} · 输入 ${formatTokens(input)} · 输出 ${formatTokens(output)} · 缓存读取 ${formatTokens(read)} · 写入 ${formatTokens(write)} · 命中率 ${hit}`;
+  return <Tooltip title={detail} trigger={['hover','focus','click']}>
+    <span tabIndex={0} aria-label={detail} className="daily-usage">
+      <span><Activity size={13}/>{formatTokens(calls,true)}次</span>
+      <span><Layers size={13}/>{formatTokens(input+output,true)}</span>
+      <span className="log-cache-read"><Database size={12}/>{formatTokens(read+write,true)}</span>
+      <span data-tone={tone}><CacheRing ratio={ratio}/>{hit}</span>
+    </span>
+  </Tooltip>;
+}
+
+function StatusBars({ usage, name, row, app, catalog, icons }) {
   const [hover, setHover] = useState(null);
   const [detail, setDetail] = useState(null);
   const strip = useRef(null);
@@ -163,7 +182,7 @@ function StatusBars({ name, row, app, catalog, icons }) {
   return (
     <Flex vertical gap={9} className="account-status-bars">
       <Flex justify="space-between" align="center" className="status-label">
-        <Typography.Text type="secondary">近 {count} 次状态</Typography.Text>
+        <DailyUsage usage={usage}/>
         <Tooltip trigger={['hover', 'focus', 'click']}
           title={`仅统计对话测试：成功 ${ok} 次（其中超过 10 秒 ${runs.filter(slowSuccess).length} 次），失败 ${failed} 次，其他 ${runs.length - total} 次。`}>
           <Button type="text" size="small" className="uptime-help">
