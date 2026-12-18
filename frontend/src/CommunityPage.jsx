@@ -1,3 +1,4 @@
+import {startCommunityPoll} from './communityPoll.mjs';
 import useCommunityClock from './useCommunityClock';
 import { finalFrameKey, afterFinalFrame, personalResult } from './communitySettlement.mjs';
 import React,{useCallback,useEffect,useRef,useState} from 'react';
@@ -22,9 +23,9 @@ function membershipIntent(action,mode){
 function useFeed(url,ms,enabled=true){
  const [value,set]=useState(null),[error,setError]=useState(''),[tick,reload]=useState(0);
  const refresh=useCallback(()=>reload(x=>x+1),[]);
- useEffect(()=>{if(!enabled||!url)return;let dead=false,timer,ctl=new AbortController();
- async function read(){try{const d=await api(url,{signal:ctl.signal});if(!dead){set(d);setError('')}}catch(e){if(!dead)setError(e.message)}finally{if(!dead)timer=setTimeout(read,document.hidden?Math.max(ms,5000):ms)}}
- read();return()=>{dead=true;ctl.abort();clearTimeout(timer)}},[url,ms,enabled,tick]);
+ useEffect(()=>{if(!enabled||!url)return;let dead=false,ctl=new AbortController();
+ async function read(){try{const d=await api(url,{signal:ctl.signal});if(!dead){set(d);setError('')}}catch(e){if(!dead)setError(e.message)}}
+ const stop=startCommunityPoll(read,ms);return()=>{dead=true;stop();ctl.abort()}},[url,ms,enabled,tick]);
  return {value,error,refresh,set,markStale:setError};
 }
 function Status({room,error}){return <span className={'odc-status '+(error?'offline':room?.phase||'offline')}><i/>{error?'同步暂停':!room?'连接中':room.phase==='cooldown'?'局间休息':room.phase==='playing'?'对局中':'等待入座'}</span>}
