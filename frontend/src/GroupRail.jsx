@@ -12,7 +12,7 @@ function Tags({models,apps,icons}) {
   const [q,setQ]=useState('');
   const ids=Object.keys(models);
   const tag=id=><ModelTag key={id} app={apps.find(a=>a.id===models[id]) || {id:models[id]}} model={{id,name:id}} icons={icons}/>;
-  if(!ids.length) return <small>暂无模型数据</small>;
+  if(!ids.length) return <small>无匹配模型</small>;
   return <Popover trigger="click" placement="bottom" open={open} onOpenChange={setOpen} destroyOnHidden
     content={() => <div className="model-list">
       <Input value={q} onChange={e=>setQ(e.target.value)} allowClear placeholder={'搜索模型（'+ids.length+'）'}/>
@@ -32,20 +32,25 @@ export function GroupRail({groups,groupApps,icons,loading,selected,setSelected})
   },[]);
   useEffect(()=>{
     if(!groups.length) return;
-    let disposed=false,busy=false;
+    let disposed=false,busy=false,timer,attempt=0;
     async function refresh(){
       if(document.hidden || busy || disposed) return;
+      clearTimeout(timer);
+      let delay=60000;
       busy=true;
       try {
         const res=await api('/api/my/group-cards');
         if(!disposed) setCards(res.cards || {});
+        if(Object.values(res.cards || {}).some(c=>c.loading)) {
+          delay=Math.min(8000,1000*2**attempt++);
+        } else attempt=0;
       } catch { if(!disposed) setCards(prev=>prev || {}); }
-      finally {busy=false;}
+      finally {busy=false;if(!disposed) timer=setTimeout(refresh,delay);}
     }
     refresh();
-    const timer=setInterval(refresh,60000);
+
     document.addEventListener('visibilitychange',refresh);
-    return ()=>{disposed=true;clearInterval(timer);document.removeEventListener('visibilitychange',refresh);};
+    return ()=>{disposed=true;clearTimeout(timer);document.removeEventListener('visibilitychange',refresh);};
   },[groups]);
   if(!groups.length && !loading) return null;
   return <aside className="group-rail" aria-label="分组">
@@ -56,11 +61,12 @@ export function GroupRail({groups,groupApps,icons,loading,selected,setSelected})
         <button type="button" className="rail-head" aria-pressed={selected===g.id}
           onClick={()=>setSelected(selected===g.id ? null : g.id)}>
           <GroupIcon apps={apps} size={29}/>
-          <span><b title={g.name}>{g.name}</b>{g.description && <small title={g.description}>{g.description}</small>}</span>
+          <span><b title={g.name}>{g.name}</b>{g.description && <small title={g.description}>{g.description}</small>}<Faces id={'g:'+g.id}/></span>
         </button>
         {!cards ? <Skeleton active title={false} paragraph={{rows:3}}/> : !card ? <small>数据暂不可用</small> : <>
-          <Tags models={card.models} apps={apps} icons={icons}/>
-          <div className="rail-today">今日<Faces id={'g:'+g.id}/></div>
+          {Object.keys(card.models).length ? <Tags models={card.models} apps={apps} icons={icons}/>
+            : card.loading ? <span className="model-placeholders" aria-label="加载模型"><i/><i/></span>
+            : <small>{card.failed ? '模型加载失败' : '无匹配模型'}</small>}
           <DailyUsage usage={card.usage}/>
         </>}
       </article>;
