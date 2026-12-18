@@ -266,7 +266,7 @@ class GatewayToolsRoundtripTest(unittest.TestCase):
             client.close()
             auth.delete_session(token)
 
-    def test_reasoning_only_response_is_not_empty(self):
+    def test_reasoning_only_is_not_billed(self):
         async def reasoning_only(aid, req):
             yield {'type': 'reasoning', 'text': 'only thought'}
             yield {'type': 'usage', 'usage': {'prompt_tokens': 4, 'completion_tokens': 3}}
@@ -280,10 +280,11 @@ class GatewayToolsRoundtripTest(unittest.TestCase):
                 content = ''.join([part async for part in streamed.body_iterator])
                 return response.status_code, body, content
         status, body, content = asyncio.run(run())
-        self.assertEqual(status, 200)
-        self.assertEqual(body['choices'][0]['message']['reasoning_content'], 'only thought')
+        self.assertEqual(status, 502)
+        self.assertIn('未扣费', body['error']['message'])
         self.assertIn('only thought', content)
-        self.assertIn('[DONE]', content)
+        self.assertNotIn('[DONE]', content)
+        self.assertEqual([r['cost_od'] for r in gateway_db.list_usage_logs()[:2]], [0,0])
 
     def test_stream_reasoning_and_tools(self):
         req = gateway_protocols.parse_openai_chat({

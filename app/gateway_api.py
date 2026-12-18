@@ -280,7 +280,24 @@ def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> pr
 
 def _scope(req):
     tools = bool(req.tools or any(m.get('role')=='tool' or m.get('tool_calls') for m in req.messages))
-    return (req.protocol, bool(req.stream), req.model, tools)
+    effort = req.extra.get("reasoning_effort") or req.extra.get("thinking", {}).get("type") or ""
+    return (req.protocol, bool(req.stream), req.model, tools, effort)
+
+
+def _note_rejection(aid, req, exc):
+    if isinstance(exc, router.GatewayError) and exc.code == "policy_denied":
+        router.health_tracker.outcome(aid, _scope(req), ok=False, threshold=1, cooldown=900)
+
+
+def _record_output(bill, req, text, calls, finish):
+    snapshot = bill.get("price_snapshot")
+    if snapshot is not None:
+        snapshot["output"] = {
+            "text_chars": len(text.strip()),
+            "tool_calls": len(calls or []),
+            "tools_offered": len(req.tools or []),
+            "finish": str(finish)[:32],
+        }
 
 
 async def _with_keepalive(source, timeout):
@@ -404,8 +421,8 @@ async def _execute_nonstream(
                 finish = 'tool_calls' if tool_calls else finish
 
             _check_tools(tool_calls)
-            if not text.strip() and not tool_calls and not (req.protocol=='openai' and reasoning.strip()):
-                raise router.GatewayError('上游未返回内容', status_code=502, code='upstream_empty')
+            if not text.strip() and not tool_calls:
+                raise router.GatewayError('上游未返回正文或工具调用，本次未扣费', status_code=502, code='upstream_empty')
 
             latency_ms = int((time.monotonic() - t0) * 1000)
             if usage["prompt_tokens"] == 0:
@@ -417,6 +434,7 @@ async def _execute_nonstream(
                 key_info["group_id"], aid, req.model,
                 key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **usage,
             )
+            _record_output(bill, req, text, tool_calls, finish)
             cost_od = bill["sale_cost_od"]
             router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=latency_ms)
             router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=latency_ms)
@@ -462,6 +480,7 @@ async def _execute_nonstream(
         except (router.GatewayError, httpx.HTTPError) as exc:
             last_err = exc
             last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
+            _note_rejection(aid, req, exc)
             if _terminal(exc):
                 break
             router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool)
@@ -583,8 +602,8 @@ async def _execute_stream(
 
                 _check_tools(calls.values())
                 full_text = "".join(chunks)
-                if not full_text.strip() and not calls and not (req.protocol=='openai' and ''.join(reasoning_parts).strip()):
-                    raise router.GatewayError('上游未返回内容', status_code=502, code='upstream_empty')
+                if not full_text.strip() and not calls:
+                    raise router.GatewayError('上游未返回正文或工具调用，本次未扣费', status_code=502, code='upstream_empty')
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 if usage["prompt_tokens"] == 0:
                     usage["prompt_tokens"] = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
@@ -595,6 +614,7 @@ async def _execute_stream(
                     key_info["group_id"], aid, req.model,
                     key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **usage,
                 )
+                _record_output(bill, req, full_text, calls, finish)
                 cost_od = bill["sale_cost_od"]
                 router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=ttft_ms or latency_ms)
                 router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=ttft_ms or latency_ms)
@@ -630,6 +650,7 @@ async def _execute_stream(
             except (router.GatewayError, httpx.HTTPError) as exc:
                 last_err = exc
                 last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
+                _note_rejection(aid, req, exc)
                 if _terminal(exc) and not started:
                     break
                 if not _terminal(exc):
