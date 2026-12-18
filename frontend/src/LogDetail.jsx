@@ -4,16 +4,20 @@ import { api } from './api';
 import { GroupIcon } from './GroupIcon';
 import LoadingIcon from './LoadingIcon';
 import { ModelIcon } from './Models';
-import { fmtOD } from './shared';
+import { fmtOD, fmtFactor, factorClass } from './shared';
 
 import { Billing, Client, Conversation } from './TracePanels';
 
 export function NativeModel({row}) {
   if (!row.native_model) return null;
+  const factor = row.native_multiplier;
+  const showFactor = typeof factor === 'number' && Number.isFinite(factor) && factor >= 0;
   return <span className="native-model" title={[row.native_label || row.native_app,row.native_model].filter(Boolean).join(' · ')}>
     <span aria-hidden="true">↳</span>
     <LoadingIcon size={16} src={row.native_icon} fallback={row.native_label || row.native_app}/>
-    <span>{row.native_model}</span>
+    <span className="native-id">{row.native_model}</span>
+    {showFactor && <span className={'native-rate factor-text '+factorClass(factor)}
+      title={'上游模型倍率 '+fmtFactor(factor)}>{fmtFactor(factor)}</span>}
   </span>;
 }
 

@@ -1072,7 +1072,10 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .logs-panel .ant-table-content { overscroll-behavior-x:contain; scrollbar-width:thin; }
 
 .native-model { display:flex; align-items:center; gap:5px; color:#566883; font-size:12px; min-width:0; }
-.native-model > span:last-child { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.native-model { max-width:100%; flex-wrap:nowrap; }
+.native-model > :not(.native-id) { flex:none; }
+.native-rate { display:inline-flex; align-items:center; font:600 10px/15px var(--font-sans,system-ui); padding:0 4px; border-radius:4px; background:color-mix(in srgb,currentColor 9%,transparent); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.native-model > .native-id { min-width:0; flex:0 1 auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .trace-row { cursor:pointer; }
 .trace-row:focus-visible { outline:2px solid var(--primary); outline-offset:-2px; }
 .trace-modal .ant-modal-body { max-height:74dvh; overflow:auto; }
@@ -1080,7 +1083,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .trace-summary { padding:16px; margin:14px 0 6px; background:#f6f8fc; border-radius:12px; }
 .trace-grid small,.trace-note { color:#65748d; font-size:12px; }
 .trace-grid > div > div { display:flex; align-items:center; gap:7px; margin-top:4px; }
-.trace-grid .native-model > span:last-child { white-space:normal; }
+
 .trace-user { border-radius:50%; }
 .trace-body { white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.7 Consolas,monospace; color:#19273e; margin:0; }
 .trace-note { margin-top:18px; }
