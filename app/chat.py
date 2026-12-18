@@ -668,12 +668,15 @@ def _wb_chat_stream(
     yield from _stream_openai_sse(url, headers, payload, proxy, on_reasoning=True)
 
 
-def _check_upstream_policy(body, status=400):
+def _check_upstream_policy(body, status=400, request_id=None):
     if not isinstance(body, dict):
         return
+    rid = body.get('requestId') or body.get('request_id')
+    if isinstance(rid,str) and re.fullmatch(r'[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}',rid):
+        request_id = rid
     err = body.get('error')
     if isinstance(err, dict):
-        _check_upstream_policy(err, status)
+        _check_upstream_policy(err, status, request_id)
     code = str(body.get('code', ''))
     policy = body.get('retry_policy')
     if code == '11148':
@@ -681,7 +684,7 @@ def _check_upstream_policy(body, status=400):
     if code == '11128' or (isinstance(policy,dict) and policy.get('retry') is False):
         reason = '渠道未经上游授权（11128），请检查渠道授权' if code=='11128' else '上游明确拒绝重试'
         raise ChatError(reason,result='UPSTREAM_REJECTED',
-                        details={'terminal':True,'status_code':status,'code':code})
+                        details={'terminal':True,'status_code':status,'code':code,'request_id':request_id})
 
 
 def _stream_openai_sse(

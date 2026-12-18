@@ -281,7 +281,9 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
                 break
             if isinstance(item, Exception):
                 if isinstance(item, chat.ChatError) and item.result == 'UPSTREAM_REJECTED':
-                    raise router.GatewayError(item.message, status_code=item.details.get('status_code',400), code='policy_denied')
+                    rejected = router.GatewayError(item.message, status_code=item.details.get('status_code',400), code='policy_denied')
+                    rejected.upstream_request_id = item.details.get("request_id")
+                    raise rejected
                 _reject_policy(str(item))
                 if isinstance(item, chat.ChatError) and item.result == 'INVALID_TOOLS':
                     raise router.GatewayError(item.message, status_code=400, code='invalid_tools')
@@ -329,6 +331,33 @@ def _scope(req):
         isinstance(x,dict) and x.get('type')=='image_url' for x in m['content']) for m in req.messages)
     return (req.protocol, bool(req.stream), req.model, tools, effort, has_results, vision,
             req.extra.get('parallel_tool_calls'), req.extra.get('thinking',{}).get('type'))
+
+
+def _attempt(aid, native, app):
+    if app not in chat.WB_APPS:
+        return dict(account=aid,reason="调用",model=native.model)
+    effort = native.extra.get("reasoning_effort") or "未指定"
+    thinking = native.extra.get("thinking",{}).get("type") or "未指定"
+    parallel = {None:"未指定",True:"开",False:"关"}[native.extra.get("parallel_tool_calls")]
+    opts = chat._wb_chat_options({"tools":native.tools,"tool_choice":native.tool_choice})
+    choice = opts.get("tool_choice")
+    choice = choice if isinstance(choice,str) and choice in ("auto","required","none") else (
+        "指定" if choice is not None else "未指定")
+    # Keep only structural metadata, no content, tool names, arguments, or headers.
+    if effort not in ("low","minimal","medium","high","xhigh","max","ultra","未指定"):
+        effort = "其他"
+    results = sum(m.get("role")=="tool" for m in native.messages)
+    reason = (f"调用 · 推理 {effort} · thinking {thinking} · 上限 {native.max_tokens or '默认'}"
+              f" · 工具 {len(opts.get('tools') or [])} · 回传 {results} · 选择 {choice}"
+              f" · 并行 {parallel}")
+    return dict(account=aid, reason=reason, model=native.model)
+
+
+def _rejection_step(aid, exc):
+    step = dict(account=aid, reason=getattr(exc,"code","transport_error"))
+    if getattr(exc,"upstream_request_id",None):
+        step["reason"] += f" · 上游请求号 {exc.upstream_request_id}"
+    return step
 
 
 def _note_rejection(aid, req, exc):
@@ -497,7 +526,7 @@ async def _execute_nonstream(
         t0 = time.monotonic()
         pending = False
         native = _upstream_request(req, member)
-        key_info.setdefault("_route", {"steps":[]})["steps"].append(dict(account=aid, reason="调用", model=native.model))
+        key_info.setdefault("_route", {"steps":[]})["steps"].append(_attempt(aid,native,secret["app"]))
         if last_route.get("upstream_cost_od"):
             gateway_db.record_usage(
                 **last_route, key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
@@ -599,7 +628,7 @@ async def _execute_nonstream(
             last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
             _note_rejection(aid, req, exc)
             last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
-            key_info["_route"]["steps"].append(dict(account=aid, reason=getattr(exc, "code", "transport_error")))
+            key_info["_route"]["steps"].append(_rejection_step(aid,exc))
             if _terminal(exc):
                 break
             router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool)
@@ -665,7 +694,7 @@ async def _execute_stream(
             if secret["app"] in db.RELAY_APPS and native_stream.verified(aid,native):
                 native = replace(native,use_native=True)
                 key_info["_route"]["steps"].append(dict(account=aid,reason="原生 "+native_stream.PATHS[req.protocol]))
-            key_info.setdefault("_route", {"steps":[]})["steps"].append(dict(account=aid, reason="调用", model=native.model))
+            key_info.setdefault("_route", {"steps":[]})["steps"].append(_attempt(aid,native,secret["app"]))
             if last_route.get("upstream_cost_od"):
                 gateway_db.record_usage(
                     **last_route, key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
@@ -790,7 +819,7 @@ async def _execute_stream(
                 last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
                 _note_rejection(aid, req, exc)
                 last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
-                key_info["_route"]["steps"].append(dict(account=aid, reason=getattr(exc, "code", "transport_error")))
+                key_info["_route"]["steps"].append(_rejection_step(aid,exc))
                 if _terminal(exc) and not started:
                     break
                 if not _terminal(exc):
