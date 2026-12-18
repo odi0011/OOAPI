@@ -153,6 +153,37 @@ class Arcade(unittest.TestCase):
         self.act(2,"reveal");self.assertEqual(len(self.q(9).json()["players"][0]["public_hand"]),6)
         self.clock+=2;self.assertEqual(len(self.q(2).json()["hand"]),12)
         self.clock+=2;self.assertEqual(len(self.q(2).json()["hand"]),17)
+    def test_three_public_waves_and_delayed_kitty(self):
+        for uid in (1,2,3):self.act(uid,"join")
+        for wave,size,factor in ((1,6,4),(2,12,3),(3,17,2)):
+            r=self.q(wave).json()
+            self.assertEqual((r["stage"],r["deal_round"],len(r["hand"]),r["kitty"]),("deal",wave,size,[]))
+            self.assertIn("reveal",r["valid_actions"])
+            self.act(wave,"reveal")
+            spectator=self.q(9).json()
+            self.assertEqual(spectator["multiplier"],r["multiplier"]*factor)
+            self.assertEqual(spectator["hand"],[])
+            for index,pl in enumerate(spectator["players"]):
+                self.assertEqual(len(pl["public_hand"]),size if index<wave else 0)
+            self.clock+=2
+        r=self.q().json();uid=r["turn"]+1
+        self.assertEqual((r["stage"],r["kitty"]),("bid",[]))
+        self.act(uid,"call")
+        for _ in range(3):
+            r=self.q(9).json()
+            self.assertEqual((r["stage"],r["kitty"]),("rob",[]))
+            self.act(r["turn"]+1,"no_rob")
+        for uid in (1,2,3,9):
+            r=self.q(uid).json()
+            self.assertEqual((r["stage"],r["kitty"]),("double",[]))
+            self.assertEqual([p["role"] for p in r["players"]].count("landlord"),1)
+        for uid in (1,2,3):self.act(uid,"double0")
+        r=self.q(9).json();lord=next(p for p in r["players"] if p["role"]=="landlord")
+        self.assertEqual(r["stage"],"play")
+        self.assertEqual(len(set(r["kitty"])),3)
+        self.assertTrue(set(r["kitty"])<=set(lord["public_hand"]))
+        self.assertEqual(len(lord["public_hand"]),20)
+
     def test_full_http_match_and_queue(self):
         for uid in [1,2,3,4,5]:self.assertEqual(self.act(uid,"join").status_code,200)
         self.assertEqual(self.q(4).json()["position"],1)

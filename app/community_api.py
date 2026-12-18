@@ -147,7 +147,7 @@ def project(c,s,cfg,uid,now):
     elif uid not in s["seats"] or s["phase"]=="cooldown":opts+=["join"]
     return dict(**summary(s,cfg,uid,now),now=now,version=s["version"],round_id=s.get("round_id",0),
         stage=stage or "waiting",turn=s["turn"],deadline=s["deadline"],deal_round=s.get("deal_round",0),
-        players=players,hand=hand,hint_cards=g.suggested(s,s["turn"]) if "play" in opts else [],kitty=s.get("kitty",[]) if show else [],
+        players=players,hand=hand,hint_cards=g.suggested(s,s["turn"]) if "play" in opts else [],kitty=s.get("kitty",[]) if stage in ("play","settling","done") else [],
         table_cards=s["table_cards"],last_actor=s["last_actor"],valid_actions=opts,
         result=s["result"] if stage=="done" else "",
         multiplier=s.get("multiplier",15),bombs=s.get("bombs",0),settlement=settled,
