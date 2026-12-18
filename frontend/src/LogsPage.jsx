@@ -3,7 +3,11 @@ import LoadingIcon from './LoadingIcon';
 import { ArrowDownOutlined, ArrowUpOutlined, DatabaseOutlined } from '@ant-design/icons';
 import { ModelIcon } from './Models';
 import { GroupIcon } from './GroupIcon';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import GitHubActivity from './GitHubActivity';
+import SubscriptionCalendar from './SubscriptionCalendar';
+import UsageTrend from './UsageTrend';
+import { buildDailyContributions, buildGroupActivity, buildModelActivity } from './logAnalytics';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   App, Button, Card, Flex, Input, Segmented, Select, Table, Tabs, Tag, Tooltip, Typography,
 } from 'antd';
@@ -90,6 +94,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     return () => observer.disconnect();
   }, []);
   const [usageLogs, setUsageLogs] = useState([]);
+  const [overviewLogs, setOverviewLogs] = useState([]);
   const [activeTab, setActiveTab] = useState('usage');
 
   const showSensitive = isAdminView && isSuperadmin;
@@ -110,8 +115,26 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       setLoading(false);
     }
   }, [isAdminView, category, auditQuery, message]);
+  const loadOverview = useCallback(async () => {
+    try {
+      const endpoint = isAdminView ? '/api/admin/logs' : '/api/logs/my';
+      const data = await api(`${endpoint}?category=usage&limit=300`);
+      setOverviewLogs(data.usage_logs || []);
+    } catch {
+      setOverviewLogs([]);
+    }
+  }, [isAdminView]);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => { loadOverview(); }, [loadOverview]);
+
+  const modelActivity = useMemo(() => buildModelActivity(overviewLogs).map(item => ({
+    ...item,
+    icon: <ModelIcon app={item.iconData.app} model={item.iconData.model} icons={item.iconData.icons} size={18} />,
+  })), [overviewLogs]);
+  const groupActivity = useMemo(() => buildGroupActivity(overviewLogs), [overviewLogs]);
+  const contributions = useMemo(() => buildDailyContributions(overviewLogs, 13), [overviewLogs]);
+  const refresh = () => { load(); loadOverview(); };
 
   const visibleLogs = usageLogs.filter(r => typeFilter === '全部类型' || requestType(r) === typeFilter).filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.key_name,r.key_prefix,r.group_name,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
   const mobile = width < 790;
@@ -173,11 +196,14 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   ];
 
   return (
-    <Card ref={host} className="logs-panel"
-      size="small"
-      title={isAdminView ? '全局日志' : '我的日志记录'}
-    >
-      <Flex wrap gap={8} style={{ marginBottom: 12 }}>
+    <div ref={host} className="logs-page">
+      <div className="logs-overview">
+        <GitHubActivity items={modelActivity} contributions={contributions} />
+        <SubscriptionCalendar groups={groupActivity} />
+        <UsageTrend rows={overviewLogs} />
+      </div>
+      <Card className="logs-panel" size="small">
+      <Flex wrap gap={8} align="center" style={{ marginBottom: 12 }} className="logs-toolbar">
           <Input
             size="small"
             allowClear
@@ -191,30 +217,28 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
           />
           {activeTab === 'usage' && <Select aria-label="请求类型" size="small" style={{width:112}}
             value={typeFilter} options={typeOptions} onChange={setTypeFilter} />}
-          <Button size="small" icon={<ReloadOutlined />} onClick={load} loading={loading}>
+          <Segmented
+            aria-label="日志分类"
+            className="log-categories"
+            size="small"
+            value={category}
+            onChange={(val) => {
+              setCategory(val);
+              if (val === 'usage') setActiveTab('usage');
+              else if (val !== 'all') setActiveTab('audit');
+            }}
+            options={[
+              { label: '全部', value: 'all' },
+              { label: '调用记录', value: 'usage' },
+              { label: '登录注册', value: 'auth' },
+              { label: '兑换记录', value: 'redeem' },
+              { label: '修改记录', value: 'mutate' },
+              { label: '访问记录', value: 'access' },
+            ]}
+          />
+          <Button size="small" icon={<ReloadOutlined />} onClick={refresh} loading={loading}>
             刷新
           </Button>
-      </Flex>
-      <Flex justify="space-between" align="center" wrap="wrap" gap={12} style={{ marginBottom: 12 }}>
-        <Segmented
-          aria-label="日志分类"
-          className="log-categories"
-          size="small"
-          value={category}
-          onChange={(val) => {
-            setCategory(val);
-            if (val === 'usage') setActiveTab('usage');
-            else if (val !== 'all') setActiveTab('audit');
-          }}
-          options={[
-            { label: '全部', value: 'all' },
-            { label: '调用记录', value: 'usage' },
-            { label: '登录注册', value: 'auth' },
-            { label: '兑换记录', value: 'redeem' },
-            { label: '修改记录', value: 'mutate' },
-            { label: '访问记录', value: 'access' },
-          ]}
-        />
       </Flex>
 
       <Tabs
@@ -260,6 +284,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
         ]}
       />
       {detail && showSensitive && <LogDetail key={detail.id} row={detail} onClose={()=>setDetail(null)}/>}
-    </Card>
+      </Card>
+    </div>
   );
 }
