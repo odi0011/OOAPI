@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+base=/opt/signin-panel-releases
+mkdir -p "$base"
+exec 9>"$base/.publish"
+flock -n 9 || exit 1
+rev=$(git rev-parse --verify "${2:-HEAD}^{commit}")
+dest="$base/$rev"
+if [[ ! -d "$dest" ]]; then
+  stage=$(mktemp -d "$base/build.XXXXXXXX")
+  git archive "$rev" | tar -x -C "$stage"
+  test -s "$stage/static/app/index.html"
+  test -s "$stage/deploy/rolling.py"
+  if [[ -d "$base/active/static/app/assets" ]]; then
+    cmp "$base/active/requirements.txt" "$stage/requirements.txt"
+    cp -an "$base/active/static/app/assets/." "$stage/static/app/assets/"
+  fi
+  mv "$stage" "$dest"
+fi
+case ${1:-stage} in
+  stage) echo "$dest" ;;
+  init) ln -sT "$dest" "$base/active" ;;
+  publish)
+    test -L "$base/active"
+    if [[ -e "$base/.draining" ]]; then echo "Previous worker draining" >&2; exit 1; fi
+    [[ $(readlink "$base/active") != "$dest" ]] || exit 0
+    ln -sfnT "$dest" "$base/candidate"
+    systemctl reload signin-panel.service
+    for ((i=0;i<750;i++)); do
+      if [[ $(readlink "$base/active") == "$dest" ]]; then
+        echo "active $rev"
+        exit 0
+      fi
+      sleep .1
+    done
+    echo "Switch unconfirmed. Check active and journalctl -u signin-panel." >&2
+    exit 1 ;;
+  *) exit 2 ;;
+esac

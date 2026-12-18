@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import json as json_lib
 import logging
 import secrets
@@ -49,14 +50,36 @@ async def lifespan(_app: FastAPI):
     trace_store.start()
     from . import reconciliation
     reconciliation.init()
-    receipts = asyncio.create_task(reconciliation.worker())
-    scheduler.start_scheduler()
+    async def jobs():
+        receipts = asyncio.create_task(reconciliation.worker())
+        scheduler.start_scheduler()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            receipts.cancel()
+            await asyncio.gather(receipts, return_exceptions=True)
+            scheduler.stop_scheduler()
+
+    async def lead():
+        if not os.getenv("ODAI_ROLLING"):
+            return await jobs()
+        import fcntl
+        with (db.DATA_DIR / ".scheduler.lock").open("a") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(1)
+            await jobs()
+
+    leader = asyncio.create_task(lead())
     try:
         yield
     finally:
-        receipts.cancel()
-        await asyncio.gather(receipts,return_exceptions=True)
-        scheduler.stop_scheduler()
+        leader.cancel()
+        await asyncio.gather(leader, return_exceptions=True)
+        await asyncio.to_thread(trace_store._jobs.join)
 
 
 def _cross_origin(request: Request) -> bool:
