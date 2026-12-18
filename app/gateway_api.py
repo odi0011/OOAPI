@@ -353,8 +353,10 @@ def _rejection_step(aid, exc):
 
 
 def _note_rejection(aid, req, exc):
-    if isinstance(exc, router.GatewayError) and exc.code == "policy_denied" and "11128" in exc.message:
-        router.health_tracker.deny_channel(aid, _scope(req))
+    # 11128 is a request-level channel verification / fingerprint block. It is
+    # handled by same-account retries inside the WorkBuddy adapter; never punish
+    # or temporarily disable a healthy account/route for it.
+    del aid, req, exc
 
 
 def _failed_usage(req, key, aid, native, usage, credits):
@@ -969,6 +971,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             canonical.model = registry.canonical(canonical.model)
             if canonical.max_tokens is not None and (type(canonical.max_tokens) is not int or canonical.max_tokens < 1):
                 raise ValueError('输出 Token 上限应为正整数')
+            canonical.messages = proto.repair_tool_messages(canonical.messages)
             proto.validate_tools(canonical.messages)
             canonical.extra = registry.reasoning_options(canonical.model, body)
             if "parallel_tool_calls" in body and canonical.tools:

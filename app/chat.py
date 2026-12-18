@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives import hashes, padding as sym_padding, seria
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import codebuddy_proxy, db, login, providers, qoder_limits, relay_http, relay_keys as relay_util
+from . import codebuddy_proxy, db, login, providers, qoder_limits, relay_http, relay_keys as relay_util, wb_compat
 
 APP_DIR = Path(__file__).resolve().parent
 QODER_BASEPROMPT = APP_DIR / "qoder_baseprompt.json"
@@ -391,74 +391,16 @@ def _wb_billing_base(app: str, credential: dict[str, Any]) -> str:
 
 
 def _wb_chat_headers(
-    app: str, credential: dict[str, Any], *, accept: str = "application/json"
+    app: str,
+    credential: dict[str, Any],
+    *,
+    accept: str = "application/json",
+    ids: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    global_region = app != "workbuddy"
-    origin = _wb_billing_base(app, credential)
-    host = urlsplit(origin).hostname or ""
-    token = str(credential.get("accessToken") or "")
-    if global_region:
-        conversation_id = str(uuid.uuid4())
-        request_id = uuid.uuid4().hex
-        message_id = uuid.uuid4().hex
-        trace_id = uuid.uuid4().hex
-        span_id = uuid.uuid4().hex[:16]
-        headers = {
-            "Accept": accept,
-            "Accept-Language": "en-US",
-            "Content-Type": "application/json",
-            "User-Agent": "WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0",
-            "X-IDE-Type": "WorkBuddy",
-            "X-IDE-Name": "WorkBuddy",
-            "X-IDE-Version": "5.8.4",
-            "X-Product": "SaaS",
-            "X-Agent-Intent": "craft",
-            "X-Agent-Purpose": "conversation",
-            "X-Agent-Type": "main",
-            "X-Private-Data": "true",
-            "X-Conversation-ID": conversation_id,
-            "X-Conversation-Request-ID": request_id,
-            "X-Root-Request-ID": request_id,
-            "X-Conversation-Message-ID": message_id,
-            "X-Request-ID": message_id,
-            "X-Trace-ID": trace_id,
-            "traceparent": f"00-{trace_id}-{span_id}-01",
-            "b3": f"{trace_id}-{span_id}-1",
-            "X-B3-TraceId": trace_id,
-            "X-B3-SpanId": span_id,
-            "X-B3-Sampled": "1",
-            "X-Requested-With": "XMLHttpRequest",
-            "X-CodeBuddy-Request": "1",
-            "Origin": origin,
-            "Referer": origin + "/",
-            "X-Domain": _clean(credential.get("domain")) or host,
-            "Authorization": f"Bearer {token}",
-        }
-    else:
-        headers = {
-            "Accept": accept,
-            "Accept-Language": "zh-CN",
-            "X-CodeBuddy-Request": "1",
-            "X-Agent-Purpose": "conversation",
-            "X-Requested-With": "XMLHttpRequest",
-            "Origin": origin,
-            "Referer": origin + "/",
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-            "X-Product": "SaaS",
-        }
-    uid = _clean(credential.get("uid"))
-    if uid:
-        headers["X-User-Id"] = uid
-    enterprise = _clean(credential.get("enterpriseId"))
-    if enterprise:
-        headers["X-Enterprise-Id"] = enterprise
-        headers["X-Tenant-Id"] = enterprise
-    domain = _clean(credential.get("domain"))
-    if domain and not global_region:
-        headers["X-Domain"] = domain
-    headers.update(credential.get("headers") or {})
-    return headers
+    del accept
+    if ids is None:
+        ids = wb_compat.trace_ids(app, credential, [])
+    return wb_compat.chat_headers(app, credential, ids)
 
 
 WB_APPS = frozenset(("workbuddy", "workbuddy_ai", "codebuddy_ai"))
@@ -635,6 +577,25 @@ def _wb_chat_options(options: dict[str, Any] | None) -> dict[str, Any]:
     return opts
 
 
+def _advisory_text(text: str) -> bool:
+    if not text:
+        return False
+    return ("send it again" in text.lower()
+            or "重新发送" in text or "重新發送" in text or "重新傳送" in text)
+
+
+def _advisory_body(body: Any) -> bool:
+    try:
+        return _advisory_text(json.dumps(body, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return _advisory_text(str(body))
+
+
+def _is_11128_error(exc: ChatError) -> bool:
+    return (exc.result == "UPSTREAM_REJECTED"
+            and str((exc.details or {}).get("code") or "") == "11128")
+
+
 def _wb_chat_stream(
     app: str,
     credential: dict[str, Any],
@@ -644,48 +605,73 @@ def _wb_chat_stream(
     messages: list[dict[str, Any]],
     options: dict[str, Any] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    global_region = app != "workbuddy"
-    normalized: list[dict[str, Any]] = []
-    for message in messages:
-        role = str(message.get("role") or "user")
-        if role == "developer":
-            role = "system"
-        turn = {k: message[k] for k in ('name', 'tool_calls', 'tool_call_id', 'reasoning_content') if k in message}
-        normalized.append({**turn, 'role': role, 'content': message.get('content') or ''})
-    if global_region and (not normalized or normalized[0].get("role") != "system"):
-        normalized.insert(0, {"role": "system", "content": "You are a helpful assistant."})
     opts = _wb_chat_options(options)
-    payload = {
-        "model": model,
-        "messages": normalized,
-        "stream": True,
-        **opts,
-    }
-    headers = _wb_chat_headers(app, credential, accept="text/event-stream")
-    if not global_region:
-        headers["User-Agent"] = "WorkBuddy/5.5.6 WorkBuddy/5.5.6"
+    payload, ids, realm = wb_compat.prepare_chat_payload(app, credential, model, messages, opts)
+    headers = _wb_chat_headers(app, credential, ids=ids)
     url = _wb_chat_base(app, credential) + "/v2/chat/completions"
     proxy = _proxy_for(app, profile)
-    yield from _stream_openai_sse(url, headers, payload, proxy, on_reasoning=True)
+    key = wb_compat.rescue_key(payload, realm, model)
+    applied: list[int] = []
+    if key:
+        for step in wb_compat.rescue_lookup(key):
+            if wb_compat.apply_rescue_step(payload, step):
+                applied.append(step)
+    remembered = bool(applied)
+    stage = applied[-1] if applied else 0
+    advisory_left = 2
+    while True:
+        emitted = False
+        try:
+            for event in _stream_openai_sse(url, headers, payload, proxy, on_reasoning=True):
+                if event.get("type") in ("delta", "reasoning", "tool_calls"):
+                    emitted = True
+                yield event
+            if applied and key:
+                wb_compat.rescue_remember(key, applied)
+            return
+        except ChatError as exc:
+            if emitted or not _is_11128_error(exc):
+                raise
+            if remembered and key:
+                wb_compat.rescue_forget(key)
+                remembered = False
+            if exc.details.get("advisory") and advisory_left > 0:
+                delay = 0.4 if advisory_left == 2 else 0.8
+                advisory_left -= 1
+                time.sleep(delay)
+                continue
+            progressed = False
+            while stage < 3:
+                stage += 1
+                if wb_compat.apply_rescue_step(payload, stage):
+                    applied.append(stage)
+                    progressed = True
+                    break
+            if not progressed:
+                raise
 
 
-def _check_upstream_policy(body, status=400, request_id=None):
+def _check_upstream_policy(body, status=400, request_id=None, advisory=None):
     if not isinstance(body, dict):
         return
+    if advisory is None:
+        advisory = _advisory_body(body)
     rid = body.get('requestId') or body.get('request_id')
     if isinstance(rid,str) and re.fullmatch(r'[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}',rid):
         request_id = rid
     err = body.get('error')
     if isinstance(err, dict):
-        _check_upstream_policy(err, status, request_id)
+        _check_upstream_policy(err, status, request_id, advisory)
     code = str(body.get('code', ''))
     policy = body.get('retry_policy')
     if code == '11148':
         raise ChatError('工具调用与返回结果不匹配（11148）',result='INVALID_TOOLS',details={'terminal':True})
     if code == '11128' or (isinstance(policy,dict) and policy.get('retry') is False):
         reason = '渠道未经上游授权（11128），请检查渠道授权' if code=='11128' else '上游明确拒绝重试'
-        raise ChatError(reason,result='UPSTREAM_REJECTED',
-                        details={'terminal':True,'status_code':status,'code':code,'request_id':request_id})
+        details = {'terminal':True,'status_code':status,'code':code,'request_id':request_id}
+        if code == '11128':
+            details['advisory'] = bool(advisory)
+        raise ChatError(reason,result='UPSTREAM_REJECTED',details=details)
 
 
 def _stream_openai_sse(
@@ -705,11 +691,22 @@ def _stream_openai_sse(
             yield {"type": "request"}
             with client.stream("POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
-                    raw = _redact_upstream(resp.read().decode("utf-8", "replace"), headers)
+                    body_text = resp.read().decode("utf-8", "replace")
+                    raw = _redact_upstream(body_text, headers)
+                    advisory = _advisory_text(body_text)
                     try:
-                        _check_upstream_policy(resp.json(), resp.status_code)
+                        parsed = resp.json()
                     except ValueError:
-                        pass
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        _check_upstream_policy(parsed, resp.status_code, advisory=advisory)
+                    elif "11128" in body_text:
+                        raise ChatError(
+                            '渠道未经上游授权（11128），请检查渠道授权',
+                            result='UPSTREAM_REJECTED',
+                            details={'terminal': True, 'status_code': resp.status_code,
+                                     'code': '11128', 'request_id': None, 'advisory': advisory},
+                        )
                     if resp.status_code == 401:
                         raise ChatError("登录态已失效（HTTP 401），请重新登录")
                     if resp.status_code == 429:
@@ -843,9 +840,10 @@ class QoderCosy:
         access_token: str,
         refresh_token: str,
         user_type: str = "personal_professional_trial",
+        machine_id: str = "",
     ) -> None:
         self.uid = uid
-        self.machine_id = _qoder_derive_id(uid, "machine")
+        self.machine_id = _clean(machine_id) or _qoder_derive_id(uid, "machine")
         raw = hashlib.sha512(f"machinetoken:{uid}".encode("utf-8")).digest()
         self.machine_token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")[:43]
         self.machine_type = _qoder_derive_id(uid, "machinetype")[:18]
@@ -938,7 +936,9 @@ def _qoder_cosy(
     nickname = _clean(profile.get("nickname")) or _clean(profile.get("username")) or uid
     token = str(credential.get("token") or "")
     refresh = str(credential.get("refresh_token") or "")
-    return QoderCosy(uid, nickname, token, refresh)
+    machine_id = (_clean(credential.get("machine_id")) or _clean(profile.get("machine_id"))
+                  or login._qoder_machine_id(_qoder_is_global(credential, profile)))
+    return QoderCosy(uid, nickname, token, refresh, machine_id=machine_id)
 
 
 def _qoder_check(payload: Any, status: int, retry_after: str | None = None) -> None:
@@ -1013,7 +1013,7 @@ def _qoder_build_chat_body(
             role = "system"
         content = message.get("content")
         if isinstance(content, list):
-            text = "\n".join(
+            text = "".join(
                 str(part.get("text") or "") for part in content if isinstance(part, dict)
             )
         else:

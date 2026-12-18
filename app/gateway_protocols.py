@@ -88,6 +88,176 @@ def validate_tools(messages: list[dict[str, Any]]) -> None:
         raise ValueError('工具调用缺少对应结果')
 
 
+def _empty_content(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value == ""
+    if isinstance(value, list):
+        return len(value) == 0
+    return False
+
+
+def _merge_reasoning_content(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    reasoning = src.get("reasoning_content")
+    if not isinstance(reasoning, str) or not reasoning:
+        return
+    previous = dst.get("reasoning_content")
+    if isinstance(previous, str) and previous:
+        dst["reasoning_content"] = previous + "\n" + reasoning
+    else:
+        dst["reasoning_content"] = reasoning
+
+
+def _merge_adjacent_tool_calls(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    if len(messages) < 2:
+        return messages, False
+    out: list[dict[str, Any]] = []
+    changed = False
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "assistant" and out:
+            previous = out[-1]
+            if isinstance(previous, dict) and previous.get("role") == "assistant":
+                calls = message.get("tool_calls")
+                prev_calls = previous.get("tool_calls")
+                if (isinstance(calls, list) and calls and _empty_content(message.get("content"))
+                        and isinstance(prev_calls, list) and prev_calls):
+                    previous["tool_calls"] = [*prev_calls, *calls]
+                    _merge_reasoning_content(previous, message)
+                    changed = True
+                    continue
+                if ("tool_calls" not in message and isinstance(message.get("content"), str)
+                        and message.get("content") and isinstance(prev_calls, list) and prev_calls
+                        and _empty_content(previous.get("content"))):
+                    previous["content"] = message["content"]
+                    _merge_reasoning_content(previous, message)
+                    changed = True
+                    continue
+        out.append(message)
+    return (out, True) if changed else (messages, False)
+
+
+def _repack_tool_result_blocks(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    if len(messages) < 3:
+        return messages, False
+    out: list[Any] = []
+    changed = False
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        if not (isinstance(message, dict) and message.get("role") == "assistant"
+                and isinstance(message.get("tool_calls"), list) and message["tool_calls"]):
+            out.append(message)
+            index += 1
+            continue
+        wanted: set[str] = set()
+        for call in message["tool_calls"]:
+            if isinstance(call, dict) and isinstance(call.get("id"), str) and call["id"]:
+                wanted.add(call["id"])
+        out.append(message)
+        index += 1
+        results: list[Any] = []
+        between: list[Any] = []
+        saw_non_tool = False
+        while index < len(messages):
+            candidate = messages[index]
+            if not isinstance(candidate, dict):
+                break
+            role = candidate.get("role")
+            if role == "tool":
+                call_id = candidate.get("tool_call_id")
+                if not isinstance(call_id, str) or call_id not in wanted:
+                    break
+                results.append(candidate)
+                if saw_non_tool:
+                    changed = True
+                index += 1
+                continue
+            if not results:
+                break
+            if role == "assistant":
+                next_calls = candidate.get("tool_calls")
+                if isinstance(next_calls, list) and next_calls:
+                    break
+            between.append(candidate)
+            saw_non_tool = True
+            index += 1
+        out.extend(results)
+        out.extend(between)
+    return (out, True) if changed else (messages, False)
+
+
+def _cleanup_orphan_tool_calls(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    if not messages:
+        return messages, False
+    call_ids: set[str] = set()
+    result_ids: set[str] = set()
+    bad_name_ids: set[str] = set()
+    has_traffic = False
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            if isinstance(call_id, str) and call_id:
+                result_ids.add(call_id)
+                has_traffic = True
+        elif role == "assistant":
+            calls = message.get("tool_calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    call_id = call.get("id")
+                    if isinstance(call_id, str) and call_id:
+                        call_ids.add(call_id)
+                        has_traffic = True
+                        fn = call.get("function")
+                        if isinstance(fn, dict) and isinstance(fn.get("name"), str) and not fn["name"].strip():
+                            bad_name_ids.add(call_id)
+    if not has_traffic:
+        return messages, False
+    keep = {call_id for call_id in call_ids if call_id not in bad_name_ids and call_id in result_ids}
+    changed = False
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        calls = message.get("tool_calls")
+        if not isinstance(calls, list) or not calls:
+            continue
+        kept = [
+            call for call in calls
+            if isinstance(call, dict) and isinstance(call.get("id"), str) and call.get("id") in keep
+        ]
+        if len(kept) == len(calls):
+            continue
+        changed = True
+        if kept:
+            message["tool_calls"] = kept
+        else:
+            message.pop("tool_calls", None)
+    kept_messages: list[Any] = []
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "tool":
+            call_id = message.get("tool_call_id")
+            if not (isinstance(call_id, str) and call_id in keep):
+                changed = True
+                continue
+        kept_messages.append(message)
+    return (kept_messages, True) if changed else (messages, False)
+
+
+def repair_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """出站前修复工具调用历史配对：合并、重排、剔除无法配对的调用/结果。"""
+    if not isinstance(messages, list) or not messages:
+        return messages
+    messages, _ = _merge_adjacent_tool_calls(messages)
+    messages, _ = _repack_tool_result_blocks(messages)
+    messages, _ = _cleanup_orphan_tool_calls(messages)
+    return messages
+
+
 def merge_tool_deltas(calls: dict[int, dict], fragments: list[dict]) -> None:
     for pos, fragment in enumerate(fragments):
         if not isinstance(fragment, dict):

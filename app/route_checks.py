@@ -1,6 +1,6 @@
 """Superadmin diagnostics. No user prompts, supplied URLs or executable tools."""
 import asyncio
-from datetime import datetime,timedelta
+from datetime import timedelta
 import json
 import time
 from dataclasses import replace
@@ -21,7 +21,6 @@ def init():
 
 def restore():
     now = db.now_cn()
-    cutoff = (now-timedelta(seconds=900)).strftime("%Y-%m-%d %H:%M:%S")
     with db.db() as c:
         recent = (now-timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
         for row in reversed(c.execute("""SELECT account_id,price_snapshot,latency_ms,ttft_ms
@@ -36,18 +35,8 @@ def restore():
                     latency=row["latency_ms"],first=row["ttft_ms"])
             except (TypeError,ValueError,KeyError):
                 continue
-        for row in c.execute("""SELECT account_id,price_snapshot,created_at FROM gateway_usage_logs
-                WHERE created_at>=? AND account_id IS NOT NULL AND error LIKE '%11128%'
-                ORDER BY id LIMIT 4096""",(cutoff,)):
-            try:
-                scope = json.loads(row['price_snapshot'] or '{}')['route']['scope']
-                if len(scope)==6:
-                    scope.extend([False,None,None])
-                until = 900-(now-datetime.fromisoformat(row['created_at']).replace(tzinfo=db.TZ)).total_seconds()
-                if 0 < until <= 900:
-                    router.health_tracker.route(row['account_id'],tuple(scope)).denied_until = time.monotonic()+until
-            except (ValueError,KeyError,TypeError,AttributeError):
-                continue
+        # 11128 is a request-level block rescued on the same account; it must not
+        # be replayed as a route-level denial after a restart.
 
 
 def matrix(items):
