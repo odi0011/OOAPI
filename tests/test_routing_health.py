@@ -47,3 +47,23 @@ class Routing(unittest.TestCase):
         with patch.object(chat,'cached_model_ids',return_value=None):
             self.assertEqual(self.first(key_prefs={'model':1}),2)
 
+
+    def test_single_channel_denial_explains_reason(self):
+        self.members[:] = self.members[:1]
+        self.members[0]['app'] = 'workbuddy'
+        self.assertEqual(self.first(), 1)
+        self.h.deny_channel(1, self.scope)
+        with self.assertRaisesRegex(router.GatewayError, '11128') as caught:
+            self.first()
+        self.assertEqual(caught.exception.code, 'policy_denied')
+        self.assertEqual(self.first(('openai', True, 'model', False)), 1)
+        self.h.route(1, self.scope).denied_until = 0
+        self.assertEqual(self.first(), 1)
+
+    def test_smart_does_not_rank_by_provider_category(self):
+        self.members[0]['app'] = 'workbuddy'
+        with patch.object(platform_db,'list_account_billings',return_value={}), patch.object(
+            pricing,'compute_account_model_pricing',return_value={'composite_sale':1}):
+            self.assertEqual(self.first(strategy='smart'),1)
+            self.h.deny_channel(1,self.scope)
+            self.assertEqual(self.first(strategy='smart'),2)

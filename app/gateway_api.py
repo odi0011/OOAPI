@@ -7,6 +7,7 @@ import json
 import re
 import time
 import threading
+import hashlib
 from dataclasses import replace
 from typing import Any, AsyncIterator
 
@@ -278,15 +279,35 @@ def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> pr
     return replace(req, model=native) if native else req
 
 
+_sessions = {}
+
+
+def _session_key(headers, key, req):
+    sid = headers.get("session_id") or headers.get("x-session-id") or headers.get("session-id")
+    if not sid or len(sid) > 256:
+        return None
+    return (key["user_id"], key["id"], key["group_id"], req.model, req.protocol,
+            hashlib.sha256(sid.encode()).digest())
+
+
+def _remember(key, aid):
+    sid = key.get("_session")
+    if sid:
+        if len(_sessions) >= 4096:
+            _sessions.pop(next(iter(_sessions)))
+        _sessions[sid] = (time.monotonic() + 1200, aid)
+
+
 def _scope(req):
     tools = bool(req.tools or any(m.get('role')=='tool' or m.get('tool_calls') for m in req.messages))
     effort = req.extra.get("reasoning_effort") or req.extra.get("thinking", {}).get("type") or ""
-    return (req.protocol, bool(req.stream), req.model, tools, effort)
+    has_results = any(turn.get('role') == 'tool' for turn in req.messages)
+    return (req.protocol, bool(req.stream), req.model, tools, effort, has_results)
 
 
 def _note_rejection(aid, req, exc):
-    if isinstance(exc, router.GatewayError) and exc.code == "policy_denied":
-        router.health_tracker.outcome(aid, _scope(req), ok=False, threshold=1, cooldown=900)
+    if isinstance(exc, router.GatewayError) and exc.code == "policy_denied" and "11128" in exc.message:
+        router.health_tracker.deny_channel(aid, _scope(req))
 
 
 def _record_output(bill, req, text, calls, finish):
@@ -343,7 +364,10 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
                 return_exceptions=True), timeout=4)
         except TimeoutError:
             pass
-    return await asyncio.to_thread(router.select_candidates, key['group_id'], model=req.model,
+    expires, preferred = _sessions.get(key.get("_session"), (0, None))
+    key["_route"] = {"scope": _scope(req), "steps": []}
+    return await asyncio.to_thread(router.select_candidates, key['group_id'], trace=key["_route"]["steps"],
+                                   affinity=preferred if expires > time.monotonic() else None, model=req.model,
                                    strategy=key['group_strategy'], key_prefs=key.get('model_price_prefs'),
                                    allowed_apps=allowed, scope=_scope(req))
 
@@ -390,6 +414,7 @@ async def _execute_nonstream(
         t0 = time.monotonic()
         pending = False
         native = _upstream_request(req, member)
+        key_info.setdefault("_route", {"steps":[]})["steps"].append(dict(account=aid, reason="调用", model=native.model))
         last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"])
         credits = None
         reasoning = ''
@@ -435,6 +460,7 @@ async def _execute_nonstream(
                 key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **usage,
             )
             _record_output(bill, req, text, tool_calls, finish)
+            bill.setdefault("price_snapshot", {})["route"] = key_info.get("_route")
             cost_od = bill["sale_cost_od"]
             router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=latency_ms)
             router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=latency_ms)
@@ -459,6 +485,7 @@ async def _execute_nonstream(
                 **usage,
             )
             pending = False
+            _remember(key_info, aid)
             if req.protocol == "claude":
                 body = proto.format_claude_message(req_id, req.model, text, usage, tool_calls=tool_calls, finish_reason=finish)
             elif req.protocol == "gemini":
@@ -481,6 +508,7 @@ async def _execute_nonstream(
             last_err = exc
             last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
             _note_rejection(aid, req, exc)
+            key_info["_route"]["steps"].append(dict(account=aid, reason=getattr(exc, "code", "transport_error")))
             if _terminal(exc):
                 break
             router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool)
@@ -495,7 +523,7 @@ async def _execute_nonstream(
         key_id=key_info["id"],
         user_id=key_info["user_id"],
         group_id=key_info["group_id"],
-        **last_route,
+        **last_route, price_snapshot={"route":key_info.get("_route")},
         protocol=req.protocol,
         model=req.model,
         prompt_tokens=0,
@@ -544,6 +572,7 @@ async def _execute_stream(
             chars = 0
             calls = {}
             native = _upstream_request(req, member)
+            key_info.setdefault("_route", {"steps":[]})["steps"].append(dict(account=aid, reason="调用", model=native.model))
             last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"])
             credits = None
             chunks: list[str] = []
@@ -615,6 +644,7 @@ async def _execute_stream(
                     key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **usage,
                 )
                 _record_output(bill, req, full_text, calls, finish)
+                bill.setdefault("price_snapshot", {})["route"] = key_info.get("_route")
                 cost_od = bill["sale_cost_od"]
                 router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=ttft_ms or latency_ms)
                 router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=ttft_ms or latency_ms)
@@ -639,6 +669,7 @@ async def _execute_stream(
                     **usage,
                 )
                 pending = False
+                _remember(key_info, aid)
                 key_info["_reply"] = full_text
                 for end_chunk in proto.stream_end_chunks(req.protocol, req_id, req.model, full_text, usage, cost_od,
                                                         tool_calls=list(calls.values()),finish_reason=finish):
@@ -651,6 +682,7 @@ async def _execute_stream(
                 last_err = exc
                 last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
                 _note_rejection(aid, req, exc)
+                key_info["_route"]["steps"].append(dict(account=aid, reason=getattr(exc, "code", "transport_error")))
                 if _terminal(exc) and not started:
                     break
                 if not _terminal(exc):
@@ -663,7 +695,7 @@ async def _execute_stream(
                         key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                         native_model=native.model, native_app=secret["app"],
                         account_id=aid, protocol=req.protocol, model=req.model, latency_ms=last_route["latency_ms"],ttft_ms=ttft_ms,
-                        prompt_tokens=0, completion_tokens=0, status_code=status, error=err_msg, client_ip=client_ip,
+                        price_snapshot={"route":key_info.get("_route")}, prompt_tokens=0, completion_tokens=0, status_code=status, error=err_msg, client_ip=client_ip,
                     )
                     yield _sse_err(err_msg, status)
                     return
@@ -676,7 +708,7 @@ async def _execute_stream(
         key_info["_log_id"] = gateway_db.record_usage(
             endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
             key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
-            **last_route, protocol=req.protocol, model=req.model,
+            **last_route, price_snapshot={"route":key_info.get("_route")}, protocol=req.protocol, model=req.model,
             prompt_tokens=0, completion_tokens=0, status_code=status, error=msg, client_ip=client_ip,
         )
         code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
@@ -814,6 +846,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             raise router.GatewayError(str(exc), status_code=400, code="invalid_request") from None
 
         key_info = router.validate_gateway_request(raw_key, client_ip=client_ip, model=canonical.model)
+        key_info["_session"] = _session_key(request.headers, key_info, canonical)
+        if body.get("previous_response_id") and canonical.protocol == "openai_responses":
+            raise router.GatewayError("当前适配器无法恢复 previous_response_id，请提供完整历史", status_code=400, code="unsupported_state")
         execute = _execute_stream if canonical.stream else _execute_nonstream
         response = await execute(canonical, key_info, client_ip)
         return trace_store.attach(response, key_info, body, request)

@@ -175,6 +175,7 @@ class AccountHealth:
     error_count: int = 0
     consecutive_errors: int = 0
     open_until: float = 0.0
+    denied_until: float = 0.0
 
     @property
     def success_rate(self) -> float:
@@ -222,6 +223,11 @@ class HealthTracker:
             if key not in self._routes and len(self._routes) >= 4096:
                 self._routes.pop(next(iter(self._routes)))
             return self._routes.setdefault(key, AccountHealth())
+
+    def deny_channel(self, aid, scope):
+        state = self.route(aid, scope)
+        with self._lock:
+            state.denied_until = time.monotonic() + 900
 
     def outcome(self, aid, scope, *, ok, latency=0, first=0, threshold=3, cooldown=60):
         h = self.route(aid,scope)
@@ -274,7 +280,7 @@ def select_candidates(
     strategy: str | None = None,
     key_prefs: dict[str, int] | None = None,
     allowed_apps: set[str] | None = None,
-    scope: tuple | None = None,
+    scope: tuple | None = None, affinity=None, trace=None,
 ) -> list[dict[str, Any]]:
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
@@ -313,23 +319,49 @@ def select_candidates(
     # even when a stale key preference or lower reference price points there.
     if not confirmed and not unknown:
         raise GatewayError('分组内没有支持该模型的账户', status_code=404, code='model_not_found')
+    def note(member, reason):
+        if trace is not None:
+            trace.append(dict(account=member["account_id"], app=member["app"], reason=reason))
+
     if allowed_apps is not None:
+        for m in confirmed + unknown:
+            if m["app"] not in allowed_apps:
+                note(m, "适配器无法传递参数")
         confirmed = [m for m in confirmed if m['app'] in allowed_apps]
         unknown = [m for m in unknown if m['app'] in allowed_apps]
     members = confirmed or unknown
     if not members:
-        raise GatewayError('当前可用渠道不支持指定工具或思考参数', status_code=400, code='unsupported_options')
+        required = []
+        if scope and scope[3]:
+            required.append('工具调用')
+        if scope and len(scope) > 4 and scope[4]:
+            required.append('显式推理参数')
+        feature = '和'.join(required) or '所需参数'
+        raise GatewayError(f'分组中匹配模型的适配器均无法传递{feature}，请检查分组绑定和接口能力',
+                           status_code=400, code='unsupported_options')
 
     now = time.monotonic()
     pool = []
+    denied = []
     for m in members:
         aid = m['account_id']
         h = health_tracker.route(aid,scope) if scope else health_tracker.get(aid)
+        if h.denied_until > now:
+            note(m, "11128 授权拒绝")
+            denied.append(h.denied_until)
+            continue
         if h.open_until > now:
+            note(m, "请求类型冷却")
             continue
         if m['app'] in ('qoder', 'qoder_global') and db.model_backoff(aid):
+            note(m, "目录冷却")
             continue
         pool.append((m,h))
+    if not pool and len(denied) == len(members):
+        minutes = max(1, int((min(denied) - now + 59) // 60))
+        raise GatewayError(
+            f'当前分组匹配渠道均已拒绝该类请求（11128）。请核实上游 API 授权。约 {minutes} 分钟后解除本地暂停。',
+            status_code=400, code='policy_denied')
     if not pool:
         raise GatewayError('支持该模型的账户正在冷却，请稍后再试', status_code=503, code='group_cooling')
 
@@ -376,14 +408,14 @@ def select_candidates(
             aid = int(m["account_id"])
             price_metric = metrics.get(aid, 0.0)
             score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
-            # Prefer API relays for tool and explicit reasoning requests.
-            # Explicit key preferences and group routing policies still apply.
-            advanced = scope and (scope[3] or (len(scope) > 4 and scope[4]))
-            compat_rank = int(bool(advanced and m['app'] not in db.RELAY_APPS))
-            return (bool(h.consecutive_errors), _pref_rank(aid), compat_rank, delay(h) > 10000,
+            return (bool(h.consecutive_errors), _pref_rank(aid), delay(h) > 10000,
                     round(price_metric, 6), -m["priority"], -score)
 
         pool.sort(key=_smart_key)
+        if affinity and not preferred_aid:
+            pool.sort(key=lambda pair: (bool(pair[1].consecutive_errors), pair[0]["account_id"] != affinity))
+    for i, (member, _) in enumerate(pool[:max(1, max_attempts)]):
+        note(member, f"{strat} 候选 {i+1}")
 
     return [pair[0] for pair in pool[:max(1, max_attempts)]]
 
