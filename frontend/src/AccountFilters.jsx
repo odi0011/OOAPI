@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { Button, Checkbox, Flex, Form, Input, Slider, Modal, Select } from 'antd';
 import { SearchOutlined, UnorderedListOutlined } from '@ant-design/icons';
 import { api } from './api';
-import { matches } from './accountFilters';
+import { matches } from './accountFilterUtils';
 
 export default function AccountFilters({ appById, icons, rows, value, apply, canManageSettings, groups, setGroups }) {
   const [draft, setDraft] = useState(null);

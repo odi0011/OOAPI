@@ -36,6 +36,7 @@ from typing import Any, Iterator
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from . import usage as usage_meter
 
 _API_ORIGIN = "https://api.z.ai"
 _RELAY_URL = "https://zcode.z.ai/api/v1/ultra-zai/anthropic/v1/messages"
@@ -513,9 +514,9 @@ def _anthropic_usage(data: dict[str, Any], usage: dict[str, Any]) -> None:
     u = data.get("usage")
     if not isinstance(u, dict):
         return
-    for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
-        if isinstance(u.get(k), (int, float)):
-            usage[k] = int(u[k])
+    selected = {k: int(u[k]) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+                if isinstance(u.get(k), (int, float))}
+    usage_meter.merge(usage, selected)
 
 
 def chat_stream(
@@ -602,16 +603,11 @@ def chat_stream(
                     if not ended:
                         raise ZcodeError("上游流缺少 message_stop")
                 break
-    read = usage.get("cache_read_input_tokens", 0)
-    write = usage.get("cache_creation_input_tokens", 0)
-    usage["input_tokens"] = usage.get("input_tokens", 0) + read + write
-    total = int(usage.get("input_tokens", 0)) + int(usage.get("output_tokens", 0))
+    extracted = usage_meter.extract(usage)
     yield {
         "type": "usage",
-        "tokens": total,
-        "prompt_tokens": int(usage.get("input_tokens", 0)),
-        "cache_read_tokens": read, "cache_write_tokens": write,
-        "completion_tokens": int(usage.get("output_tokens", 0)),
+        "tokens": extracted["prompt_tokens"] + extracted["completion_tokens"],
+        **extracted,
         "credits": None,
     }
 

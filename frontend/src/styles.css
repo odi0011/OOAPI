@@ -941,6 +941,30 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .log-type { color:#475b75; font-size:12px; }
 .usage-table .ant-table-tbody > tr > td.ant-table-cell { padding-block:9px; }
 
+/* Abnormal records keep a subtle failure tint without overpowering status badges. */
+.record-table .ant-table-tbody > tr.record-failed-row > td.ant-table-cell,
+.record-table .ant-table-tbody > tr.record-failed-row > td.ant-table-cell-fix-left,
+.record-table .ant-table-tbody > tr.record-failed-row > td.ant-table-cell-fix-right {
+  background-color: #fff7f7;
+}
+.record-table .ant-table-tbody > tr.record-failed-row:hover > td.ant-table-cell,
+.record-table .ant-table-tbody > tr.record-failed-row:hover > td.ant-table-cell-fix-left,
+.record-table .ant-table-tbody > tr.record-failed-row:hover > td.ant-table-cell-fix-right {
+  background-color: #fff0f1;
+}
+.record-table .ant-table-tbody > tr.record-failed-row > td.ant-table-cell:first-child {
+  box-shadow: inset 2px 0 0 rgba(207, 52, 68, .45);
+}
+.account-detail .ant-collapse-item.run-failed-item { border-color: #f2d8da; }
+.account-detail .ant-collapse-item.run-failed-item > .ant-collapse-header {
+  background: #fff7f7;
+  border-radius: 8px 8px 0 0;
+}
+.account-detail .ant-collapse-item.run-failed-item:not(.ant-collapse-item-active) > .ant-collapse-header {
+  border-radius: 8px;
+}
+.account-detail .ant-collapse-item.run-failed-item > .ant-collapse-content { border-top-color: #f2d8da; }
+
 
 .loading-icon {
   display:inline-grid; place-items:center; flex:none; vertical-align:middle;

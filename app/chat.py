@@ -775,14 +775,13 @@ def _stream_openai_sse(
             raise ChatError(f"对话请求失败（{type(exc).__name__}）") from None
     if not finished:
         raise ChatError("上游流提前断开，未收到结束标记")
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+    extracted = usage_meter.extract(usage)
+    total = int(usage.get("total_tokens") or (extracted["prompt_tokens"] + extracted["completion_tokens"]))
     credits = usage.get('credits', usage.get('credit'))
     yield {
         "type": "usage",
         "tokens": total,
-        **usage_meter.extract(usage),
+        **extracted,
         "credits": credits,
     }
 
@@ -1162,7 +1161,7 @@ def _qoder_chat_stream(
                             if error_event or outer.get('statusCodeValue') not in (None, 200, '200'):
                                 raise ChatError('Qoder 上游返回错误事件', details={'terminal': True})
                         if isinstance(inner.get("usage"), dict):
-                            usage = inner["usage"]
+                            usage_meter.merge(usage, inner["usage"])
                         for choice in inner.get("choices") or []:
                             if not isinstance(choice, dict):
                                 continue
@@ -1194,14 +1193,13 @@ def _qoder_chat_stream(
             raise ChatError(f'Qoder 对话中断（{type(exc).__name__}）', result='NETWORK', details={'terminal': True}) from None
     else:
         raise ChatError(f'Qoder 连接失败（{last_error}）', result='NETWORK', details={'terminal': True})
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+    extracted = usage_meter.extract(usage)
+    total = int(usage.get("total_tokens") or (extracted["prompt_tokens"] + extracted["completion_tokens"]))
     credits = usage.get('credits', usage.get('credit', usage.get('original_credits')))
     yield {
         "type": "usage",
         "tokens": total,
-        **usage_meter.extract(usage),
+        **extracted,
         "credits": credits,
     }
 
@@ -1493,11 +1491,10 @@ def _trae_dispatch(event: str | None, raw: str, state_trae_usage) -> Iterator[di
         if isinstance(reasoning, str) and reasoning:
             yield {"type": "reasoning", "text": reasoning}
     elif event == "token_usage" and isinstance(payload, dict):
-        prompt = int(payload.get("prompt_tokens") or 0)
-        completion = int(payload.get("completion_tokens") or 0)
-        total = int(payload.get("total_tokens") or (prompt + completion))
+        extracted = usage_meter.extract(payload)
+        total = int(payload.get("total_tokens") or (extracted["prompt_tokens"] + extracted["completion_tokens"]))
         credit = payload.get("credit") or payload.get("credits") or payload.get("extra_credits")
-        state_trae_usage["last_usage"] = dict(tokens=total, credits=credit, prompt_tokens=prompt, completion_tokens=completion)
+        state_trae_usage["last_usage"] = dict(tokens=total, credits=credit, **extracted)
 
 
 # ---------------------------------------------------------------------------
@@ -1730,7 +1727,7 @@ def compact_probe(account_id: int, model: str, prompt: str, protocol: str | None
                         if not native and data.get("object") != "response.compaction":
                             raise ChatError("接口返回了普通响应，未收到 response.compaction")
                         if isinstance(data.get("usage"), dict):
-                            usage = data["usage"]
+                            usage_meter.merge(usage, data["usage"])
                         items = list(data["output"]) if isinstance(data.get("output"), list) else []
                         if event.get("type") in ("response.output_item.done", "response.output_item.added"):
                             items.append(event.get("item"))

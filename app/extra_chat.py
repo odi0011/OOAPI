@@ -102,10 +102,8 @@ def _stream_anthropic_sse(
     resp: httpx.Response,
     label: str,
 ) -> Iterator[dict[str, Any]]:
-    read = write = 0
+    usage: dict[str, Any] = {}
     ended = False
-    prompt_tokens = 0
-    completion_tokens = 0
     for raw_line in resp.iter_lines():
         if not raw_line:
             continue
@@ -132,14 +130,11 @@ def _stream_anthropic_sse(
         if ev_type == "message_start":
             u = (data.get("message") or {}).get("usage")
             if isinstance(u, dict):
-                read = int(u.get("cache_read_input_tokens") or 0)
-                write = int(u.get("cache_creation_input_tokens") or 0)
-                prompt_tokens = int(u.get("input_tokens") or prompt_tokens)
-                completion_tokens = int(u.get("output_tokens") or completion_tokens)
+                usage_meter.merge(usage, u)
         elif ev_type == "message_delta":
             u = data.get("usage")
             if isinstance(u, dict):
-                completion_tokens = int(u.get("output_tokens") or completion_tokens)
+                usage_meter.merge(usage, u)
         elif ev_type == "content_block_delta":
             delta = data.get("delta") or {}
             if not isinstance(delta, dict):
@@ -155,12 +150,10 @@ def _stream_anthropic_sse(
                     yield {"type": "delta", "text": text}
     if not ended:
         raise ExtraChatError("缺少 message_stop，上游提前断开")
-    prompt_tokens += read + write
+    extracted = usage_meter.extract(usage)
     yield {
-        "type": "usage", "cache_read_tokens": read, "cache_write_tokens": write,
-        "tokens": prompt_tokens + completion_tokens,
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
+        "type": "usage", "tokens": extracted["prompt_tokens"] + extracted["completion_tokens"],
+        **extracted,
     }
 
 
@@ -210,13 +203,12 @@ def _stream_openai_sse(
                 yield {"type": "delta", "text": content}
     if not ended:
         raise ExtraChatError("上游流缺少结束标记")
-    pt = int(usage.get("prompt_tokens") or 0)
-    ct = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or (pt + ct))
+    extracted = usage_meter.extract(usage)
+    total = int(usage.get("total_tokens") or (extracted["prompt_tokens"] + extracted["completion_tokens"]))
     yield {
         "type": "usage",
         "tokens": total,
-        **usage_meter.extract(usage),
+        **extracted,
         "credits": usage.get("credits"),
     }
 

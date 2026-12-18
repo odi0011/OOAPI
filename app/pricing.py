@@ -236,13 +236,19 @@ def _calc_tokens_od(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
 ) -> Decimal:
-    # The gateway normalizes prompt tokens to include cache hits.
+    # The gateway normalizes prompt tokens to include cache reads and writes.
     input_rate = _dec(rates.get('input_per_m'))
-    cached = min(max(0, int(cache_read_tokens)), max(0, int(prompt_tokens)))
-    in_cost = Decimal(max(0, int(prompt_tokens) - cached)) * input_rate / _ONE_MILLION
+    prompt_total = max(0, int(prompt_tokens))
+    cached = min(max(0, int(cache_read_tokens)), prompt_total)
+    written = min(max(0, int(cache_write_tokens)), max(0, prompt_total - cached))
+    write_rate = _dec(rates.get("cache_write_per_m"))
+    # A configured cache-write price replaces the normal input price for those
+    # tokens; without one, keep charging them as ordinary input tokens.
+    billed_input = prompt_total - cached - (written if write_rate > 0 else 0)
+    in_cost = Decimal(max(0, billed_input)) * input_rate / _ONE_MILLION
     out_cost = Decimal(max(0, int(completion_tokens))) * _dec(rates.get("output_per_m")) / _ONE_MILLION
     cr_cost = Decimal(cached) * _dec(rates.get('cache_read_per_m', input_rate)) / _ONE_MILLION
-    cw_cost = Decimal(max(0, int(cache_write_tokens))) * _dec(rates.get("cache_write_per_m")) / _ONE_MILLION
+    cw_cost = Decimal(written) * write_rate / _ONE_MILLION
     return (in_cost + out_cost + cr_cost + cw_cost).quantize(Decimal("0.00000001"))
 
 

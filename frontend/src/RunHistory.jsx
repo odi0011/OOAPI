@@ -65,6 +65,7 @@ export default function RunHistory({ runs }) {
     <Segmented block value={filter} onChange={setFilter} options={Object.entries(kinds).map(([value, label]) => ({ value, label }))} />
     {rows.length ? <Collapse size="small" expandIconPosition="end" items={rows.map((run) => ({
       key: String(run.id),
+      className: run.status === 'failed' ? 'run-failed-item' : undefined,
       label: <Flex vertical gap={3} className="history-row">
         <Flex justify="space-between" align="center" wrap gap={6}>
           <Flex align="center" gap={8}><Typography.Text strong>{{ chat: '对话测试', compact: 'Compact 探测' }[run.kind] || kinds[run.kind]}</Typography.Text><RunBadge run={run} /></Flex>

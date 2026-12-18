@@ -5,7 +5,7 @@ import { accountBalance } from './AccountFacts';
 import { Dropdown } from 'antd';
 import { SwapOutlined } from '@ant-design/icons';
 import AccountFilters from './AccountFilters';
-import { availability, matches } from './accountFilters';
+import { availability, matches } from './accountFilterUtils';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, App as AntApp, Avatar, Button, Card, Drawer, Empty, Flex, Grid, Layout, Menu, Result, Skeleton, Spin,

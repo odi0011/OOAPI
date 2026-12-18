@@ -64,6 +64,7 @@ function requestType(r) {
   return r.is_stream == null ? '—' : r.is_stream ? '流式' : '同步';
 }
 const compact = r => r.protocol === 'openai_responses_compact' || /[/]responses[/]compact[/]?$/.test(r.endpoint || '');
+const failedStatus = r => r.status_code != null && Number(r.status_code) !== 200;
 function RequestTags({row}) {
   const type = requestType(row);
   return <Flex align="center" gap={5}>
@@ -228,7 +229,8 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
                 size="small"
                 rowKey="id"
                 loading={loading}
-                className="usage-table" tableLayout="fixed"
+                className="usage-table record-table" tableLayout="fixed"
+                rowClassName={r => failedStatus(r) ? 'record-failed-row' : ''}
                 dataSource={visibleLogs}
                 columns={usageColumns}
                 onRow={showSensitive ? row=>({tabIndex:0,className:'trace-row','aria-haspopup':'dialog',

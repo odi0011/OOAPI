@@ -2,7 +2,7 @@
 import json
 from datetime import timedelta
 
-from . import db, gateway_router as router
+from . import db, gateway_router as router, usage as usage_meter
 
 PATHS = {'openai_responses':'/v1/responses', 'claude':'/v1/messages'}
 SCENARIOS = {'openai_responses':'原生 Responses','claude':'原生 Messages'}
@@ -69,7 +69,7 @@ class Decoder:
                 resp = frame.get('response') or {}
                 if resp.get('status') not in (None,'completed') or resp.get('error'):
                     raise router.GatewayError('原生响应未完成',status_code=502)
-                self.usage.update(resp.get('usage') or {})
+                usage_meter.merge(self.usage, resp.get('usage') or {})
                 for item in resp.get('output') or []:
                     yield from self.item(item)
                     if item.get('type')=='message' and not self.text:
@@ -81,7 +81,7 @@ class Decoder:
 
         idx = frame.get('index',0)
         if kind=='message_start':
-            self.usage.update((frame.get('message') or {}).get('usage') or {})
+            usage_meter.merge(self.usage, (frame.get('message') or {}).get('usage') or {})
         elif kind=='content_block_start':
             b = frame['content_block']
             if b['type']=='tool_use':
@@ -99,7 +99,7 @@ class Decoder:
             yield from self.item(dict(type='function_call',call_id=b['id'],name=b['name'],
                                       arguments=args or json.dumps(b.get('input') or {})))
         elif kind=='message_delta':
-            self.usage.update(frame.get('usage') or {})
+            usage_meter.merge(self.usage, frame.get('usage') or {})
             if (frame.get('delta') or {}).get('stop_reason')=='max_tokens':
                 self.finish = 'length'
         elif kind=='message_stop':

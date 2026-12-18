@@ -244,6 +244,8 @@ export default function UserKeysModal({ open, onClose }) {
                 size="small"
                 rowKey="id"
                 loading={loading}
+                className="record-table"
+                rowClassName={(r) => Number(r.status_code) !== 200 ? 'record-failed-row' : ''}
                 dataSource={logs}
                 pagination={{ pageSize: 8, showSizeChanger: false }}
                 columns={[
@@ -253,7 +255,7 @@ export default function UserKeysModal({ open, onClose }) {
                   { title: 'Token (入/出)', width: 120, render: (_, r) => `${r.prompt_tokens} / ${r.completion_tokens}` },
                   { title: '消耗 (OD币)', dataIndex: 'cost_od', width: 110, render: (v) => Number(v || 0).toFixed(6) },
                   { title: '耗时', dataIndex: 'latency_ms', width: 80, render: (ms) => `${ms}ms` },
-                  { title: '状态', dataIndex: 'status_code', width: 70, render: (c) => <Tag color={c < 400 ? 'green' : 'red'} bordered={false}>{c}</Tag> },
+                  { title: '状态', dataIndex: 'status_code', width: 70, render: (c) => <Tag color={Number(c) === 200 ? 'green' : 'red'} bordered={false}>{c}</Tag> },
                 ]}
               />
             ),
