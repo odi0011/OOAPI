@@ -512,6 +512,25 @@ def api_overview(user: dict[str, Any] = Depends(auth.require_permission("account
     return _overview(user)
 
 
+@app.post("/api/accounts/{account_id}/resume-model")
+def resume_model(account_id: int, body: dict = Body(...), user=Depends(auth.get_current_user)):
+    if user["role"] != "superadmin":
+        raise HTTPException(403, "仅超管可取消冷却")
+    model, until = body.get("model"), body.get("until")
+    if not isinstance(model, str) or not model or type(until) not in (int, float):
+        raise HTTPException(400, "请选择冷却中的模型")
+    with db.db() as conn:
+        changed = conn.execute("""DELETE FROM model_variant_backoff
+            WHERE account_id=? AND model=? AND until_ts=? AND until_ts>?""",
+            (account_id, model, until, time.time())).rowcount
+    if not changed:
+        raise HTTPException(409, "冷却状态已变化，请刷新后重试")
+    platform_db.log_audit(user_id=user["id"], username=user["username"], category="mutate",
+        action="取消模型冷却", target_type="account", target_id=account_id, target_name=model,
+        details={"model":model, "until":until})
+    return {"ok":True}
+
+
 def _account_access(account_id: int, user=Depends(auth.get_current_user)):
     if user["role"] != "superadmin":
         with db.db() as conn:
@@ -651,11 +670,14 @@ def _chat_sse(account_id: int, body: ChatBody):
                 break
     model = (body.model or "").strip() or str(profile.get("selected_model") or "")
     try:
+        holds = db.active_model_holds(account_id)
         if not model:
             models = chat.fetch_models_for_account(account_id)
-            if not models:
+            model = next((m["id"] for m in models if m["id"] not in holds), None)
+            if not model:
                 raise chat.ChatError("该账户没有可用模型")
-            model = models[0]["id"]
+        if model in holds:
+            raise chat.ChatError("该模型正在冷却", result="COOLDOWN")
         if relay_compact:
             endpoint = chat.compact_endpoint(app_id, body.protocol)
         elif gateway_compact:
@@ -704,6 +726,7 @@ def _chat_sse(account_id: int, body: ChatBody):
             if not response_text:
                 raise chat.ChatError("模型未返回内容")
         except chat.ChatError as exc:
+            db.cool_on_error(account_id, model, exc)
             error = exc.message
             failure, error_details = exc.result, exc.details
         except Exception as exc:

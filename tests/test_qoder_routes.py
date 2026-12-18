@@ -45,6 +45,49 @@ class QoderRoutesTest(unittest.TestCase):
             self.assertEqual(calls, ['POST'])
             self.assertEqual(len(db.recent_runs([self.aid])[self.aid]), 1)
 
+    def test_per_variant_pause_and_resume(self):
+        import time
+        from app.main import resume_model, HTTPException
+        other = db.create_account("trae", "other", {}, {})
+        start = time.time()
+        until = db.cool_on_error(self.aid, "dfmodel", chat.ChatError("HTTP 429"))
+        self.assertTrue(start+1799 <= until <= time.time()+1801)
+        self.assertFalse(db.active_model_holds(other))
+        self.assertIsNone(db.model_backoff(self.aid, "other"))
+        with patch.object(chat, "chat_stream_for_account") as send:
+            self.assertEqual(service.run_account_job(self.aid, "test")["result"], "COOLDOWN")
+            send.assert_not_called()
+        body = dict(model="dfmodel", until=until)
+        with self.assertRaises(HTTPException) as err:
+            resume_model(self.aid, body, {"role":"viewer"})
+        self.assertEqual(err.exception.status_code, 403)
+        admin = dict(role="superadmin", id=None, username="test")
+        with self.assertRaises(HTTPException) as stale:
+            resume_model(self.aid, dict(body, until=until-1), admin)
+        self.assertEqual(stale.exception.status_code, 409)
+        self.assertTrue(resume_model(self.aid, body, admin)["ok"])
+        self.assertFalse(db.active_model_holds(self.aid))
+        for code in ("BUSY","QUEUED","COOLDOWN","FORBIDDEN"):
+            self.assertIsNone(db.cool_on_error(other, "m", chat.ChatError("test",result=code)))
+        self.assertTrue(db.cool_on_error(other, "m", chat.ChatError("insufficient_quota")))
+        with patch("app.db.time.time", return_value=start+1810):
+            self.assertFalse(db.active_model_holds(other))
+
+    def test_check_pauses_only_actual_model(self):
+        with patch.object(chat, "chat_stream_for_account", side_effect=chat.ChatError("HTTP 429")):
+            service.run_account_job(self.aid, "test")
+        self.assertIn("dfmodel", db.active_model_holds(self.aid))
+        self.assertIsNone(db.get_cooldown(self.aid))
+
+    def test_upstream_error_frame(self):
+        for code, status in (("rate_limit_error",429),("insufficient_quota",402)):
+            with self.assertRaises(gateway_router.GatewayError) as err:
+                gateway_api._check_frame({"error":{"type":code}})
+            self.assertEqual(err.exception.status_code, status)
+        gateway_api._check_frame({"choices":[{"delta":{"content":"HTTP 429"}}]})
+        self.assertFalse(db.cool_on_error(self.aid, "m", gateway_router.GatewayError(
+            "quota exceeded", status_code=403)))
+
     def test_classification(self):
         self.assertIsNone(qoder_limits.classify({'isQueued': False, 'choices': [{'delta': {'content': '10605'}}]}))
         self.assertEqual(qoder_limits.classify({'code': 112}, 403).result, 'NO_ENTITLEMENT')

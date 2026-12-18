@@ -154,8 +154,15 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
     model = rule.get("model") or secret["profile"].get("selected_model")
     details = {"prompt": prompt, "model": model, "mode": "regular"}
     try:
+        holds = db.active_model_holds(account_id)
+        if model in holds:
+            raise chat.ChatError("所选模型正在冷却", result="COOLDOWN",
+                                 details={"terminal": True, "cooldown_until": holds[model]["until"]})
         if not model:
-            model = chat.fetch_models_for_account(account_id)[0]["id"]
+            rows = chat.fetch_models_for_account(account_id)
+            model = next((row["id"] for row in rows if row["id"] not in holds), None)
+            if not model:
+                raise chat.ChatError("暂无可用测试模型", result="COOLDOWN", details={"terminal": True})
             details["model"] = model
         if progress:
             progress({"type":"model", "model":model})
@@ -175,6 +182,11 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
         details["response"] = response
         return {"status": "success", "result": "OK", "message": response, "details": details}
     except chat.ChatError as exc:
+        until = db.cool_on_error(account_id, model, exc)
+        if until:
+            exc.details.update(terminal=True, cooldown_until=until)
+            if exc.result == "ERROR":
+                exc.result = "RATE_LIMITED" if "429" in exc.message else "NO_ENTITLEMENT"
         if exc.details.get('terminal'):
             status = 'info' if exc.result in ('BUSY', 'COOLDOWN') else 'failed'
             raise providers.ProviderError(exc.message, status=status, result=exc.result, details={**details, **exc.details}) from None

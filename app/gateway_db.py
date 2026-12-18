@@ -398,7 +398,17 @@ def get_group(group_id: int) -> dict[str, Any] | None:
     with db.db() as conn:
         init_gateway_tables(conn)
         row = conn.execute("SELECT * FROM account_groups WHERE id = ?", (group_id,)).fetchone()
-        return _serialize_group(conn, row) if row else None
+        if not row:
+            return None
+        group = _serialize_group(conn, row)
+        by_id = {m["account_id"]: m for m in group["members"]}
+        for hold in conn.execute("""SELECT b.account_id,b.model,b.until_ts,b.result
+            FROM model_variant_backoff b JOIN account_group_members m ON b.account_id=m.account_id
+            WHERE m.group_id=? AND b.until_ts>strftime('%s','now')""", (group_id,)):
+            member = by_id[hold["account_id"]]
+            member.setdefault("_holds", {})[hold["model"]] = dict(
+                until=hold["until_ts"], reason="模型冷却 " + hold["result"])
+        return group
 
 
 def user_can_access_group(group_id: int, user_id: int, is_superadmin: bool) -> bool:

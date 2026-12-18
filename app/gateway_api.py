@@ -64,6 +64,13 @@ def _check_frame(frame):
         raise router.GatewayError('上游数据格式错误', status_code=502)
     if frame.get('error') or frame.get('type') == 'error' or str(frame.get('code')) == '11128' or (isinstance(frame.get('retry_policy'),dict) and frame['retry_policy'].get('retry') is False):
         _reject_policy(json.dumps(frame))
+        error = frame.get("error") or frame
+        if isinstance(error, dict):
+            codes = {str(error.get(k, "")).lower() for k in ("status", "status_code", "code", "type")}
+            if codes & {"429","rate_limit_error","rate_limit_exceeded","too_many_requests"}:
+                raise router.GatewayError("上游限流", status_code=429, code="upstream_throttled")
+            if codes & {"402","insufficient_quota","quota_exceeded","insufficient_balance"}:
+                raise router.GatewayError("上游额度不足", status_code=402, code="upstream_quota")
         raise router.GatewayError('上游在响应中返回错误', status_code=502)
     choices = frame.get('choices') or []
     if not isinstance(choices,list) or (choices and not isinstance(choices[0],dict)):
@@ -283,8 +290,10 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
                 _reject_policy(str(item))
                 if isinstance(item, chat.ChatError) and item.result == 'INVALID_TOOLS':
                     raise router.GatewayError(item.message, status_code=400, code='invalid_tools')
+                if isinstance(item, chat.ChatError) and item.result in ("NO_ENTITLEMENT","INSUFFICIENT_QUOTA","QUOTA_EXCEEDED"):
+                    raise router.GatewayError(item.message, status_code=402, code="upstream_quota")
                 if isinstance(item, chat.ChatError) and item.result in ('COOLDOWN', 'BUSY', 'QUEUED', 'RATE_LIMITED'):
-                    raise router.GatewayError(item.message, status_code=429, code='upstream_throttled')
+                    raise router.GatewayError(item.message, status_code=429, code='upstream_throttled' if item.result == 'RATE_LIMITED' else 'local_busy')
                 raise router.GatewayError(str(item), status_code=502, code="upstream_retryable")
             yield item
     finally:
@@ -673,11 +682,13 @@ async def _execute_nonstream(
             last_err = exc
             last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
             _note_rejection(aid, req, exc)
+            held = db.cool_on_error(aid, native.model, exc)
             last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
             key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
-            if _terminal(exc):
+            if _terminal(exc) and not held:
                 break
-            router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool,native=native.model)
+            if not held:
+                router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool,native=native.model)
         finally:
             if tracking:
                 activity.change(aid, key_info, -1)
@@ -876,11 +887,12 @@ async def _execute_stream(
                 last_err = exc
                 last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
                 _note_rejection(aid, req, exc)
+                held = db.cool_on_error(aid, native.model, exc)
                 last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
                 key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
-                if _terminal(exc) and not started:
+                if _terminal(exc) and not held and not started:
                     break
-                if not _terminal(exc):
+                if not held and not _terminal(exc):
                     router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool,native=native.model)
                 if started:
                     status = exc.status_code if isinstance(exc, router.GatewayError) else 502

@@ -117,6 +117,8 @@ def sample(name, model):
 async def run(aid, app, native, model, name):
     if name not in CASES or not native or app=='meoo':
         raise ValueError('请选择有效测试项')
+    if native in db.active_model_holds(aid):
+        raise ValueError("该模型正在冷却")
     if aid in _busy:
         raise ValueError('该账户正在测试')
     if app not in ADVANCED and name in ('工具','并行工具','工具结果','推理'):
@@ -156,6 +158,7 @@ async def run(aid, app, native, model, name):
         result = '已通过' if ok else '结果不符'
     except router.GatewayError as exc:
         api._note_rejection(aid,req,exc)
+        db.cool_on_error(aid, native, exc)
         result = '授权拒绝 11128' if '11128' in exc.message else f'{exc.status_code} · {exc.code}'
     except (TimeoutError,api.httpx.HTTPError):
         result = '连接异常'

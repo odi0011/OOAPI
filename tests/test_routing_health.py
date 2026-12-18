@@ -280,7 +280,7 @@ class InAccountVariantFailoverTest(unittest.TestCase):
                         return ''.join([part async for part in res.body_iterator])
                     wire = asyncio.run(run_s())
                     self.assertIn('hello from sg', wire)
-                    self.assertEqual(calls, [(aid, 'deepseek-v4.1-flash'), (aid, 'deepseek-v4.1-flash-sg')])
+                    self.assertEqual(calls, [(aid, 'deepseek-v4.1-flash-sg')])
 
                     # Third call (stream): flash is now in circuit-breaker cooldown -> skips straight to -sg!
                     calls.clear()
@@ -306,6 +306,8 @@ class InAccountVariantFailoverTest(unittest.TestCase):
                 for model, cap in zip(cache[aid][1], (128, 256)):
                     model['max_output_tokens'] = cap
                 for stream in (True, False):
+                    with db.db() as conn:
+                        conn.execute("DELETE FROM model_variant_backoff WHERE account_id=?", (aid,))
                     calls.clear()
                     budgets = []
                     original = gateway_api._reserve

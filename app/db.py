@@ -1009,6 +1009,7 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
     except sqlite3.Error:
         chat_row = None
     account["latest_chat"] = row_to_chat(chat_row) if chat_row else None
+    account["model_cooldowns"] = active_model_holds(row["id"], conn)
     if row['app'] in ('qoder', 'qoder_global'):
         account['model_backoff'] = model_backoff(row['id'], str(account['profile'].get('selected_model') or ''), conn=conn)
     return account
@@ -1242,6 +1243,48 @@ def cleanup_marks(keep_days: int = 7) -> None:
             "DELETE FROM schedule_marks WHERE day < date('now', ?)",
             (f"-{int(keep_days)} days",),
         )
+
+
+def active_model_holds(aid, conn=None):
+    if conn is None:
+        with db() as current:
+            return active_model_holds(aid, current)
+    rows = conn.execute("""SELECT model, result, until_ts FROM model_variant_backoff
+                           WHERE account_id=? AND until_ts>?""", (aid, time.time()))
+    labels = {"RATE_LIMITED":"上游限流", "NO_ENTITLEMENT":"上游额度或权益不足",
+              "QUEUED":"上游排队"}
+    return {row["model"]: dict(until=row["until_ts"], reason=labels.get(row["result"], "模型冷却"))
+            for row in rows}
+
+
+def cool_on_error(aid, model, exc):
+    """Persist only upstream rate/quota failures, never local policy or budget errors."""
+    result = getattr(exc, "result", "")
+    code = getattr(exc, "code", "")
+    status = getattr(exc, "status_code", None)
+    if (not model or result in ("BUSY","QUEUED","COOLDOWN","UPSTREAM_REJECTED","AUTH_EXPIRED","FORBIDDEN")
+            or code in ("policy_denied", "local_busy", "invalid_tools") or status in (401, 403)):
+        return None
+    text = str(exc).lower()
+    if "http 401" in text or "http 403" in text or "11128" in text:
+        return None
+    if status == 402 or result in ("NO_ENTITLEMENT","INSUFFICIENT_QUOTA","QUOTA_EXCEEDED") or any(
+        token in text for token in ("insufficient_quota","insufficient balance","quota exceeded",
+                                    "quota exhausted","余额不足","额度不足","无可用额度","额度已用完","积分不足","http 402")):
+        kind, reason = "NO_ENTITLEMENT", "上游额度或权益不足"
+    elif status == 429 or result == "RATE_LIMITED" or any(
+        token in text for token in ("http 429","too many requests","rate_limit_exceeded","请求被限流")):
+        kind, reason = "RATE_LIMITED", "上游限流"
+    else:
+        return None
+    until = time.time() + 1800
+    with db() as conn:
+        row = conn.execute("""INSERT INTO model_variant_backoff(account_id,model,result,reason,until_ts,failures)
+            SELECT id,?,?,?,?,1 FROM accounts WHERE id=?
+            ON CONFLICT(account_id,model) DO UPDATE SET result=excluded.result, reason=excluded.reason,
+            until_ts=max(until_ts,excluded.until_ts), failures=failures+1 RETURNING until_ts""",
+            (model, kind, reason, until, aid)).fetchone()
+        return row[0] if row else None
 
 
 def model_backoff(account_id: int, model: str = "", *, conn: sqlite3.Connection | None = None) -> dict[str, Any] | None:

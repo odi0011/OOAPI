@@ -407,6 +407,10 @@ def select_candidates(
         aid = m['account_id']
         native = m.get('upstream_model')
         suffix = f" · {native}" if native else ""
+        hold = m.get("_holds", {}).get(native or raw_model)
+        if hold:
+            note(m, f"{hold['reason']} · 剩余 {max(1,int(hold['until']-time.time()))} 秒" + suffix)
+            continue
         if scope:
             base_h = health_tracker.route(aid, scope)
             var_h = health_tracker.route(aid, scope, native) if native else None

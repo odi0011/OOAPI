@@ -23,7 +23,9 @@ class FeedTest(unittest.IsolatedAsyncioTestCase):
             return dict(service._model_test({'id':aid}, {'chat_prompt':'demo'}, {'model':'example'}, {}, progress), id=11)
         async def read(source):
             return json.loads((await asyncio.wait_for(anext(source), 1)).removeprefix('data: '))
-        with patch.object(service, 'run_account_job', run), patch.object(service.chat, 'chat_stream_for_account',fragments):
+        with (patch.object(service, 'run_account_job', run),
+              patch.object(service.db, 'active_model_holds', return_value={}),
+              patch.object(service.chat, 'chat_stream_for_account',fragments)):
             await read(stream)
             task = asyncio.create_task(asyncio.to_thread(service._broadcast_test, 9, 'schedule'))
             first = await read(stream)
