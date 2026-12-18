@@ -965,7 +965,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .usage-table .ant-table-tbody > tr > td.ant-table-cell { padding:13px 10px; font-size:13px; }
 .usage-table .ant-table-thead > tr > th.ant-table-cell { padding:10px; font-weight:500; color:#576681; }
 .usage-table b { font-weight:550; }
-.log-identity,.log-tokens > div,.log-tokens small,.log-tokens span {
+.log-identity,.log-tokens > div,.log-tokens small,.log-tokens > div > span {
   display:flex; align-items:center; gap:8px;
 }
 .log-identity .ant-avatar { flex:none; }
@@ -974,8 +974,14 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .usage-table small { font-size:11.5px; line-height:16px; color:#697791; }
 .log-prefix { font-family:Consolas,monospace; }
 .log-tokens > div { gap:14px; }
-.log-tokens span,.log-tokens small { gap:4px; }
-.log-tokens small span { margin-left:5px; }
+.log-tokens > div > span,.log-tokens small { gap:4px; }
+.log-tokens small.log-cache { gap:10px; }
+.log-cache-hit,.log-cache-read { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
+.cache-ring { flex:none; display:block; }
+.cache-ring-track { stroke:color-mix(in srgb,#64748b 20%,transparent); }
+.log-cache-read { color:#0369a1; font-weight:500; }
+.log-cache-read.is-empty { color:#697791; font-weight:400; }
+.log-cache-read svg { flex:none; }
 .log-tokens > div span:first-child .anticon,.log-charge b { color:#07805b; }
 .log-tokens > div span:last-child .anticon { color:#7754cb; }
 .log-charge b { font-size:13.5px; }

@@ -1,6 +1,7 @@
 import LogDetail, { NativeModel } from './LogDetail';
 import LoadingIcon from './LoadingIcon';
-import { ArrowDownOutlined, ArrowUpOutlined, DatabaseOutlined } from '@ant-design/icons';
+import { ArrowDownOutlined, ArrowUpOutlined } from '@ant-design/icons';
+import { Archive } from 'lucide-react';
 import { ModelIcon } from './Models';
 import { GroupIcon } from './GroupIcon';
 import { GitHubActivity } from '@/components/ui/github-activity';
@@ -30,15 +31,53 @@ const duration = ms => !ms ? '—' : ms < 1000 ? ms + ' ms' : (Math.round(ms / 1
 const protocols = {openai:'Chat Completions',openai_responses:'Responses',openai_responses_compact:'Responses Compact',
   claude:'Claude',gemini:'Gemini',plain:'Plain'};
 
+function CacheRing({ ratio }) {
+  const r = 5.5, c = 2 * Math.PI * r;
+  const pct = ratio == null ? 0 : Math.min(100, Math.max(0, ratio));
+  return (
+    <svg className="cache-ring" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+      <circle className="cache-ring-track" cx="8" cy="8" r={r} fill="none" strokeWidth="2.3" />
+      {pct > 0 && (
+        <circle
+          className="cache-ring-arc"
+          cx="8"
+          cy="8"
+          r={r}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.3"
+          strokeDasharray={c}
+          strokeDashoffset={c * (1 - pct / 100)}
+          transform="rotate(-90 8 8)"
+        />
+      )}
+    </svg>
+  );
+}
+
 function Tokens({row:r}) {
   const read = r.cache_read_tokens || 0, write = r.cache_write_tokens || 0;
   const ratio = r.prompt_tokens && !r.legacy_cache_unverified ? Math.min(100, read * 100 / r.prompt_tokens) : null;
+  const tone = ratio == null ? undefined : ratio < 30 ? 'bad' : ratio < 80 ? 'warn' : 'good';
+  const emptyCache = r.legacy_cache_unverified || !read;
   return <Tooltip title={<div>输入 {number(r.prompt_tokens)} · 输出 {number(r.completion_tokens)}<br/>
-    缓存读取 {number(read)} · 写入 {number(write)}{r.legacy_cache_unverified && <><br/>旧版未解析 DeepSeek 缓存字段，原记录为 0，实际命中未知</>}</div>}>
+    缓存读取 {number(read)} · 写入 {number(write)} · 命中率 {ratio == null ? '—' : ratio.toFixed(1)+'%'}
+    {r.legacy_cache_unverified && <><br/>旧版未解析 DeepSeek 缓存字段，原记录为 0，实际命中未知</>}</div>}>
     <div className="log-tokens">
       <div><span><ArrowDownOutlined aria-label="输入" />{number(r.prompt_tokens)}</span>
         <span><ArrowUpOutlined aria-label="输出" />{number(r.completion_tokens)}</span></div>
-      <small><DatabaseOutlined />缓存 {r.legacy_cache_unverified ? '—' : number(read)}<span data-tone={ratio == null ? undefined : ratio < 30 ? "bad" : ratio < 80 ? "warn" : "good"}>命中 {ratio == null ? '—' : ratio.toFixed(1)+'%'}</span></small>
+      <small className="log-cache">
+        <span className="log-cache-hit" data-tone={tone}>
+          <CacheRing ratio={ratio} />
+          <span className="sr-only">缓存命中 </span>
+          {ratio == null ? '—' : ratio.toFixed(1)+'%'}
+        </span>
+        <span className={'log-cache-read' + (emptyCache ? ' is-empty' : '')}>
+          <Archive size={12} strokeWidth={1.9} aria-hidden="true" />
+          <span className="sr-only">缓存读取 </span>
+          {r.legacy_cache_unverified ? '—' : number(read)}
+        </span>
+      </small>
     </div>
   </Tooltip>;
 }
