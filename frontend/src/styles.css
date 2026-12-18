@@ -1036,10 +1036,10 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 @media(max-width:540px) { .trace-grid { grid-template-columns:1fr 1fr; gap:12px; } }
 
 .live-faces{display:inline-flex;align-items:center;flex:none;margin-right:6px;border-radius:6px;background:#f2f4f7;padding:2px 4px;font:11px system-ui;color:#57657a}
-.live-faces>*{border-radius:50%;box-shadow:0 0 0 1px white}
+.live-faces>*,.live-faces .loading-icon{border-radius:50%;overflow:hidden;box-shadow:0 0 0 1px white}
 .live-faces>*+*{margin-left:-4px}
 .live-faces:hover>*+*{margin-left:1px}
-.live-faces>span:last-child:not(.ant-avatar){margin-left:3px;box-shadow:none}
+.live-faces>span:last-child:not(.loading-icon){margin-left:3px;box-shadow:none}
 
 .account-card.is-pending{border-style:dashed;background:#fafbfd}
 .is-pending .card-stack>:not(.pending-actions){opacity:.58}
