@@ -82,18 +82,12 @@ function RunDetail({ run, name, app, catalog, icons }) {
 }
 
 // A single keyboard stop and a single movable hover tip for the entire strip.
-export function DailyUsage({ usage = {}, showDetails = true, labelled = false }) {
+export function DailyUsage({ usage = {}, showDetails = true }) {
   const { calls=0, input=0, output=0, read=0, write=0 } = usage;
   const ratio = input ? Math.min(100, 100 * read / input) : null;
   const hit = ratio == null ? '—' : ratio.toFixed(1)+'%';
   const tone = ratio == null ? undefined : ratio < 30 ? 'bad' : ratio < 80 ? 'warn' : 'good';
   const detail = `今日调用 ${formatTokens(calls)} 次 · 总词元 ${formatTokens(input+output)} · 输入 ${formatTokens(input)} · 输出 ${formatTokens(output)} · 缓存读取 ${formatTokens(read)} · 写入 ${formatTokens(write)} · 命中率 ${hit}`;
-  if (labelled) return <dl className="rail-metrics" aria-label="今日分组用量" title={detail}>
-    <div><dt>今日调用</dt><dd>{formatTokens(calls,true)}</dd></div>
-    <div><dt>总词元</dt><dd>{formatTokens(input+output,true)}</dd></div>
-    <div><dt>缓存量</dt><dd>{formatTokens(read+write,true)}</dd></div>
-    <div><dt>命中率</dt><dd data-tone={tone}>{hit}</dd></div>
-  </dl>;
   const metrics = (
     <span role={showDetails ? undefined : 'group'} tabIndex={showDetails ? 0 : undefined} aria-label={detail} className="daily-usage">
       <span><Activity size={13}/>{formatTokens(calls,true)}次</span>

@@ -78,7 +78,7 @@ export function GroupRail({groups,groupApps,icons,loading,selected,setSelected})
           {Object.keys(card.models).length ? <Tags models={card.models} apps={apps} icons={icons}/>
             : card.loading ? <span className="model-placeholders" aria-label="加载模型"><i/><i/></span>
             : <small>{card.failed ? '模型加载失败' : '无匹配模型'}</small>}
-          <DailyUsage labelled usage={card.usage}/>
+          <DailyUsage showDetails={false} usage={card.usage}/>
         </>}
       </article>;
     })}

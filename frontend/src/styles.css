@@ -1322,7 +1322,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .rail-caption>span,.rail-caption button { font-size:11px; color:#5b6b83; }
 .rail-caption button,.rail-head,.rail-models { appearance:none; border:0; background:none; padding:0; font:inherit; color:inherit; text-align:start; cursor:pointer; }
 .rail-caption button { color:#365fb4; font-size:12px; }
-.rail-card { min-width:0; display:grid; align-content:start; grid-template-columns:minmax(0,1fr); gap:10px;
+.rail-card { min-width:0; container-type:inline-size; display:grid; align-content:start; grid-template-columns:minmax(0,1fr); gap:10px;
   padding:12px; background:#fff; border:1px solid #dce3ee; border-radius:12px; box-shadow:0 1px 3px #22375008; }
 .rail-card[data-selected=true] { background:#f6f9ff; border-color:#7295e4; box-shadow:inset 3px 0 #496dcc; }
 .rail-head { display:flex; align-items:center; width:100%; min-height:36px; min-width:0; gap:9px; border-radius:5px; }
@@ -1343,12 +1343,10 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .rail-models .model-tag .model-name { min-width:0; }
 .rail-models .model-icon { width:14px!important; height:14px!important; }
 .rail-more { flex:none; border-radius:5px; background:#eaf0f9; color:#486180; padding:0 5px; font:600 11px/22px system-ui,sans-serif; }
-.rail-metrics { margin:0; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; border-top:1px solid #e8ecf3; padding-top:8px; }
-.rail-metrics dt { margin:0 0 2px; color:#5d6d83; font-size:10px; line-height:15px; white-space:nowrap; }
-.rail-metrics dd { margin:0; color:#293b56; font-size:12px; font-weight:600; line-height:17px; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.rail-metrics dd[data-tone=good] { color:#177253; }
-.rail-metrics dd[data-tone=bad] { color:#aa4343; }
-.rail-metrics dd[data-tone=warn] { color:#855618; }
+.rail-card .daily-usage{border-top:1px solid #edf1f8;padding-top:8px}
+.rail-card .daily-usage{display:flex;justify-content:space-between;gap:4px;font-size:11px;flex-wrap:nowrap}
+@container (max-width:250px){.rail-card .daily-usage{font-size:10px;gap:2px}.rail-card .daily-usage>span{gap:2px}}
+.rail-card .daily-usage>span svg{display:block}
 .group-rail .ant-skeleton-paragraph { margin:0; }
 .model-list>.model-cloud { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
 @media (hover:hover) {
