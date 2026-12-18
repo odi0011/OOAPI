@@ -27,6 +27,9 @@ def origin(secret):
 def attach(bill, secret):
     rid = secret.get('_receipt')
     meter = (bill.get('price_snapshot') or {}).get('meter')
+    if not rid and secret.get('app')=='sub2api':
+        import uuid
+        rid='local-'+uuid.uuid4().hex
     if rid and meter and secret.get('app') in (*db.NEWAPI_FAMILY_APPS,'sub2api') and meter['basis'] == 'tokens':
         meter.update(request_id=rid, origin=origin(secret), reconciliation='pending')
 
@@ -127,11 +130,67 @@ def settle(c,row,result,state,now):
 
 
 _cooldown={}
+_totals={}
+
+
+def counter_delta(row, before, after):
+    # Only accept an isolated, complete single-call interval, including cache counts.
+    try:
+        delta={k:Decimal(str(after[k]))-Decimal(str(before[k])) for k in (
+            'requests','actual_cost','input_tokens','output_tokens','cache_read_tokens','cache_creation_tokens')}
+        if delta['requests']!=1 or not 0 <= delta['actual_cost'] < 1e9:
+            return None
+        if delta['output_tokens']!=row['completion_tokens'] or delta['cache_read_tokens']!=row['cache_read_tokens']:
+            return None
+        if delta['cache_creation_tokens']!=row['cache_write_tokens'] or row['prompt_tokens']<=0:
+            return None
+        if delta['input_tokens'] + row['cache_read_tokens'] + row['cache_write_tokens'] != row['prompt_tokens']:
+            return None
+        cost=delta['actual_cost'].quantize(STEP)
+        return cost,dict(raw=str(cost),unit='USD',divisor=1,method='single_delta')
+    except (KeyError,ArithmeticError,ValueError,TypeError):
+        return None
+
+
+def sample(secret,rows):
+    from . import chat,relay_keys
+    cred=secret['credential']
+    keys=relay_keys.sorted_candidates(cred)
+    if len(keys)!=1:
+        return None
+    base,headers=chat._relay_request_base(cred,keys[0])
+    aid=secret['id']
+    fingerprint=hashlib.sha256((base+keys[0]['key']).encode()).digest()
+    with chat._client(6,chat._proxy_for(secret['app'],secret['profile']),relay=True,target=base) as client:
+        res=client.get(base+'/v1/usage',headers=headers)
+        if res.status_code!=200:
+            return None
+        data=res.json()
+        if data.get('unit','USD')!='USD':
+            return None
+        counts=data['usage']['total']
+    previous=_totals.get(aid)
+    with db.db() as c:
+        last=c.execute('SELECT max(id) FROM gateway_usage_logs WHERE account_id=?',(aid,)).fetchone()[0]
+        if not last:
+            return None
+        if previous and previous[0]==fingerprint and last>previous[1]:
+            n=c.execute('SELECT count(*) FROM gateway_usage_logs WHERE account_id=? AND id>?',(aid,previous[1])).fetchone()[0]
+            if n==1 and len(rows)==1 and rows[0]['log_id']==last:
+                if counts['requests']==previous[2]['requests']:
+                    return None
+                result=counter_delta(rows[0],previous[2],counts)
+                _totals[aid]=(fingerprint,last,counts)
+                return result
+    _totals[aid]=(fingerprint,last,counts)
+    return None
+
+
 def process():
     now=int(time.time())
     with db.db() as c:
         rows=c.execute("""SELECT q.*,l.account_id,l.native_app,l.native_model,l.completion_tokens,
-            l.cost_od,l.upstream_cost_od,l.price_snapshot FROM usage_receipts q
+            l.prompt_tokens,l.cache_read_tokens,l.cache_write_tokens,l.cost_od,l.upstream_cost_od,l.price_snapshot FROM usage_receipts q
             JOIN gateway_usage_logs l ON l.id=q.log_id WHERE q.due>0 AND q.due<=?
             ORDER BY q.due LIMIT 150""",(now,)).fetchall()
     for aid in {r['account_id'] for r in rows}:
@@ -146,12 +205,18 @@ def process():
                     state='unavailable'
                 if state:
                     _cooldown[aid]=(now+(300 if state in ('http_401','http_403','no_session') else 14),state)
+        isolated=None
+        if secret and secret['app']=='sub2api' and not items:
+            try:
+                isolated=sample(secret,[r for r in rows if r['account_id']==aid])
+            except Exception:
+                pass
         with db.db() as c:
             for row in rows:
                 if row['account_id']!=aid:
                     continue
                 valid=secret and secret['app']==row['native_app'] and origin(secret)==row['origin']
-                result=amount(row,items,unit) if valid else None
+                result=(amount(row,items,unit) or isolated) if valid else None
                 settle(c,row,result,state if valid else 'account_changed',now)
 
 

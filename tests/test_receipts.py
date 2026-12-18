@@ -61,3 +61,11 @@ class ReceiptTests(TestCase):
         with patch.object(pricing,'_account_cached_models_map',return_value={actual:dict(id=actual,_tokenrouter=True)}):
             self.assertEqual(pricing.member_catalog(member)['deepseek-flash']['_native'],actual)
         self.assertEqual(member['model_routes']['deepseek-flash'],short)
+
+    def test_sub2api_isolation(self):
+        row=dict(self.row,prompt_tokens=5887,cache_read_tokens=2409,cache_write_tokens=0,completion_tokens=5)
+        after=dict(requests=1,actual_cost=.0289876,input_tokens=3478,cache_read_tokens=2409,cache_creation_tokens=0,output_tokens=5)
+        before=dict.fromkeys(after,0)
+        self.assertEqual(rec.counter_delta(row,before,after)[0],Decimal('.0289876'))
+        for key in ['requests','input_tokens','output_tokens','cache_read_tokens','cache_creation_tokens']:
+            self.assertIsNone(rec.counter_delta(row,before,{**after,key:after[key]+1}))
