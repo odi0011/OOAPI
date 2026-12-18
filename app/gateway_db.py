@@ -137,6 +137,8 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS test_traces(log_id INTEGER PRIMARY KEY REFERENCES gateway_usage_logs(id) ON DELETE CASCADE, owner INTEGER, expires INTEGER, payload BLOB)")
     if "sealed_key" not in key_cols:
         conn.execute("ALTER TABLE gateway_keys ADD COLUMN sealed_key BLOB")
+    if "smart_adapt" not in key_cols:
+        conn.execute("ALTER TABLE gateway_keys ADD COLUMN smart_adapt INTEGER NOT NULL DEFAULT 0")
     if "model_price_prefs" not in key_cols:
         conn.execute("ALTER TABLE gateway_keys ADD COLUMN model_price_prefs TEXT NOT NULL DEFAULT '{}'")
     log_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_usage_logs)")}
@@ -591,6 +593,7 @@ def _serialize_key(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
         "can_copy": bool(row["sealed_key"]),
         "allowed_ips": _parse_json_list(row["allowed_ips"]),
         "allowed_models": normalize_model_list(_parse_json_list(row["allowed_models"])),
+        "smart_adapt": bool(row["smart_adapt"]),
         "model_price_prefs": _parse_price_prefs(row["model_price_prefs"] if "model_price_prefs" in keys else "{}"),
         "quota_limit_od": row["quota_limit_od"],
         "daily_limit_od": row["daily_limit_od"],
@@ -605,6 +608,13 @@ def _serialize_key(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def _smart_adapt(payload, default=False):
+    flag = payload.get("smart_adapt", bool(default))
+    if type(flag) is not bool:
+        raise ValueError("智能适配必须为布尔值")
+    return int(flag)
 
 
 def create_gateway_key(user_id: int, payload: dict[str, Any], *, is_superadmin: bool = False) -> tuple[dict[str, Any], str]:
@@ -651,8 +661,8 @@ def create_gateway_key(user_id: int, payload: dict[str, Any], *, is_superadmin: 
                 now,
             ),
         )
-        conn.execute("UPDATE gateway_keys SET sealed_key=? WHERE id=?",
-                     (_vault(create=True).encrypt(raw_key.encode()), cur.lastrowid))
+        conn.execute("UPDATE gateway_keys SET sealed_key=?, smart_adapt=? WHERE id=?",
+                     (_vault(create=True).encrypt(raw_key.encode()), _smart_adapt(payload), cur.lastrowid))
         row = conn.execute(
             """
             SELECT k.*, g.name AS group_name, u.username AS username
@@ -738,11 +748,11 @@ def update_gateway_key(key_id: int, payload: dict[str, Any], *, user_id: int | N
         conn.execute(
             """
             UPDATE gateway_keys
-            SET group_id=?, name=?, allowed_ips=?, allowed_models=?, model_price_prefs=?, quota_limit_od=?, daily_limit_od=?,
+            SET group_id=?, name=?, allowed_ips=?, allowed_models=?, model_price_prefs=?, smart_adapt=?, quota_limit_od=?, daily_limit_od=?,
                 weekly_limit_od=?, rpm_limit=?, expires_at=?, enabled=?, updated_at=?
             WHERE id=?
             """,
-            (group_id, name, ips_json, models_json, "{}" if changed_group else prefs_json, quota, daily, weekly, rpm, expires_at, enabled, db.now_str(), key_id),
+            (group_id, name, ips_json, models_json, "{}" if changed_group else prefs_json, _smart_adapt(payload, row["smart_adapt"]), quota, daily, weekly, rpm, expires_at, enabled, db.now_str(), key_id),
         )
         updated = conn.execute(
             """
@@ -821,6 +831,7 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
             "name": row["name"],
             "allowed_ips": _parse_json_list(row["allowed_ips"]),
             "allowed_models": normalize_model_list(_parse_json_list(row["allowed_models"])),
+            "smart_adapt": bool(row["smart_adapt"]),
             "model_price_prefs": _parse_price_prefs(row["model_price_prefs"] if "model_price_prefs" in keys else "{}"),
             "quota_limit_od": row["quota_limit_od"],
             "daily_limit_od": row["daily_limit_od"],

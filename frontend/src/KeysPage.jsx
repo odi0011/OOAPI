@@ -276,7 +276,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
       >
         <Form form={form} layout="vertical" onFinish={handleCreate} clearOnDestroy
           initialValues={editing ? { ...editing, quota_limit_od:editing.quota_limit_od ?? 0, rpm_limit:editing.rpm_limit ?? 0 }
-            : { group_id: groups[0]?.id, allowed_models:[], quota_limit_od: 0, rpm_limit: 0 }}>
+            : { smart_adapt:false, group_id: groups[0]?.id, allowed_models:[], quota_limit_od: 0, rpm_limit: 0 }}>
           <Form.Item label="Key 名称" name="name" rules={[{ required: true, whitespace: true, message: '请输入名称' }]}>
             <Input placeholder="例如：开发机 / Cursor" maxLength={60} />
           </Form.Item>
@@ -293,6 +293,10 @@ export function KeysPage({ icons, isSuperadmin = false }) {
           {confirmScope && <Form.Item><Checkbox checked={allConfirmed} onChange={e => setAllConfirmed(e.target.checked)}>
             允许新分组的全部模型
           </Checkbox></Form.Item>}
+          <Form.Item label="智能适配" name="smart_adapt" valuePropName="checked"
+            tooltip="仅在没有合适的原样候选时，下调最大输出词元数。输入超限仍需客户端处理。">
+            <Switch aria-label="智能适配" />
+          </Form.Item>
           <Form.Item label="OD币额度上限（0 表示不限，受个人账户余额约束）" name="quota_limit_od">
             <InputNumber min={0} max={1000000000} step={5} precision={6} style={{ width: '100%' }} />
           </Form.Item>
