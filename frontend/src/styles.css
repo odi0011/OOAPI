@@ -1312,7 +1312,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .fine-grid .wide{grid-column:1/-1}
 @media(max-width:620px){.fine-grid{grid-template-columns:1fr}}
 
-.key-layout{display:grid;grid-template-columns:minmax(160px,3fr) minmax(0,17fr);gap:12px;align-items:start}
+.key-layout{display:grid;grid-template-columns:minmax(280px,17fr) minmax(0,83fr);gap:12px;align-items:start}
 .key-layout .key-panel{min-width:0;grid-column:2}
 .key-layout .key-panel:only-child{grid-column:1/-1}
 .group-rail{display:grid;gap:10px;grid-template-columns:minmax(0,1fr)}
@@ -1326,11 +1326,15 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .rail-card small{font-size:11px;color:#607290}
 .rail-card .model-line{position:relative;display:flex;align-items:center;min-width:0;overflow:hidden;height:28px;cursor:pointer}
 .rail-card .model-tag{max-width:100%}
-.rail-head .live-faces{margin:3px 0 0;vertical-align:middle}
+.rail-info{flex:1}
+.rail-title{display:flex;align-items:center;gap:6px;min-height:21px}
+.rail-title b{min-width:0}
+.rail-title .live-faces{margin:0}
 .rail-card .daily-usage{border-top:1px solid #edf1f8;padding-top:8px}
-.rail-card .daily-usage{display:grid;grid-template-columns:1fr 1fr;gap:5px 3px;font-size:11px}
+.rail-card .daily-usage{display:flex;justify-content:space-between;gap:4px;font-size:11px;flex-wrap:nowrap}
+@container (max-width:250px){.rail-card .daily-usage{font-size:10px;gap:2px}.rail-card .daily-usage>span{gap:2px}}
 .rail-card .daily-usage>span svg{display:block}
 .group-rail .ant-skeleton-paragraph{margin:0}
 .model-list>.model-cloud{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 
-@media(max-width:1100px){.key-layout{display:flex;flex-direction:column;align-items:stretch}.group-rail{display:flex;overflow-x:auto;scrollbar-width:none}.rail-card{flex:0 0 min(240px,78vw)}}
+@media(max-width:1100px){.key-layout{display:flex;flex-direction:column;align-items:stretch}.group-rail{display:flex;overflow-x:auto;scrollbar-width:none}.rail-card{flex:0 0 min(280px,100%)}}

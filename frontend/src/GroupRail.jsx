@@ -51,13 +51,16 @@ export function GroupRail({groups,groupApps,icons,loading,selected,setSelected})
         <button type="button" className="rail-head" aria-pressed={selected===g.id}
           onClick={()=>setSelected(selected===g.id ? null : g.id)}>
           <GroupIcon apps={apps} size={29}/>
-          <span><b title={g.name}>{g.name}</b>{g.description && <small title={g.description}>{g.description}</small>}<Faces id={'g:'+g.id}/></span>
+          <span className="rail-info">
+            <span className="rail-title"><b title={g.name}>{g.name}</b><Faces id={'g:'+g.id}/></span>
+            {g.description && <small title={g.description}>{g.description}</small>}
+          </span>
         </button>
         {!cards ? <Skeleton active title={false} paragraph={{rows:3}}/> : !card ? <small>数据暂不可用</small> : <>
           {Object.keys(card.models).length ? <Tags models={card.models} apps={apps} icons={icons}/>
             : card.loading ? <span className="model-placeholders" aria-label="加载模型"><i/><i/></span>
             : <small>{card.failed ? '模型加载失败' : '无匹配模型'}</small>}
-          <DailyUsage usage={card.usage}/>
+          <DailyUsage showDetails={false} usage={card.usage}/>
         </>}
       </article>;
     })}

@@ -82,20 +82,21 @@ function RunDetail({ run, name, app, catalog, icons }) {
 }
 
 // A single keyboard stop and a single movable hover tip for the entire strip.
-export function DailyUsage({ usage = {} }) {
+export function DailyUsage({ usage = {}, showDetails = true }) {
   const { calls=0, input=0, output=0, read=0, write=0 } = usage;
   const ratio = input ? Math.min(100, 100 * read / input) : null;
   const hit = ratio == null ? '—' : ratio.toFixed(1)+'%';
   const tone = ratio == null ? undefined : ratio < 30 ? 'bad' : ratio < 80 ? 'warn' : 'good';
   const detail = `今日调用 ${formatTokens(calls)} 次 · 总词元 ${formatTokens(input+output)} · 输入 ${formatTokens(input)} · 输出 ${formatTokens(output)} · 缓存读取 ${formatTokens(read)} · 写入 ${formatTokens(write)} · 命中率 ${hit}`;
-  return <Tooltip title={detail} trigger={['hover','focus','click']}>
-    <span tabIndex={0} aria-label={detail} className="daily-usage">
+  const metrics = (
+    <span role={showDetails ? undefined : 'group'} tabIndex={showDetails ? 0 : undefined} aria-label={detail} className="daily-usage">
       <span><Activity size={13}/>{formatTokens(calls,true)}次</span>
       <span><Layers size={13}/>{formatTokens(input+output,true)}</span>
       <span className="log-cache-read"><Database size={12}/>{formatTokens(read+write,true)}</span>
       <span data-tone={tone}><CacheRing ratio={ratio}/>{hit}</span>
     </span>
-  </Tooltip>;
+  );
+  return showDetails ? <Tooltip title={detail} trigger={['hover','focus','click']}>{metrics}</Tooltip> : metrics;
 }
 
 function StatusBars({ usage, name, row, app, catalog, icons }) {
