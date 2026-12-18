@@ -89,9 +89,12 @@ def advance(c,s,now,cfg):
             if s["seats"] and not s.get("matched_at"):s["matched_at"]=now;changed=True
             if s["seats"] and (len(s["seats"])==3 or (cfg["enabled"] and now>=s["matched_at"]+cfg["fill_seconds"])):
                 names=g.RNG.sample(cfg["names"],min(len(cfg["names"]),2))
+                # A live match with vacant seats was due at its fill deadline,
+                # not at the first poll after a reload or background pause.
+                start_at=now if len(s["seats"])==3 else s["matched_at"]+cfg["fill_seconds"]
                 while len(s["seats"])<3:
                     s["seats"].append(-len(s["seats"])-1)
-                g.start(s,now,cfg,names);changed=True
+                g.start(s,start_at,cfg,names);changed=True
         elif s["phase"]=="playing":
             when=s["deadline"]
             if s.get("bot_at"):when=min(when,s["bot_at"])
