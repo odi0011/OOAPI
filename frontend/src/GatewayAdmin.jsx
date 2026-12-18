@@ -1,3 +1,4 @@
+import RouteChecks from './RouteChecks';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Alert, App as AntApp, Button, Checkbox, Flex, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tag, Tooltip, Typography,
@@ -371,11 +372,11 @@ export function PricingSettings() {
     <Flex vertical gap={12}>
       <Flex justify="space-between" align="center" wrap gap={8}>
         <Segmented size="small" value={view} onChange={setView} options={[
-          { value: 'library', label: '模型定价库' }, { value: 'adapters', label: '模型自动适配' },
+          { value: 'library', label: '模型定价库' }, { value: 'adapters', label: '模型自动适配' }, {value:'checks',label:'渠道能力'},
         ]} />
         {view === 'adapters' && <Button size="small" icon={<SyncOutlined />} loading={adapters.loading} onClick={() => loadAdapters(true)}>刷新适配目录</Button>}
       </Flex>
-      {view === 'adapters' ? (
+      {view === 'checks' ? <RouteChecks/> : view === 'adapters' ? (
         <Flex vertical gap={10}>
           <Table
             size="small"

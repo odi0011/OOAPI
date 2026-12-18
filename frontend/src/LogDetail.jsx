@@ -47,6 +47,8 @@ export default function LogDetail({row:r, group, avatar, icons, onClose}) {
       ['输入 / 输出',r.prompt_tokens+' / '+r.completion_tokens],['缓存读 / 写',r.cache_read_tokens+' / '+r.cache_write_tokens],
       ['总耗时',r.latency_ms+' ms'],['扣费',fmtOD(r.cost_od)+' OD币'],['IP',r.client_ip]
     ].map(([k,v])=><div key={k}><small>{k}</small><div>{v || '—'}</div></div>)}</div>],
+    ...(r.price_snapshot?.route?.steps ? [['route','调度过程',<ol>{r.price_snapshot.route.steps.map((step,i)=>
+      <li key={i} style={{paddingBlock:6}}>账户 #{step.account} · {step.reason} {step.app || step.model || ''}</li>)}</ol>]] : []),
     ...(r.price_snapshot ? [['price','计费快照',<Body value={r.price_snapshot}/>]] : []),
     ['client','客户端',<Body value={client}/>],
     ...(trace ? [
