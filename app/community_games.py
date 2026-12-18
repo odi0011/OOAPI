@@ -81,6 +81,12 @@ def deadline(s,now,seconds,cfg):
     if s["turn"]>=0 and (s["seats"][s["turn"]]<0 or s["auto"][s["turn"]]):
         s["bot_at"]=now+RNG.uniform(cfg["bot_min_ms"]/1000,cfg["bot_max_ms"]/1000)
 
+def take_bid_turn(s,seat,now,cfg):
+    # Previous decisions stay on the other seats, not beside the new timer.
+    s["turn"]=seat
+    s["label"][seat]=""
+    deadline(s,now,5,cfg)
+
 def start(s,now,cfg,botnames):
     deck=list(range(54)); RNG.shuffle(deck)
     first=RNG.randrange(3)
@@ -140,19 +146,18 @@ def act(s,uid,action,now,cfg,cards=()):
         s["label"][i]="叫地主" if action=="call" else "不叫"
         s["bid_count"]+=1
         if action=="call":
-            s.update(stage="rob",landlord=i,rob_left=[order(i),order(order(i)),i],turn=order(i))
+            s.update(stage="rob",landlord=i,rob_left=[order(i),order(order(i)),i])
         elif s["bid_count"]==3:
             # No one called: redeal rather than forcing a landlord.
             start(s,now,cfg,s["botnames"]);return
-        else:s["turn"]=order(i)
-        deadline(s,now,5,cfg);return
+        take_bid_turn(s,order(i),now,cfg);return
     if s["stage"]=="rob":
         s["rob_left"].pop(0)
         s["label"][i]="抢地主" if action=="rob" else "不抢"
         if action=="rob":
             s["landlord"]=i;s["multiplier"]*=2
         if s["rob_left"]:
-            s["turn"]=s["rob_left"][0];deadline(s,now,5,cfg)
+            take_bid_turn(s,s["rob_left"][0],now,cfg)
         else:start_double(s,now,cfg)
         return
     if action=="pass":
@@ -211,7 +216,8 @@ def tick(s,now,cfg):
     stage=s["stage"];t=s["turn"]
     if stage=="deal" and now>=s["deadline"]:
         if s["deal_round"]<3:s["deal_round"]+=1;deadline(s,now,2,cfg)
-        else:s.update(stage="bid",turn=s["first"]);deadline(s,now,5,cfg)
+        else:
+            s["stage"]="bid";take_bid_turn(s,s["first"],now,cfg)
     elif stage=="double" and now>=s["deadline"]:start_play(s,now,cfg)
     elif stage=="settling" and now>=s["deadline"]:
         s.update(phase="cooldown",stage="done",deadline=now+COOLDOWN)
