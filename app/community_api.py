@@ -195,7 +195,13 @@ def public_profiles(seats):
 
 
 def personalize(ret,uid,seats):
-    public=public_profiles(seats)
+    # The game transaction is already committed. Missing optional profile data
+    # must not turn that successful action into an ambiguous error. Existing
+    # projections use safe scoped aliases and no avatar, usage or wallet data.
+    try:
+        public=public_profiles(seats)
+    except sqlite3.Error:
+        return ret
     for row in ret["players"]+ret["settlement"]:
         profile=public.get(seats[row["seat"]])
         if profile:row["name"],row["avatar"]=profile
