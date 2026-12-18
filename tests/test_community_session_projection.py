@@ -48,6 +48,28 @@ class SessionProjection(unittest.TestCase):
                          body={"action":what,"stage":state["stage"],"version":state["version"],
                                "round_id":state["round_id"]})
 
+    def test_new_cookie_cannot_apply_old_tab_intent(self):
+        # Two legitimate logins sharing browser cookies. The guard is not auth.
+        def send(actor,path,method="GET",body=None):
+            headers={} if actor is None else {"X-ODAI-Community-Actor":str(actor)}
+            return self.client.request(method,"/api/community/"+path,headers=headers,json=body)
+        self.client.cookies.set(auth.COOKIE_NAME,self.tokens[1])
+        self.assertEqual(send(1,"lobby").status_code,200)
+        self.client.cookies.set(auth.COOKIE_NAME,self.tokens[2])
+        for path,method,body in [("lobby","GET",None),("rooms/ddz","GET",None),
+                                ("rooms/ddz/action","POST",{"action":"join"}),
+                                ("settings","GET",None),("settings","PUT",{})]:
+            stale=send(1,path,method,body)
+            self.assertEqual(stale.status_code,401)
+            self.assertIn("no-store",stale.headers["Cache-Control"])
+            self.assertNotIn("name",stale.json())
+        self.assertFalse(send(2,"rooms/ddz").json()["seated"])
+        self.assertEqual(send(2,"settings").status_code,403)
+        self.assertEqual(send(None,"rooms/ddz").status_code,200)
+        self.assertEqual(send(2,"rooms/ddz/action","POST",{"action":"join"}).status_code,200)
+        self.client.cookies.clear()
+        self.assertEqual(send(2,"rooms/ddz").status_code,401)
+
     def test_real_session_permissions_follow_changes(self):
         # Real request auth, a newly revoked or expired session is not accepted by any cached rank/table.
         for who,expected in [(0,401),(1,403),(5,200)]:

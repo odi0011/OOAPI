@@ -13,9 +13,11 @@ function errorMessage(body, status) {
 async function request(path, { body, ...options } = {}) {
   let response;
   try {
+    const headers = new Headers(options.headers);
+    if (body !== undefined) headers.set('Content-Type', 'application/json');
     response = await fetch(path, {
-      ...options,
-      ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+      ...options, headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch (error) {
     if (error.name === 'AbortError') throw error;

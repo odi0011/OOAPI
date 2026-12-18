@@ -1,12 +1,12 @@
 import React, {useEffect,useState} from 'react';
 import {Alert,Button,Flex,Input,InputNumber,Spin,Switch,Typography} from 'antd';
-import {api} from './api';
+import {communityRequest as api} from './communityRequest';
 
-export default function CommunitySettings(){
+export default function CommunitySettings({actorId}){
   const [cfg,set]=useState(null),[baseline,setBaseline]=useState(null),[names,setNames]=useState(''),[conflict,setConflict]=useState(false),[error,fail]=useState(''),[status,note]=useState(''),[busy,lock]=useState(false),[reload,retry]=useState(0);
-  useEffect(()=>{let alive=true;fail('');set(null);setBaseline(null);setConflict(false);note('');api('/api/community/settings').then(c=>{if(alive){set(c);setBaseline(c);setNames(c.names.join('，'));}}).catch(e=>{if(alive)fail(e.message)});return()=>{alive=false}},[reload]);
+  useEffect(()=>{let alive=true;fail('');set(null);setBaseline(null);setConflict(false);note('');api('/api/community/settings',{actorId}).then(c=>{if(alive){set(c);setBaseline(c);setNames(c.names.join('，'));}}).catch(e=>{if(alive)fail(e.message)});return()=>{alive=false}},[reload,actorId]);
   const change=(k,v)=>{note('');set(c=>({...c,[k]:v}))};
-  async function save(){if(busy||conflict||!baseline)return;lock(true);fail('');note('');try{const c=await api('/api/community/settings',{method:'PUT',body:{...cfg,expected:baseline,names:names.split(/[,，、\n]/).map(s=>s.trim()).filter(Boolean)}});set(c);setBaseline(c);setNames(c.names.join('，'));note('游戏设置已保存');}catch(e){setConflict(e.status===409);fail(e.message)}finally{lock(false)}}
+  async function save(){if(busy||conflict||!baseline)return;lock(true);fail('');note('');try{const c=await api('/api/community/settings',{method:'PUT',actorId,body:{...cfg,expected:baseline,names:names.split(/[,，、\n]/).map(s=>s.trim()).filter(Boolean)}});set(c);setBaseline(c);setNames(c.names.join('，'));note('游戏设置已保存');}catch(e){setConflict(e.status===409);fail(e.message)}finally{lock(false)}}
   return <Flex vertical gap={14}>
     <Typography.Title level={5}>斗地主 · 系统陪玩</Typography.Title>
     <Typography.Text type="secondary">仅用于缺席补位，不占真人排行榜。调整不会重新发牌或更改余额。</Typography.Text>

@@ -10,9 +10,19 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager, closing
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Body, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Header, Response
 from . import auth, db
 from . import community_games as g
+
+def current_actor(user=Depends(auth.get_current_user),
+                  expected: str | None=Header(default=None,alias="X-ODAI-Community-Actor")):
+    # Identity always comes from the session. Fail closed before a stale page
+    # displays or changes a DIFFERENT signed-in account's table. Absence keeps
+    # older clients working: this optional hint grants no permissions.
+    if expected is not None and expected != str(user["id"]):
+        raise HTTPException(401,"登录账号已切换，请重新确认后操作",headers={"Cache-Control":"private, no-store"})
+    return user
+
 
 router=APIRouter(prefix="/api/community")
 _init_lock=threading.Lock()
@@ -263,7 +273,7 @@ def header(resp):
     resp.headers["Cache-Control"]="private, no-store"
 
 @router.get("/lobby")
-def lobby(response:Response,user=Depends(auth.get_current_user)):
+def lobby(response:Response,user=Depends(current_actor)):
     header(response);uid=user["id"];day=db.today_str()
     rows,ranking=rank_snapshot(uid,day)
     with session() as c:
@@ -273,7 +283,7 @@ def lobby(response:Response,user=Depends(auth.get_current_user)):
             ranking=ranking,rooms=[summary(s,cfg,uid,now)],leaders=[dict(rank=i+1,name=alias(salt,u,day,scope="rank"),mine=u==uid,tokens=n) for i,(u,n) in enumerate(rows)])
 
 @router.get("/rooms/ddz")
-def room(response:Response,user=Depends(auth.get_current_user)):
+def room(response:Response,user=Depends(current_actor)):
     header(response);uid=user["id"]
     with session() as c:
         now=time.time()  # Clock at serialization, not request arrival before lock contention.
@@ -308,7 +318,7 @@ def membership_error(s, uid, name, body):
     return None if ok else HTTPException(409,"牌桌状态已变化，请重新确认入座或候场")
 
 @router.post("/rooms/ddz/action")
-def action(response:Response,body:dict=Body(...),user=Depends(auth.get_current_user)):
+def action(response:Response,body:dict=Body(...),user=Depends(current_actor)):
     header(response);uid=user["id"];err=None
     with session() as c:
         now=time.time()  # Clock at serialization, not request arrival before lock contention.
@@ -345,7 +355,7 @@ def action(response:Response,body:dict=Body(...),user=Depends(auth.get_current_u
     if err:raise err
     return personalize(ret,uid,s["seats"])
 
-def admin(user=Depends(auth.get_current_user)):
+def admin(user=Depends(current_actor)):
     if user["role"]!="superadmin":raise HTTPException(403,"仅超级管理员可操作")
     return user
 

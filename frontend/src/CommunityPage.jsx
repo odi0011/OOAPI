@@ -20,12 +20,12 @@ const compact=n=>new Intl.NumberFormat('en-US',{notation:'compact',maximumFracti
 function membershipIntent(action,mode){
  return action==='leave'?(mode==='queued'?'cancel_queue':'cancel_seat'):(mode==='join'?'seat_now':'queue_next');
 }
-function useFeed(url,ms,enabled=true){
+function useFeed(url,ms,enabled=true,actorId){
  const [value,set]=useState(null),[error,setError]=useState(''),[tick,reload]=useState(0);
  const refresh=useCallback(()=>reload(x=>x+1),[]);
  useEffect(()=>{if(!enabled||!url)return;let dead=false,ctl=new AbortController();
- async function read(){try{const d=await api(url,{signal:ctl.signal});if(!dead){set(d);setError('')}}catch(e){if(!dead)setError(e.message)}}
- const stop=startCommunityPoll(read,ms);return()=>{dead=true;stop();ctl.abort()}},[url,ms,enabled,tick]);
+ async function read(){try{const d=await api(url,{signal:ctl.signal,actorId});if(!dead){set(d);setError('')}}catch(e){if(!dead)setError(e.message)}}
+ const stop=startCommunityPoll(read,ms);return()=>{dead=true;stop();ctl.abort()}},[url,ms,enabled,tick,actorId]);
  return {value,error,refresh,set,markStale:setError};
 }
 function Status({room,error}){return <span className={'odc-status '+(error?'offline':room?.phase||'offline')}><i/>{error?'同步暂停':!room?'连接中':room.phase==='cooldown'?'局间休息':room.phase==='playing'?'对局中':'等待入座'}</span>}
@@ -40,7 +40,7 @@ function Table({id,close,onUpdate,onMini,wake,visible}){
  const [mini,minimize]=useState(false),[hint,showHint]=useState(''),[busy,wait]=useState(false),[sel,choose]=useState([]),[note,say]=useState(''),[confirm,confirmLeave]=useState(false),[hiddenEnd,hideEnd]=useState(null),[flash,setFlash]=useState('');
  useEffect(()=>{minimize(false)},[wake]);
  useEffect(()=>{if(!visible)minimize(true)},[visible]);useEffect(()=>{onMini(mini)},[mini,onMini]);
- const feed=useFeed('/api/community/rooms/'+encodeURIComponent(id),1000,!busy),r=feed.value,locks=useRef(false),drag=useRef(null),lastBomb=useRef(null),mounted=useRef(true);
+ const feed=useFeed('/api/community/rooms/'+encodeURIComponent(id),1000,!busy,user?.id),r=feed.value,locks=useRef(false),drag=useRef(null),lastBomb=useRef(null),mounted=useRef(true);
  useEffect(()=>{mounted.current=true;const end=()=>{drag.current=null};window.addEventListener('pointerup',end);window.addEventListener('pointercancel',end);window.addEventListener('blur',end);return()=>{mounted.current=false;window.removeEventListener('pointerup',end);window.removeEventListener('pointercancel',end);window.removeEventListener('blur',end)}},[]);
  const clock=useCommunityClock(r?.now,!!r,250);
  useEffect(()=>{if(!note)return;const t=setTimeout(()=>say(''),2600);return()=>clearTimeout(t)},[note]);
@@ -70,7 +70,7 @@ function Table({id,close,onUpdate,onMini,wake,visible}){
    const name=move[2];setFlash(name&&!['单张','对子','三张','三条'].includes(name)?{name,key:move[1]}:'');
  },[fingerprints,r?.round_id]);
  useEffect(()=>{if(!flash)return;const t=setTimeout(()=>setFlash(''),1200);return()=>clearTimeout(t)},[flash]);
- async function act(action){if(!r||locks.current)return;locks.current=true;wait(true);say('');try{let body={action,version:r.version,round_id:r.round_id,stage:r.stage,deal_round:r.deal_round};if(action==='join'||action==='leave')body.membership_intent=membershipIntent(action,roomIntent(r));if(action==='play')body.cards=picks;const s=await api('/api/community/rooms/'+id+'/action',{method:'POST',body});if(!mounted.current)return;feed.set(s);if(['leave','play','pass'].includes(action))choose([]);confirmLeave(false);onUpdate()}catch(e){if(mounted.current){if(e.uncertain)feed.markStale(e.message);say(e.status===409?'牌桌刚更新，请再操作一次。':e.message)}}finally{locks.current=false;if(mounted.current){wait(false);feed.refresh()}}}
+ async function act(action){if(!r||locks.current)return;locks.current=true;wait(true);say('');try{let body={action,version:r.version,round_id:r.round_id,stage:r.stage,deal_round:r.deal_round};if(action==='join'||action==='leave')body.membership_intent=membershipIntent(action,roomIntent(r));if(action==='play')body.cards=picks;const s=await api('/api/community/rooms/'+id+'/action',{method:'POST',body,actorId:user?.id});if(!mounted.current)return;feed.set(s);if(['leave','play','pass'].includes(action))choose([]);confirmLeave(false);onUpdate()}catch(e){if(mounted.current){if(e.uncertain)feed.markStale(e.message);say(e.status===409?'牌桌刚更新，请再操作一次。':e.message)}}finally{locks.current=false;if(mounted.current){wait(false);feed.refresh()}}}
  function select(c,enabled){choose(v=>enabled?[...new Set([...v,c])]:v.filter(x=>x!==c))}
  const canSelect=stage==='play'&&member,hand=cards;const fillRemain=r?.bot_fill_at?Math.max(0,Math.ceil(r.bot_fill_at-now)):null;let entry=queued?'退出队列':member?'取消匹配':(cool||playing||r?.occupied>=r?.capacity)?'加入候场队列':'立即匹配';
  return <>{mini&&<button type="button" className="odc-pip" onClick={()=>minimize(false)} aria-label="恢复斗地主窗口"><span>♠</span><div><b>斗地主</b><small>{feed.error?'同步中断':!r?'连接中':queued?'候场第 '+r.position+' 位':playing&&mine?'轮到你 · '+seconds+'s':phaseName[stage]||'连接中'}</small></div><i>↗</i></button>}<Modal open={!mini} zIndex={900} onCancel={close} title={<div className="odc-titlebar"><span>斗地主 · 游戏窗口</span><button type="button" className="odc-min" onClick={()=>minimize(true)} aria-label="最小化牌桌">最小化</button></div>} footer={null} width={820} centered className="odc-modal"><div className="odc-window"><div className="odc-stagehead"><Status room={r} error={feed.error}/><span>{r?(r.occupied+' / 3 席 · '+r.queued+' 人候场'):'连接中'}</span></div>
@@ -90,7 +90,7 @@ function Table({id,close,onUpdate,onMini,wake,visible}){
  </div></Modal></>}
 export default function CommunityPage({user,visible=true,onWindowOwner}){
  const [game,open]=useState(null),[mini,setMini]=useState(false),[wake,restore]=useState(0),[info,showInfo]=useState(false),[pending,setPending]=useState(''),[notice,say]=useState('');
- const opener=useRef(null),lock=useRef(false),mounted=useRef(true),feed=useFeed('/api/community/lobby',5000,visible&&(!game||mini)&&!pending);
+ const opener=useRef(null),lock=useRef(false),mounted=useRef(true),feed=useFeed('/api/community/lobby',5000,visible&&(!game||mini)&&!pending,user?.id);
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[]);
  useEffect(()=>{if(!notice)return;const t=setTimeout(()=>say(''),2600);return()=>clearTimeout(t)},[notice]);
  useEffect(()=>{if(!visible)showInfo(false)},[visible]);
@@ -99,13 +99,13 @@ export default function CommunityPage({user,visible=true,onWindowOwner}){
    if(lock.current||feed.error)return;
    lock.current=true;setPending(r.id);say('');const url='/api/community/rooms/'+encodeURIComponent(r.id);
    try{
-     const fresh=await api(url);if(!mounted.current)return;
+     const fresh=await api(url,{actorId:user.id});if(!mounted.current)return;
      const need=roomIntent(fresh);
      if(desired==='leave'&&(need!==roomIntent(r)||!['queued','matching'].includes(need))){say('牌桌状态已变化，请确认当前位置。');return}
      if(desired!=='leave'&&need!==desired){if(fresh.seated||fresh.position>0){view(fresh,node);return}say('牌桌状态刚刚变化，请按最新状态选择。');return}
      const verb=desired==='leave'?'leave':'join';
      if(!fresh.valid_actions?.includes(verb)){say('当前不能执行此操作，请刷新牌桌。');return}
-     const out=await api(url+'/action',{method:'POST',body:{action:verb,membership_intent:membershipIntent(verb,need),version:fresh.version,round_id:fresh.round_id,stage:fresh.stage,deal_round:fresh.deal_round}});
+     const out=await api(url+'/action',{method:'POST',actorId:user.id,body:{action:verb,membership_intent:membershipIntent(verb,need),version:fresh.version,round_id:fresh.round_id,stage:fresh.stage,deal_round:fresh.deal_round}});
      if(!mounted.current)return;
      if(verb==='leave')say('已退出匹配或候场。');
      else {if(out.position>0)say('已排到第 '+out.position+' 位。');view(out,node)}

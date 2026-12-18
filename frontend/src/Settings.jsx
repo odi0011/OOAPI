@@ -185,7 +185,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
     finally { setSaving(false); }
   }
   const sections = [
-    ...(user?.role === 'superadmin' ? [{ key: 'game', label: '游戏设置', icon: <AppstoreOutlined aria-hidden />, children: <CommunitySettings /> }] : []),
+    ...(user?.role === 'superadmin' ? [{ key: 'game', label: '游戏设置', icon: <AppstoreOutlined aria-hidden />, children: <CommunitySettings key={user.id} actorId={user.id} /> }] : []),
     { key: 'checkin', label: '定时签到', icon: <CalendarOutlined aria-hidden />, children: <TaskRule kind="checkin" /> },
     { key: 'test', label: '定时测试', icon: <ClockCircleOutlined aria-hidden />, children: <TaskRule kind="test" /> },
     { key: 'general', label: '测试设置', icon: <ThunderboltOutlined aria-hidden />, children: <Testing apps={apps} /> },
