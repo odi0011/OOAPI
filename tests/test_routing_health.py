@@ -67,3 +67,14 @@ class Routing(unittest.TestCase):
             self.assertEqual(self.first(strategy='smart'),1)
             self.h.deny_channel(1,self.scope)
             self.assertEqual(self.first(strategy='smart'),2)
+
+    def test_context_and_affinity(self):
+        def meta(m):
+            return {"model":{"_native":"original","context_length":m["account_id"]*100}}
+        with patch.object(pricing,"member_catalog",side_effect=meta):
+            self.assertEqual(self.first(input_estimate=150),2)
+            with self.assertRaises(router.GatewayError):
+                self.first(input_estimate=201)
+            self.assertEqual(self.first(strategy="smart",affinity=2),2)
+            self.h.deny_channel(2,self.scope)
+            self.assertEqual(self.first(strategy="smart",affinity=2),1)

@@ -155,7 +155,7 @@ def directory(accounts: list[dict[str, Any]], cached: dict[int, list[dict[str, A
             return
         entry['aliases'].append({
             'account_id': account['id'], 'account_name': account['name'], 'app': account['app'],
-            'native_id': native, **channel(account['app'],native), 'display_name': meta.get('name') or native,
+            'native_id': native, 'context_length': meta.get('context_length'), 'max_output': meta.get('max_output_tokens'), **channel(account['app'],native), 'display_name': meta.get('name') or native,
             'multiplier': meta.get('multiplier'), 'capability': capability(public, account['app']),
         })
 

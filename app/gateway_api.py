@@ -302,7 +302,10 @@ def _scope(req):
     tools = bool(req.tools or any(m.get('role')=='tool' or m.get('tool_calls') for m in req.messages))
     effort = req.extra.get("reasoning_effort") or req.extra.get("thinking", {}).get("type") or ""
     has_results = any(turn.get('role') == 'tool' for turn in req.messages)
-    return (req.protocol, bool(req.stream), req.model, tools, effort, has_results)
+    vision = any(isinstance(m.get('content'),list) and any(
+        isinstance(x,dict) and x.get('type')=='image_url' for x in m['content']) for m in req.messages)
+    return (req.protocol, bool(req.stream), req.model, tools, effort, has_results, vision,
+            req.extra.get('parallel_tool_calls'), req.extra.get('thinking',{}).get('type'))
 
 
 def _note_rejection(aid, req, exc):
@@ -369,7 +372,10 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
     # Resolve opaque IDs from the native directory even for the first request
     # after a restart. Explicit routes never depend on a directory refresh.
     tools = req.tools or any(turn.get('tool_calls') or turn.get('role') == 'tool' for turn in req.messages)
-    allowed = {*db.RELAY_APPS,'workbuddy','workbuddy_ai','codebuddy_ai'} if tools or req.extra else None
+    advanced = {*db.RELAY_APPS,'workbuddy','workbuddy_ai','codebuddy_ai'}
+    allowed = advanced if tools or req.extra or req.tool_choice else None
+    if _scope(req)[6]:
+        allowed = advanced if allowed else advanced | {'trae','trae_global'}
     missing = [m['account_id'] for m in group['members'] if m['enabled'] and not m.get('model_routes')
                and (not allowed or m['app'] in allowed) and chat.cached_model_ids(m['account_id']) is None]
     if missing:
@@ -384,6 +390,9 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
     return await asyncio.to_thread(router.select_candidates, key['group_id'], trace=key["_route"]["steps"],
                                    affinity=preferred if expires > time.monotonic() else None, model=req.model,
                                    strategy=key['group_strategy'], key_prefs=key.get('model_price_prefs'),
+                                   input_estimate=0 if _scope(req)[6] else proto.estimate_tokens(json.dumps(
+                                       [req.messages,req.tools],ensure_ascii=False)),
+                                   output_limit=req.max_tokens or 0,
                                    allowed_apps=allowed, scope=_scope(req))
 
 
@@ -876,6 +885,10 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                 raise ValueError('输出 Token 上限应为正整数')
             proto.validate_tools(canonical.messages)
             canonical.extra = registry.reasoning_options(canonical.model, body)
+            if "parallel_tool_calls" in body and canonical.tools:
+                if type(body["parallel_tool_calls"]) is not bool:
+                    raise ValueError("parallel_tool_calls 必须是布尔值")
+                canonical.extra["parallel_tool_calls"] = body["parallel_tool_calls"]
         except ValueError as exc:
             raise router.GatewayError(str(exc), status_code=400, code="invalid_request") from None
 

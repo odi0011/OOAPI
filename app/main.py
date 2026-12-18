@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import notices, test_feed, auth, chat, db, gateway_api, gateway_db, gateway_router, login, model_registry, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
+from . import route_checks, notices, test_feed, auth, chat, db, gateway_api, gateway_db, gateway_router, login, model_registry, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,7 +38,9 @@ STATIC_DIR = BASE_DIR / "static"
 async def lifespan(_app: FastAPI):
     db.init_db()
     notices.init()
+    route_checks.init()
     gateway_db.ensure_tables()
+    route_checks.restore()
     platform_db.ensure_tables()
     auth.ensure_env_superadmin()
     test_feed.bind(asyncio.get_running_loop())
@@ -1479,6 +1481,30 @@ def api_pricing_adapters(
         item['price_source'] = sources.get(mid) or sources.get(mid.lower()) or (
             'deepseek' if mid in pricing.official_rates.BASE else 'fallback')
     return {'items':items}
+
+
+@app.get("/api/route-checks")
+def route_matrix(refresh: bool = False, user: dict = Depends(auth.require_permission("settings:manage"))):
+    if user["role"] != "superadmin":
+        raise HTTPException(403, "仅限超级管理员")
+    return route_checks.matrix(api_pricing_adapters(refresh,user)["items"])
+
+
+@app.post("/api/route-checks")
+async def route_test(body: dict, user: dict = Depends(auth.require_permission("settings:manage"))):
+    if user["role"] != "superadmin":
+        raise HTTPException(403, "仅限超级管理员")
+    directory = await asyncio.to_thread(api_pricing_adapters,False,user)
+    for item in directory["items"]:
+        if item["model_id"] != body.get("model"):
+            continue
+        for a in item["aliases"]:
+            if a["account_id"] == body.get("aid") and a["native_id"] == body.get("native"):
+                try:
+                    return await route_checks.run(a["account_id"],a["app"],a["native_id"],item["model_id"],body.get("scenario"))
+                except ValueError as exc:
+                    raise HTTPException(400,str(exc)) from None
+    raise HTTPException(404,"请刷新渠道目录")
 
 
 @app.post("/api/pricing/sync")

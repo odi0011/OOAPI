@@ -280,7 +280,7 @@ def select_candidates(
     strategy: str | None = None,
     key_prefs: dict[str, int] | None = None,
     allowed_apps: set[str] | None = None,
-    scope: tuple | None = None, affinity=None, trace=None,
+    scope: tuple | None = None, affinity=None, trace=None, input_estimate=0, output_limit=0,
 ) -> list[dict[str, Any]]:
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
@@ -299,7 +299,7 @@ def select_candidates(
         raise GatewayError("该分组尚未绑定任何可用上游账户", status_code=503, code="no_group_members")
 
     # Explicit administrator mappings remain authoritative even on a cold cache.
-    confirmed, unknown = [], []
+    confirmed, unknown, oversized = [], [], []
     for m in members:
         if not target_model:
             confirmed.append(m)
@@ -311,12 +311,21 @@ def select_candidates(
         cmap = pricing.member_catalog(m)
         meta = cmap.get(raw_model) or next((v for k,v in cmap.items() if k.lower() == target_model), None)
         if meta:
+            context, maximum = meta.get('context_length'), meta.get('max_output_tokens')
+            if ((type(context) is int and 0 < context < input_estimate) or
+                    (type(maximum) is int and 0 < maximum < output_limit)):
+                oversized.append(m)
+                if trace is not None:
+                    trace.append(dict(account=aid, reason="超出目录长度限制"))
+                continue
             m['upstream_model'] = meta['_native']
             m['_multiplier'] = meta.get('multiplier')
             confirmed.append(m)
 
     # A failed catalogue refresh must never displace known compatible routes,
     # even when a stale key preference or lower reference price points there.
+    if not confirmed and not unknown and oversized:
+        raise GatewayError("请求超过当前分组模型目录的输入或输出限制",status_code=400,code="context_length_exceeded")
     if not confirmed and not unknown:
         raise GatewayError('分组内没有支持该模型的账户', status_code=404, code='model_not_found')
     def note(member, reason):
