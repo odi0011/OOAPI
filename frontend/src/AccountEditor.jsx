@@ -64,23 +64,11 @@ function SiteField() {
 }
 
 function ProxyField({ proxies = [], app, isNew = false }) {
-  const isInternational = app?.region === '国际';
-  return <>
-    {isNew && isInternational && (
-      <Alert
-        type="info"
-        showIcon
-        style={{ marginBottom: 14 }}
-        message="国际版应用代理提示"
-        description={proxies.length
-          ? '检测到该应用为国际版，如需经代理访问请在下方选择代理节点；不选则默认直连。'
-          : '检测到该应用为国际版，当前暂未配置代理（将直连访问）；如需代理请先在「设置 → 代理设置」中添加。'}
-      />
-    )}
-    <Form.Item label="代理节点" name="proxy_id" tooltip="从「设置 → 代理设置」维护的代理池中选择；留空即直连">
-      <ProxySelect proxies={proxies} aria-label="代理节点" />
-    </Form.Item>
-  </>;
+  const required = isNew && app?.region === '国际';
+  return <Form.Item label="代理节点" name="proxy_id"
+    rules={required ? [{required:true,message:proxies.length?'请选择代理节点':'暂无可用节点，请联系超管配置代理'}] : []}>
+    <ProxySelect proxies={proxies} aria-label="代理节点" placeholder={required?'请选择代理节点':'不选即直连'} />
+  </Form.Item>;
 }
 
 function ManualFields({ app, account, proxies }) {
@@ -195,6 +183,8 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   const oauth = app?.login_mode === 'qr' || app?.login_mode === 'callback';
   const manual = mode === 'manual' || manualOnly;
   const relayKey = relay && mode === 'relay-key';
+  const selectedProxy = Form.useWatch('proxy_id', form);
+  const needsProxy = !account && app?.region === '国际' && !session;
   const finished = useRef(false);
   const carried = useRef(null);
   const savedRef = useRef(onSaved);
@@ -222,7 +212,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
       form.setFieldsValue({
         name: '',
         base_url: next.default_base_url || '',
-        proxy_id: '',
+        proxy_id: next.region === '国际' ? proxies[0]?.id || '' : '',
       });
     });
   }
@@ -416,7 +406,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
             {canGoBack ? '返回' : '取消'}
           </Button>
           {(!waiting || session.mode === 'callback') && (
-            <Button type="primary" loading={busy} onClick={form.submit}
+            <Button type="primary" loading={busy} disabled={needsProxy && !proxies.some(p=>p.id===selectedProxy)} onClick={form.submit}
               icon={primary === '一键登录' && sm ? <LoginOutlined aria-hidden /> : undefined}>
               {primary}
             </Button>
@@ -481,7 +471,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
           initialValues={{
             name: account?.name,
             base_url: account?.profile?.base_url || app?.default_base_url || '',
-            proxy_id: account?.profile?.proxy_id || '',
+            proxy_id: account?.profile?.proxy_id || (!account && app?.region==='国际' ? proxies[0]?.id : '') || '',
           }}
           onFinish={submit} scrollToFirstError={{ focus: true }} 
           disabled={busy} preserve={false} requiredMark={false} autoComplete="off">

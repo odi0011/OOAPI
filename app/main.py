@@ -100,6 +100,11 @@ class AccountPatch(BaseModel):
     proxy_url: str | None = None
 
 
+def _require_new_proxy(app_id, proxy_id):
+    if providers.APPS.get(app_id, {}).get("region") == "国际" and not db.find_proxy(db.load_settings(), (proxy_id or "").strip()):
+        raise _input_error("国际版应用请选择有效代理节点", "proxy_id")
+
+
 def _apply_account_proxy(
     profile: dict[str, Any],
     proxy_mode: str | None,
@@ -727,6 +732,7 @@ def api_create_account(
     if (body.proxy_url or body.proxy_mode == 'custom') and not auth.has_permission(_user, 'settings:manage'):
         raise _input_error("请选择已配置的代理节点", "proxy_id")
     app_id = body.app.strip()
+    _require_new_proxy(app_id, body.proxy_id)
     if app_id not in providers.APPS:
         raise HTTPException(status_code=400, detail="不支持的应用")
     name = body.name.strip()
@@ -1080,6 +1086,7 @@ def api_login_start(
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
 ) -> dict[str, Any]:
     app_id = body.app.strip()
+    _require_new_proxy(app_id, body.proxy_id)
     if app_id not in providers.APPS:
         raise HTTPException(status_code=400, detail="不支持的应用")
     if providers.APPS[app_id].get("login_mode") == "relay":
