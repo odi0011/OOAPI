@@ -1702,6 +1702,8 @@ def api_delete_price(
     return {"ok": True}
 
 
+from . import community_api
+app.include_router(community_api.router)
 app.include_router(platform_api.router)
 
 
@@ -1974,6 +1976,7 @@ SPA_ROUTES = frozenset({
     "/profile",
     "/keys",
     "/logs",
+    "/community",
     "/redeem",
     "/admin/settings",
     "/admin/groups",

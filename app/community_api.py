@@ -1,0 +1,283 @@
+"""Authenticated community arcade. Free play points live in their own SQLite file."""
+import hashlib
+import hmac
+import json
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager, closing
+from datetime import datetime, timedelta
+from fastapi import APIRouter, Body, Depends, HTTPException, Response
+from . import auth, db
+from . import community_games as g
+
+router=APIRouter(prefix="/api/community")
+_init_lock=threading.Lock()
+_initialized=None
+_cache_lock=threading.Lock()
+_rank_cache=(None,None,0,[])
+
+def schema(c):
+    c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS people(uid INTEGER PRIMARY KEY,balance INTEGER NOT NULL DEFAULT 1000 CHECK(balance>=0),checkin TEXT NOT NULL DEFAULT '',relief TEXT NOT NULL DEFAULT '');
+    CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+    """)
+    for key,val in (("salt",secrets.token_hex(32)),("room",json.dumps(g.fresh())),("cfg",json.dumps(g.DEFAULT_CFG))):
+        c.execute("INSERT OR IGNORE INTO kv VALUES(?,?)",(key,val))
+    c.commit()
+
+@contextmanager
+def session():
+    global _initialized
+    path=db.DATA_DIR/"community.sqlite"
+    c=sqlite3.connect(path,timeout=2)
+    c.row_factory=sqlite3.Row
+    try:
+        with _init_lock:
+            if _initialized!=path:
+                schema(c);_initialized=path
+        c.execute("BEGIN IMMEDIATE")
+        yield c
+        c.commit()
+    except sqlite3.OperationalError as e:
+        if "locked" in str(e).lower():raise HTTPException(503,"牌桌忙，请稍后重试") from None
+        raise
+    finally:c.close()
+
+def val(c,k):
+    return c.execute("SELECT v FROM kv WHERE k=?",(k,)).fetchone()[0]
+
+def save(c,k,v):
+    c.execute("UPDATE kv SET v=? WHERE k=?",(json.dumps(v,ensure_ascii=False),k))
+
+def person(c,uid):
+    r=c.execute("SELECT * FROM people WHERE uid=?",(uid,)).fetchone()
+    if r is None:
+        c.execute("INSERT INTO people(uid) VALUES(?)",(uid,))
+        return person(c,uid)
+    return r
+
+def alias(salt,uid,day):
+    code=hmac.new(salt.encode(),f"{day}:{uid}".encode(),hashlib.sha256).hexdigest()[:8].upper()
+    return "牌友·"+code
+
+def advance(c,s,now,cfg):
+    """Advance server deadlines on access; state + settlement are serialized atomically."""
+    for _ in range(500):
+        changed=False
+        if s["phase"]=="cooldown" and s["deadline"]<=now:
+            old=s;seq=old["version"];rnd=old["round_id"]
+            keep={k:old[k] for k in ("seen","queue")}
+            s.clear();s.update(g.fresh());s.update(keep,version=seq,round_id=rnd)
+            changed=True
+        if s["phase"]=="waiting":
+            seats=s["seats"][:]
+            s["seats"]=[u for u in seats if s["seen"].get(str(u),0)>now-75]
+            changed |= s["seats"]!=seats
+            if not s["seats"]:s["matched_at"]=0
+        queue=s["queue"][:]
+        s["queue"]=[u for u in queue if s["seen"].get(str(u),0)>now-75]
+        changed |= s["queue"]!=queue and s["phase"]=="waiting"
+        if s["phase"]=="waiting":
+            while s["queue"] and len(s["seats"])<3:
+                s["seats"].append(s["queue"].pop(0));changed=True
+            if s["seats"] and not s.get("matched_at"):s["matched_at"]=now;changed=True
+            if s["seats"] and (len(s["seats"])==3 or (cfg["enabled"] and now>=s["matched_at"]+cfg["fill_seconds"])):
+                balances=[person(c,u)["balance"] for u in s["seats"]]
+                avg=sum(balances)//len(balances); names=g.RNG.sample(cfg["names"],min(len(cfg["names"]),2))
+                while len(s["seats"])<3:
+                    s["seats"].append(-len(s["seats"])-1)
+                    balances.append(g.RNG.randint(int(avg*.8),int(avg*1.2)))
+                g.start(s,now,cfg,balances,names);changed=True
+        elif s["phase"]=="playing":
+            when=s["deadline"]
+            if s.get("bot_at"):when=min(when,s["bot_at"])
+            if now>=when and g.tick(s,when,cfg):
+                changed=True
+                if s["phase"]=="cooldown":
+                    diffs=g.payouts(s);s["settlement"]=diffs
+                    for u,diff in zip(s["seats"],diffs):
+                        if u>0:c.execute("UPDATE people SET balance=balance+? WHERE uid=?",(diff,u))
+        retained={str(u) for u in s["queue"]+s["seats"] if u>0}
+        s["seen"]={k:v for k,v in s["seen"].items() if k in retained}
+        if changed:s["version"]+=1
+        else:break
+
+def roomscope(c,uid,now,watch=False):
+    cfg=json.loads(val(c,"cfg"));s=json.loads(val(c,"room"))
+    orig=json.dumps(s)
+    advance(c,s,now,cfg)
+    if watch and uid in s["queue"]+s["seats"] and now-s["seen"].get(str(uid),0)>=10:
+        s["seen"][str(uid)]=now
+    if json.dumps(s)!=orig:save(c,"room",s)
+    return s,cfg
+
+def summary(s,cfg,uid,now):
+    playing=s["phase"]=="playing";match=s.get("matched_at") or 0
+    return dict(id="ddz",phase=s["phase"],occupied=len(s["seats"]),capacity=3,queued=len(s["queue"]),
+        cooldown_until=s["deadline"] if s["phase"]=="cooldown" else 0,
+        position=s["queue"].index(uid)+1 if uid in s["queue"] else 0,
+        seated=uid in s["seats"] and s["phase"]!="cooldown",robots=sum(u<0 for u in s["seats"]),
+        bot_enabled=cfg["enabled"],fill_seconds=cfg["fill_seconds"],matched_at=match,
+        bot_fill_at=match+cfg["fill_seconds"] if cfg["enabled"] and match and not playing and s["phase"]=="waiting" else 0)
+
+def project(c,s,cfg,uid,now):
+    salt=val(c,"salt");day=db.today_str()
+    p=person(c,uid);detail=s["phase"]!="waiting"
+    stage=s["stage"];show=stage in ("double","play","settling","done")
+    players=[]; bots=0;settled=[];hand=[]
+    for i,u in enumerate(s["seats"]):
+        if u<0:
+            name=s["botnames"][bots%len(s["botnames"])];bots+=1
+        else:name=alias(salt,u,day)
+        cards=s["hands"][i] if detail else []
+        if stage=="deal":cards=sorted(s["fullhands"][i][:6*s["deal_round"]])
+        if u==uid:hand=cards
+        delta=s["settlement"][i] if stage=="done" else 0
+        balance=s["balances"][i]+delta if u<0 else person(c,u)["balance"]
+        players.append(dict(name=name,seat=i,mine=u==uid,bot=u<0,role=(("landlord" if i==s["landlord"] else "farmer") if show else ""),
+            count=len(cards),auto=detail and s["auto"][i],revealed=detail and s["public"][i],
+            public_hand=cards if detail and s["public"][i] else [],played=s["played"][i] if detail else [],
+            label=s["label"][i] if detail else "",mult=s["doubles"][i] if detail else 0,
+            balance=balance,tier=g.tier(balance)))
+        if stage=="done":settled.append(dict(seat=i,name=name,mine=u==uid,delta=delta,balance=balance))
+    opts=g.valid(s,uid)
+    if uid in s["queue"] or (s["phase"]=="waiting" and uid in s["seats"]):opts+=["leave"]
+    elif uid not in s["seats"] or s["phase"]=="cooldown":opts+=["join"]
+    return dict(**summary(s,cfg,uid,now),now=now,version=s["version"],round_id=s.get("round_id",0),
+        stage=stage or "waiting",turn=s["turn"],deadline=s["deadline"],deal_round=s.get("deal_round",0),
+        players=players,hand=hand,hint_cards=g.suggested(s,s["turn"]) if "play" in opts else [],kitty=s.get("kitty",[]) if show else [],
+        table_cards=s["table_cards"],last_actor=s["last_actor"],valid_actions=opts,
+        result=s["result"] if stage=="done" else "",balance=p["balance"],tier=g.tier(p["balance"]),
+        multiplier=s.get("multiplier",15),bombs=s.get("bombs",0),settlement=settled,
+        my_delta=next((x["delta"] for x in settled if x["mine"]),0))
+
+_own_cache={}
+_own_lock=threading.Lock()
+
+
+def own_tokens(uid,day):
+    # Only the caller can see this aggregate. Bound and expire per-worker cache.
+    key=(db.DB_PATH,day,uid)
+    with _own_lock:
+        hit=_own_cache.get(key)
+        if hit and time.monotonic()-hit[0]<20:return hit[1]
+        end=(datetime.fromisoformat(day)+timedelta(days=1)).date().isoformat()
+        with closing(sqlite3.connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as c:
+            total=c.execute("""SELECT coalesce(sum(prompt_tokens+completion_tokens),0)
+             FROM gateway_usage_logs WHERE user_id=? AND created_at>=? AND created_at<?
+             AND status_code BETWEEN 200 AND 299 AND error=''""",(uid,day,end)).fetchone()[0]
+        if len(_own_cache)>=512:_own_cache.clear()
+        _own_cache[key]=(time.monotonic(),total)
+        return total
+
+
+def personal_tokens(ret,uid):
+    for pl in ret["players"]:
+        if pl["mine"]:pl["tokens"]=own_tokens(uid,db.today_str())
+    return ret
+
+
+def day_leaders(day):
+    global _rank_cache
+    with _cache_lock:
+        key,dt,stamp,cached=_rank_cache
+        if key==db.DB_PATH and dt==day and time.monotonic()-stamp<15:return cached
+        end=(datetime.fromisoformat(day)+timedelta(days=1)).date().isoformat()
+        with closing(sqlite3.connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as c:
+            rows=c.execute("""SELECT user_id,sum(prompt_tokens+completion_tokens) AS n FROM gateway_usage_logs
+            WHERE created_at>=? AND created_at<? AND user_id IS NOT NULL AND user_id>0
+            AND status_code BETWEEN 200 AND 299 AND error='' GROUP BY user_id HAVING n>0
+            ORDER BY n DESC,user_id ASC LIMIT 20""",(day,end)).fetchall()
+        _rank_cache=db.DB_PATH,day,time.monotonic(),rows
+        return rows
+
+def header(resp):
+    resp.headers["Cache-Control"]="private, no-store"
+
+@router.get("/lobby")
+def lobby(response:Response,user=Depends(auth.get_current_user)):
+    header(response);uid=user["id"];now=time.time();day=db.today_str()
+    rows=day_leaders(day)
+    with session() as c:
+        s,cfg=roomscope(c,uid,now,True);p=person(c,uid);salt=val(c,"salt")
+        return dict(now=now,date=day,timezone="Asia/Shanghai",balance=p["balance"],tier=g.tier(p["balance"]),
+            can_checkin=p["checkin"]!=day,can_relief=p["relief"]!=day and p["balance"]<100,
+            rooms=[summary(s,cfg,uid,now)],leaders=[dict(rank=i+1,name=alias(salt,u,day),mine=u==uid,tokens=n) for i,(u,n) in enumerate(rows)])
+
+@router.get("/rooms/ddz")
+def room(response:Response,user=Depends(auth.get_current_user)):
+    header(response);uid=user["id"];now=time.time()
+    with session() as c:
+        s,cfg=roomscope(c,uid,now,True);ret=project(c,s,cfg,uid,now)
+    return personal_tokens(ret,uid)
+
+@router.post("/rooms/ddz/action")
+def action(response:Response,body:dict=Body(...),user=Depends(auth.get_current_user)):
+    header(response);uid=user["id"];now=time.time();err=None
+    with session() as c:
+        s,cfg=roomscope(c,uid,now,True);p=person(c,uid)
+        name=body.get("action")
+        matching=(body.get("round_id")==s.get("round_id",0) and body.get("stage")==s["stage"])
+        simultaneous=(name in ("double0","double2","double4") and s["stage"]=="double")
+        simultaneous|=(name=="reveal" and s["stage"]=="deal" and body.get("deal_round")==s["deal_round"])
+        membership=name in ("join","leave")
+        if not membership and not (matching and simultaneous) and (type(body.get("version"))!=int or body["version"]!=s["version"]):
+            err=HTTPException(409,"牌桌已更新，请按新牌局重试")
+        else:
+            try:
+                if name=="join":
+                    if uid not in s["queue"] and (uid not in s["seats"] or s["phase"]=="cooldown"):
+                        if p["balance"]<1:raise g.Illegal("欢乐币不足，请先领取免费救济")
+                        if len(s["queue"])>=128:raise g.Illegal("等候队列已满")
+                        s["queue"].append(uid);s["seen"][str(uid)]=now
+                elif name=="leave":
+                    if uid in s["queue"]:s["queue"].remove(uid)
+                    elif s["phase"]=="waiting" and uid in s["seats"]:s["seats"].remove(uid)
+                    elif uid in s["seats"] and s["phase"]=="playing":raise g.Illegal("本局已开始，可开启托管")
+                else:
+                    cards=body.get("cards",[])
+                    if not isinstance(name,str) or not isinstance(cards,list) or len(cards)>20 or any(type(x)!=int for x in cards):raise g.Illegal("动作格式不正确")
+                    if uid not in s["seats"]:raise g.Illegal("不在牌桌中")
+                    g.act(s,uid,name,now,cfg,cards)
+                if not membership:s["version"]+=1
+                advance(c,s,now,cfg);save(c,"room",s)
+            except g.Illegal as e:err=HTTPException(400,str(e))
+        ret=project(c,s,cfg,uid,now)
+    if err:raise err
+    return personal_tokens(ret,uid)
+
+@router.post("/rewards/{kind}")
+def reward(kind:str,response:Response,user=Depends(auth.get_current_user)):
+    header(response);uid=user["id"];day=db.today_str()
+    with session() as c:
+        p=person(c,uid)
+        if kind=="checkin" and p["checkin"]!=day: c.execute("UPDATE people SET balance=balance+100,checkin=? WHERE uid=?",(day,uid))
+        elif kind=="relief" and p["relief"]!=day and p["balance"]<100:c.execute("UPDATE people SET balance=balance+500,relief=? WHERE uid=?",(day,uid))
+        else:raise HTTPException(400,"已领取或不符合领取条件")
+        n=person(c,uid)["balance"];return dict(balance=n,tier=g.tier(n))
+
+def admin(user=Depends(auth.get_current_user)):
+    if user["role"]!="superadmin":raise HTTPException(403,"仅超级管理员可操作")
+    return user
+
+@router.get("/settings")
+def settings(response:Response,_=Depends(admin)):
+    header(response)
+    with session() as c:return json.loads(val(c,"cfg"))
+
+@router.put("/settings")
+def config(response:Response,body:dict=Body(...),_=Depends(admin)):
+    header(response)
+    if set(body)!=set(g.DEFAULT_CFG) or type(body["enabled"])!=bool:raise HTTPException(422,"配置字段无效")
+    for key,lo,hi in (("fill_seconds",5,60),("bot_min_ms",400,5000),("bot_max_ms",400,5000)):
+        if type(body[key])!=int or not lo<=body[key]<=hi:raise HTTPException(422,"等待时间或行动延迟超出范围")
+    if body["bot_max_ms"]<body["bot_min_ms"]:raise HTTPException(422,"最大延迟不能小于最小延迟")
+    names=body["names"]
+    if not isinstance(names,list) or not 2<=len(names)<=32 or not all(isinstance(n,str) and 1<=len(n.strip())<=12 and n.isprintable() for n in names):raise HTTPException(422,"请填写2至32个昵称，每个不超过12字")
+    body["names"]=list(dict.fromkeys(n.strip() for n in names))
+    if len(body["names"])<2:raise HTTPException(422,"昵称不能完全相同")
+    with session() as c:save(c,"cfg",body)
+    return body

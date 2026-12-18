@@ -1,0 +1,147 @@
+"""Isolated HTTP contract and rules tests (no live wallet, network or players)."""
+import concurrent.futures
+import multiprocessing
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+from fastapi import Depends, FastAPI, Header
+from fastapi.testclient import TestClient
+from app import auth, db, community_api as api, community_games as g
+
+
+def _worker(person_id,output):
+    # Forked workers each lazily initialize SQLite, like a rolling deployment.
+    try:
+        with api.session() as conn:
+            person=api.person(conn,person_id)
+            if person["checkin"]=="":
+                conn.execute("UPDATE people SET balance=balance+100,checkin='test' WHERE uid=?",(person_id,))
+        output.put("ok")
+    except Exception as exc:output.put(type(exc).__name__+": "+str(exc))
+
+
+class Arcade(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        data=Path(temp.name)
+        for attr,v in (("DATA_DIR",data),("DB_PATH",data/"panel.db")):
+            p=patch.object(db,attr,v);p.start();self.addCleanup(p.stop)
+        with closing(sqlite3.connect(db.DB_PATH)) as c:
+            c.execute("CREATE TABLE gateway_usage_logs(user_id,prompt_tokens,completion_tokens,created_at,status_code,error)")
+            today=db.today_str()+" 00:00:00"
+            c.executemany("INSERT INTO gateway_usage_logs VALUES(?,?,?,?,?,?)",[(2,5,6,today,200,""),(3,10,20,today,200,""),(4,20,20,today,429,"x"),(5,80,1,"2005-01-01",200,"")]);c.commit()
+        a=FastAPI();a.include_router(api.router)
+        def who(x_test_uid:int=Header(0)):
+            from fastapi import HTTPException
+            if not x_test_uid:raise HTTPException(401)
+            return {"id":x_test_uid,"role":"superadmin" if x_test_uid==99 else "user"}
+        a.dependency_overrides[auth.get_current_user]=who
+        self.client=TestClient(a);self.addCleanup(self.client.close)
+        self.clock=1000000000
+        fake=patch.object(api,"time",wraps=api.time);self.fake=fake.start();self.fake.time.side_effect=lambda:self.clock;self.addCleanup(fake.stop)
+    def q(self,uid=1,path="rooms/ddz",method="GET",body=None):
+        return self.client.request(method,"/api/community/"+path,json=body,headers={"x-test-uid":str(uid)})
+    def act(self,uid,name,data=None):
+        r=self.q(uid).json()
+        return self.q(uid,"rooms/ddz/action","POST",dict(version=r["version"],action=name,**(data or {})))
+    def test_private_leaderboard(self):
+        self.assertEqual(self.q(0,"lobby").status_code,401)
+        r=self.q(2,"lobby")
+        self.assertIn("no-store",r.headers["Cache-Control"])
+        a=r.json()["leaders"]
+        self.assertEqual([p["tokens"] for p in a],[30,11]);self.assertTrue(a[1]["mine"])
+        self.assertEqual(set(a[0]),{"rank","tokens","mine","name"})
+    def test_rewards_are_once_and_separate(self):
+        def collect(_):return self.q(3,"rewards/checkin","POST",{}).status_code
+        with concurrent.futures.ThreadPoolExecutor(4) as pool: self.assertEqual(sorted(pool.map(collect,range(4))),[200,400,400,400])
+        self.assertEqual(self.q(3,"lobby").json()["balance"],1100)
+        self.assertEqual(self.q(3,"rewards/relief","POST",{}).status_code,400)
+        with closing(sqlite3.connect(db.DB_PATH)) as c:self.assertEqual(c.execute("SELECT name FROM sqlite_master").fetchall(),[("gateway_usage_logs",)])
+    def test_admin(self):
+        self.assertEqual(self.q(3,"settings").status_code,403)
+        cfg=self.q(99,"settings").json();cfg["bot_max_ms"]=1
+        self.assertEqual(self.q(99,"settings","PUT",cfg).status_code,422)
+        cfg.update(bot_max_ms=1400,enabled=False)
+        self.assertEqual(self.q(99,"settings","PUT",cfg).json()["enabled"],False)
+        self.act(1,"join");self.clock+=30
+        self.assertEqual(self.q().json()["phase"],"waiting")
+    def test_bot_match_and_cards(self):
+        self.act(2,"join")
+        self.clock+=14;self.assertEqual(self.q(2).json()["occupied"],1)
+        self.clock+=1;p=self.q(2).json();self.assertEqual((p["stage"],p["robots"],len(p["hand"])),("deal",2,6))
+        self.assertTrue(all(pl["role"]=="" and not pl["public_hand"] for pl in p["players"]))
+        me=next(pl for pl in p["players"] if pl["mine"]);self.assertEqual(me["tokens"],11)
+        self.assertEqual(self.q(9).json()["hand"],[])
+        self.assertTrue(all('tokens' not in x for x in self.q(9).json()["players"]))
+        self.act(2,"reveal");self.assertEqual(len(self.q(9).json()["players"][0]["public_hand"]),6)
+        self.clock+=2;self.assertEqual(len(self.q(2).json()["hand"]),12)
+        self.clock+=2;self.assertEqual(len(self.q(2).json()["hand"]),17)
+    def test_full_http_match_and_queue(self):
+        for uid in [1,2,3,4,5]:self.assertEqual(self.act(uid,"join").status_code,200)
+        self.assertEqual(self.q(4).json()["position"],1)
+        self.assertEqual(self.q(5).json()["position"],2)
+        self.assertEqual(self.act(5,"leave").json()["position"],0)
+        before=self.q(1).json()["version"]
+        self.act(1,"reveal")
+        self.assertEqual(self.q(2,"rooms/ddz/action","POST",dict(version=before,action="reveal")).status_code,409)
+        for _ in range(3):self.clock+=2;self.q()
+        r=self.q().json();self.assertEqual(r["stage"],"bid");caller=r["turn"]
+        self.act(caller+1,"call");seq=[g.order(caller),g.order(g.order(caller)),caller]
+        for i in seq:
+            self.assertEqual(self.q().json()["turn"],i);self.act(i+1,"no_rob")
+        for uid in (1,2,3):self.act(uid,"double0")
+        r=self.q().json();self.assertEqual(r["stage"],"play")
+        self.assertEqual(self.act(caller+1,"pass").status_code,400)
+        for n in range(270):
+            r=self.q().json()
+            if r["stage"]=="settling":break
+            uid=r["turn"]+1
+            p=self.q(uid).json();cards=p["hand"]
+            op="pass" if "pass" in p["valid_actions"] else "play"
+            self.assertEqual(self.act(uid,op,{"cards":[cards[0]]} if op=="play" else {}).status_code,200)
+        self.assertEqual(r["stage"],"settling");self.clock+=1
+        r=self.q().json();self.assertEqual(r["stage"],"done");sett=r["settlement"]
+        self.assertEqual(sum(p["delta"] for p in sett),0)
+        self.assertEqual(sum(p["balance"] for p in sett),3000)
+        balances=[self.q(u,"lobby").json()["balance"] for u in (1,2,3)]
+        self.assertEqual(balances,[p["balance"] for p in sett])
+        self.act(1,"join");self.clock+=20
+        r=self.q(4).json();self.assertEqual(r["phase"],"waiting")
+        self.assertTrue(r["players"][0]["mine"])
+    def test_card_table(self):
+        def make(ranks):
+            count={};cards=[]
+            for r in ranks:
+                k=count.get(r,0);count[r]=k+1;cards.append(r*4+k)
+            return cards
+        for ranks,kind in (([1],"single"),([2,2],"pair"),([1,1,1],"triple"),([1]*3+[3],"triple+4"),
+            ([1]*3+[3,3],"triple+5"),(list(range(5)),"chain1"),([1,1,2,2,3,3],"chain2"),([1]*3+[2]*3,"chain3"),
+            ([1]*3+[2]*3+[4,5],"plane1"),([1]*3+[2]*3+[4,4,5,5],"plane2"),([1]*4+[4,5],"quad+6"),([1]*4+[4,4,5,5],"quad+8")):
+            self.assertEqual(g.pattern(make(ranks))[0],kind)
+        self.assertIsNone(g.pattern(make([8,9,10,11,12])))
+        self.assertTrue(g.beats(g.pattern([52,53]),g.pattern([0,1,2,3])))
+    def test_timeout_payout_cap(self):
+        s=g.fresh();s["seats"]=[1,2,3];g.start(s,100,g.DEFAULT_CFG,[15,30,10],[])
+        s.update(landlord=1,winners=[0,2],multiplier=999,doubles=[1,2,4])
+        p=g.payouts(s);self.assertEqual(sum(p),0);self.assertEqual(p[1],-30)
+        s["winners"]=[1];self.assertEqual(g.payouts(s),[-15,25,-10])
+
+    def test_multiprocess_cold_start(self):
+        ctx=multiprocessing.get_context("fork");q=ctx.Queue()
+        workers=[ctx.Process(target=_worker,args=(2,q)) for _ in range(6)]
+        for w in workers:w.start()
+        for w in workers:w.join(8);self.assertEqual(w.exitcode,0)
+        self.assertEqual([q.get(timeout=2) for _ in workers],["ok"]*len(workers))
+        with api.session() as c:self.assertEqual(api.person(c,2)["balance"],1100)
+
+    def test_parallel_seats_and_double(self):
+        v=self.q().json()["version"]
+        def join(i):return self.q(i,"rooms/ddz/action","POST",dict(action="join",version=v)).status_code
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:self.assertEqual(list(pool.map(join,[1,2,3,4])),[200]*4)
+        r=self.q().json();self.assertEqual((r["occupied"],r["queued"],r["stage"]),(3,1,"deal"))
+        self.assertEqual(self.q(1,"rooms/ddz/action","POST",dict(action="join",version=v)).status_code,200)
+        self.assertEqual(self.q().json()["queued"],1)

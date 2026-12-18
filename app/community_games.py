@@ -1,0 +1,227 @@
+"""Three-player Dou Dizhu rules, independent of IO and API billing."""
+from collections import Counter
+from secrets import SystemRandom
+
+RNG = SystemRandom()
+TURN = 25
+COOLDOWN = 20
+GAMES = ("ddz",)
+
+
+class Illegal(ValueError):
+    pass
+
+
+def fresh():
+    return dict(phase="waiting", seats=[], queue=[], seen={}, version=0, deadline=0,
+                result="", turn=-1, stage="", last_actor=-1, table_cards=[], winners=[])
+
+
+def rank(card):
+    return card // 4 if card < 52 else card - 39
+
+
+def pattern(cards):
+    """Return (shape, unit count, comparison rank); straights stop at ace."""
+    counts = Counter(map(rank, cards))
+    ranks = sorted(counts)
+    n = len(cards)
+    if sorted(cards) == [52,53]: return ("rocket",1,15)
+    if len(ranks) == 1 and n in (1,2,3,4):
+        return ({1:"single",2:"pair",3:"triple",4:"bomb"}[n],1,ranks[0])
+    if n in (4,5) and sorted(counts.values()) in ([1,3],[2,3]):
+        return ("triple+"+str(n),1,next(k for k in ranks if counts[k]==3))
+    for width, start in ((1,5),(2,3),(3,2)):
+        if len(ranks)>=start and ranks[-1]<12 and ranks[-1]-ranks[0]+1==len(ranks) and all(counts[k]==width for k in ranks):
+            return ("chain"+str(width),len(ranks),ranks[-1])
+    if 4 in counts.values():
+        core=next(k for k in ranks if counts[k]==4)
+        if n==6 or (n==8 and sorted(counts.values())==[2,2,4]):
+            return ("quad+"+str(n),1,core)
+    for wing in (1,2):
+        units,rem=divmod(n,3+wing)
+        if rem or units<2: continue
+        for base in range(13-units):
+            core=set(range(base,base+units))
+            if not all(counts[k]==3 for k in core): continue
+            tail=[v for k,v in counts.items() if k not in core]
+            if (wing==1 and sum(tail)==units) or (wing==2 and tail==[2]*units):
+                return ("plane"+str(wing),units,base+units-1)
+    return None
+
+
+def beats(a,b):
+    if not a: return False
+    if not b: return True
+    if a[0]=="rocket": return b[0]!="rocket"
+    if a[0]=="bomb" and b[0] not in ("bomb","rocket"): return True
+    return a[:2]==b[:2] and a[2]>b[2]
+
+
+DEFAULT_CFG=dict(enabled=True,fill_seconds=15,bot_min_ms=900,bot_max_ms=2500,
+                 names=["栗子","白鹭","南桥","青团","云帆","阿橘"])
+TIERS=((0,"新星"),(1000,"青铜"),(3000,"白银"),(8000,"黄金"),(20000,"铂金"),(50000,"钻石"))
+
+def tier(amount):
+    return next(name for floor,name in reversed(TIERS) if amount>=floor)
+
+def order(seat):
+    return (seat-1)%3
+
+def deadline(s,now,seconds,cfg):
+    s["deadline"]=now+seconds
+    s["bot_at"]=0
+    if s["turn"]>=0 and (s["seats"][s["turn"]]<0 or s["auto"][s["turn"]]):
+        s["bot_at"]=now+RNG.uniform(cfg["bot_min_ms"]/1000,cfg["bot_max_ms"]/1000)
+
+def start(s,now,cfg,balances,botnames):
+    deck=list(range(54)); RNG.shuffle(deck)
+    first=RNG.randrange(3)
+    s.update(phase="playing",stage="deal",turn=-1,hands=[sorted(deck[i*17:(i+1)*17]) for i in range(3)],
+        fullhands=[deck[i*17:(i+1)*17] for i in range(3)],kitty=sorted(deck[51:]),landlord=-1,first=first,
+        deal_round=1,public=[False]*3,doubles=[0]*3,auto=[False]*3,played=[[] for _ in range(3)],
+        label=[""]*3,shown=[0]*3,plays=[0]*3,bombs=0,passed=0,table_cards=[],last_actor=-1,
+        multiplier=15,rob_left=[],bid_count=0,settlement=[],result="",winners=[],balances=balances,
+        botnames=botnames,round_id=s.get("round_id",0)+1)
+    deadline(s,now,2,cfg)
+
+def start_double(s,now,cfg):
+    s.update(stage="double",turn=-1)
+    deadline(s,now,5,cfg)
+
+def start_play(s,now,cfg):
+    s["doubles"]=[v or 1 for v in s["doubles"]]
+    seat=s["landlord"]
+    s.update(stage="play",turn=seat)
+    s["hands"][seat]=sorted(s["hands"][seat]+s["kitty"])
+    deadline(s,now,TURN,cfg)
+
+def valid(s,uid):
+    if s["phase"]!="playing" or uid not in s["seats"]: return []
+    i=s["seats"].index(uid); stage=s["stage"]
+    opts=["auto_off" if s["auto"][i] else "auto_on"] if stage!="settling" else []
+    if stage=="deal" and not s["public"][i]: opts+=["reveal"]
+    if stage=="double" and not s["doubles"][i]: opts+=["double0","double2","double4"]
+    if i!=s["turn"]: return opts
+    if stage=="bid": opts+=["call","decline"]
+    if stage=="rob": opts+=["rob","no_rob"]
+    if stage=="play":
+        opts+=["play"]+(["pass"] if s["table_cards"] else [])
+        if i==s["landlord"] and not s["plays"][i] and not s["public"][i]: opts+=["reveal"]
+    return opts
+
+def act(s,uid,action,now,cfg,cards=()):
+    i=s["seats"].index(uid)
+    if action not in valid(s,uid): raise Illegal("当前不能执行该操作")
+    if action.startswith("auto_"):
+        s["auto"][i]=action=="auto_on"
+        if i==s["turn"]:
+            s["bot_at"]=min(s["deadline"],now+1.2) if s["auto"][i] else 0
+        return
+    if action=="reveal":
+        bonus=5-s["deal_round"] if s["stage"]=="deal" else 2
+        s["public"][i]=True;s["multiplier"]*=bonus
+        s["label"][i]=f"明牌 ×{bonus}"
+        return
+    if action.startswith("double"):
+        v={"double0":1,"double2":2,"double4":4}[action]
+        s["doubles"][i]=v
+        s["label"][i]="不加倍" if v==1 else f"加倍 ×{v}"
+        if all(s["doubles"]):start_play(s,now,cfg)
+        return
+    if s["stage"]=="bid":
+        s["label"][i]="叫地主" if action=="call" else "不叫"
+        s["bid_count"]+=1
+        if action=="call":
+            s.update(stage="rob",landlord=i,rob_left=[order(i),order(order(i)),i],turn=order(i))
+        elif s["bid_count"]==3:
+            # No one called: redeal rather than forcing a landlord.
+            start(s,now,cfg,s["balances"],s["botnames"]);return
+        else:s["turn"]=order(i)
+        deadline(s,now,5,cfg);return
+    if s["stage"]=="rob":
+        s["rob_left"].pop(0)
+        s["label"][i]="抢地主" if action=="rob" else "不抢"
+        if action=="rob":
+            s["landlord"]=i;s["multiplier"]*=2
+        if s["rob_left"]:
+            s["turn"]=s["rob_left"][0];deadline(s,now,5,cfg)
+        else:start_double(s,now,cfg)
+        return
+    if action=="pass":
+        s["passed"]+=1
+        s["played"][i]=[];s["label"][i]="不出"
+        if s["passed"]==2:s.update(table_cards=[],passed=0)
+    elif action=="play":
+        hand=s["hands"][i]
+        if not cards or len(cards)>20 or len(set(cards))!=len(cards) or not all(type(c)==int and c in hand for c in cards):
+            raise Illegal("所选牌不在手中")
+        combo=pattern(cards)
+        if not beats(combo,pattern(s["table_cards"])):raise Illegal("牌型无效或未压过上一手")
+        if combo[0] in ("bomb","rocket"):s["bombs"]+=1;s["multiplier"]*=2
+        s.update(table_cards=sorted(cards),last_actor=i,passed=0)
+        s["played"][i]=sorted(cards);s["label"][i]="";s["plays"][i]+=1
+        s["hands"][i]=[c for c in hand if c not in cards]
+        if not s["hands"][i]:
+            l=s["landlord"];won=i==l
+            s["winners"]=[l] if won else [k for k in range(3) if k!=l]
+            s.update(stage="settling",turn=-1,result="地主获胜" if won else "农民获胜")
+            deadline(s,now,1,cfg);return
+    s["turn"]=order(i)
+    deadline(s,now,TURN,cfg)
+
+def suggested(s,i):
+    hand=s["hands"][i];last=pattern(s["table_cards"])
+    groups={}
+    for card in hand:groups.setdefault(rank(card),[]).append(card)
+    candidates=[]
+    if not last:
+        if pattern(hand):return hand[:]
+        # Lead longer straights instead of spending 20 turns playing singles.
+        for n in range(min(12,len(hand)),4,-1):
+            for k in range(13-n):
+                if all(r in groups for r in range(k,k+n)):return [groups[r][0] for r in range(k,k+n)]
+        return groups[min(groups)][:]
+    # Match shape cheaply; no enumeration of exponential subsets.
+    for g in groups.values():
+        for n in range(1,len(g)+1):candidates.append(g[:n])
+        for tail in groups.values():
+            if g is tail or len(g)<3:continue
+            candidates.extend([g[:3]+tail[:1],g[:3]+tail[:2]])
+    for width in (1,2,3):
+        units=last[1]
+        for k in range(13-units):
+            if all(len(groups.get(r,[]))>=width for r in range(k,k+units)):
+                candidates.append([c for r in range(k,k+units) for c in groups[r][:width]])
+    if 52 in hand and 53 in hand:candidates.append([52,53])
+    return next((c for c in candidates if beats(pattern(c),last)),[])
+
+def tick(s,now,cfg):
+    stage=s["stage"];t=s["turn"]
+    if stage=="deal" and now>=s["deadline"]:
+        if s["deal_round"]<3:s["deal_round"]+=1;deadline(s,now,2,cfg)
+        else:s.update(stage="bid",turn=s["first"]);deadline(s,now,5,cfg)
+    elif stage=="double" and now>=s["deadline"]:start_play(s,now,cfg)
+    elif stage=="settling" and now>=s["deadline"]:
+        s.update(phase="cooldown",stage="done",deadline=now+COOLDOWN)
+    elif t>=0 and (now>=s["deadline"] or 0<s["bot_at"]<=now):
+        realbot=s["seats"][t]<0 or s["auto"][t]
+        if stage=="bid":action="call" if realbot or s["bid_count"]==2 else "decline"
+        elif stage=="rob":action="rob" if realbot and RNG.randrange(4)==0 else "no_rob"
+        else:
+            cs=suggested(s,t) if realbot else ([] if s["table_cards"] else [s["hands"][t][0]])
+            act(s,s["seats"][t],"play" if cs else "pass",now,cfg,cs);return True
+        act(s,s["seats"][t],action,now,cfg)
+    else:return False
+    return True
+
+def payouts(s):
+    l=s["landlord"];fs=[i for i in range(3) if i!=l]
+    wants=[s["multiplier"]*s["doubles"][l]*s["doubles"][f] for f in fs]
+    d=[0,0,0]
+    if l in s["winners"]:
+        for f,w in zip(fs,wants):d[f]=-min(w,s["balances"][f]);d[l]-=d[f]
+    else:
+        pay=min(sum(wants),s["balances"][l])
+        d[l]=-pay;d[fs[0]]=pay*wants[0]//sum(wants);d[fs[1]]=pay-d[fs[0]]
+    return d

@@ -28,6 +28,7 @@ const Settings = lazyWithRetry(() => import('./Settings'));
 const ProfilePage = lazyWithRetry(() => import('./ProfilePage').then((m) => ({ default: m.ProfilePage })));
 const KeysPage = lazyWithRetry(() => import('./KeysPage').then((m) => ({ default: m.KeysPage })));
 const LogsPage = lazyWithRetry(() => import('./LogsPage').then((m) => ({ default: m.LogsPage })));
+const CommunityPage = lazyWithRetry(() => import('./CommunityPage'));
 const RedeemPage = lazyWithRetry(() => import('./RedeemPage').then((m) => ({ default: m.RedeemPage })));
 const AdminRedeemPage = lazyWithRetry(() => import('./AdminRedeemPage').then((m) => ({ default: m.AdminRedeemPage })));
 const AdminGroupsPage = lazyWithRetry(() => import('./AdminGroupsPage').then((m) => ({ default: m.AdminGroupsPage })));
@@ -73,6 +74,7 @@ const navIcons = {
       <path d="M8.5 15.9h4.5" />
     </NavIcon>
   ),
+  community: <NavIcon><path d="m4 8 8-5 8 5-8 5z M4 12l8 5 8-5 M4 16l8 5 8-5" /></NavIcon>,
   redeem: (
     <NavIcon>
       <rect x="3.5" y="9" width="17" height="4" rx="1.2" />
@@ -133,6 +135,7 @@ const pages = [
   { key: 'profile', icon: navIcons.profile, label: '个人中心' },
   { key: 'keys', icon: navIcons.keys, label: 'KEY 管理' },
   { key: 'logs', icon: navIcons.logs, label: '日志记录' },
+  { key: 'community', icon: navIcons.community, label: '社区中心' },
   { key: 'redeem', icon: navIcons.redeem, label: '兑换' },
 ];
 const adminPages = [
@@ -147,6 +150,7 @@ const PAGE_PATHS = {
   profile: '/profile',
   keys: '/keys',
   logs: '/logs',
+  community: '/community',
   redeem: '/redeem',
   'admin-settings': '/admin/settings',
   'admin-groups': '/admin/groups',
@@ -710,6 +714,7 @@ export default function ODAIApp() {
           )}
           {activePage === 'keys' && canManageKeys && <KeysPage icons={data?.settings?.model_icons} isSuperadmin={isSuperadmin} />}
           {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
+          {activePage === 'community' && <CommunityPage />}
           {activePage === 'redeem' && <RedeemPage onBalanceChanged={updateBalance} />}
           {activePage === 'admin-settings' && isSuperadmin && data && canManageSettings && (
             <Settings
