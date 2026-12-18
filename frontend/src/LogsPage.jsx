@@ -219,7 +219,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     const app = {id:r.native_app || r.icon_app || 'gateway',icon:r.native_icon || '/static/icons/odai-logo.png'};
     return <div className="log-identity"><ModelIcon app={app} model={{id:r.model || '',name:r.model || ''}} icons={r.model_icons} size={21}/>
       <div className="log-pair"><b title={r.model}>{r.model || '—'}</b>
-        {r.native_model ? <NativeModel row={r}/> : <small title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}>{pathFor(r)}</small>}</div></div>;
+        {r.native_model ? <NativeModel row={r} showRate={showSensitive}/> : <small title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}>{pathFor(r)}</small>}</div></div>;
   };
   const group = r => <div className="log-identity">
     {!!r.group_apps?.length && <GroupIcon size={25} apps={r.group_apps}/>}

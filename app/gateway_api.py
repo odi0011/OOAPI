@@ -300,6 +300,16 @@ def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> pr
     return upstream
 
 
+def _member_multiplier(member: dict[str, Any], aid: int, native_model: str) -> float | None:
+    mult = member.get("_multiplier")
+    if type(mult) in (int, float) and 0 <= mult < float("inf"):
+        return mult
+    cmap = pricing._account_cached_models_map(aid)
+    meta = cmap.get(native_model) or next((v for k, v in cmap.items() if k.lower() == native_model.lower()), None)
+    val = meta.get("multiplier") if isinstance(meta, dict) else None
+    return val if type(val) in (int, float) and 0 <= val < float("inf") else None
+
+
 _sessions = {}
 
 
@@ -530,7 +540,8 @@ async def _execute_nonstream(
                 **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                 protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
                 status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
-        last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"], native_multiplier=member.get("_multiplier"))
+        native_mult = _member_multiplier(member, aid, native.model)
+        last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"], native_multiplier=native_mult)
         tracking = False
         credits = None
         reasoning = ''
@@ -590,7 +601,7 @@ async def _execute_nonstream(
             router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=latency_ms)
             key_info["_log_id"] = gateway_db.record_usage(
                 endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
-                native_model=native.model, native_app=secret["app"], native_multiplier=member.get("_multiplier"), request_id=req_id,
+                native_model=native.model, native_app=secret["app"], native_multiplier=native_mult, request_id=req_id,
                 captured=key_info.get("_history"), key_id=key_info["id"],
                 user_id=key_info["user_id"],
                 group_id=key_info["group_id"],
@@ -707,7 +718,8 @@ async def _execute_stream(
                     **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                     protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
                     status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
-            last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"], native_multiplier=member.get("_multiplier"))
+            native_mult = _member_multiplier(member, aid, native.model)
+            last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"], native_multiplier=native_mult)
             tracking = False
             credits = None
             chunks: list[str] = []
@@ -791,7 +803,7 @@ async def _execute_stream(
                 router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=ttft_ms or latency_ms)
                 key_info["_log_id"] = gateway_db.record_usage(
                     endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
-                    native_model=native.model, native_app=secret["app"], native_multiplier=member.get("_multiplier"), request_id=req_id,
+                    native_model=native.model, native_app=secret["app"], native_multiplier=native_mult, request_id=req_id,
                     captured=key_info.get("_history"), key_id=key_info["id"],
                     user_id=key_info["user_id"],
                     group_id=key_info["group_id"],

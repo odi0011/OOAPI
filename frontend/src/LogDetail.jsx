@@ -8,10 +8,10 @@ import { fmtOD, fmtFactor, factorClass } from './shared';
 
 import { Billing, Client, Conversation } from './TracePanels';
 
-export function NativeModel({row}) {
+export function NativeModel({row, showRate = true}) {
   if (!row.native_model) return null;
   const factor = row.native_multiplier;
-  const showFactor = typeof factor === 'number' && Number.isFinite(factor) && factor >= 0;
+  const showFactor = showRate && typeof factor === 'number' && Number.isFinite(factor) && factor >= 0;
   return <span className="native-model" title={[row.native_label || row.native_app,row.native_model].filter(Boolean).join(' · ')}>
     <span aria-hidden="true">↳</span>
     <LoadingIcon size={16} src={row.native_icon} fallback={row.native_label || row.native_app}/>

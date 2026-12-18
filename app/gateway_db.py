@@ -1194,7 +1194,7 @@ def list_usage_logs(
         for field in ("key_name","key_prefix","group_name","account_name","username","icon_app"):
             item.setdefault(field,None)
         if not is_superadmin:
-            for secret_k in ("avatar","icon_app", "account_id", "account_name", "upstream_cost_od", "profit_od", "billing_mode", "client_ip"):
+            for secret_k in ("avatar","icon_app", "account_id", "account_name", "native_multiplier", "upstream_cost_od", "profit_od", "billing_mode", "client_ip"):
                 if secret_k != "client_ip" or user_id is None:
                     item.pop(secret_k, None)
         out.append(item)

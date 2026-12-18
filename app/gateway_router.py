@@ -410,8 +410,6 @@ def select_candidates(
             q = pricing.compute_account_model_pricing(aid, raw_model, billing=billings.get(aid),
                                                        credit_multiplier=m.get('_multiplier'))
             metrics[aid] = q["composite_cost" if is_unified else "composite_sale"]
-    for m, _ in pool:
-        m.pop('_multiplier',None)
 
     def _pref_rank(aid: int) -> int:
         return 0 if (preferred_aid is not None and int(aid) == int(preferred_aid)) else 1

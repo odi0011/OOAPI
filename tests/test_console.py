@@ -46,9 +46,48 @@ class ConsoleTest(unittest.TestCase):
                 account_id=self.aid,protocol="openai",model="m",native_model="native",
                 native_multiplier=rate,prompt_tokens=1,completion_tokens=1)
         db.delete_account(self.aid)
-        for admin in (True,False):
-            rows=gateway_db.list_usage_logs(user_id=self.uid,is_superadmin=admin)
-            self.assertEqual([r.get("native_multiplier") for r in rows],[None,0.29,0])
+        admin_rows=gateway_db.list_usage_logs(user_id=self.uid,is_superadmin=True)
+        self.assertEqual([r.get("native_multiplier") for r in admin_rows],[None,0.29,0])
+        user_rows=gateway_db.list_usage_logs(user_id=self.uid,is_superadmin=False)
+        self.assertEqual([r.get("native_multiplier") for r in user_rows],[None,None,None])
+
+    def test_selected_candidate_multiplier_persisted_in_logs(self):
+        import time
+        from app import chat, gateway_router
+        wb_aid = db.create_account('workbuddy', 'wb-rate', {}, {})
+        gid = gateway_db.create_group({'name': 'wb-pool', 'members': [{'account_id': wb_aid}]})['id']
+        platform_db.adjust_user_balance(self.uid, 10)
+        key, raw = gateway_db.create_gateway_key(self.uid, {'group_id': gid, 'name': 'wb-key'})
+        cached_models = {wb_aid: (time.time(), [
+            {'id': 'deepseek-v4.1-flash', 'name': 'DeepSeek-V4.1-Flash', 'multiplier': 0.0},
+            {'id': 'deepseek-v4-pro', 'name': 'DeepSeek-V4-Pro', 'multiplier': 0.5},
+        ])}
+        async def fake_stream(aid, req):
+            yield {'type': 'delta', 'text': 'ok'}
+            yield {'type': 'usage', 'usage': {'prompt_tokens': 12, 'completion_tokens': 4}}
+        with (patch.object(chat, '_models_cache', cached_models),
+              patch.object(gateway_router, 'health_tracker', gateway_router.HealthTracker()),
+              patch.object(gateway_api, '_stream_ide_bridge', fake_stream)):
+            cands = gateway_router.select_candidates(gid, model='deepseek-flash', strategy='smart')
+            self.assertEqual(cands[0]['upstream_model'], 'deepseek-v4.1-flash')
+            self.assertEqual(cands[0]['_multiplier'], 0.0)
+            req1 = gateway_protocols.parse_openai_chat({'model': 'deepseek-flash', 'messages': [{'role': 'user', 'content': 'hi'}]})
+            info1 = gateway_router.validate_gateway_request(raw, client_ip='127.0.0.1', model='deepseek-flash')
+            res1 = asyncio.run(gateway_api._execute_nonstream(req1, info1, '127.0.0.1'))
+            self.assertEqual(res1.status_code, 200)
+            req2 = gateway_protocols.parse_openai_chat({'model': 'deepseek-v4-pro', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': True})
+            info2 = gateway_router.validate_gateway_request(raw, client_ip='127.0.0.1', model='deepseek-v4-pro')
+            async def run_stream():
+                res = await gateway_api._execute_stream(req2, info2, '127.0.0.1')
+                return ''.join([part async for part in res.body_iterator])
+            self.assertIn('[DONE]', asyncio.run(run_stream()))
+        admin_rows = gateway_db.list_usage_logs(key_id=key['id'], is_superadmin=True)
+        self.assertEqual([(r['native_model'], r.get('native_multiplier')) for r in admin_rows], [
+            ('deepseek-v4-pro', 0.5),
+            ('deepseek-v4.1-flash', 0.0),
+        ])
+        user_rows = gateway_db.list_usage_logs(key_id=key['id'], is_superadmin=False)
+        self.assertEqual([r.get('native_multiplier') for r in user_rows], [None, None])
 
     def test_history_survives_removal(self):
         key,raw = gateway_db.create_gateway_key(self.uid,dict(group_id=self.gid,name="archive-key"))
