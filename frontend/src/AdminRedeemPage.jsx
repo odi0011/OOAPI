@@ -142,6 +142,7 @@ export function AdminRedeemPage() {
                 columns={[
                   { title: '时间', dataIndex: 'created_at', width: 165 },
                   { title: '用户', dataIndex: 'username', width: 120 },
+                  { title: '名称', dataIndex: 'code_name', render: v=>v || '—' },
                   { title: '兑换码', dataIndex: 'code', render: (v) => <Text code>{v}</Text> },
                   { title: '面额', dataIndex: 'amount_od', render: (v) => <Tag color="gold">+{fmtOD(v)}</Tag> },
                   { title: '兑换前', dataIndex: 'balance_before', render: fmtOD },

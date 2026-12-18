@@ -28,13 +28,13 @@ const protocols = {openai:'Chat Completions',openai_responses:'Responses',openai
 
 function Tokens({row:r}) {
   const read = r.cache_read_tokens || 0, write = r.cache_write_tokens || 0;
-  const ratio = r.prompt_tokens ? Math.min(100, read * 100 / r.prompt_tokens) : null;
+  const ratio = r.prompt_tokens && !r.legacy_cache_unverified ? Math.min(100, read * 100 / r.prompt_tokens) : null;
   return <Tooltip title={<div>输入 {number(r.prompt_tokens)} · 输出 {number(r.completion_tokens)}<br/>
-    缓存读取 {number(read)} · 写入 {number(write)}</div>}>
+    缓存读取 {number(read)} · 写入 {number(write)}{r.legacy_cache_unverified && <><br/>旧版未解析 DeepSeek 缓存字段，原记录为 0，实际命中未知</>}</div>}>
     <div className="log-tokens">
       <div><span><ArrowDownOutlined aria-label="输入" />{number(r.prompt_tokens)}</span>
         <span><ArrowUpOutlined aria-label="输出" />{number(r.completion_tokens)}</span></div>
-      <small><DatabaseOutlined />缓存 {number(read)}<span data-tone={ratio == null ? undefined : ratio < 30 ? "bad" : ratio < 80 ? "warn" : "good"}>命中 {ratio == null ? '—' : ratio.toFixed(1)+'%'}</span></small>
+      <small><DatabaseOutlined />缓存 {r.legacy_cache_unverified ? '—' : number(read)}<span data-tone={ratio == null ? undefined : ratio < 30 ? "bad" : ratio < 80 ? "warn" : "good"}>命中 {ratio == null ? '—' : ratio.toFixed(1)+'%'}</span></small>
     </div>
   </Tooltip>;
 }
@@ -73,7 +73,7 @@ function RequestTags({row}) {
 }
 const pathFor = r => r.endpoint || legacyPaths[r.protocol] || '—';
 
-export function LogsPage({ groupsByAccount, icons, isAdminView = false, isSuperadmin = false }) {
+export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   const { message } = App.useApp();
   const [category, setCategory] = useState('all');
   const [typeFilter, setTypeFilter] = useState('全部类型');
@@ -81,7 +81,6 @@ export function LogsPage({ groupsByAccount, icons, isAdminView = false, isSupera
   const [loading, setLoading] = useState(false);
   const [auditLogs, setAuditLogs] = useState([]);
   const [detail,setDetail] = useState(null);
-  const [avatars, setAvatars] = useState({});
   const host = useRef(null);
   const [width, setWidth] = useState(1200);
   useEffect(() => {
@@ -102,7 +101,6 @@ export function LogsPage({ groupsByAccount, icons, isAdminView = false, isSupera
       const params = new URLSearchParams({ category, limit: isAdminView ? '150' : '100' });
       if (auditQuery) params.set('q', auditQuery);
       const data = await api(`${endpoint}?${params.toString()}`);
-      setAvatars(data.avatars || {});
       setAuditLogs(data.audit_logs || []);
       setUsageLogs(data.usage_logs || []);
     } catch (err) {
@@ -115,27 +113,24 @@ export function LogsPage({ groupsByAccount, icons, isAdminView = false, isSupera
   useEffect(() => { load(); }, [load]);
 
   const visibleLogs = usageLogs.filter(r => typeFilter === '全部类型' || requestType(r) === typeFilter).filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.key_name,r.key_prefix,r.group_name,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
-  const groups = new Map();
-  for (const list of groupsByAccount?.values() || []) for (const g of list) groups.set(g.id,g);
-
   const mobile = width < 790;
   const user = r => <div className="log-identity log-user">
-    <LoadingIcon src={avatars[r.user_id]} fallback={r.username || '—'} size={28} />
+    <LoadingIcon src={r.avatar} fallback={r.username || '—'} size={28} />
     <div className="log-pair"><b title={r.username}>{r.username || '—'}</b>
       <small title={r.client_ip || r.ip}>{r.client_ip || r.ip || '—'}</small></div>
   </div>;
   const time = r => <div className="log-pair"><b>{r.created_at?.slice(11,19) || '—'}</b><small>{r.created_at?.slice(0,10)}</small></div>;
   const model = r => {
-    const app = groups.get(r.group_id)?.apps?.find(a => a?.id === r.icon_app) || {id:'gateway',icon:'/static/icons/odai-logo.png'};
-    return <div className="log-identity"><ModelIcon app={app} model={{id:r.model || '',name:r.model || ''}} icons={icons} size={21}/>
+    const app = {id:r.native_app || r.icon_app || 'gateway',icon:r.native_icon || '/static/icons/odai-logo.png'};
+    return <div className="log-identity"><ModelIcon app={app} model={{id:r.model || '',name:r.model || ''}} icons={r.model_icons} size={21}/>
       <div className="log-pair"><b title={r.model}>{r.model || '—'}</b>
         {r.native_model ? <NativeModel row={r}/> : <small title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}>{pathFor(r)}</small>}</div></div>;
   };
   const group = r => <div className="log-identity">
-    {groups.has(r.group_id) && <GroupIcon size={25} apps={groups.get(r.group_id).apps}/>}
-    <div className="log-pair"><b title={r.group_name}>{r.group_name || '—'}</b>
+    {!!r.group_apps?.length && <GroupIcon size={25} apps={r.group_apps}/>}
+    <div className="log-pair"><b title={r.group_name}>{r.group_name || '历史未留存'}</b>
       {showSensitive && <small title={r.account_name}>{r.account_name || '—'}</small>}</div></div>;
-  const key = r => <div className="log-pair"><b title={r.key_name}>{r.key_name || '已删除'}</b>
+  const key = r => <div className="log-pair"><b title={r.backfilled ? '旧记录，按迁移时可查信息补录' : r.key_name}>{r.key_name || '历史未留存'}</b>
     <small title={r.key_prefix} className="log-prefix">{r.key_prefix || '—'}</small></div>;
   const fee = r => <div className="log-pair log-charge"><b>{fmtOD(r.cost_od)}</b>
     {showSensitive && <><small>成本 {fmtOD(r.upstream_cost_od)}</small>
@@ -173,7 +168,7 @@ export function LogsPage({ groupsByAccount, icons, isAdminView = false, isSupera
     <b>{r.action}</b><span>{r.summary}</span></div>)] : [
     col('时间',time,106), ...(isAdminView ? [col('用户 / IP',user,'23%')] : []),
     col('分类',categoryTag,100),col('动作',r=><Text code>{r.action}</Text>,'19%'),
-    col('摘要',r=>r.summary)
+    col('摘要',r=><div className="log-pair"><span>{r.summary}</span>{r.target_name && <small>{r.target_name}</small>}</div>)
   ];
 
   return (
@@ -262,8 +257,7 @@ export function LogsPage({ groupsByAccount, icons, isAdminView = false, isSupera
           },
         ]}
       />
-      {detail && showSensitive && <LogDetail key={detail.id} row={detail} icons={icons}
-        group={groups.get(detail.group_id)} avatar={avatars[detail.user_id]} onClose={()=>setDetail(null)}/>}
+      {detail && showSensitive && <LogDetail key={detail.id} row={detail} onClose={()=>setDetail(null)}/>}
     </Card>
   );
 }

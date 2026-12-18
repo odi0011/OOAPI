@@ -20,7 +20,7 @@ export function NativeModel({row}) {
   </span>;
 }
 
-export default function LogDetail({row:r, group, avatar, icons, onClose}) {
+export default function LogDetail({row:r, onClose}) {
   const [trace,setTrace] = useState();
   const [error,setError] = useState('');
   useEffect(()=>{
@@ -34,17 +34,18 @@ export default function LogDetail({row:r, group, avatar, icons, onClose}) {
   const latest = Array.isArray(messages) ? [...messages].reverse().find(m=>m?.role==='user' || typeof m==='string') : messages;
   const client = {ip:r.client_ip, ...trace?.client};
   const fields = [
-    ['用户',<><LoadingIcon className="trace-user" size={22} src={avatar} fallback={r.username}/>{r.username}</>],
-    ['分组',<>{group && <GroupIcon apps={group.apps} size={23}/>}{r.group_name || '—'}</>],
-    ['上游账户',r.account_name],['KEY',r.key_name],
-    ['模型',<><ModelIcon app={{id:r.native_app,icon:r.native_icon}} model={{id:r.model || ''}} icons={icons}/>{r.model}</>],
+    ['用户',<><LoadingIcon className="trace-user" size={22} src={r.avatar} fallback={r.username}/>{r.username}</>],
+    ['分组',<>{!!r.group_apps?.length && <GroupIcon apps={r.group_apps} size={23}/>}{r.group_name || '—'}</>],
+    ['上游账户',r.account_name],['KEY',[r.key_name,r.key_prefix].filter(Boolean).join(' · ') || '历史未留存'],
+    ['模型',<><ModelIcon app={{id:r.native_app,icon:r.native_icon}} model={{id:r.model || ''}} icons={r.model_icons}/>{r.model}</>],
     ...(r.error ? [['失败原因',r.error]] : []),
     ['上游模型 ID',r.native_model ? <NativeModel row={r}/> : '—'],
   ];
   const tabs = [
     ['meta','调用信息',<div className="trace-grid">{[
+      ...(r.backfilled ? [['身份信息','按迁移时可查信息补录']] : []),
       ['时间',r.created_at],['端点',r.endpoint],['协议',r.protocol],['推理强度',r.reasoning_effort],
-      ['输入 / 输出',r.prompt_tokens+' / '+r.completion_tokens],['缓存读 / 写',r.cache_read_tokens+' / '+r.cache_write_tokens],
+      ['输入 / 输出',r.prompt_tokens+' / '+r.completion_tokens],['缓存读 / 写',(r.legacy_cache_unverified?'未知（旧记录为 0）':r.cache_read_tokens)+' / '+r.cache_write_tokens],
       ['总耗时',r.latency_ms+' ms'],['扣费',fmtOD(r.cost_od)+' OD币'],['IP',r.client_ip]
     ].map(([k,v])=><div key={k}><small>{k}</small><div>{v || '—'}</div></div>)}</div>],
     ...(r.price_snapshot?.route?.steps ? [['route','调度过程',<ol>{r.price_snapshot.route.steps.map((step,i)=>

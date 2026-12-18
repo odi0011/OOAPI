@@ -688,7 +688,7 @@ export default function ODAIApp() {
             />
           )}
           {activePage === 'keys' && canManageKeys && <KeysPage icons={data?.settings?.model_icons} isSuperadmin={isSuperadmin} />}
-          {activePage === 'logs' && <LogsPage groupsByAccount={groupsByAccount} icons={data?.settings?.model_icons} isAdminView={false} isSuperadmin={isSuperadmin} />}
+          {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
           {activePage === 'redeem' && <RedeemPage onBalanceChanged={updateBalance} />}
           {activePage === 'admin-settings' && isSuperadmin && data && canManageSettings && (
             <Settings
@@ -706,7 +706,7 @@ export default function ODAIApp() {
           )}
           {activePage === 'admin-groups' && isSuperadmin && <AdminGroupsPage accounts={accounts} apps={apps} catalogs={catalogs} icons={data?.settings?.model_icons} gateway={data?.settings.gateway} onSaved={refresh} />}
           {activePage === 'admin-users' && isSuperadmin && <UserPermissions asPage onAuditChange={updateAudit} currentUserId={user?.id} onBalanceChanged={updateBalance} />}
-          {activePage === 'admin-logs' && isSuperadmin && <LogsPage groupsByAccount={groupsByAccount} icons={data?.settings?.model_icons} isAdminView isSuperadmin />}
+          {activePage === 'admin-logs' && isSuperadmin && <LogsPage isAdminView isSuperadmin />}
           {activePage === 'admin-redeem' && isSuperadmin && <AdminRedeemPage />}
         </Suspense>
       </ErrorBoundary>
