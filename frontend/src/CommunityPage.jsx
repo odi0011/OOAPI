@@ -1,6 +1,6 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {Modal} from 'antd';
-import {api} from './api';
+import {communityRequest as api} from './communityRequest';
 import {CardArt,Cover} from './CommunityArt';
 import CommunityLobby,{PlayerIcon,roomIntent} from './CommunityLobby';
 import { seatName } from './communityIdentity.mjs';
@@ -21,7 +21,7 @@ function useFeed(url,ms,enabled=true){
  useEffect(()=>{if(!enabled||!url)return;let dead=false,timer,ctl=new AbortController();
  async function read(){try{const d=await api(url,{signal:ctl.signal});if(!dead){set(d);setError('')}}catch(e){if(!dead)setError(e.message)}finally{if(!dead)timer=setTimeout(read,document.hidden?Math.max(ms,5000):ms)}}
  read();return()=>{dead=true;ctl.abort();clearTimeout(timer)}},[url,ms,enabled,tick]);
- return {value,error,refresh,set};
+ return {value,error,refresh,set,markStale:setError};
 }
 function Status({room,error}){return <span className={'odc-status '+(error?'offline':room?.phase||'offline')}><i/>{error?'同步暂停':!room?'连接中':room.phase==='cooldown'?'局间休息':room.phase==='playing'?'对局中':'等待入座'}</span>}
 const phaseName={waiting:'匹配候场',deal:'发牌',bid:'叫地主',rob:'抢地主',double:'选择加倍',play:'出牌',settling:'本局结束',done:'局间休息'};
@@ -49,10 +49,10 @@ function Table({id,close,onUpdate,onMini,wake}){
    const name=move[2];setFlash(name&&!['单张','对子','三张','三条'].includes(name)?{name,key:move[1]}:'');
  },[fingerprints,r?.round_id]);
  useEffect(()=>{if(!flash)return;const t=setTimeout(()=>setFlash(''),1200);return()=>clearTimeout(t)},[flash]);
- async function act(action){if(!r||locks.current)return;locks.current=true;wait(true);say('');try{let body={action,version:r.version,round_id:r.round_id,stage:r.stage,deal_round:r.deal_round};if(action==='join'||action==='leave')body.membership_intent=membershipIntent(action,roomIntent(r));if(action==='play')body.cards=picks;const s=await api('/api/community/rooms/'+id+'/action',{method:'POST',body});if(!mounted.current)return;feed.set(s);if(['leave','play','pass'].includes(action))choose([]);confirmLeave(false);onUpdate()}catch(e){if(mounted.current)say(e.status===409?'牌桌刚更新，请再操作一次。':e.message)}finally{locks.current=false;if(mounted.current){wait(false);feed.refresh()}}}
+ async function act(action){if(!r||locks.current)return;locks.current=true;wait(true);say('');try{let body={action,version:r.version,round_id:r.round_id,stage:r.stage,deal_round:r.deal_round};if(action==='join'||action==='leave')body.membership_intent=membershipIntent(action,roomIntent(r));if(action==='play')body.cards=picks;const s=await api('/api/community/rooms/'+id+'/action',{method:'POST',body});if(!mounted.current)return;feed.set(s);if(['leave','play','pass'].includes(action))choose([]);confirmLeave(false);onUpdate()}catch(e){if(mounted.current){if(e.uncertain)feed.markStale(e.message);say(e.status===409?'牌桌刚更新，请再操作一次。':e.message)}}finally{locks.current=false;if(mounted.current){wait(false);feed.refresh()}}}
  function select(c,enabled){choose(v=>enabled?[...new Set([...v,c])]:v.filter(x=>x!==c))}
  const canSelect=stage==='play'&&member,hand=cards;const fillRemain=r?.bot_fill_at?Math.max(0,Math.ceil(r.bot_fill_at-now)):null;let entry=queued?'退出队列':member?'取消匹配':(cool||playing||r?.occupied>=r?.capacity)?'加入候场队列':'立即匹配';
- return <>{mini&&<button type="button" className="odc-pip" onClick={()=>minimize(false)} aria-label="恢复斗地主窗口"><span>♠</span><div><b>斗地主</b><small>{queued?'候场第 '+r.position+' 位':playing&&mine?'轮到你 · '+seconds+'s':phaseName[stage]||'连接中'}</small></div><i>↗</i></button>}<Modal open={!mini} zIndex={900} onCancel={close} title={<div className="odc-titlebar"><span>斗地主 · 游戏窗口</span><button type="button" className="odc-min" onClick={()=>minimize(true)} aria-label="最小化牌桌">最小化</button></div>} footer={null} width={820} centered className="odc-modal"><div className="odc-window"><div className="odc-stagehead"><Status room={r} error={feed.error}/><span>{r?(r.occupied+' / 3 席 · '+r.queued+' 人候场'):'连接中'}</span></div>
+ return <>{mini&&<button type="button" className="odc-pip" onClick={()=>minimize(false)} aria-label="恢复斗地主窗口"><span>♠</span><div><b>斗地主</b><small>{feed.error?'同步中断':!r?'连接中':queued?'候场第 '+r.position+' 位':playing&&mine?'轮到你 · '+seconds+'s':phaseName[stage]||'连接中'}</small></div><i>↗</i></button>}<Modal open={!mini} zIndex={900} onCancel={close} title={<div className="odc-titlebar"><span>斗地主 · 游戏窗口</span><button type="button" className="odc-min" onClick={()=>minimize(true)} aria-label="最小化牌桌">最小化</button></div>} footer={null} width={820} centered className="odc-modal"><div className="odc-window"><div className="odc-stagehead"><Status room={r} error={feed.error}/><span>{r?(r.occupied+' / 3 席 · '+r.queued+' 人候场'):'连接中'}</span></div>
  <section className={'odc-stage '+(r&&!free?'odc-playing':'')} aria-label="斗地主牌桌">{(!r||free)&&<><Cover/><div className="odc-scrim"/></>}{!r?<div className="odc-mask" role="status">{feed.error?<><b>暂时连不上这桌</b><button onClick={feed.refresh}>重新连接</button></>:<><span className="odc-spinner"/><b>正在连接牌桌</b></>}</div>:<>
  <Cards className={'odc-kitty '+(showRole?'reveal':'')} values={showRole&&r.kitty?.length?r.kitty:[0,1,2]} back={!showRole||!r.kitty?.length}/>
  <div className="odc-opponents"><Slot p={prev} active={!!prev&&playing&&stage!=='double'&&r.turn===prev.seat} seconds={seconds} role={showRole} stage={stage}/><Slot p={next} right active={!!next&&playing&&stage!=='double'&&r.turn===next.seat} seconds={seconds} role={showRole} stage={stage}/></div>
@@ -69,9 +69,9 @@ function Table({id,close,onUpdate,onMini,wake}){
  </div></Modal></>}
 export default function CommunityPage({user}){
  const [game,open]=useState(null),[mini,setMini]=useState(false),[wake,restore]=useState(0),[info,showInfo]=useState(false),[pending,setPending]=useState(''),[notice,say]=useState('');
- const opener=useRef(null),lock=useRef(false),mounted=useRef(true),feed=useFeed('/api/community/lobby',5000,!game||mini);
+ const opener=useRef(null),lock=useRef(false),mounted=useRef(true),feed=useFeed('/api/community/lobby',5000,(!game||mini)&&!pending);
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[]);
- useEffect(()=>{if(!notice)return;const t=setTimeout(()=>say(''),5500);return()=>clearTimeout(t)},[notice]);
+ useEffect(()=>{if(!notice)return;const t=setTimeout(()=>say(''),2600);return()=>clearTimeout(t)},[notice]);
  const view=(r,node)=>{opener.current=node;open(r.id);restore(n=>n+1)};
  async function action(r,desired,node){
    if(lock.current||feed.error)return;
@@ -87,7 +87,7 @@ export default function CommunityPage({user}){
      if(!mounted.current)return;
      if(verb==='leave')say('已退出匹配或候场。');
      else {if(out.position>0)say('已排到第 '+out.position+' 位。');view(out,node)}
-   }catch(e){if(mounted.current)say(e.status===409?'座位发生变化，请重新确认。':e.message)}
+   }catch(e){if(mounted.current){if(e.uncertain)feed.markStale(e.message);say(e.status===409?'座位发生变化，请重新确认。':e.message)}}
    finally{lock.current=false;if(mounted.current){setPending('');feed.refresh()}}
  }
  return <SiteUser.Provider value={user}><CommunityLobby data={feed.value} err={feed.error} user={user} retry={feed.refresh} busy={pending} act={action} view={view} notice={notice} rules={()=>showInfo(true)}/>
