@@ -1,9 +1,13 @@
+function trimZero(value) {
+  return value.replace(/\.0+$/, '').replace(/(\.\d*?)0+$/, '$1');
+}
+
 export function formatTokens(value, compact = false) {
   const n = Math.max(0, Number(value) || 0);
   if (compact) {
-    if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-    if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-    if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+    if (n >= 1e9) return `${trimZero((n / 1e9).toFixed(2))}B`;
+    if (n >= 1e6) return `${trimZero((n / 1e6).toFixed(2))}M`;
+    if (n >= 1e3) return `${trimZero((n / 1e3).toFixed(1))}K`;
   }
   return n.toLocaleString('zh-CN');
 }

@@ -3,10 +3,10 @@ import LoadingIcon from './LoadingIcon';
 import { ArrowDownOutlined, ArrowUpOutlined, DatabaseOutlined } from '@ant-design/icons';
 import { ModelIcon } from './Models';
 import { GroupIcon } from './GroupIcon';
-import GitHubActivity from './GitHubActivity';
-import SubscriptionCalendar from './SubscriptionCalendar';
+import { GitHubActivity } from '@/components/ui/github-activity';
+import { SubscriptionCalendar } from '@/components/ui/subscription-calendar';
 import UsageTrend from './UsageTrend';
-import { buildDailyContributions, buildGroupActivity, buildModelActivity } from './logAnalytics';
+import { buildDailyContributions, buildGroupActivity, buildModelActivity, formatTokens } from './logAnalytics';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   App, Button, Card, Flex, Input, Segmented, Select, Table, Tabs, Tag, Tooltip, Typography,
@@ -78,6 +78,60 @@ function RequestTags({row}) {
 }
 const pathFor = r => r.endpoint || legacyPaths[r.protocol] || '—';
 
+function GroupDetail({ group }) {
+  const keys = (group.keys || []).join('、') || '—';
+  const models = (group.models || []).join('、') || '—';
+  return (
+    <span className="cal-group-detail">
+      <span className="cal-kv"><small>分组</small><b>{group.name}</b></span>
+      <span className="cal-kv"><small>KEY</small><b title={keys}>{keys}</b></span>
+      <span className="cal-kv"><small>模型</small><b title={models}>{models}</b></span>
+      <span className="cal-kv-pair">
+        <span><small>总 Token</small><b>{formatTokens(group.tokens)}</b></span>
+        <span><small>总消耗OD币</small><b title={`${fmtOD(group.cost)} OD币`}>{fmtOD(group.cost)}</b></span>
+      </span>
+    </span>
+  );
+}
+
+function OverviewSkeleton() {
+  return (
+    <div className="logs-overview" aria-busy="true" aria-label="概览加载中">
+      <div className="logs-widget logs-skeleton gh-skeleton">
+        <div className="logs-sk-row"><i className="logs-sk-line" style={{ width: '52%' }} /><i className="logs-sk-line short" style={{ width: '20%' }} /></div>
+        <div className="logs-sk-heat">{Array.from({ length: 91 }, (_, i) => <i key={i} />)}</div>
+        <div className="logs-sk-panel">
+          <span className="logs-sk-avatar" />
+          <div><i className="logs-sk-line" style={{ width: '58%' }} /><i className="logs-sk-line short" style={{ width: '32%' }} /></div>
+        </div>
+      </div>
+      <div className="logs-widget logs-skeleton cal-skeleton">
+        <div className="logs-sk-row"><i className="logs-sk-line" style={{ width: '42%' }} /><i className="logs-sk-line short" style={{ width: '14%' }} /></div>
+        <div className="logs-sk-week">{Array.from({ length: 7 }, (_, i) => <i key={i} />)}</div>
+        <div className="logs-sk-cal">{Array.from({ length: 35 }, (_, i) => <i key={i} />)}</div>
+      </div>
+      <div className="logs-widget logs-skeleton trend-skeleton">
+        <div className="logs-sk-row">
+          <div><i className="logs-sk-line" style={{ width: '36%' }} /><i className="logs-sk-line short" style={{ width: '54%' }} /></div>
+          <i className="logs-sk-pill" />
+        </div>
+        <div className="logs-sk-kpis">
+          {Array.from({ length: 4 }, (_, i) => (
+            <div key={i}><i className="logs-sk-line short" style={{ width: '46%' }} /><i className="logs-sk-line" style={{ width: '68%' }} /><i className="logs-sk-line short" style={{ width: '34%' }} /></div>
+          ))}
+        </div>
+        <div className="logs-sk-legend">{Array.from({ length: 4 }, (_, i) => <i key={i} />)}</div>
+        <div className="logs-sk-chart">
+          <svg viewBox="0 0 600 120" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M0 92 C80 70, 130 82, 190 58 S300 76, 380 42 S510 54, 600 22" />
+            <path d="M0 106 C90 96, 140 100, 210 82 S340 92, 420 68 S520 74, 600 54" />
+          </svg>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   const { message } = App.useApp();
   const [category, setCategory] = useState('all');
@@ -95,6 +149,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   }, []);
   const [usageLogs, setUsageLogs] = useState([]);
   const [overviewLogs, setOverviewLogs] = useState([]);
+  const [overviewLoading, setOverviewLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('usage');
 
   const showSensitive = isAdminView && isSuperadmin;
@@ -116,24 +171,42 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     }
   }, [isAdminView, category, auditQuery, message]);
   const loadOverview = useCallback(async () => {
+    setOverviewLoading(true);
     try {
       const endpoint = isAdminView ? '/api/admin/logs' : '/api/logs/my';
       const data = await api(`${endpoint}?category=usage&limit=300`);
       setOverviewLogs(data.usage_logs || []);
     } catch {
       setOverviewLogs([]);
+    } finally {
+      setOverviewLoading(false);
     }
   }, [isAdminView]);
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => { loadOverview(); }, [loadOverview]);
 
-  const modelActivity = useMemo(() => buildModelActivity(overviewLogs).map(item => ({
-    ...item,
-    icon: <ModelIcon app={item.iconData.app} model={item.iconData.model} icons={item.iconData.icons} size={18} />,
-  })), [overviewLogs]);
+  const modelActivity = useMemo(() => buildModelActivity(overviewLogs), [overviewLogs]);
   const groupActivity = useMemo(() => buildGroupActivity(overviewLogs), [overviewLogs]);
   const contributions = useMemo(() => buildDailyContributions(overviewLogs, 13), [overviewLogs]);
+  const modelRepos = useMemo(() => modelActivity.slice(0, 8).map(item => ({
+    name: item.name,
+    count: item.tokens,
+    logo: <ModelIcon app={item.iconData.app} model={item.iconData.model} icons={item.iconData.icons} size={18} />,
+  })), [modelActivity]);
+  const modelTokenTotal = useMemo(() => modelActivity.reduce((sum, item) => sum + item.tokens, 0), [modelActivity]);
+  const calendarSubscriptions = useMemo(() => {
+    const now = new Date();
+    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+    return groupActivity.slice(0, daysInMonth).map((group, index) => ({
+      id: String(group.id ?? group.name),
+      date: new Date(now.getFullYear(), now.getMonth(), index + 1),
+      name: group.name,
+      icon: <GroupIcon apps={group.apps} size={18} />,
+      color: '#315fde',
+      details: <GroupDetail group={group} />,
+    }));
+  }, [groupActivity]);
   const refresh = () => { load(); loadOverview(); };
 
   const visibleLogs = usageLogs.filter(r => typeFilter === '全部类型' || requestType(r) === typeFilter).filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.key_name,r.key_prefix,r.group_name,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
@@ -197,11 +270,30 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
 
   return (
     <div ref={host} className="logs-page">
-      <div className="logs-overview">
-        <GitHubActivity items={modelActivity} contributions={contributions} />
-        <SubscriptionCalendar groups={groupActivity} />
-        <UsageTrend rows={overviewLogs} />
-      </div>
+      {overviewLoading ? <OverviewSkeleton /> : (
+        <div className="logs-overview">
+          <GitHubActivity
+            className="gh-activity-shell"
+            style={{ width: '100%' }}
+            contributions={contributions}
+            repos={modelRepos}
+            heading={`消耗最多的模型 · ${formatTokens(modelTokenTotal, true)} Token`}
+            label="模型排行"
+            cellSize={12}
+            months={3}
+            accent="#39d353"
+          />
+          <div className="logs-widget sub-cal-shell">
+            <SubscriptionCalendar
+              subscriptions={calendarSubscriptions}
+              showNavigation={false}
+              summaryLabel="分组"
+              summaryValue={groupActivity.length}
+            />
+          </div>
+          <UsageTrend rows={overviewLogs} />
+        </div>
+      )}
       <Card className="logs-panel" size="small">
       <Flex wrap gap={8} align="center" style={{ marginBottom: 12 }} className="logs-toolbar">
           <Input
