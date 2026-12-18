@@ -59,20 +59,7 @@ const LABEL_REVEAL = { duration: 0.45, ease: EASE_OUT } as const;
 
 const LEVELS = [0, 1, 2, 3, 4] as const;
 
-const MONTH_NAMES = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-];
+const MONTH_NAMES = Array.from({length:12}, (_,i)=> (i+1)+"月");
 
 function toMonthLabels(weeks: Contribution[][]) {
   const labels: (string | null)[] = weeks.map(() => null);
@@ -110,7 +97,7 @@ const DATE_FORMAT = new Intl.DateTimeFormat("zh-CN", {
 });
 
 function describeDay({ count, date }: Contribution) {
-  const noun = "Token";
+  const noun = "词元";
   return `${count.toLocaleString()} ${noun} · ${DATE_FORMAT.format(new Date(`${date}T00:00:00`))}`;
 }
 
@@ -358,7 +345,7 @@ const ContributionGrid = ({
               style={{ width: cellSize }}
             >
               {month && (
-                <span className="absolute left-0 top-0 text-[10px] leading-none text-foreground/40">
+                <span className="absolute whitespace-nowrap left-0 top-0 text-[10px] leading-none text-foreground/40">
                   {month}
                 </span>
               )}
@@ -645,7 +632,7 @@ const GitHubActivity = ({
                 aria-expanded={open}
                 aria-controls={`${uid}-panel`}
                 aria-label={
-                  open ? "Hide top repositories" : "Show top repositories"
+                  open ? "收起模型排行" : "展开模型排行"
                 }
                 className="grid size-7 shrink-0 place-items-center rounded-full bg-card"
               >

@@ -96,7 +96,7 @@ export default function UsageTrend({ rows = [] }) {
 
   const [hidden,setHidden]=useState([]);
   const visible=SERIES.filter(s=>!hidden.includes(s.key));
-  const height = 170;
+  const height = 110;
   const pad = { left: 44, right: 22, top: 14, bottom: 26 };
   const plotW = Math.max(20, width - pad.left - pad.right);
   const plotH = height - pad.top - pad.bottom;
@@ -136,16 +136,6 @@ export default function UsageTrend({ rows = [] }) {
 
   return (
     <section className="logs-widget usage-trend" aria-label="使用趋势">
-      <div className="usage-trend-head">
-        <div>
-          <p className="usage-trend-title">使用趋势{compressed && <small title="平方根刻度放大小数值，悬停查看实际用量">平方根刻度</small>}</p>
-
-        </div>
-        <span className="usage-hit-pill" title={`缓存读取 ${formatTokens(summary.cacheRead)} / 输入 ${formatTokens(summary.prompt)}`}>
-          缓存命中 {summary.cacheHitRate.toFixed(1)}%
-        </span>
-      </div>
-
       <div className="usage-kpis">
         <div className="usage-kpi">
           <small>总消费</small>
@@ -158,8 +148,8 @@ export default function UsageTrend({ rows = [] }) {
           <span>{summary.requests ? `${summary.success} 次成功` : '暂无请求'}</span>
         </div>
         <div className="usage-kpi">
-          <small>总 Token</small>
-          <b title={`${formatTokens(summary.tokens)} Token`}>{formatTokens(summary.tokens, true)}</b>
+          <small>总用量</small>
+          <b title={`${formatTokens(summary.tokens)} 词元`}>{formatTokens(summary.tokens, true)}</b>
           <span>缓存读 {formatTokens(summary.cacheRead, true)}</span>
         </div>
         <div className="usage-kpi">
@@ -177,13 +167,16 @@ export default function UsageTrend({ rows = [] }) {
             {segment.label} <b>{formatTokens(seriesTotals[segment.key], true)}</b>
           </button>
         ))}
+        <span className="usage-hit-pill" title={`缓存读取 ${formatTokens(summary.cacheRead)} / 输入 ${formatTokens(summary.prompt)}`}>
+          缓存命中 {summary.cacheHitRate.toFixed(1)}%
+        </span>
       </div>
 
       <div className="usage-chart-wrap" ref={wrapRef} onPointerMove={handleMove} onPointerLeave={() => setHover(null)}>
         {series.length > 0 ? (
           <>
             <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="usage-line-svg"
-              role="img" aria-label="输入、输出、缓存读取、缓存写入 Token 多折线趋势图">
+              role="img" aria-label="输入、输出、缓存读取、缓存写入 用量趋势图">
               {ticks.map((value, index) => (
                 <g key={index}>
                   <line x1={pad.left} x2={width - pad.right} y1={yOf(value)} y2={yOf(value)} className="usage-grid-line" />

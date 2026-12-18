@@ -87,7 +87,7 @@ function GroupDetail({ group }) {
       <span className="cal-kv"><small>KEY</small><b title={keys}>{keys}</b></span>
       <span className="cal-kv"><small>模型</small><b title={models}>{models}</b></span>
       <span className="cal-kv-pair">
-        <span><small>总 Token</small><b>{formatTokens(group.tokens)}</b></span>
+        <span><small>总词元</small><b>{formatTokens(group.tokens)}</b></span>
         <span><small>总消耗OD币</small><b title={`${fmtOD(group.cost)} OD币`}>{fmtOD(group.cost)}</b></span>
       </span>
     </span>
@@ -99,7 +99,7 @@ function OverviewSkeleton() {
     <div className="logs-overview" aria-busy="true" aria-label="概览加载中">
       <div className="logs-widget logs-skeleton gh-skeleton">
         <div className="logs-sk-row"><i className="logs-sk-line" style={{ width: '52%' }} /><i className="logs-sk-line short" style={{ width: '20%' }} /></div>
-        <div className="logs-sk-heat">{Array.from({ length: 91 }, (_, i) => <i key={i} />)}</div>
+        <div className="logs-sk-heat">{Array.from({ length: 189 }, (_, i) => <i key={i} />)}</div>
         <div className="logs-sk-panel">
           <span className="logs-sk-avatar" />
           <div><i className="logs-sk-line" style={{ width: '58%' }} /><i className="logs-sk-line short" style={{ width: '32%' }} /></div>
@@ -111,10 +111,6 @@ function OverviewSkeleton() {
         <div className="logs-sk-cal">{Array.from({ length: 35 }, (_, i) => <i key={i} />)}</div>
       </div>
       <div className="logs-widget logs-skeleton trend-skeleton">
-        <div className="logs-sk-row">
-          <div><i className="logs-sk-line" style={{ width: '36%' }} /><i className="logs-sk-line short" style={{ width: '54%' }} /></div>
-          <i className="logs-sk-pill" />
-        </div>
         <div className="logs-sk-kpis">
           {Array.from({ length: 4 }, (_, i) => (
             <div key={i}><i className="logs-sk-line short" style={{ width: '46%' }} /><i className="logs-sk-line" style={{ width: '68%' }} /><i className="logs-sk-line short" style={{ width: '34%' }} /></div>
@@ -188,7 +184,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
 
   const modelActivity = useMemo(() => buildModelActivity(overviewLogs), [overviewLogs]);
   const groupActivity = useMemo(() => buildGroupActivity(overviewLogs), [overviewLogs]);
-  const contributions = useMemo(() => buildDailyContributions(overviewLogs, 13), [overviewLogs]);
+  const contributions = useMemo(() => buildDailyContributions(overviewLogs, 36), [overviewLogs]);
   const modelRepos = useMemo(() => modelActivity.slice(0, 8).map(item => ({
     name: item.name,
     count: item.tokens,
@@ -279,10 +275,10 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
             style={{ width: '100%' }}
             contributions={contributions}
             repos={modelRepos}
-            heading={`模型用量 · ${formatTokens(modelTokenTotal, true)} Token`}
+            heading={`模型用量 · ${formatTokens(modelTokenTotal, true)} 词元`}
             label="模型排行"
-            cellSize={width < 380 ? 16 : 20}
-            showMonths months={3}
+            cellSize={11}
+            showMonths months={8}
             accent="#39d353"
           />
           <div className="logs-widget sub-cal-shell">

@@ -51,7 +51,7 @@ export type SubscriptionCalendarProps = Omit<
   showNavigation?: boolean;
 };
 
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
 const MAX_DOTS = 3;
 const DEFAULT_DOT = "#a1a1aa";
 const TILE_RADIUS = 10;
@@ -130,7 +130,7 @@ export function SubscriptionCalendar({
   const year = visibleMonth.getFullYear();
   const monthIndex = visibleMonth.getMonth();
   const monthLabel = visibleMonth
-    .toLocaleString("en-US", { month: "short" })
+    .toLocaleString("zh-CN", { month: "short" })
     .toUpperCase();
   const expandedKey = expanded ? dayKey(expanded) : null;
 
@@ -266,7 +266,7 @@ export function SubscriptionCalendar({
           <div className="flex items-center gap-1.5">
             <h2
               aria-live="polite"
-              className="relative flex overflow-hidden text-[26px] font-bold leading-none tracking-[-0.025em]"
+              className="relative flex overflow-hidden text-[21px] font-bold leading-none tracking-[-0.025em]"
             >
               <AnimatePresence mode="popLayout" initial={false}>
                 <motion.span
@@ -289,9 +289,9 @@ export function SubscriptionCalendar({
                   transition={motionOf({ y: SLIDE, opacity: FADE })}
                   className="block whitespace-nowrap py-0.5"
                 >
-                  {monthLabel}{" "}
-                  <span className="text-black/35 dark:text-white/40">
-                    {year}
+                  <span className="text-black/40">{year}年</span>{" "}
+                  <span className="text-black dark:text-white">
+                    {monthLabel}
                   </span>
                 </motion.span>
               </AnimatePresence>
@@ -331,7 +331,7 @@ export function SubscriptionCalendar({
           )}
         </div>
 
-        <div className="mb-[7px] grid grid-cols-7 gap-[5px]">
+        <div className="mb-[7px] grid grid-cols-7 gap-[4px]">
           {WEEKDAYS.map((weekday) => (
             <span
               key={weekday}
@@ -370,7 +370,7 @@ export function SubscriptionCalendar({
                     }
               }
               transition={motionOf({ x: SLIDE, opacity: FADE, filter: FADE })}
-              className="grid grid-cols-7 gap-[5px]"
+              className="grid grid-cols-7 gap-[4px]"
             >
               {cells.map((date, index) => {
                 if (!date) {
@@ -378,7 +378,7 @@ export function SubscriptionCalendar({
                     <span
                       key={`blank-${index}`}
                       aria-hidden
-                      className="aspect-square w-full rounded-[10px] border border-dashed border-black/[0.12] dark:border-white/[0.12]"
+                      className="aspect-square w-full rounded-[8px] border border-dashed border-black/[0.12] dark:border-white/[0.12]"
                     />
                   );
                 }
@@ -389,7 +389,7 @@ export function SubscriptionCalendar({
                   selectable &&
                   selectedDate !== null &&
                   dayKey(selectedDate) === key;
-                const label = date.toLocaleDateString("en-US", {
+                const label = date.toLocaleDateString("zh-CN", {
                   weekday: "long",
                   month: "long",
                   day: "numeric",
@@ -401,7 +401,7 @@ export function SubscriptionCalendar({
                     {isExpanded ? (
                       <span
                         aria-hidden
-                        className="block size-full rounded-[10px] bg-black/[0.03] dark:bg-white/[0.025]"
+                        className="block size-full rounded-[8px] bg-black/[0.03] dark:bg-white/[0.025]"
                       />
                     ) : (
                       <motion.button
@@ -434,7 +434,7 @@ export function SubscriptionCalendar({
                           {renewals[0]?.icon && (
                             <span
                               aria-hidden
-                              className="absolute left-1/2 -translate-x-1/2 top-[10%] size-[15px] transition-[scale] duration-200 ease-out group-hover:scale-[1.08] [&>*]:absolute [&>*]:inset-0 [&>*]:size-full [&>*]:object-contain"
+                              className="absolute left-1/2 -translate-x-1/2 top-[8%] size-[13px] transition-[scale] duration-200 ease-out group-hover:scale-[1.08] [&>*]:absolute [&>*]:inset-0 [&>*]:size-full [&>*]:object-contain"
                             >
                               {renewals[0].icon}
                             </span>
@@ -457,7 +457,7 @@ export function SubscriptionCalendar({
                                 ))}
                             </span>
                           )}
-                          <span className="absolute inset-x-0 bottom-[4px] text-center text-[10px] font-medium leading-none tabular-nums text-black/55 dark:text-white/65">
+                          <span className="absolute inset-x-0 bottom-[3px] text-center text-[10px] font-medium leading-none tabular-nums text-black/55 dark:text-white/65">
                             {String(date.getDate()).padStart(2, "0")}
                           </span>
                         </span>
@@ -477,7 +477,7 @@ export function SubscriptionCalendar({
             key="sheet"
             role="dialog"
             aria-modal
-            aria-label={expanded.toLocaleDateString("en-US", {
+            aria-label={expanded.toLocaleDateString("zh-CN", {
               weekday: "long",
               month: "long",
               day: "numeric",
@@ -498,14 +498,14 @@ export function SubscriptionCalendar({
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <p className="text-xs font-medium text-black/45 dark:text-white/45">
-                    {expanded.toLocaleDateString("en-US", { weekday: "long" })}
+                    {expanded.toLocaleDateString("zh-CN", { weekday: "long" })}
                   </p>
                   <p className="mt-2 flex items-baseline gap-2">
                     <span className="block text-[44px] font-bold leading-none tracking-[-0.04em] tabular-nums">
                       {String(expanded.getDate()).padStart(2, "0")}
                     </span>
                     <span className="text-[15px] font-semibold tracking-[-0.01em] text-black/40 dark:text-white/40">
-                      {expanded.toLocaleDateString("en-US", {
+                      {expanded.toLocaleDateString("zh-CN", {
                         month: "long",
                         year: "numeric",
                       })}
@@ -515,7 +515,7 @@ export function SubscriptionCalendar({
                 <button
                   ref={closeButton}
                   type="button"
-                  aria-label="Close"
+                  aria-label="关闭"
                   onClick={collapse}
                   disabled={cancelling !== null}
                   className="relative grid size-7 shrink-0 place-items-center rounded-full bg-black/[0.05] text-black/55 outline-none transition-[background-color,color,opacity] duration-150 ease-out before:absolute before:-inset-1.5 hover:bg-black/[0.09] hover:text-black focus-visible:ring-2 focus-visible:ring-black/20 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40 dark:bg-white/[0.07] dark:text-white/60 dark:hover:bg-white/[0.12] dark:hover:text-white dark:focus-visible:ring-white/25"
@@ -672,7 +672,7 @@ export function SubscriptionCalendar({
                                     >
                                       {failed === rowKey
                                         ? "Couldn't cancel"
-                                        : `Ends ${expanded.toLocaleDateString("en-US", { month: "short", day: "numeric" })}`}
+                                        : `Ends ${expanded.toLocaleDateString("zh-CN", { month: "short", day: "numeric" })}`}
                                     </span>
                                   </span>
                                   <button

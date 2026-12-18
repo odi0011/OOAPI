@@ -1104,7 +1104,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 /* Logs overview widgets */
 .logs-page { display:flex; flex-direction:column; gap:16px; min-width:0; }
 .logs-overview {
-  display:grid; grid-template-columns:minmax(320px,1fr) minmax(315px,1fr) minmax(0,2fr);
+  display:grid; grid-template-columns:minmax(310px,1.2fr) 270px minmax(0,2fr);
   gap:16px; align-items:stretch; min-width:0;
 }
 /* Scoped zero-specificity resets for Rare UI widgets (preflight is intentionally scoped). */
@@ -1185,7 +1185,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .logs-sk-line.short { height:8px; }
 .logs-sk-pill { width:76px; height:22px; border-radius:999px !important; flex:none; }
 .gh-skeleton { min-height:210px; display:flex; flex-direction:column; }
-.logs-sk-heat { display:grid; grid-template-columns:repeat(13,minmax(0,1fr)); gap:3px; margin-bottom:14px; }
+.logs-sk-heat { display:grid; grid-template-columns:repeat(27,minmax(0,1fr)); gap:3px; margin-bottom:14px; }
 .logs-sk-heat i { aspect-ratio:1; border-radius:2.5px !important; }
 .logs-sk-panel { margin-top:auto; display:flex; align-items:center; gap:8px; padding:9px 10px; border-radius:15px; background:rgba(255,255,255,.22); }
 .logs-sk-panel > div { flex:1; display:grid; gap:5px; }
@@ -1198,7 +1198,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .logs-sk-kpis > div { display:grid; gap:6px; padding:10px; border-radius:13px; background:rgba(255,255,255,.2); }
 .logs-sk-legend { display:flex; gap:12px; margin-bottom:10px; }
 .logs-sk-legend i { width:56px; height:9px; border-radius:999px !important; }
-.logs-sk-chart { flex:1; min-height:150px; border-radius:14px; background:rgba(255,255,255,.16); padding:8px; overflow:hidden; }
+.logs-sk-chart { flex:1; min-height:116px; border-radius:14px; background:rgba(255,255,255,.16); padding:8px; overflow:hidden; }
 .logs-sk-chart svg { width:100%; height:100%; display:block; }
 .logs-sk-chart path { fill:none; stroke:rgba(49,95,222,.18); stroke-width:2.5; stroke-linecap:round; }
 .trend-skeleton { display:flex; flex-direction:column; }
@@ -1216,15 +1216,15 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 
 .logs-page{container-type:inline-size}
 .logs-overview{align-items:start}
-.logs-overview .gh-activity-shell,.gh-skeleton{min-height:325px}
-.logs-overview .sub-cal-shell,.cal-skeleton{min-height:334px}
-.logs-overview .usage-trend,.trend-skeleton{min-height:350px}
-.logs-sk-heat{max-width:321px;margin:16px auto;width:100%}
+.logs-overview .gh-activity-shell,.gh-skeleton{min-height:248px}
+.logs-overview .sub-cal-shell,.cal-skeleton{min-height:248px}
+.logs-overview .usage-trend,.trend-skeleton{min-height:248px}
+.logs-sk-heat{max-width:375px;margin:16px auto;width:100%}
 .usage-chart-legend button{display:inline-flex;align-items:center;gap:4px;background:none;color:#445570;border:0;padding:3px 0;cursor:pointer;font:inherit}
 .usage-chart-legend button[aria-pressed=false]{opacity:.48;text-decoration:line-through}
 .usage-chart-legend button i{width:7px;height:7px;border-radius:50%}
 .usage-trend-title small{display:inline;margin-left:10px;font-weight:400}
-.usage-chart-wrap{min-height:160px}
+.usage-chart-wrap{min-height:116px}
 .usage-kpi{background:#f6f8fc}
 .sk-records>div{display:grid;grid-template-columns:1fr 1.6fr 1.2fr 1fr 1.3fr .7fr;gap:5%;padding:18px 0;border-bottom:1px solid #edf1f6}
 .sk-records i{height:14px}
@@ -1238,10 +1238,22 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 }
 @media(prefers-reduced-motion:reduce){.logs-skeleton i{animation:none}}
 
-@container (min-width:1181px){
- .logs-overview{align-items:stretch}
- .logs-overview .gh-activity-shell{align-self:stretch}
- .logs-overview .sub-cal-shell{align-content:center}
-}
-.logs-sk-heat{margin-block:24px 12px}
+
+.logs-overview .gh-activity-shell{align-self:start;padding:16px 16px 76px;border-radius:26px}
+.gh-activity-shell > p{font-size:16px;font-weight:500;line-height:20px;margin:0 0 16px}
+.gh-activity-shell [data-slot="github-activity-panel"]{background:#eee}
+.gh-activity-shell [data-slot="github-activity-grid"]>div{justify-content:center}
+.logs-overview .sub-cal-shell,.cal-skeleton{padding:10px 14px;justify-items:center}
+.sub-cal-shell [data-slot=subscription-calendar]{max-width:224px}
 .sub-cal-shell [data-slot=subscription-calendar] .group-glass{display:inline-block}
+.sub-cal-shell h2{line-height:1.15}
+.sub-cal-shell [data-slot=subscription-calendar]>div:first-child>div:first-child{margin-bottom:7px}
+.logs-overview .usage-trend,.trend-skeleton{padding:12px 14px;gap:7px}
+.usage-kpi{padding:6px 9px;gap:1px}
+.usage-chart-legend{gap:3px 10px}
+.usage-hit-pill{margin-left:0;white-space:nowrap;padding:3px 8px;font-size:11px}
+.logs-sk-heat{margin:14px auto;max-height:104px;overflow:hidden}
+.logs-sk-cal,.logs-sk-week{max-width:224px;width:100%;margin-inline:auto}
+@container (min-width:1181px){.logs-overview{align-items:start}}
+@container (min-width:641px) and (max-width:1180px){.logs-overview{grid-template-columns:minmax(0,1fr) 270px}}
+@container (max-width:640px){.logs-overview .sub-cal-shell{display:flex;justify-content:center}.usage-hit-pill{margin-left:0}}
