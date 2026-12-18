@@ -254,6 +254,33 @@ def room(response:Response,user=Depends(auth.get_current_user)):
         s,cfg=roomscope(c,uid,now,True);ret=project(c,s,cfg,uid,now)
     return personalize(ret,uid,s["seats"])
 
+def membership_error(s, uid, name, body):
+    """Old clients send no intent; new clients bind their click to a room transition.
+
+    Evaluated inside the same write transaction as join/leave. A global version
+    precondition would reject compatible concurrent joins; check the advertised
+    transition instead. A repeated completed join/leave remains harmless.
+    """
+    if "membership_intent" not in body:
+        return None
+    intent=body["membership_intent"]
+    allowed=("seat_now","queue_next") if name=="join" else ("cancel_queue","cancel_seat")
+    if intent not in allowed or type(body.get("round_id")) is not int:
+        return HTTPException(400,"匹配操作格式不正确")
+    queued=uid in s["queue"]
+    seated=uid in s["seats"] and s["phase"]!="cooldown"
+    available=s["phase"]=="waiting" and len(s["seats"])<3
+    same_round=s.get("round_id",0)==body["round_id"]
+    if intent=="seat_now":
+        ok=seated or (same_round and available and not queued)
+    elif intent=="queue_next":
+        ok=queued or seated or (same_round and not available)
+    elif intent=="cancel_queue":
+        ok=(queued and same_round) or (not queued and not seated)
+    else:
+        ok=(seated and same_round and s["phase"]=="waiting" and not queued) or (not seated and not queued)
+    return None if ok else HTTPException(409,"牌桌状态已变化，请重新确认入座或候场")
+
 @router.post("/rooms/ddz/action")
 def action(response:Response,body:dict=Body(...),user=Depends(auth.get_current_user)):
     header(response);uid=user["id"];now=time.time();err=None
@@ -264,7 +291,10 @@ def action(response:Response,body:dict=Body(...),user=Depends(auth.get_current_u
         simultaneous=(name in ("double0","double2","double4") and s["stage"]=="double")
         simultaneous|=(name=="reveal" and s["stage"]=="deal" and body.get("deal_round")==s["deal_round"])
         membership=name in ("join","leave")
-        if not membership and not (matching and simultaneous) and (type(body.get("version"))!=int or body["version"]!=s["version"]):
+        guard=membership_error(s,uid,name,body) if membership else None
+        if guard is not None:
+            err=guard
+        elif not membership and not (matching and simultaneous) and (type(body.get("version"))!=int or body["version"]!=s["version"]):
             err=HTTPException(409,"牌桌已更新，请按新牌局重试")
         else:
             try:

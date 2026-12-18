@@ -88,6 +88,39 @@ class Arcade(unittest.TestCase):
             self.assertTrue("balances" not in json.loads(api.val(c,"room2")))
             self.assertEqual(json.loads(api.val(c,"room")),original)
             self.assertEqual(tuple(c.execute("SELECT * FROM people").fetchone()),(2,918,'day','day'))
+    def test_explicit_seat_intent_is_atomic_without_global_version_lock(self):
+        self.act(1,"join")
+        fresh=self.q(2).json()
+        op=dict(action="join",membership_intent="seat_now",version=fresh["version"],round_id=fresh["round_id"])
+        # Same intent, two actual vacancies: both succeed despite version churn.
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            both=list(pool.map(lambda uid:self.q(uid,"rooms/ddz/action","POST",op).status_code,[2,3]))
+        self.assertEqual(both,[200,200])
+        self.assertTrue(self.q(2,"rooms/ddz/action","POST",op).json()["seated"])
+        # Third click based on the very same snapshot may not silently become queue ticket.
+        self.assertEqual(self.q(4,"rooms/ddz/action","POST",op).status_code,409)
+        self.assertEqual(self.q(4).json()["position"],0)
+
+    def test_explicit_queue_and_cancel_survive_promotions_without_changing_intent(self):
+        # Isolated snapshot with two users queued in the last second of the intermission.
+        with api.session() as c:
+            st=g.fresh()
+            st.update(phase="cooldown",stage="done",deadline=self.clock+1,round_id=7,
+                      queue=[4,5],seen={"4":self.clock,"5":self.clock})
+            api.save(c,"room2",st)
+        wait=dict(action="join",membership_intent="queue_next",round_id=7)
+        leave=dict(action="leave",membership_intent="cancel_queue",round_id=7)
+        self.assertEqual(self.q(4,"rooms/ddz/action","POST",wait).json()["position"],1)
+        self.clock+=1
+        self.assertEqual(self.q(4,"rooms/ddz/action","POST",leave).status_code,409)
+        self.assertTrue(self.q(4).json()["seated"])
+        self.assertEqual(self.q(6,"rooms/ddz/action","POST",wait).status_code,409)
+        self.assertFalse(self.q(6).json()["seated"])
+        cancel=dict(action="leave",membership_intent="cancel_seat",round_id=7)
+        for _ in range(2):self.assertFalse(self.q(4,"rooms/ddz/action","POST",cancel).json()["seated"])
+        self.assertTrue(self.q(5).json()["seated"])
+        self.assertEqual(self.q(6,"rooms/ddz/action","POST",dict(action="join",membership_intent="cancel_seat",round_id=7)).status_code,400)
+
     def test_admin(self):
         self.assertEqual(self.q(3,"settings").status_code,403)
         cfg=self.q(99,"settings").json();cfg["bot_max_ms"]=1
