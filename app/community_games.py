@@ -50,6 +50,18 @@ def pattern(cards):
     return None
 
 
+PATTERN_NAMES={
+    "single":"单张","pair":"对子","triple":"三张","triple+4":"三带一","triple+5":"三带一对",
+    "chain1":"顺子","chain2":"连对","chain3":"飞机","plane1":"飞机带单","plane2":"飞机带对",
+    "quad+6":"四带二","quad+8":"四带两对","bomb":"炸弹","rocket":"王炸",
+}
+
+
+def played_name(cards):
+    combo=pattern(cards)
+    return PATTERN_NAMES.get(combo[0],"") if combo else ""
+
+
 def beats(a,b):
     if not a: return False
     if not b: return True
@@ -60,11 +72,6 @@ def beats(a,b):
 
 DEFAULT_CFG=dict(enabled=True,fill_seconds=15,bot_min_ms=900,bot_max_ms=2500,
                  names=["栗子","白鹭","南桥","青团","云帆","阿橘"])
-TIERS=((0,"新星"),(1000,"青铜"),(3000,"白银"),(8000,"黄金"),(20000,"铂金"),(50000,"钻石"))
-
-def tier(amount):
-    return next(name for floor,name in reversed(TIERS) if amount>=floor)
-
 def order(seat):
     return (seat-1)%3
 
@@ -74,14 +81,14 @@ def deadline(s,now,seconds,cfg):
     if s["turn"]>=0 and (s["seats"][s["turn"]]<0 or s["auto"][s["turn"]]):
         s["bot_at"]=now+RNG.uniform(cfg["bot_min_ms"]/1000,cfg["bot_max_ms"]/1000)
 
-def start(s,now,cfg,balances,botnames):
+def start(s,now,cfg,botnames):
     deck=list(range(54)); RNG.shuffle(deck)
     first=RNG.randrange(3)
     s.update(phase="playing",stage="deal",turn=-1,hands=[sorted(deck[i*17:(i+1)*17]) for i in range(3)],
         fullhands=[deck[i*17:(i+1)*17] for i in range(3)],kitty=sorted(deck[51:]),landlord=-1,first=first,
         deal_round=1,public=[False]*3,doubles=[0]*3,auto=[False]*3,played=[[] for _ in range(3)],
         label=[""]*3,shown=[0]*3,plays=[0]*3,bombs=0,passed=0,table_cards=[],last_actor=-1,
-        multiplier=15,rob_left=[],bid_count=0,settlement=[],result="",winners=[],balances=balances,
+        multiplier=15,rob_left=[],bid_count=0,settlement=[],result="",winners=[],
         botnames=botnames,round_id=s.get("round_id",0)+1)
     deadline(s,now,2,cfg)
 
@@ -136,7 +143,7 @@ def act(s,uid,action,now,cfg,cards=()):
             s.update(stage="rob",landlord=i,rob_left=[order(i),order(order(i)),i],turn=order(i))
         elif s["bid_count"]==3:
             # No one called: redeal rather than forcing a landlord.
-            start(s,now,cfg,s["balances"],s["botnames"]);return
+            start(s,now,cfg,s["botnames"]);return
         else:s["turn"]=order(i)
         deadline(s,now,5,cfg);return
     if s["stage"]=="rob":
@@ -158,6 +165,10 @@ def act(s,uid,action,now,cfg,cards=()):
             raise Illegal("所选牌不在手中")
         combo=pattern(cards)
         if not beats(combo,pattern(s["table_cards"])):raise Illegal("牌型无效或未压过上一手")
+        # A legal opening play ends the bidding/doubling display. Preserve
+        # subsequent "pass" labels until that player acts again.
+        if not any(s["plays"]):
+            s["label"]=["","",""]
         if combo[0] in ("bomb","rocket"):s["bombs"]+=1;s["multiplier"]*=2
         s.update(table_cards=sorted(cards),last_actor=i,passed=0)
         s["played"][i]=sorted(cards);s["label"][i]="";s["plays"][i]+=1
@@ -215,13 +226,14 @@ def tick(s,now,cfg):
     else:return False
     return True
 
-def payouts(s):
-    l=s["landlord"];fs=[i for i in range(3) if i!=l]
-    wants=[s["multiplier"]*s["doubles"][l]*s["doubles"][f] for f in fs]
-    d=[0,0,0]
-    if l in s["winners"]:
-        for f,w in zip(fs,wants):d[f]=-min(w,s["balances"][f]);d[l]-=d[f]
-    else:
-        pay=min(sum(wants),s["balances"][l])
-        d[l]=-pay;d[fs[0]]=pay*wants[0]//sum(wants);d[fs[1]]=pay-d[fs[0]]
-    return d
+def round_scores(s):
+    """Zero-sum round result. No wallets, stakes, transfers or lifetime balances."""
+    landlord=s["landlord"]
+    out=[0,0,0]
+    side=-1 if landlord in s["winners"] else 1
+    for seat in range(3):
+        if seat!=landlord:
+            score=side*s["multiplier"]*s["doubles"][landlord]*s["doubles"][seat]
+            out[seat]=score
+            out[landlord]-=score
+    return out

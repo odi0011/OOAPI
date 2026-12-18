@@ -16,9 +16,8 @@ def _worker(person_id,output):
     # Forked workers each lazily initialize SQLite, like a rolling deployment.
     try:
         with api.session() as conn:
-            person=api.person(conn,person_id)
-            if person["checkin"]=="":
-                conn.execute("UPDATE people SET balance=balance+100,checkin='test' WHERE uid=?",(person_id,))
+            assert api.val(conn,"room2")
+            assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='people'").fetchone()
         output.put("ok")
     except Exception as exc:output.put(type(exc).__name__+": "+str(exc))
 
@@ -32,6 +31,12 @@ class Arcade(unittest.TestCase):
             p=patch.object(db,attr,v);p.start();self.addCleanup(p.stop)
         with closing(sqlite3.connect(db.DB_PATH)) as c:
             c.execute("CREATE TABLE gateway_usage_logs(user_id,prompt_tokens,completion_tokens,created_at,status_code,error)")
+            c.execute("CREATE TABLE users(id INTEGER PRIMARY KEY,username,avatar,enabled,balance_od,email)")
+            c.executemany("INSERT INTO users VALUES(?,?,?,?,?,?)",[
+                (1,"溪桥","/static/avatars/lorelei-01.svg",1,151,"never-public@example.test"),
+                (2,"Alice","/static/avatars/lorelei-02.svg",1,999,"private2@example.test"),
+                (3,"private3@example.test","https://invalid.test/track",1,87,"private3@example.test"),
+                (4,"Pine","https://invalid.test/track",1,0,"private4@example.test")])
             today=db.today_str()+" 00:00:00"
             c.executemany("INSERT INTO gateway_usage_logs VALUES(?,?,?,?,?,?)",[(2,5,6,today,200,""),(3,10,20,today,200,""),(4,20,20,today,429,"x"),(5,80,1,"2005-01-01",200,"")]);c.commit()
         a=FastAPI();a.include_router(api.router)
@@ -55,12 +60,34 @@ class Arcade(unittest.TestCase):
         a=r.json()["leaders"]
         self.assertEqual([p["tokens"] for p in a],[30,11]);self.assertTrue(a[1]["mine"])
         self.assertEqual(set(a[0]),{"rank","tokens","mine","name"})
-    def test_rewards_are_once_and_separate(self):
-        def collect(_):return self.q(3,"rewards/checkin","POST",{}).status_code
-        with concurrent.futures.ThreadPoolExecutor(4) as pool: self.assertEqual(sorted(pool.map(collect,range(4))),[200,400,400,400])
-        self.assertEqual(self.q(3,"lobby").json()["balance"],1100)
-        self.assertEqual(self.q(3,"rewards/relief","POST",{}).status_code,400)
-        with closing(sqlite3.connect(db.DB_PATH)) as c:self.assertEqual(c.execute("SELECT name FROM sqlite_master").fetchall(),[("gateway_usage_logs",)])
+    def test_no_second_wallet_and_no_private_profile_spill(self):
+        for path in ("rewards/checkin","rewards/relief"):
+            self.assertEqual(self.q(1,path,"POST",{}).status_code,404)
+        self.assertFalse({"balance","tier","can_checkin","can_relief"} & self.q(1,"lobby").json().keys())
+        for uid in (1,3,4):self.assertEqual(self.act(uid,"join").status_code,200)
+        p=self.q(2).json()["players"]
+        self.assertEqual((p[0]["name"],p[0]["avatar"]),("溪桥","/static/avatars/lorelei-01.svg"))
+        self.assertTrue(p[1]["name"].startswith("牌友·"));self.assertEqual(p[1]["avatar"],"")
+        self.assertEqual((p[2]["name"],p[2]["avatar"]),("Pine",""))
+        for row in p:
+            self.assertFalse({"id","uid","user_id","email","balance","balance_od","tier","tokens"} & row.keys())
+        with api.session() as c:self.assertFalse(c.execute("SELECT 1 FROM sqlite_master WHERE name='people'").fetchone())
+
+    def test_upgrade_preserves_legacy_points_and_seat(self):
+        import json
+        original=g.fresh();original.update(seats=[2],seen={"2":self.clock},matched_at=self.clock,balances=[999])
+        with closing(sqlite3.connect(db.DATA_DIR/"community.sqlite")) as c:
+            c.execute("CREATE TABLE kv(k TEXT PRIMARY KEY,v TEXT NOT NULL)")
+            c.execute("INSERT INTO kv VALUES('room',?)",(json.dumps(original),))
+            c.execute("CREATE TABLE people(uid INTEGER PRIMARY KEY,balance,checkin,relief)")
+            c.execute("INSERT INTO people VALUES(2,918,'day','day')");c.commit()
+        r=self.q(2).json()
+        self.assertTrue(r["seated"]);self.assertFalse("balance" in r)
+        self.clock+=15;self.assertEqual(self.q(2).json()["phase"],"playing")
+        with api.session() as c:
+            self.assertTrue("balances" not in json.loads(api.val(c,"room2")))
+            self.assertEqual(json.loads(api.val(c,"room")),original)
+            self.assertEqual(tuple(c.execute("SELECT * FROM people").fetchone()),(2,918,'day','day'))
     def test_admin(self):
         self.assertEqual(self.q(3,"settings").status_code,403)
         cfg=self.q(99,"settings").json();cfg["bot_max_ms"]=1
@@ -106,12 +133,25 @@ class Arcade(unittest.TestCase):
         self.assertEqual(r["stage"],"settling");self.clock+=1
         r=self.q().json();self.assertEqual(r["stage"],"done");sett=r["settlement"]
         self.assertEqual(sum(p["delta"] for p in sett),0)
-        self.assertEqual(sum(p["balance"] for p in sett),3000)
-        balances=[self.q(u,"lobby").json()["balance"] for u in (1,2,3)]
-        self.assertEqual(balances,[p["balance"] for p in sett])
+        self.assertFalse(any("balance" in p or "tier" in p for p in sett))
+        with closing(sqlite3.connect(db.DB_PATH)) as c:
+            self.assertEqual(c.execute("SELECT balance_od FROM users ORDER BY id").fetchall(),[(151,),(999,),(87,),(0,)])
         self.act(1,"join");self.clock+=20
         r=self.q(4).json();self.assertEqual(r["phase"],"waiting")
         self.assertTrue(r["players"][0]["mine"])
+    def test_first_legal_play_clears_bid_labels_not_public_multiplier(self):
+        s=g.fresh();s["seats"]=[1,2,3];g.start(s,100,g.DEFAULT_CFG,[])
+        s.update(landlord=0,doubles=[1,1,1],multiplier=30,label=["叫地主","不抢","不加倍"])
+        g.start_play(s,101,g.DEFAULT_CFG)
+        with self.assertRaises(g.Illegal):
+            g.act(s,1,"play",102,g.DEFAULT_CFG,[])
+        self.assertEqual(s["label"],["叫地主","不抢","不加倍"])
+        g.act(s,1,"play",103,g.DEFAULT_CFG,[s["hands"][0][0]])
+        self.assertEqual(s["label"],["","",""])
+        self.assertEqual(s["multiplier"],30)
+        g.act(s,3,"pass",104,g.DEFAULT_CFG)
+        self.assertEqual(s["label"][2],"不出")
+
     def test_card_table(self):
         def make(ranks):
             count={};cards=[]
@@ -122,21 +162,25 @@ class Arcade(unittest.TestCase):
             ([1]*3+[3,3],"triple+5"),(list(range(5)),"chain1"),([1,1,2,2,3,3],"chain2"),([1]*3+[2]*3,"chain3"),
             ([1]*3+[2]*3+[4,5],"plane1"),([1]*3+[2]*3+[4,4,5,5],"plane2"),([1]*4+[4,5],"quad+6"),([1]*4+[4,4,5,5],"quad+8")):
             self.assertEqual(g.pattern(make(ranks))[0],kind)
+        self.assertEqual(g.played_name(make([1,2,3,4,5])),"顺子")
+        self.assertEqual(g.played_name(make([1,1,2,2,3,3])),"连对")
+        self.assertEqual(g.played_name([52,53]),"王炸")
+        self.assertEqual(g.played_name([]),"")
         self.assertIsNone(g.pattern(make([8,9,10,11,12])))
         self.assertTrue(g.beats(g.pattern([52,53]),g.pattern([0,1,2,3])))
-    def test_timeout_payout_cap(self):
-        s=g.fresh();s["seats"]=[1,2,3];g.start(s,100,g.DEFAULT_CFG,[15,30,10],[])
-        s.update(landlord=1,winners=[0,2],multiplier=999,doubles=[1,2,4])
-        p=g.payouts(s);self.assertEqual(sum(p),0);self.assertEqual(p[1],-30)
-        s["winners"]=[1];self.assertEqual(g.payouts(s),[-15,25,-10])
-
+    def test_scores_do_not_even_accept_a_wallet(self):
+        s=g.fresh();s["seats"]=[1,2,3];g.start(s,100,g.DEFAULT_CFG,[])
+        s.update(landlord=1,winners=[0,2],multiplier=15,doubles=[1,2,4])
+        self.assertEqual(g.round_scores(s),[30,-150,120])
+        s["winners"]=[1];self.assertEqual(g.round_scores(s),[-30,150,-120])
+        self.assertNotIn("balances",s)
     def test_multiprocess_cold_start(self):
         ctx=multiprocessing.get_context("fork");q=ctx.Queue()
         workers=[ctx.Process(target=_worker,args=(2,q)) for _ in range(6)]
         for w in workers:w.start()
         for w in workers:w.join(8);self.assertEqual(w.exitcode,0)
         self.assertEqual([q.get(timeout=2) for _ in workers],["ok"]*len(workers))
-        with api.session() as c:self.assertEqual(api.person(c,2)["balance"],1100)
+        with api.session() as c:self.assertEqual(len(c.execute("SELECT * FROM kv WHERE k='room2'").fetchall()),1)
 
     def test_parallel_seats_and_double(self):
         v=self.q().json()["version"]

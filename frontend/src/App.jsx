@@ -714,7 +714,7 @@ export default function ODAIApp() {
           )}
           {activePage === 'keys' && canManageKeys && <KeysPage icons={data?.settings?.model_icons} isSuperadmin={isSuperadmin} />}
           {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
-          {activePage === 'community' && <CommunityPage />}
+          {activePage === 'community' && <CommunityPage user={user} />}
           {activePage === 'redeem' && <RedeemPage onBalanceChanged={updateBalance} />}
           {activePage === 'admin-settings' && isSuperadmin && data && canManageSettings && (
             <Settings
