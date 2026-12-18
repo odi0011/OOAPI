@@ -608,7 +608,14 @@ def calculate_request_billing(
 
     # A positive upstream credit meter already includes the actual model multiplier.
     # Rounded zero values on short requests still need the amortized estimate.
-    if acct_q['mode'] == 'cost' and _dec(upstream_credits) > 0 and acct_q['unit_credit_cost_od'] > 0:
+    by_credit = acct_q['mode'] == 'cost' and _dec(upstream_credits) > 0 and acct_q['unit_credit_cost_od'] > 0
+    meter = {
+        'credits': None if upstream_credits is None else str(_dec(upstream_credits)),
+        'unit_credit_cost_od': str(acct_q['unit_credit_cost_od']),
+        'basis': 'credits' if by_credit else 'tokens',
+        'token_estimate_od': str(upstream_cost),
+    }
+    if by_credit:
         upstream_cost = (_dec(upstream_credits) * _dec(acct_q['unit_credit_cost_od'])).quantize(Decimal('0.00000001'))
 
     unified_map = platform_db.list_group_unified_prices(group_id)
@@ -644,7 +651,7 @@ def calculate_request_billing(
         "profit_od": float(profit),
         "pricing_source": pricing_source,
         "price_snapshot": {"model":model_id, "timestamp":price_at, "market":acct_q["market"],
-                           "sale":sale_rates, "cost":acct_q["cost"], "source":pricing_source},
+                           "meter":meter, "sale":sale_rates, "cost":acct_q["cost"], "source":pricing_source},
         "billing_mode": acct_q["mode"],
         "sale_rates": sale_rates,
         "cost_rates": acct_q["cost"],
