@@ -21,7 +21,7 @@ from . import native_stream, trace_store, chat, db, gateway_db, gateway_protocol
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
 
-from . import activity
+from . import activity, reconciliation
 
 def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
     return usage_meter.extract(raw_usage)
@@ -124,6 +124,7 @@ async def _call_relay_nonstream(
         tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else None
         finish = str((choices[0].get("finish_reason") or "stop")) if choices else "stop"
         reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        secret["_receipt"] = reconciliation.ref(getattr(resp,"headers",{}))
         return text, tool_calls, finish, _extract_usage(data.get("usage")), reasoning
     if last_err is not None:
         raise last_err
@@ -171,6 +172,7 @@ async def _stream_relay(
                     _reject_policy(body)
                     raise router.GatewayError(f"上游返回错误（HTTP {resp.status_code}）：{body[:200]}",
                                               status_code=resp.status_code, code="upstream_error")
+                secret["_receipt"] = reconciliation.ref(getattr(resp,"headers",{}))
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -258,7 +260,7 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
                     loop.call_soon_threadsafe(queue.put_nowait, {'type': 'reasoning', 'text': str(ev['text'])})
                 elif ev.get("type") == "usage":
                     loop.call_soon_threadsafe(queue.put_nowait, {"type": "usage", "usage": _extract_usage(ev),
-                                                               "credits": ev.get('credits')})
+                                                               "receipt": ev.get("receipt"), "credits": ev.get('credits')})
         except Exception as exc:
             loop.call_soon_threadsafe(queue.put_nowait, exc)
         finally:
@@ -557,7 +559,10 @@ async def _execute_nonstream(
                         reasoning_parts.append(ev['text'])
                     elif ev["type"] == "usage":
                         usage = ev["usage"]
-                        credits = ev.get('credits')
+                        if ev.get('receipt'):
+                            secret['_receipt'] = ev['receipt']
+                        if ev.get('credits') is not None:
+                            credits = ev['credits']
                 text, tool_calls = ''.join(chunks), list(calls.values())
                 reasoning = ''.join(reasoning_parts)
                 if tool_calls and finish=='stop':
@@ -577,6 +582,7 @@ async def _execute_nonstream(
                 key_info["group_id"], aid, req.model,
                 key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **usage,
             )
+            reconciliation.attach(bill,secret)
             _record_output(bill, req, text, tool_calls, finish)
             bill.setdefault("price_snapshot", {})["route"] = key_info.get("_route")
             cost_od = bill["sale_cost_od"]
@@ -727,7 +733,10 @@ async def _execute_stream(
                         continue
                     if ev["type"] == "usage":
                         usage = ev["usage"]
-                        credits = ev.get('credits')
+                        if ev.get('receipt'):
+                            secret['_receipt'] = ev['receipt']
+                        if ev.get('credits') is not None:
+                            credits = ev['credits']
                         continue
                     if ev['type'] == 'reasoning':
                         reasoning_parts.append(ev['text'])
@@ -774,6 +783,7 @@ async def _execute_stream(
                     key_info["group_id"], aid, req.model,
                     key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **usage,
                 )
+                reconciliation.attach(bill,secret)
                 _record_output(bill, req, full_text, calls, finish)
                 bill.setdefault("price_snapshot", {})["route"] = key_info.get("_route")
                 cost_od = bill["sale_cost_od"]

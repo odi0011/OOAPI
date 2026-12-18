@@ -775,6 +775,8 @@ def _stream_openai_sse(
             raise ChatError(f"对话请求失败（{type(exc).__name__}）") from None
     if not finished:
         raise ChatError("上游流提前断开，未收到结束标记")
+    from . import reconciliation
+    receipt = reconciliation.ref(getattr(resp,"headers",{})) if relay else None
     extracted = usage_meter.extract(usage)
     total = int(usage.get("total_tokens") or (extracted["prompt_tokens"] + extracted["completion_tokens"]))
     credits = usage.get('credits', usage.get('credit'))
@@ -783,6 +785,7 @@ def _stream_openai_sse(
         "tokens": total,
         **extracted,
         "credits": credits,
+        "receipt": receipt,
     }
 
 

@@ -1141,6 +1141,8 @@ def record_usage(
                 (cost_val, user_id),
             )
         usage_id = int(cur.lastrowid)
+        from . import reconciliation
+        reconciliation.enqueue(conn,usage_id,price_snapshot)
     if cost_val > 0 and user_id:
         from . import wallet_hub
         wallet_hub.notify(user_id)

@@ -47,10 +47,15 @@ async def lifespan(_app: FastAPI):
     wallet_hub.bind_loop(asyncio.get_running_loop())
     from . import trace_store
     trace_store.start()
+    from . import reconciliation
+    reconciliation.init()
+    receipts = asyncio.create_task(reconciliation.worker())
     scheduler.start_scheduler()
     try:
         yield
     finally:
+        receipts.cancel()
+        await asyncio.gather(receipts,return_exceptions=True)
         scheduler.stop_scheduler()
 
 
