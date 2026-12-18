@@ -14,6 +14,7 @@ import time
 from datetime import timedelta
 from typing import Any
 
+from . import history
 from . import db, model_registry as registry
 
 VALID_VISIBILITY = ("public", "exclusive")
@@ -106,10 +107,10 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
 
         CREATE TABLE IF NOT EXISTS gateway_usage_logs (
             id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-            key_id             INTEGER REFERENCES gateway_keys(id) ON DELETE SET NULL,
-            user_id            INTEGER REFERENCES users(id) ON DELETE SET NULL,
-            group_id           INTEGER REFERENCES account_groups(id) ON DELETE SET NULL,
-            account_id         INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+            key_id             INTEGER,
+            user_id            INTEGER,
+            group_id           INTEGER,
+            account_id         INTEGER,
             protocol           TEXT    NOT NULL DEFAULT 'openai',
             model              TEXT    NOT NULL DEFAULT '',
             prompt_tokens      INTEGER NOT NULL DEFAULT 0,
@@ -122,7 +123,8 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
             status_code        INTEGER NOT NULL DEFAULT 200,
             error              TEXT    NOT NULL DEFAULT '',
             client_ip          TEXT    NOT NULL DEFAULT '',
-            created_at         TEXT    NOT NULL
+            created_at         TEXT    NOT NULL,
+            archive_json TEXT NOT NULL DEFAULT '{}'
         );
         CREATE INDEX IF NOT EXISTS idx_gw_logs_key_time ON gateway_usage_logs(key_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_gw_logs_group_time ON gateway_usage_logs(group_id, created_at DESC);
@@ -801,6 +803,7 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
             "id": row["id"],
             "user_id": row["user_id"],
             "username": row["username"],
+            "_history": history.context(conn,row["id"],row["user_id"],row["group_id"]),
             "trace_enabled": row["audit_state"] == "active",
             "user_role": row["user_role"] if "user_role" in keys else "viewer",
             "user_balance_od": round(float(row["user_balance_od"] or 0), 8),
@@ -1072,6 +1075,7 @@ def record_usage(
     reasoning_effort: str = "",
     native_model: str = "", native_app: str = "",
     price_snapshot: dict | None = None,
+    captured: tuple | None = None,
 ) -> int:
     cost_val = round(max(0.0, float(cost_od)), 8)
     up_cost_val = round(max(0.0, float(upstream_cost_od)), 8)
@@ -1096,10 +1100,8 @@ def record_usage(
                 key_id, user_id, group_id, account_id, protocol, model,
                 prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
                 cost_od, upstream_cost_od, profit_od, pricing_source, billing_mode,
-                latency_ms, ttft_ms, status_code, error, client_ip, created_at, endpoint, is_stream, reasoning_effort, native_model, native_app, price_snapshot
-            ) VALUES((SELECT id FROM gateway_keys WHERE id=?), (SELECT id FROM users WHERE id=?),
-                     (SELECT id FROM account_groups WHERE id=?), (SELECT id FROM accounts WHERE id=?),
-                     ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                latency_ms, ttft_ms, status_code, error, client_ip, created_at, endpoint, is_stream, reasoning_effort, native_model, native_app, price_snapshot, archive_json
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 key_id,
@@ -1123,6 +1125,7 @@ def record_usage(
                 str(error or "")[:300],
                 str(client_ip or "")[:64],
                 now, endpoint[:256], is_stream, reasoning_effort[:20], native_model[:256], native_app[:64], json.dumps(price_snapshot) if price_snapshot else None,
+                history.encode(history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured)),
             ),
         )
         if key_id is not None:
@@ -1168,12 +1171,7 @@ def list_usage_logs(
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
             f"""
-            SELECT l.*, k.name AS key_name, k.key_prefix AS key_prefix, a.app AS icon_app, g.name AS group_name, a.name AS account_name, u.username AS username
-            FROM gateway_usage_logs l
-            LEFT JOIN gateway_keys k ON k.id = l.key_id
-            LEFT JOIN account_groups g ON g.id = l.group_id
-            LEFT JOIN accounts a ON a.id = l.account_id
-            LEFT JOIN users u ON u.id = l.user_id
+            SELECT l.* FROM gateway_usage_logs l
             {where}
             ORDER BY l.id DESC LIMIT ?
             """,
@@ -1185,13 +1183,11 @@ def list_usage_logs(
         snapshot = item.pop("price_snapshot",None)
         if is_superadmin and snapshot:
             item["price_snapshot"] = json.loads(snapshot)
-        if item.get("native_app"):
-            from .providers import APPS
-            app = APPS.get(item["native_app"], {})
-            item["native_icon"] = app.get("icon")
-            item["native_label"] = app.get("short")
+        item.update(json.loads(item.pop("archive_json") or "{}"))
+        for field in ("key_name","key_prefix","group_name","account_name","username","icon_app"):
+            item.setdefault(field,None)
         if not is_superadmin:
-            for secret_k in ("icon_app", "account_id", "account_name", "upstream_cost_od", "profit_od", "billing_mode", "client_ip"):
+            for secret_k in ("avatar","icon_app", "account_id", "account_name", "upstream_cost_od", "profit_od", "billing_mode", "client_ip"):
                 if secret_k != "client_ip" or user_id is None:
                     item.pop(secret_k, None)
         out.append(item)

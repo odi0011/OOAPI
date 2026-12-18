@@ -9,6 +9,7 @@ import sqlite3
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
+from . import history
 from . import db, model_registry as registry
 
 _SIX = Decimal("0.000001")
@@ -54,7 +55,7 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
         """
         CREATE TABLE IF NOT EXISTS audit_logs (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            user_id      INTEGER,
             username     TEXT    NOT NULL DEFAULT '',
             category     TEXT    NOT NULL DEFAULT 'access',
             action       TEXT    NOT NULL DEFAULT '',
@@ -63,7 +64,8 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
             summary      TEXT    NOT NULL DEFAULT '',
             details_json TEXT    NOT NULL DEFAULT '{}',
             ip           TEXT    NOT NULL DEFAULT '',
-            created_at   TEXT    NOT NULL
+            created_at   TEXT    NOT NULL,
+            archive_json TEXT NOT NULL DEFAULT '{}'
         );
         CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(id DESC);
         CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id, id DESC);
@@ -87,15 +89,16 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
 
         CREATE TABLE IF NOT EXISTS redeem_logs (
             id             INTEGER PRIMARY KEY AUTOINCREMENT,
-            code_id        INTEGER REFERENCES redeem_codes(id) ON DELETE SET NULL,
+            code_id        INTEGER,
             code           TEXT    NOT NULL,
-            user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            user_id        INTEGER NOT NULL,
             username       TEXT    NOT NULL DEFAULT '',
             amount_od      REAL    NOT NULL DEFAULT 0,
             balance_before REAL    NOT NULL DEFAULT 0,
             balance_after  REAL    NOT NULL DEFAULT 0,
             ip             TEXT    NOT NULL DEFAULT '',
-            created_at     TEXT    NOT NULL
+            created_at     TEXT    NOT NULL,
+            archive_json TEXT NOT NULL DEFAULT '{}'
         );
         CREATE INDEX IF NOT EXISTS idx_redeem_logs_user ON redeem_logs(user_id, id DESC);
         CREATE INDEX IF NOT EXISTS idx_redeem_logs_code ON redeem_logs(code_id, user_id);
@@ -163,6 +166,7 @@ def log_audit(
     action: str = "",
     target_type: str = "",
     target_id: Any = "",
+    target_name: str = "",
     summary: str = "",
     details: dict[str, Any] | None = None,
     ip: str = "",
@@ -172,12 +176,15 @@ def log_audit(
     try:
         with db.db() as conn:
             init_platform_tables(conn)
+            frozen = history.audit(conn,user_id,target_type,target_id)
+            if target_name:
+                frozen["target_name"] = target_name
             cur = conn.execute(
                 """
                 INSERT INTO audit_logs(
                     user_id, username, category, action, target_type, target_id,
-                    summary, details_json, ip, created_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    summary, details_json, ip, created_at, archive_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     user_id,
@@ -189,7 +196,7 @@ def log_audit(
                     str(summary or "")[:300],
                     json.dumps(details or {}, ensure_ascii=False)[:4000],
                     str(ip or "")[:64],
-                    now,
+                    now,history.encode(frozen),
                 ),
             )
             return int(cur.lastrowid)
@@ -240,6 +247,7 @@ def list_audit_logs(
                 "id": int(r["id"]),
                 "user_id": r["user_id"],
                 "username": r["username"],
+                **(history.unpack(r) if is_superadmin else {}),
                 "category": r["category"],
                 "action": r["action"],
                 "target_type": r["target_type"],
@@ -505,10 +513,10 @@ def redeem_code_for_user(
             """
             INSERT INTO redeem_logs(
                 code_id, code, user_id, username, amount_od,
-                balance_before, balance_after, ip, created_at
-            ) VALUES(?,?,?,?,?,?,?,?,?)
+                balance_before, balance_after, ip, created_at, archive_json
+            ) VALUES(?,?,?,?,?,?,?,?,?,?)
             """,
-            (int(row["id"]), code_clean, user_id, uname, _r6(amount), _r8(before), _r8(after), ip[:64], now),
+            (int(row["id"]), code_clean, user_id, uname, _r6(amount), _r8(before), _r8(after), ip[:64], now,history.encode(history.redeem(conn,user_id,row["id"]))),
         )
 
     log_audit(
@@ -549,6 +557,7 @@ def list_redeem_logs(*, user_id: int | None = None, limit: int = 100) -> list[di
     return [
         {
             "id": int(r["id"]),
+            **history.unpack(r),
             "code_id": r["code_id"],
             "code": r["code"],
             "user_id": int(r["user_id"]),

@@ -467,7 +467,7 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
     except router.GatewayError as exc:
         key["_route"]["steps"].append(dict(account="—",reason=exc.code))
         key["_log_id"] = gateway_db.record_usage(
-            key_id=key["id"],user_id=key["user_id"],group_id=key["group_id"],account_id=None,
+            captured=key.get("_history"), key_id=key["id"],user_id=key["user_id"],group_id=key["group_id"],account_id=None,
             model=req.model,protocol=req.protocol,endpoint=req.endpoint,is_stream=req.stream,
             reasoning_effort=req.reasoning_effort,client_ip=key.get("_ip",""),
             prompt_tokens=0,completion_tokens=0,status_code=exc.status_code,error=exc.message,
@@ -521,7 +521,7 @@ async def _execute_nonstream(
         key_info.setdefault("_route", {"steps":[]})["steps"].append(_attempt(aid,native,secret["app"]))
         if last_route.get("upstream_cost_od"):
             gateway_db.record_usage(
-                **last_route, key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+                **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                 protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
                 status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
         last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"])
@@ -578,7 +578,7 @@ async def _execute_nonstream(
             key_info["_log_id"] = gateway_db.record_usage(
                 endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                 native_model=native.model, native_app=secret["app"], request_id=req_id,
-                key_id=key_info["id"],
+                captured=key_info.get("_history"), key_id=key_info["id"],
                 user_id=key_info["user_id"],
                 group_id=key_info["group_id"],
                 account_id=aid,
@@ -632,7 +632,7 @@ async def _execute_nonstream(
     status = last_err.status_code if isinstance(last_err, router.GatewayError) else 502
     key_info["_log_id"] = gateway_db.record_usage(
         endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
-        key_id=key_info["id"],
+        captured=key_info.get("_history"), key_id=key_info["id"],
         user_id=key_info["user_id"],
         group_id=key_info["group_id"],
         **last_route, price_snapshot={"route":key_info.get("_route")},
@@ -689,7 +689,7 @@ async def _execute_stream(
             key_info.setdefault("_route", {"steps":[]})["steps"].append(_attempt(aid,native,secret["app"]))
             if last_route.get("upstream_cost_od"):
                 gateway_db.record_usage(
-                    **last_route, key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+                    **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                     protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
                     status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
             last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"])
@@ -770,7 +770,7 @@ async def _execute_stream(
                 key_info["_log_id"] = gateway_db.record_usage(
                     endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                     native_model=native.model, native_app=secret["app"], request_id=req_id,
-                    key_id=key_info["id"],
+                    captured=key_info.get("_history"), key_id=key_info["id"],
                     user_id=key_info["user_id"],
                     group_id=key_info["group_id"],
                     account_id=aid,
@@ -797,7 +797,7 @@ async def _execute_stream(
             except (GeneratorExit, asyncio.CancelledError):
                 if pending:
                     gateway_db.record_usage(
-                        key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+                        captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                         **last_route, **_failed_usage(req,key_info,aid,native,usage,credits),
                         endpoint=req.endpoint, protocol=req.protocol, model=req.model, is_stream=True,
                         latency_ms=int((time.monotonic()-t0)*1000), ttft_ms=ttft_ms, client_ip=client_ip,
@@ -821,7 +821,7 @@ async def _execute_stream(
                     err_msg = exc.message if isinstance(exc, router.GatewayError) else str(exc)
                     key_info["_log_id"] = gateway_db.record_usage(
                         endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
-                        key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+                        captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                         **last_route, protocol=req.protocol, model=req.model, ttft_ms=ttft_ms,
                         price_snapshot={"route":key_info.get("_route")}, status_code=status, error=err_msg, client_ip=client_ip,
                     )
@@ -835,7 +835,7 @@ async def _execute_stream(
         status = last_err.status_code if isinstance(last_err, router.GatewayError) else 502
         key_info["_log_id"] = gateway_db.record_usage(
             endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
-            key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
+            captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
             **last_route, price_snapshot={"route":key_info.get("_route")}, protocol=req.protocol, model=req.model,
             status_code=status, error=msg, client_ip=client_ip,
         )

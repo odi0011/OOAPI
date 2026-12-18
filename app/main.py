@@ -1203,8 +1203,12 @@ def _status_daily(days: int = 60) -> dict[str, Any]:
     grouped: dict[int, dict[str, dict[str, Any]]] = {}
     for run in runs:
         aid = int(run.get("account_id") or 0)
-        if aid not in meta_by_id:
-            continue
+        if run.get("app"):
+            if aid not in meta_by_id:
+                meta_by_id[aid] = {"id":aid}
+                accounts.append(meta_by_id[aid])
+            meta_by_id[aid].update(name=run.get("account_name") or "—",app=run["app"],
+                                   archived_app=run.get("app_info") or {})
         day = str(run.get("created_at") or "")[:10]
         if not day:
             continue
@@ -1256,6 +1260,7 @@ def _status_daily(days: int = 60) -> dict[str, Any]:
             {
                 "id": run.get("id"),
                 "time": run.get("created_at"),
+                "account_name": run.get("account_name"), "app": run.get("app"),
                 "kind": run.get("kind"),
                 "trigger": run.get("trigger"),
                 "status": status,
@@ -1318,7 +1323,7 @@ def _status_daily(days: int = 60) -> dict[str, Any]:
     ]
     account_rows = []
     for account in accounts:
-        app = providers.APPS.get(account["app"]) or {}
+        app = account.get("archived_app") or providers.APPS.get(account["app"]) or {}
         aid = int(account["id"])
         account_rows.append(
             {
@@ -1608,7 +1613,8 @@ def api_gateway_logs(
     _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
 ) -> dict[str, Any]:
     return {
-        "logs": gateway_db.list_usage_logs(group_id=group_id, key_id=key_id, limit=limit),
+        "logs": gateway_db.list_usage_logs(group_id=group_id, key_id=key_id, limit=limit,
+                                           is_superadmin=_user["role"] == "superadmin"),
         "health": gateway_router.health_tracker.snapshot(),
     }
 

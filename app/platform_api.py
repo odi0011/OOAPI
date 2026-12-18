@@ -109,16 +109,7 @@ def api_admin_logs(
         if cat in (None, "usage")
         else []
     )
-    ids = {item["user_id"] for item in audit_items + usage_items if item.get("user_id")}
-    avatars = {}
-    if ids:
-        with db.db() as conn:
-            for uid, avatar in conn.execute(
-                "SELECT id, avatar FROM users WHERE id IN (" + ",".join("?" for _ in ids) + ")", tuple(ids)
-            ):
-                if avatar:
-                    avatars[uid] = avatar
-    return {"audit_logs": audit_items, "usage_logs": usage_items, "avatars": avatars}
+    return {"audit_logs": audit_items, "usage_logs": usage_items}
 
 
 # ---------------------------------------------------------------------------
@@ -210,13 +201,15 @@ def api_admin_delete_redeem_code(
     code_id: int,
     admin: dict[str, Any] = Depends(_require_superadmin),
 ) -> dict[str, Any]:
+    with db.db() as conn:
+        previous = conn.execute("SELECT name FROM redeem_codes WHERE id=?", (code_id,)).fetchone()
     if not platform_db.delete_redeem_code(code_id):
         raise HTTPException(status_code=404, detail="兑换码不存在")
     platform_db.log_audit(
         user_id=admin["id"],
         username=admin["username"],
         category="mutate",
-        action="redeem_code_delete",
+        action="redeem_code_delete",target_name=previous[0] if previous else "",
         target_type="redeem_code",
         target_id=code_id,
         summary=f"删除兑换码 #{code_id}",

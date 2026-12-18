@@ -39,6 +39,48 @@ class ConsoleTest(unittest.TestCase):
                                        account_id=self.aid, protocol='openai', model='example',
                                        prompt_tokens=3, completion_tokens=5, cost_od=price)
 
+    def test_history_survives_removal(self):
+        key,raw = gateway_db.create_gateway_key(self.uid,dict(group_id=self.gid,name="archive-key"))
+        context = gateway_db.lookup_gateway_key(raw)["_history"]
+        old = self.charge(key,0)
+        self.assertTrue(platform_db.log_audit(user_id=self.uid,username="console-user",action="update",
+            target_type="group",target_id=self.gid))
+        code, = platform_db.create_redeem_codes(dict(name="promo",amount_od=1),created_by=self.admin["id"])
+        platform_db.redeem_code_for_user(code["code"],user_id=self.uid)
+        db.insert_run(self.aid,"test","manual","success","ok","ok",{},10)
+        db.insert_chat(self.aid,"m","test","ok","success","",1,1,None)
+        expected = gateway_db.list_usage_logs()[0]
+        audits = platform_db.list_audit_logs(is_superadmin=True)
+        with db.db() as conn:
+            conn.execute("UPDATE users SET username='changed',avatar='changed' WHERE id=?",(self.uid,))
+            conn.execute("UPDATE accounts SET name='changed'")
+            conn.execute("UPDATE gateway_keys SET name='changed'")
+            conn.execute("UPDATE account_groups SET name='changed'")
+        self.assertEqual(gateway_db.list_usage_logs()[0],expected)
+        self.assertEqual(platform_db.list_audit_logs(is_superadmin=True),audits)
+        self.assertTrue(gateway_db.delete_group(self.gid))
+        self.assertTrue(db.delete_account(self.aid))
+        platform_db.delete_redeem_code(code["id"])
+        gateway_db.record_usage(captured=context,key_id=key["id"],user_id=self.uid,group_id=self.gid,
+            account_id=self.aid,protocol="openai",model="m",prompt_tokens=1,completion_tokens=0,status_code=499)
+        both=gateway_db.list_usage_logs(key_id=key["id"],group_id=self.gid)
+        self.assertEqual(len(both),2)
+        self.assertEqual(both[-1],expected)
+        for row in both:
+            self.assertEqual((row["key_name"],row["group_name"],row["account_name"]),("archive-key","test","demo"))
+            self.assertEqual(row["group_apps"][0]["id"],"zcode")
+            self.assertNotIn(raw,str(row))
+        public = gateway_db.list_usage_logs(user_id=self.uid,is_superadmin=False)[0]
+        self.assertNotIn("account_name",public)
+        self.assertNotIn("archive_json",public)
+        self.assertNotIn("avatar",public)
+        with db.db() as conn:
+            conn.execute("DELETE FROM users WHERE id=?",(self.uid,))
+        self.assertEqual(db.list_runs()[0]["account_name"],"demo")
+        self.assertEqual(db.list_chats(self.aid)[0]["account_name"],"demo")
+        self.assertEqual(platform_db.list_redeem_logs()[0]["code_name"],"promo")
+        self.assertEqual(gateway_db.list_usage_logs()[-1],expected)
+
     def test_zcode_balance(self):
         with patch.object(providers, '_zcode_get', return_value={'plans': [{}], 'availableBalance': 0}):
             self.assertEqual(main.api_balance(self.aid)['values'], {'credits_total': 0, 'plan_count': 1})

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+from . import history
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -706,7 +707,7 @@ def init_db() -> None:
                 details TEXT NOT NULL DEFAULT '{}',
                 duration_ms INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
-                FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+                archive_json TEXT NOT NULL DEFAULT '{}'
             );
 
             CREATE INDEX IF NOT EXISTS idx_runs_account_kind
@@ -754,7 +755,7 @@ def init_db() -> None:
                 tokens INTEGER NOT NULL DEFAULT 0,
                 credits REAL,
                 created_at TEXT NOT NULL,
-                FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+                archive_json TEXT NOT NULL DEFAULT '{}'
             );
 
             CREATE INDEX IF NOT EXISTS idx_chats_account
@@ -831,6 +832,8 @@ def init_db() -> None:
         conn.execute("""UPDATE runs SET kind = 'test' WHERE kind = 'chat' AND
                         (result = 'COOLDOWN' OR status = 'info' OR
                          CASE WHEN json_valid(details) THEN json_extract(details, '$.attempts') = 0 ELSE 0 END)""")
+    with db() as conn:
+        history.migrate(conn)
     try:
         os.chmod(DB_PATH, 0o600)
     except OSError:
@@ -849,6 +852,7 @@ def _json_loads(text: str | None, fallback: Any) -> Any:
 
 def row_to_run(row: sqlite3.Row) -> dict[str, Any]:
     return {
+        **history.unpack(row),
         "id": row["id"],
         "account_id": row["account_id"],
         "kind": row["kind"],
@@ -1112,7 +1116,7 @@ def insert_run(
     with db() as conn:
         cur = conn.execute(
             "INSERT INTO runs(account_id, kind, trigger, status, result, message, details, "
-            "duration_ms, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "duration_ms, created_at, archive_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 account_id,
                 kind,
@@ -1122,7 +1126,7 @@ def insert_run(
                 message,
                 json.dumps(details or {}, ensure_ascii=False),
                 max(0, int(duration_ms)),
-                created_at,
+                created_at, history.encode(history.account(conn,account_id)),
             ),
         )
         row = conn.execute("SELECT * FROM runs WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -1267,6 +1271,7 @@ def clear_cooldown(account_id: int) -> None:
 
 def row_to_chat(row: sqlite3.Row) -> dict[str, Any]:
     return {
+        **history.unpack(row),
         "id": row["id"],
         "account_id": row["account_id"],
         "model": row["model"],
@@ -1296,7 +1301,7 @@ def insert_chat(
     with db() as conn:
         cur = conn.execute(
             "INSERT INTO chats(account_id, model, prompt, response, status, error, duration_ms, "
-            "tokens, credits, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "tokens, credits, created_at, archive_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 account_id,
                 model,
@@ -1307,7 +1312,7 @@ def insert_chat(
                 max(0, int(duration_ms)),
                 max(0, int(tokens or 0)),
                 credits,
-                created_at,
+                created_at, history.encode(history.account(conn,account_id)),
             ),
         )
         row = conn.execute("SELECT * FROM chats WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -1329,15 +1334,12 @@ def status_runs(days: int = 60, limit: int = 5000) -> list[dict[str, Any]]:
     since = (now_cn() - timedelta(days=days - 1)).strftime("%Y-%m-%d 00:00:00")
     with db() as conn:
         rows = conn.execute(
-            "SELECT r.*, a.app AS account_app, a.name AS account_name "
-            "FROM runs r JOIN accounts a ON a.id = r.account_id "
+            "SELECT r.* FROM runs r "
             "WHERE r.created_at >= ? ORDER BY r.id ASC LIMIT ?",
             (since, max(1, min(int(limit), 20000))),
         ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
             item = row_to_run(row)
-            item["app"] = row["account_app"]
-            item["account_name"] = row["account_name"]
             out.append(item)
         return out
