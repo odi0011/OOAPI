@@ -1726,9 +1726,18 @@ async def wallet_socket(websocket: WebSocket) -> None:
         initial = await asyncio.to_thread(wallet_hub.snapshot, uid)
         await websocket.send_json({'type': 'wallet', **initial, 'ts': int(time.time())})
 
+        watch, changed = asyncio.Event(), asyncio.Event()
+        can_keys = auth.has_permission(user, "keys:manage")
+
         async def reader() -> None:
             while True:
-                await websocket.receive_text()
+                cmd = await websocket.receive_text()
+                if can_keys and cmd in ("groups:on", "groups:off"):
+                    if cmd == "groups:on":
+                        watch.set()
+                    else:
+                        watch.clear()
+                    changed.set()
 
         async def writer() -> None:
             while True:
@@ -1744,8 +1753,9 @@ async def wallet_socket(websocket: WebSocket) -> None:
 
         from . import activity
         tasks = [asyncio.create_task(reader()), asyncio.create_task(writer())]
-        if auth.has_permission(user, "accounts:read"):
-            tasks.append(asyncio.create_task(activity.publish(websocket)))
+        accounts = auth.has_permission(user, "accounts:read")
+        if accounts or can_keys:
+            tasks.append(asyncio.create_task(activity.publish(websocket, user, accounts, watch, changed)))
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -1774,6 +1784,71 @@ def api_gateway_logs(
                                            is_superadmin=_user["role"] == "superadmin"),
         "health": gateway_router.health_tracker.snapshot(),
     }
+
+
+_card_warm_lock = threading.Lock()
+_card_retry = {}
+
+
+def _warm_group_catalogs(ids):
+    # One bounded batch per process, regardless of how many viewers open Keys.
+    if not ids or not _card_warm_lock.acquire(False):
+        return
+    try:
+        now = time.monotonic()
+        for aid in list(_card_retry):
+            if _card_retry[aid] <= now:
+                del _card_retry[aid]
+        batch = [aid for aid in ids if aid not in _card_retry][:4]
+        if batch:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for aid in batch:
+                    _card_retry[aid] = now + 180
+                    pool.submit(chat.fetch_models_for_account, aid)
+    finally:
+        _card_warm_lock.release()
+
+
+@app.get("/api/my/group-cards")
+def group_cards(user: dict = Depends(auth.require_permission("keys:manage"))):
+    from .activity import visible_groups
+    visible = visible_groups(user)
+    today = db.today_str()
+    with db.db() as conn:
+        usage = {r["group_id"]:dict(r) for r in conn.execute("""
+            SELECT group_id, COUNT(*) calls, SUM(prompt_tokens) input,
+            SUM(completion_tokens) output, SUM(cache_read_tokens) read, SUM(cache_write_tokens) write
+            FROM gateway_usage_logs WHERE created_at>=? AND created_at<? GROUP BY group_id
+        """, (today, today+" 24:00:00"))}
+        members = conn.execute("""
+            SELECT g.id, g.allowed_models, m.account_id, a.app, m.model_routes
+            FROM account_groups g LEFT JOIN account_group_members m ON m.group_id=g.id AND m.enabled=1
+            LEFT JOIN accounts a ON a.id=m.account_id WHERE g.enabled=1
+            ORDER BY g.id,m.priority DESC,m.account_id""").fetchall()
+    import json
+    cards, rules, catalogs, cold = {}, {}, {}, {}
+    for r in members:
+        gid = r["id"]
+        if f"g:{gid}" not in visible:
+            continue
+        if gid not in cards:
+            rules[gid] = gateway_db.normalize_model_list(json.loads(r["allowed_models"]))
+            cards[gid] = dict(usage=usage.get(gid, {}), models={})
+        if not r["app"]:
+            continue
+        k = (r["account_id"], r["model_routes"])
+        if k not in catalogs:
+            catalogs[k] = list(pricing.member_catalog(dict(account_id=k[0], app=r["app"],
+                model_routes=model_registry.public_routes(json.loads(k[1])))))
+        if not catalogs[k] and not k[1].strip('{} '):
+            cold.setdefault(k[0], None)
+        for mid in catalogs[k]:
+            if gateway_router.model_matches_rules(mid, rules[gid]):
+                cards[gid]["models"].setdefault(mid, r["app"])
+    if cold and not _card_warm_lock.locked():
+        threading.Thread(target=_warm_group_catalogs,args=(cold,),daemon=True).start()
+    return {"cards":cards}
 
 
 @app.get("/api/my/groups")

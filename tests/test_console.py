@@ -39,6 +39,29 @@ class ConsoleTest(unittest.TestCase):
                                        account_id=self.aid, protocol='openai', model='example',
                                        prompt_tokens=3, completion_tokens=5, cost_od=price)
 
+    def test_group_rail(self):
+        from app import activity
+        key=self.key()
+        gateway_db.update_group(self.gid, {"allowed_models":["example"],"members":[{"account_id":self.aid,"model_routes":{"example":"real","other":"other"}}]})
+        platform_db.adjust_user_balance(self.uid,1)
+        self.charge(key,.01)
+        cards=main.group_cards(self.admin)["cards"]
+        self.assertEqual(cards[self.gid]["models"],{"example":"zcode"})
+        self.assertEqual(cards[self.gid]["usage"]["input"],3)
+        with patch.object(activity,"_active",{}):
+            ctx={"user_id":self.uid,"group_id":self.gid}
+            gid=f"g:{self.gid}"
+            for aid in (1,2):
+                activity.change(aid,ctx,1)
+            self.assertEqual(len(activity._active[gid]),1)
+            activity.change(1,ctx,-1)
+            self.assertIn(gid,activity._active)
+            activity.change(2,ctx,-1)
+            self.assertFalse(activity._active)
+        with db.db() as conn:
+            conn.execute("UPDATE account_groups SET visibility='private' WHERE id=?",(self.gid,))
+        self.assertNotIn(self.gid,main.group_cards(dict(id=999,role="user"))["cards"])
+
     def test_private_account_identity(self):
         import copy
         account = dict(id=7, name="hidden", profile={"email":"hidden"}, daily={"day":{"events":[dict(account_name="hidden")]}})
