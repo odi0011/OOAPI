@@ -95,3 +95,116 @@ class Routing(unittest.TestCase):
         with self.assertRaises(router.GatewayError) as error:
             self.first(start)
         self.assertEqual(error.exception.code,'policy_denied')
+
+    def test_in_account_variant_order_and_cooling_isolation(self):
+        import time
+        self.members[0].update(app='workbuddy', model_routes={})
+        self.members[1].update(app='workbuddy', model_routes={})
+        cache = {
+            1: (time.time(), [
+                {'id': 'deepseek-v4.1-flash', 'name': 'Flash', 'multiplier': 0.0, 'context_length': 100},
+                {'id': 'deepseek-v4.1-flash-sg', 'name': 'Flash SG', 'multiplier': 0.11, 'context_length': 500},
+            ]),
+            2: (time.time(), [
+                {'id': 'deepseek-v4.1-flash', 'name': 'Flash', 'multiplier': 0.0, 'context_length': 100},
+                {'id': 'deepseek-v4.1-flash-sg', 'name': 'Flash SG', 'multiplier': 0.11, 'context_length': 500},
+            ]),
+        }
+        scope = ('openai', True, 'deepseek-flash', False)
+        with (patch.object(chat, '_models_cache', cache),
+              patch.object(pricing, '_account_cached_models_map', side_effect=lambda aid: {m['id']: m for m in cache[aid][1]}),
+              patch.object(platform_db, 'list_account_billings', return_value={}),
+              patch.object(db, 'load_settings', return_value={'gateway': {'max_failover_attempts': 2}})):
+            cands = router.select_candidates(1, model='deepseek-flash', strategy='smart', scope=scope)
+            self.assertEqual(
+                [(m['account_id'], m['upstream_model'], m['_multiplier']) for m in cands],
+                [
+                    (1, 'deepseek-v4.1-flash', 0.0),
+                    (1, 'deepseek-v4.1-flash-sg', 0.11),
+                    (2, 'deepseek-v4.1-flash', 0.0),
+                    (2, 'deepseek-v4.1-flash-sg', 0.11),
+                ],
+            )
+            # Context limit skips small variant and keeps larger variant on same account
+            large = router.select_candidates(1, model='deepseek-flash', strategy='smart', scope=scope, input_estimate=200)
+            self.assertEqual([(m['account_id'], m['upstream_model']) for m in large],
+                             [(1, 'deepseek-v4.1-flash-sg'), (2, 'deepseek-v4.1-flash-sg')])
+            # Cooling flash on ALL accounts must NOT trigger 503 while -sg is healthy
+            self.h.outcome(1, scope, ok=False, threshold=1, native='deepseek-v4.1-flash')
+            self.h.outcome(2, scope, ok=False, threshold=1, native='deepseek-v4.1-flash')
+            cands2 = router.select_candidates(1, model='deepseek-flash', strategy='smart', scope=scope)
+            self.assertEqual([(m['account_id'], m['upstream_model']) for m in cands2],
+                             [(1, 'deepseek-v4.1-flash-sg'), (2, 'deepseek-v4.1-flash-sg')])
+            # weighted_rr weights remain per-account regardless of variant count
+            cache[2] = (time.time(), [{'id': 'deepseek-v4.1-flash-sg', 'name': 'Flash SG', 'multiplier': 0.11}])
+            self.h._routes.clear()
+            wins = sum(router.select_candidates(1, model='deepseek-flash', strategy='weighted_rr', scope=scope)[0]['account_id'] == 1
+                       for _ in range(40))
+            self.assertEqual(wins, 30)
+
+
+class InAccountVariantFailoverTest(unittest.TestCase):
+    def test_in_account_variant_failover_end_to_end(self):
+        import asyncio, secrets, tempfile, time
+        from pathlib import Path
+        from app import auth, gateway_api, gateway_protocols
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            with (patch.multiple(db, DATA_DIR=path, DB_PATH=path / 'panel.db'),
+                  patch.object(router, 'health_tracker', router.HealthTracker())):
+                db.init_db(); gateway_db.ensure_tables(); platform_db.ensure_tables()
+                db.save_settings({'auth': {'registration_enabled': True, 'require_email_verification': False},
+                                  'gateway': {'circuit_breaker_threshold': 1, 'max_failover_attempts': 1}})
+                pw = secrets.token_urlsafe(12)
+                auth.register_user('var-admin', pw)
+                uid = auth.register_user('var-user', pw)['id']
+                platform_db.adjust_user_balance(uid, 10)
+                aid = db.create_account('workbuddy_ai', 'wb-multi', {}, {})
+                gid = gateway_db.create_group({'name': 'multi', 'members': [{'account_id': aid}]})['id']
+                key, raw = gateway_db.create_gateway_key(uid, {'group_id': gid, 'name': 'k'})
+                cache = {aid: (time.time(), [
+                    {'id': 'deepseek-v4.1-flash', 'name': 'Flash', 'multiplier': 0.0},
+                    {'id': 'deepseek-v4.1-flash-sg', 'name': 'Flash SG', 'multiplier': 0.11},
+                ])}
+                calls = []
+                async def mock_upstream(account_id, req):
+                    calls.append((account_id, req.model))
+                    if req.model == 'deepseek-v4.1-flash':
+                        raise router.GatewayError('限流 429', status_code=429, code='upstream_throttled')
+                    yield {'type': 'delta', 'text': 'hello from sg'}
+                    yield {'type': 'usage', 'usage': {'prompt_tokens': 20, 'completion_tokens': 5}}
+                with (patch.object(chat, '_models_cache', cache),
+                      patch.object(gateway_api, '_stream_ide_bridge', mock_upstream)):
+                    req1 = gateway_protocols.parse_openai_chat({
+                        'model': 'deepseek-flash', 'messages': [{'role': 'user', 'content': 'hi'}],
+                    })
+                    info1 = router.validate_gateway_request(raw, client_ip='127.0.0.1', model='deepseek-flash')
+                    res1 = asyncio.run(gateway_api._execute_nonstream(req1, info1, '127.0.0.1'))
+                    self.assertEqual(res1.status_code, 200)
+                    self.assertEqual(calls, [(aid, 'deepseek-v4.1-flash'), (aid, 'deepseek-v4.1-flash-sg')])
+
+                    calls.clear()
+                    req2 = gateway_protocols.parse_openai_chat({
+                        'model': 'deepseek-flash', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': True,
+                    })
+                    info2 = router.validate_gateway_request(raw, client_ip='127.0.0.1', model='deepseek-flash')
+                    async def run_s():
+                        res = await gateway_api._execute_stream(req2, info2, '127.0.0.1')
+                        return ''.join([part async for part in res.body_iterator])
+                    wire = asyncio.run(run_s())
+                    self.assertIn('hello from sg', wire)
+                    self.assertEqual(calls, [(aid, 'deepseek-v4.1-flash'), (aid, 'deepseek-v4.1-flash-sg')])
+
+                    # Third call (stream): flash is now in circuit-breaker cooldown -> skips straight to -sg!
+                    calls.clear()
+                    info3 = router.validate_gateway_request(raw, client_ip='127.0.0.1', model='deepseek-flash')
+                    wire3 = asyncio.run(run_s())
+                    self.assertIn('hello from sg', wire3)
+                    self.assertEqual(calls, [(aid, 'deepseek-v4.1-flash-sg')])
+
+                rows = gateway_db.list_usage_logs(key_id=key['id'], is_superadmin=True)
+                self.assertEqual(len(rows), 3)
+                for row in rows:
+                    self.assertEqual(row['status_code'], 200)
+                    self.assertEqual(row['native_model'], 'deepseek-v4.1-flash-sg')
+                    self.assertEqual(row['native_multiplier'], 0.11)

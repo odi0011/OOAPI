@@ -359,8 +359,10 @@ def _attempt(aid, native, app):
     return dict(account=aid, reason=reason, model=native.model)
 
 
-def _rejection_step(aid, exc):
+def _rejection_step(aid, exc, model: str | None = None):
     step = dict(account=aid, reason=getattr(exc,"code","transport_error"))
+    if model:
+        step["model"] = model
     if getattr(exc,"upstream_request_id",None):
         step["reason"] += f" · 上游请求号 {exc.upstream_request_id}"
     return step
@@ -539,7 +541,8 @@ async def _execute_nonstream(
             gateway_db.record_usage(
                 **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                 protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
-                status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
+                status_code=getattr(last_err, "status_code", 502),
+                error="上游失败，切换模型变体" if last_route.get("account_id") == aid else "上游失败，切换账户")
         native_mult = _member_multiplier(member, aid, native.model)
         last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"], native_multiplier=native_mult)
         tracking = False
@@ -598,7 +601,7 @@ async def _execute_nonstream(
             bill.setdefault("price_snapshot", {})["route"] = key_info.get("_route")
             cost_od = bill["sale_cost_od"]
             router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=latency_ms)
-            router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=latency_ms)
+            router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=latency_ms,native=native.model)
             key_info["_log_id"] = gateway_db.record_usage(
                 endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                 native_model=native.model, native_app=secret["app"], native_multiplier=native_mult, request_id=req_id,
@@ -644,10 +647,10 @@ async def _execute_nonstream(
             last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
             _note_rejection(aid, req, exc)
             last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
-            key_info["_route"]["steps"].append(_rejection_step(aid,exc))
+            key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
             if _terminal(exc):
                 break
-            router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool)
+            router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool,native=native.model)
         finally:
             if tracking:
                 activity.change(aid, key_info, -1)
@@ -717,7 +720,8 @@ async def _execute_stream(
                 gateway_db.record_usage(
                     **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                     protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
-                    status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
+                    status_code=getattr(last_err, "status_code", 502),
+                    error="上游失败，切换模型变体" if last_route.get("account_id") == aid else "上游失败，切换账户")
             native_mult = _member_multiplier(member, aid, native.model)
             last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"], native_multiplier=native_mult)
             tracking = False
@@ -800,7 +804,7 @@ async def _execute_stream(
                 bill.setdefault("price_snapshot", {})["route"] = key_info.get("_route")
                 cost_od = bill["sale_cost_od"]
                 router.health_tracker.record_success(aid, latency_ms=latency_ms, ttft_ms=ttft_ms or latency_ms)
-                router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=ttft_ms or latency_ms)
+                router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=ttft_ms or latency_ms,native=native.model)
                 key_info["_log_id"] = gateway_db.record_usage(
                     endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                     native_model=native.model, native_app=secret["app"], native_multiplier=native_mult, request_id=req_id,
@@ -845,11 +849,11 @@ async def _execute_stream(
                 last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
                 _note_rejection(aid, req, exc)
                 last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
-                key_info["_route"]["steps"].append(_rejection_step(aid,exc))
+                key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
                 if _terminal(exc) and not started:
                     break
                 if not _terminal(exc):
-                    router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool)
+                    router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool,native=native.model)
                 if started:
                     status = exc.status_code if isinstance(exc, router.GatewayError) else 502
                     err_msg = exc.message if isinstance(exc, router.GatewayError) else str(exc)

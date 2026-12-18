@@ -123,20 +123,28 @@ def public_routes(routes: dict[str, str]) -> dict[str, str]:
 
 
 def catalog(app: str, rows: list[dict[str, Any]], routes: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
-    """Merge aliases using the cheapest known multiplier, including zero."""
+    """Merge aliases using the cheapest known multiplier, including zero, while keeping ordered variants."""
     index = {m['id']: m for m in rows if m.get('id')}
     pairs = routes.items() if routes else (
         (canonical(native, app, str(m.get('name') or '')), native)
         for native, m in index.items() if not is_tier(native)
     )
-    out = {}
+    grouped: dict[str, dict[str, dict[str, Any]]] = {}
     for public, native in pairs:
         public = canonical(public)
         meta = index.get(native, {})
         mult = meta.get('multiplier')
         rank = (mult if isinstance(mult, (int, float)) else float('inf'), native != public, native)
-        if public not in out or rank < out[public]['_rank']:
-            out[public] = {**meta, 'id': public, 'name': public, '_native': native, '_channel': channel(app,native), '_rank': rank}
+        entry = {**meta, 'id': public, 'name': public, '_native': native, '_channel': channel(app, native), '_rank': rank}
+        by_native = grouped.setdefault(public, {})
+        if native not in by_native or rank < by_native[native]['_rank']:
+            by_native[native] = entry
+    out = {}
+    for public, by_native in grouped.items():
+        ordered = sorted(by_native.values(), key=lambda item: item['_rank'])
+        best = dict(ordered[0])
+        best['_variants'] = ordered
+        out[public] = best
     return out
 
 

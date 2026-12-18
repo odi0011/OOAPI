@@ -23,7 +23,7 @@ def restore():
     now = db.now_cn()
     with db.db() as c:
         recent = (now-timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
-        for row in reversed(c.execute("""SELECT account_id,price_snapshot,latency_ms,ttft_ms
+        for row in reversed(c.execute("""SELECT account_id,native_model,price_snapshot,latency_ms,ttft_ms
                 FROM gateway_usage_logs WHERE status_code=200 AND account_id IS NOT NULL
                 AND created_at>=? AND price_snapshot IS NOT NULL ORDER BY id DESC LIMIT 1000""",(recent,)).fetchall()):
             try:
@@ -32,7 +32,7 @@ def restore():
                 if len(scope)!=9 or not (scope[3] or scope[4]):
                     continue
                 router.health_tracker.outcome(row["account_id"],tuple(scope),ok=True,
-                    latency=row["latency_ms"],first=row["ttft_ms"])
+                    latency=row["latency_ms"],first=row["ttft_ms"],native=row["native_model"] or None)
             except (TypeError,ValueError,KeyError):
                 continue
         # 11128 is a request-level block rescued on the same account; it must not

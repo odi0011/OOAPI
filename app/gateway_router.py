@@ -216,21 +216,21 @@ class HealthTracker:
             if h.consecutive_errors >= max(1, threshold):
                 h.open_until = time.monotonic() + max(5, cooldown_sec)
 
-    def route(self, aid, scope):
+    def route(self, aid, scope, native: str | None = None):
         # Bound memory even when callers use many public model IDs.
         with self._lock:
-            key = (aid,scope)
+            key = (aid, scope, native) if native else (aid, scope)
             if key not in self._routes and len(self._routes) >= 4096:
                 self._routes.pop(next(iter(self._routes)))
             return self._routes.setdefault(key, AccountHealth())
 
-    def deny_channel(self, aid, scope):
-        state = self.route(aid, scope)
+    def deny_channel(self, aid, scope, native: str | None = None):
+        state = self.route(aid, scope, native)
         with self._lock:
             state.denied_until = time.monotonic() + 900
 
-    def outcome(self, aid, scope, *, ok, latency=0, first=0, threshold=3, cooldown=60):
-        h = self.route(aid,scope)
+    def outcome(self, aid, scope, *, ok, latency=0, first=0, threshold=3, cooldown=60, native: str | None = None):
+        h = self.route(aid, scope, native)
         with self._lock:
             if ok:
                 alpha = 0.3 if h.success_count else 1.0
@@ -311,30 +311,35 @@ def select_candidates(
             continue
         cmap = pricing.member_catalog(m)
         meta = cmap.get(raw_model) or next((v for k,v in cmap.items() if k.lower() == target_model), None)
-        if meta:
+        if not meta:
+            continue
+        for variant in (meta.get('_variants') or [meta]):
+            native_id = variant['_native']
+            cand = dict(m)
             if m["app"] in chat.WB_APPS and options is not None:
-                current = chat.wb_cached_meta(aid,meta["_native"])
+                current = chat.wb_cached_meta(aid, native_id)
                 try:
                     if scope and scope[3] and current.get("supports_tools") is False:
                         raise ValueError("该上游模型不支持工具调用")
                     if scope and len(scope)>6 and scope[6] and current.get("supports_images") is False:
                         raise ValueError("该上游模型不支持图片")
-                    m["_wb_options"] = chat.wb_options(options, current, requested_effort)
+                    cand["_wb_options"] = chat.wb_options(options, current, requested_effort)
                 except ValueError as exc:
                     incompatible.append(str(exc))
                     if trace is not None:
-                        trace.append(dict(account=aid, reason=str(exc)))
+                        trace.append(dict(account=aid, reason=f"{exc} · {native_id}"))
                     continue
-            context, maximum = meta.get('context_length'), meta.get('max_output_tokens')
+            context, maximum = variant.get('context_length'), variant.get('max_output_tokens')
             if ((type(context) is int and 0 < context < input_estimate) or
                     (type(maximum) is int and 0 < maximum < output_limit)):
-                oversized.append(m)
+                oversized.append(cand)
                 if trace is not None:
-                    trace.append(dict(account=aid, reason="超出目录长度限制"))
+                    trace.append(dict(account=aid, reason=f"超出目录长度限制 · {native_id}"))
                 continue
-            m['upstream_model'] = meta['_native']
-            m['_multiplier'] = meta.get('multiplier')
-            confirmed.append(m)
+            cand['upstream_model'] = native_id
+            cand['_multiplier'] = variant.get('multiplier')
+            cand['_variant_rank'] = variant.get('_rank', (float('inf'), False, native_id))
+            confirmed.append(cand)
 
     # A failed catalogue refresh must never displace known compatible routes,
     # even when a stale key preference or lower reference price points there.
@@ -349,8 +354,10 @@ def select_candidates(
             trace.append(dict(account=member["account_id"], app=member["app"], reason=reason))
 
     if allowed_apps is not None:
+        noted_disallowed: set[int] = set()
         for m in confirmed + unknown:
-            if m["app"] not in allowed_apps:
+            if m["app"] not in allowed_apps and m["account_id"] not in noted_disallowed:
+                noted_disallowed.add(m["account_id"])
                 note(m, "适配器无法传递参数")
         confirmed = [m for m in confirmed if m['app'] in allowed_apps]
         unknown = [m for m in unknown if m['app'] in allowed_apps]
@@ -370,23 +377,41 @@ def select_candidates(
     denied = []
     for m in members:
         aid = m['account_id']
-        h = health_tracker.route(aid,scope) if scope else health_tracker.get(aid)
-        # Do not begin a tool exchange whose result cannot be submitted.
-        follow = None
-        if scope and len(scope)>=6 and scope[3] and not scope[5]:
-            follow = health_tracker.route(aid,scope[:5]+(True,)+scope[6:])
-        until = max(h.denied_until,follow.denied_until if follow else 0)
-        if until > now:
-            note(m, "11128 工具回传拒绝" if h.denied_until<=now else "11128 授权拒绝")
-            denied.append(until)
+        native = m.get('upstream_model')
+        suffix = f" · {native}" if native else ""
+        if scope:
+            base_h = health_tracker.route(aid, scope)
+            var_h = health_tracker.route(aid, scope, native) if native else None
+            # Do not begin a tool exchange whose result cannot be submitted.
+            base_follow = var_follow = None
+            if len(scope) >= 6 and scope[3] and not scope[5]:
+                fscope = scope[:5] + (True,) + scope[6:]
+                base_follow = health_tracker.route(aid, fscope)
+                var_follow = health_tracker.route(aid, fscope, native) if native else None
+            self_denied = max(base_h.denied_until, var_h.denied_until if var_h else 0)
+            follow_denied = max(base_follow.denied_until if base_follow else 0,
+                                var_follow.denied_until if var_follow else 0)
+            until = max(self_denied, follow_denied)
+            if until > now:
+                note(m, ("11128 工具回传拒绝" if self_denied <= now else "11128 授权拒绝") + suffix)
+                denied.append(until)
+                continue
+            self_open = max(base_h.open_until, var_h.open_until if var_h else 0)
+            follow_open = max(base_follow.open_until if base_follow else 0,
+                              var_follow.open_until if var_follow else 0)
+            if self_open > now or follow_open > now:
+                note(m, "请求或工具回传冷却" + suffix)
+                continue
+            h = var_h if (var_h is not None and (var_h.success_count + var_h.error_count) > 0) else base_h
+        else:
+            h = health_tracker.get(aid)
+            if h.open_until > now:
+                note(m, "账户冷却" + suffix)
+                continue
+        if m['app'] in ('qoder', 'qoder_global') and db.model_backoff(aid, native or ''):
+            note(m, "目录冷却" + suffix)
             continue
-        if h.open_until > now or (follow and follow.open_until > now):
-            note(m, "请求或工具回传冷却")
-            continue
-        if m['app'] in ('qoder', 'qoder_global') and db.model_backoff(aid):
-            note(m, "目录冷却")
-            continue
-        pool.append((m,h))
+        pool.append((m, h))
     if not pool and len(denied) == len(members):
         minutes = max(1, int((min(denied) - now + 59) // 60))
         raise GatewayError(
@@ -407,9 +432,10 @@ def select_candidates(
         billings = platform_db.list_account_billings()
         for m, _ in pool:
             aid = m["account_id"]
+            native = m.get("upstream_model")
             q = pricing.compute_account_model_pricing(aid, raw_model, billing=billings.get(aid),
                                                        credit_multiplier=m.get('_multiplier'))
-            metrics[aid] = q["composite_cost" if is_unified else "composite_sale"]
+            metrics[(aid, native)] = q["composite_cost" if is_unified else "composite_sale"]
 
     def _pref_rank(aid: int) -> int:
         return 0 if (preferred_aid is not None and int(aid) == int(preferred_aid)) else 1
@@ -417,37 +443,64 @@ def select_candidates(
     def delay(h):
         return h.ewma_ttft_ms if scope and scope[1] else h.ewma_ms
 
+    def _variant_key(pair: tuple[dict[str, Any], AccountHealth]):
+        m, h = pair
+        aid = int(m["account_id"])
+        native = m.get("upstream_model")
+        price_metric = metrics.get((aid, native), 0.0)
+        mult = m.get('_multiplier')
+        mult_rank = float(mult) if type(mult) in (int, float) else float('inf')
+        score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
+        complex_request = scope and len(scope) > 4 and (scope[3] or scope[4])
+        unverified = bool(complex_request and not h.success_count)
+        return (bool(h.consecutive_errors), unverified, delay(h) > 10000,
+                round(price_metric, 6), mult_rank, m.get('_variant_rank', ()), -score)
+
+    by_account: dict[int, list[tuple[dict[str, Any], AccountHealth]]] = {}
+    for pair in pool:
+        by_account.setdefault(int(pair[0]["account_id"]), []).append(pair)
+    acct_pool: list[tuple[dict[str, Any], AccountHealth, list[tuple[dict[str, Any], AccountHealth]]]] = []
+    for variants in by_account.values():
+        variants.sort(key=_variant_key)
+        best_m, best_h = variants[0]
+        acct_pool.append((best_m, best_h, variants))
+
     if strat == "lowest_latency":
-        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), delay(pair[1]), -pair[0]["priority"], -pair[0]["weight"]))
+        acct_pool.sort(key=lambda item: (_pref_rank(item[0]["account_id"]), delay(item[1]), -item[0]["priority"], -item[0]["weight"]))
     elif strat == "priority":
-        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), -pair[0]["priority"], -pair[0]["weight"], delay(pair[1])))
+        acct_pool.sort(key=lambda item: (_pref_rank(item[0]["account_id"]), -item[0]["priority"], -item[0]["weight"], delay(item[1])))
     elif strat == "weighted_rr":
-        pool.sort(key=lambda pair: (_pref_rank(pair[0]["account_id"]), -pair[0]["priority"], -pair[0]["weight"], pair[0]["account_id"]))
-        if len(pool) > 1 and _pref_rank(pool[0][0]['account_id']):
-            first = health_tracker.weighted_first(group_id, [m for m,_ in pool])
-            pool.sort(key=lambda pair: pair[0]['account_id'] != first)
+        acct_pool.sort(key=lambda item: (_pref_rank(item[0]["account_id"]), -item[0]["priority"], -item[0]["weight"], item[0]["account_id"]))
+        if len(acct_pool) > 1 and _pref_rank(acct_pool[0][0]['account_id']):
+            first = health_tracker.weighted_first(group_id, [item[0] for item in acct_pool])
+            acct_pool.sort(key=lambda item: item[0]['account_id'] != first)
     else:
         # smart:
         # 1) 若 Key 设定了首选价且非统一计价，首选账户置顶；
         # 2) 若开启分组统一计价（价格统一但底层各账户成本不统一），后台优先路由给真实成本最低且健康的账户；
         # 3) 否则默认优先路由给对外销售价最低的最优解账户。
-        def _smart_key(pair: tuple[dict[str, Any], AccountHealth]):
-            m, h = pair
+        def _smart_key(item: tuple[dict[str, Any], AccountHealth, Any]):
+            m, h, _ = item
             aid = int(m["account_id"])
-            price_metric = metrics.get(aid, 0.0)
+            price_metric = metrics.get((aid, m.get("upstream_model")), 0.0)
             score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
             complex_request = scope and len(scope)>4 and (scope[3] or scope[4])
             unverified = bool(complex_request and not h.success_count)
             return (bool(h.consecutive_errors), _pref_rank(aid), unverified, delay(h) > 10000,
                     round(price_metric, 6), -m["priority"], -score)
 
-        pool.sort(key=_smart_key)
+        acct_pool.sort(key=_smart_key)
         if affinity and not preferred_aid:
-            pool.sort(key=lambda pair: (bool(pair[1].consecutive_errors), pair[0]["account_id"] != affinity))
-    for i, (member, _) in enumerate(pool[:max(1, max_attempts)]):
-        note(member, f"{strat} 候选 {i+1}")
+            acct_pool.sort(key=lambda item: (bool(item[1].consecutive_errors), item[0]["account_id"] != affinity))
 
-    return [pair[0] for pair in pool[:max(1, max_attempts)]]
+    selected_accounts = acct_pool[:max(1, max_attempts)]
+    result = [m for _, _, variants in selected_accounts for m, _ in variants]
+    for i, member in enumerate(result):
+        member.pop('_variant_rank', None)
+        native = member.get("upstream_model")
+        note(member, f"{strat} 候选 {i+1}" + (f" · {native}" if native else ""))
+
+    return result
 
 
 # ---------------------------------------------------------------------------

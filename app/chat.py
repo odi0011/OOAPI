@@ -1972,7 +1972,7 @@ def _guarded_qoder(secret: dict[str, Any], profile: dict[str, Any], settings: di
             raise ChatError('Qoder 已有对话进行中，请稍后再试', result='BUSY', details={'terminal': True})
         _qoder_busy.add(aid)
     try:
-        hold = db.model_backoff(aid)
+        hold = db.model_backoff(aid, model)
         if hold:
             left = max(1, int(hold['until_ts'] - time.time()))
             raise ChatError(f"{hold['reason']}；对话冷却剩余 {left} 秒", result='COOLDOWN',
@@ -1984,11 +1984,11 @@ def _guarded_qoder(secret: dict[str, Any], profile: dict[str, Any], settings: di
                 yield event
             if not received:
                 raise ChatError('Qoder 未返回对话内容', details={'terminal': True})
-            db.clear_model_backoff(aid)
+            db.clear_model_backoff(aid, model)
         except ChatError as exc:
             risk = db.resolve_risk(settings, app)
             risk.update(db.effective_rule(settings, secret, 'test').get('risk') or {})
-            until = db.defer_model(aid, exc.result, exc.message, risk['cooldown_sec'], exc.details.get('retry_after_sec', 0))
+            until = db.defer_model(aid, exc.result, exc.message, risk['cooldown_sec'], exc.details.get('retry_after_sec', 0), model)
             if until:
                 end = time.strftime('%m-%d %H:%M', time.gmtime(until + 8 * 3600))
                 exc.details.update(cooldown_until=until, recovery=f'已暂停模型请求至 {end}（北京时间），签到不受影响')

@@ -87,3 +87,24 @@ class QoderRoutesTest(unittest.TestCase):
     def test_cached_tokens_are_not_billed_twice(self):
         rates = {'input_per_m': 1, 'output_per_m': 4, 'cache_read_per_m': 0.1}
         self.assertEqual(float(pricing._calc_tokens_od(rates, prompt_tokens=1000000, cache_read_tokens=100000)), 0.91)
+
+    def test_qoder_per_model_backoff_isolation(self):
+        import time
+        gid = gateway_db.create_group({'name': 'qoder-pool', 'members': [{'account_id': self.aid}]})['id']
+        cache = {self.aid: (time.time(), [
+            {'id': 'dfmodel', 'name': 'DeepSeek-Flash'},
+            {'id': 'qfmodel', 'name': 'Qwen3.8-Flash'},
+        ])}
+        with patch.object(chat, '_models_cache', cache):
+            # Model-specific backoff only cools dfmodel, not qfmodel
+            db.defer_model(self.aid, 'NO_ENTITLEMENT', '当前模型无权益', 60, 0, model='dfmodel')
+            with self.assertRaises(gateway_router.GatewayError) as err:
+                gateway_router.select_candidates(gid, model='deepseek-flash')
+            self.assertEqual(err.exception.code, 'group_cooling')
+            other = gateway_router.select_candidates(gid, model='qwen3.8-flash')
+            self.assertEqual([(m['account_id'], m['upstream_model']) for m in other], [(self.aid, 'qfmodel')])
+            # Account-wide auth failure still cools all models
+            db.defer_model(self.aid, 'AUTH_EXPIRED', '登录失效', 60, 0, model='dfmodel')
+            with self.assertRaises(gateway_router.GatewayError) as err2:
+                gateway_router.select_candidates(gid, model='qwen3.8-flash')
+            self.assertEqual(err2.exception.code, 'group_cooling')

@@ -91,7 +91,7 @@ def tick() -> None:
                 continue
             aid = account["id"]
             if (kind == 'test' and rule.get('test_type') == 'model' and account['app'] in ('qoder', 'qoder_global')
-                    and db.model_backoff(aid)):
+                    and db.model_backoff(aid, str((account.get('profile') or {}).get('selected_model') or ''))):
                 continue
             if kind == "checkin" and rule.get("skip_checked") and (db.get_account(aid) or {}).get("checked_today"):
                 continue
