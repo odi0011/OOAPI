@@ -258,7 +258,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     const updated = result.updated ?? !!account;
     if (result.account?.key_sync_error) message.warning(`登录成功，${result.account.key_sync_error}。可在账户详情中重试。`);
     else if (result.mode === 'relay' && !result.keys?.length) message.info('登录成功，站点没有可用 Key。创建后可在账户详情中同步。');
-    if (!account && result.keys?.length) {
+    if (!account && !result.account?.pending && result.keys?.length) {
       if (!result.account?.key_sync_error) message.success(`已获取 ${result.keys.length} 个可用 Key`);
       setKeyChoice({
         account: result.account,

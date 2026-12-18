@@ -399,7 +399,7 @@ def _apps_meta() -> list[dict[str, Any]]:
 
 
 def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
-    accounts = db.list_accounts()
+    accounts = db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"), applicant=user and user["id"])
     settings = db.load_settings()
     today = db.today_str()
     failed_today = 0
@@ -445,7 +445,7 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
             "test_descriptions": settings.get("test_descriptions") or {},
             "auto_test_after_add": False,
         }
-        if can_edit_accounts or (user and auth.has_permission(user, "accounts:create")):
+        if can_edit_accounts or (user and auth.has_permission(user, "accounts:read")):
             exposed_settings["proxies"] = [
                 {k: node.get(k) for k in ("id", "region", "port", "note")} for node in settings.get("proxies", [])
             ]
@@ -484,7 +484,14 @@ def api_overview(user: dict[str, Any] = Depends(auth.require_permission("account
     return _overview(user)
 
 
-@app.get("/api/accounts/{account_id}")
+def _account_access(account_id: int, user=Depends(auth.get_current_user)):
+    if user["role"] != "superadmin":
+        with db.db() as conn:
+            if conn.execute("SELECT 1 FROM accounts WHERE id=? AND pending_by IS NOT NULL",(account_id,)).fetchone():
+                raise HTTPException(404, "账户不存在")
+
+
+@app.get("/api/accounts/{account_id}", dependencies=[Depends(_account_access)])
 def api_account_detail(
     account_id: int,
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
@@ -503,7 +510,7 @@ _balance_cache: dict[int, tuple[float, dict[str, Any]]] = {}
 _balance_lock = threading.Lock()
 
 
-@app.get("/api/accounts/{account_id}/balance")
+@app.get("/api/accounts/{account_id}/balance", dependencies=[Depends(_account_access)])
 def api_balance(
     account_id: int,
     refresh: bool = False,
@@ -549,7 +556,7 @@ def api_balance(
     return result
 
 
-@app.get("/api/accounts/{account_id}/models")
+@app.get("/api/accounts/{account_id}/models", dependencies=[Depends(_account_access)])
 def api_account_models(
     account_id: int,
     refresh: bool = Query(default=False),
@@ -572,7 +579,7 @@ def api_account_models(
             "key_bound": account.get("key_bound")}
 
 
-@app.post("/api/accounts/{account_id}/model")
+@app.post("/api/accounts/{account_id}/model", dependencies=[Depends(_account_access)])
 def api_account_select_model(
     account_id: int,
     body: ModelSelectBody,
@@ -705,7 +712,7 @@ def _chat_sse(account_id: int, body: ChatBody):
         yield "data: " + json_lib.dumps({"type": "error", "message": exc.message}, ensure_ascii=False) + "\n\n"
 
 
-@app.post("/api/accounts/{account_id}/chat/stream")
+@app.post("/api/accounts/{account_id}/chat/stream", dependencies=[Depends(_account_access)])
 def api_account_chat_stream(
     account_id: int,
     body: ChatBody,
@@ -724,10 +731,57 @@ def api_account_chat_stream(
     )
 
 
+async def _submission_user(request: Request, user=Depends(auth.require_permission("accounts:read"))):
+    owner = request.path_params.get("login_id")
+    if owner:
+        session = login._SESSIONS.get(owner)
+        if not session or session.get("owner") != user["id"]:
+            raise HTTPException(404, "登录会话不存在")
+    viewer = user["role"] != "superadmin"
+    if viewer and not owner:
+        def pending():
+            with db.db() as conn:
+                return conn.execute("SELECT 1 FROM accounts WHERE pending_by=?", (user["id"],)).fetchone()
+        if await asyncio.to_thread(pending):
+            raise HTTPException(409, "已有待审核的账户")
+    token = login.applicant.set(user if viewer else None)
+    scope = login.login_owner.set(user["id"])
+    try:
+        yield user
+    finally:
+        login.login_owner.reset(scope)
+        login.applicant.reset(token)
+
+
+@app.post("/api/accounts/{account_id}/reject")
+def reject_account(account_id: int, user=Depends(auth.get_current_user)):
+    if user["role"] != "superadmin":
+        raise HTTPException(403,"仅超管可审核")
+    if not db.review_account(account_id,user,False):
+        raise HTTPException(409,"申请已处理")
+    chat.invalidate_models(account_id)
+    with _balance_lock:
+        _balance_cache.pop(account_id,None)
+    return {"ok":True}
+
+
+@app.post("/api/accounts/{account_id}/approve")
+def approve_account(account_id: int, user=Depends(auth.get_current_user)):
+    if user["role"] != "superadmin":
+        raise HTTPException(403,"仅超管可审核")
+    account = db.get_account(account_id)
+    if not account or not account["pending"]:
+        raise HTTPException(409,"申请已处理")
+    _require_new_proxy(account["app"],account["profile"].get("proxy_id"))
+    if not db.review_account(account_id,user,True):
+        raise HTTPException(409,"申请已处理")
+    return {"ok": True}
+
+
 @app.post("/api/accounts")
 def api_create_account(
     body: AccountCreate,
-    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+    _user: dict[str, Any] = Depends(_submission_user),
 ) -> dict[str, Any]:
     if (body.proxy_url or body.proxy_mode == 'custom') and not auth.has_permission(_user, 'settings:manage'):
         raise _input_error("请选择已配置的代理节点", "proxy_id")
@@ -764,7 +818,7 @@ def api_create_account(
             raise _input_error(str(exc), "credential") from None
     _apply_account_proxy(profile, body.proxy_mode, body.proxy_url, body.proxy_id)
     try:
-        account_id = db.create_account(app_id, name, credential, profile)
+        account_id = db.create_account(app_id, name, credential, profile, applicant=login.applicant.get())
     except sqlite3.IntegrityError:
         raise _input_error("该应用下已存在同名账户", "name") from None
     if key_only:
@@ -773,7 +827,7 @@ def api_create_account(
     return {"account": db.get_account(account_id)}
 
 
-@app.patch("/api/accounts/{account_id}")
+@app.patch("/api/accounts/{account_id}", dependencies=[Depends(_account_access)])
 def api_update_account(
     account_id: int,
     body: AccountPatch,
@@ -942,7 +996,7 @@ def _relay_updated(account_id: int) -> dict[str, Any]:
     return {"account": db.get_account(account_id)}
 
 
-@app.post("/api/accounts/{account_id}/relay-keys/sync")
+@app.post("/api/accounts/{account_id}/relay-keys/sync", dependencies=[Depends(_account_access)])
 def api_sync_relay_keys(
     account_id: int,
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
@@ -954,7 +1008,7 @@ def api_sync_relay_keys(
     return _relay_updated(account_id)
 
 
-@app.post("/api/accounts/{account_id}/relay-keys")
+@app.post("/api/accounts/{account_id}/relay-keys", dependencies=[Depends(_account_access)])
 def api_relay_keys(
     account_id: int,
     body: RelayBindBody,
@@ -987,12 +1041,18 @@ def _bind_relay_keys(account_id: int, body: RelayBindBody) -> dict[str, Any]:
     return _relay_updated(account_id)
 
 
-@app.delete("/api/accounts/{account_id}")
+@app.delete("/api/accounts/{account_id}", dependencies=[Depends(_account_access)])
 def api_delete_account(
     account_id: int,
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:delete")),
 ) -> dict[str, Any]:
-    if not db.delete_account(account_id):
+    row = db.get_account(account_id)
+    if row and row["pending"]:
+        if _user["role"] != "superadmin":
+            raise HTTPException(403, "仅超管可驳回")
+        if not db.review_account(account_id,_user,False):
+            raise HTTPException(409,"申请已处理")
+    elif not db.delete_account(account_id):
         raise HTTPException(status_code=404, detail="账户不存在")
     chat.invalidate_models(account_id)
     with _balance_lock:
@@ -1000,7 +1060,7 @@ def api_delete_account(
     return {"ok": True}
 
 
-@app.post("/api/accounts/{account_id}/run/{kind}")
+@app.post("/api/accounts/{account_id}/run/{kind}", dependencies=[Depends(_account_access)])
 def api_run_account(
     account_id: int,
     kind: str,
@@ -1016,7 +1076,7 @@ def api_run_account(
     return {"run": run}
 
 
-@app.post("/api/accounts/{account_id}/run/{kind}/stream")
+@app.post("/api/accounts/{account_id}/run/{kind}/stream", dependencies=[Depends(_account_access)])
 def api_run_account_stream(
     account_id: int,
     kind: str,
@@ -1037,7 +1097,7 @@ def api_run_account_stream(
     )
 
 
-@app.post("/api/accounts/{account_id}/reset-risk")
+@app.post("/api/accounts/{account_id}/reset-risk", dependencies=[Depends(_account_access)])
 def api_reset_risk(
     account_id: int,
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
@@ -1083,7 +1143,7 @@ def api_run_all(
 @app.post("/api/login/start")
 def api_login_start(
     body: LoginStart,
-    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+    _user: dict[str, Any] = Depends(_submission_user),
 ) -> dict[str, Any]:
     app_id = body.app.strip()
     _require_new_proxy(app_id, body.proxy_id)
@@ -1104,11 +1164,12 @@ def api_login_start(
 @app.post("/api/login/relay")
 def api_login_relay(
     body: RelayLoginBody,
-    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+    _user: dict[str, Any] = Depends(_submission_user),
 ) -> dict[str, Any]:
     try:
         result = login.relay_login(body.app.strip(), body.base_url, body.username, body.password)
-        _relay_updated(result["account"]["id"])
+        if not result["account"].get("pending"):
+            _relay_updated(result["account"]["id"])
         return {"login": result}
     except login.LoginError as exc:
         raise _input_error(exc.message, exc.field, exc.status_code) from None
@@ -1117,7 +1178,7 @@ def api_login_relay(
 @app.get("/api/login/{login_id}")
 def api_login_poll(
     login_id: str,
-    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+    _user: dict[str, Any] = Depends(_submission_user),
 ) -> dict[str, Any]:
     try:
         return {"login": login.poll_login(login_id)}
@@ -1129,7 +1190,7 @@ def api_login_poll(
 def api_login_callback(
     login_id: str,
     body: TraeCallbackBody,
-    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+    _user: dict[str, Any] = Depends(_submission_user),
 ) -> dict[str, Any]:
     try:
         return {"login": login.submit_trae_callback(login_id, body.callback_url)}
@@ -1140,7 +1201,7 @@ def api_login_callback(
 @app.post("/api/login/{login_id}/cancel")
 def api_login_cancel(
     login_id: str,
-    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+    _user: dict[str, Any] = Depends(_submission_user),
 ) -> dict[str, Any]:
     login.cancel_login(login_id)
     return {"ok": True}
@@ -1149,7 +1210,7 @@ def api_login_cancel(
 @app.get("/api/login/{login_id}/qr.svg")
 def api_login_qr(
     login_id: str,
-    _user: dict[str, Any] = Depends(auth.require_permission("accounts:create")),
+    _user: dict[str, Any] = Depends(_submission_user),
 ) -> Response:
     try:
         svg = login.qr_svg(login_id)
@@ -1205,6 +1266,9 @@ def api_test_smtp(
 
 def _status_daily(days: int = 60) -> dict[str, Any]:
     runs = db.status_runs(days)
+    with db.db() as conn:
+        pending = {r[0] for r in conn.execute("SELECT id FROM accounts WHERE pending_by IS NOT NULL")}
+    runs = [run for run in runs if run.get("account_id") not in pending]
     accounts = db.list_accounts()
     meta_by_id = {int(a["id"]): a for a in accounts}
     grouped: dict[int, dict[str, dict[str, Any]]] = {}
@@ -1361,7 +1425,8 @@ def _status_entry(run: dict[str, Any]) -> dict[str, Any]:
 
 @app.get("/api/test-feed")
 async def api_test_feed(_user: dict = Depends(auth.require_permission("accounts:read"))):
-    return StreamingResponse(test_feed.events(), media_type="text/event-stream",
+    visible = None if _user["role"] == "superadmin" else set(await asyncio.to_thread(db.all_account_ids))
+    return StreamingResponse(test_feed.events(visible), media_type="text/event-stream",
                              headers={"Cache-Control":"no-store", "X-Accel-Buffering":"no"})
 
 

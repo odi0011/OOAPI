@@ -29,7 +29,7 @@ def _deliver(aid, item):
         wake.set()
 
 
-async def events():
+async def events(allowed=None):
     wake = asyncio.Event()
     pending = dict(_active)
     _clients[wake] = pending
@@ -44,7 +44,7 @@ async def events():
                 yield ': keepalive\n\n'
                 continue
             wake.clear()
-            payload = json.dumps(pending, ensure_ascii=False)
+            payload = json.dumps({k:v for k,v in pending.items() if allowed is None or k in allowed}, ensure_ascii=False)
             pending.clear()
             yield 'data: ' + payload + '\n\n'
             await asyncio.sleep(.045)

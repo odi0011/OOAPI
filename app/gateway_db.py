@@ -426,6 +426,8 @@ def _replace_group_relations(
         conn.execute("DELETE FROM account_group_members WHERE group_id = ?", (group_id,))
         for m in members:
             aid = int(m["account_id"])
+            if conn.execute("SELECT 1 FROM accounts WHERE id=? AND pending_by IS NOT NULL", (aid,)).fetchone():
+                raise ValueError("待审核账户不能绑定分组")
             weight = max(1, min(1000, int(m.get("weight", 100))))
             priority = max(-100, min(100, int(m.get("priority", 0))))
             enabled = 1 if m.get("enabled", True) else 0

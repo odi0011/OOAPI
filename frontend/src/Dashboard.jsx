@@ -1,6 +1,6 @@
 import { TestLine } from './TestLine';
 import React from 'react';
-import { Button, Card, Empty, Flex, Input, Select, Space, Tag, Tooltip, Typography } from 'antd';
+import { Popconfirm, Button, Card, Empty, Flex, Input, Select, Space, Tag, Tooltip, Typography } from 'antd';
 import {
   LockFilled, AppstoreOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled, EllipsisOutlined,
   InfoCircleFilled, ReloadOutlined, SearchOutlined, ThunderboltOutlined,
@@ -131,7 +131,7 @@ function AccountGroups({ groups, onGroup }) {
   </Flex>;
 }
 
-export function AccountCard({ onGroup, groups = [], account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
+export function AccountCard({ onReview, onGroup, groups = [], account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
   const latestRun = row?.runs?.length ? row.runs[row.runs.length - 1] : null;
   const failedPulse = !stream && latestRun?.status === 'failed';
   const [label, value] = accountBalance(account, app.login_mode === 'relay', catalog?.balance);
@@ -156,7 +156,7 @@ export function AccountCard({ onGroup, groups = [], account, app, today, row, st
     </Flex>
   );
   return <Card role="region" aria-label={`${account.name} · ${app.short}`}
-    className={`account-card${stream ? ' streaming' : ''}${failedPulse ? ' is-failed-pulse' : ''}`}>
+    className={`account-card${account.pending ? " is-pending" : ""}${stream ? ' streaming' : ''}${failedPulse ? ' is-failed-pulse' : ''}`}>
     <Flex vertical className="card-stack">
       <Flex align="center" className="card-title">
         {canManageAccount ? (
@@ -164,15 +164,21 @@ export function AccountCard({ onGroup, groups = [], account, app, today, row, st
         ) : (
           <div className="identity">{identityContent}</div>
         )}
-        {account.checkin_supported !== false && <CheckinTag {...{ account, today, stream }} />}
+        {account.pending && <Tag bordered={false} color="gold">待审核</Tag>}
+        {!account.pending && account.checkin_supported !== false && <CheckinTag {...{ account, today, stream }} />}
         {canManageAccount && (
           <Button type="text" className="card-more" icon={<EllipsisOutlined aria-hidden />} aria-haspopup="dialog"
             aria-label={`${account.name} 账户详情`} onClick={() => onOpen('overview')} />
         )}
       </Flex>
-      <AccountGroups groups={groups} onGroup={onGroup} />
-      <ModelRow {...{ account, app, icons, catalog, onReload }} onManageKeys={canManageAccount ? () => onOpen('overview') : null}
-        onTest={canExecute ? (model) => onOpen('test', model) : null} />
+      {account.pending ? <Flex className="pending-actions" align="center" justify="center" gap={10}>
+        {onReview ? <>
+          <Popconfirm title="驳回并删除此申请？" onConfirm={()=>onReview(false)}><Button size="small" danger>驳回</Button></Popconfirm>
+          <Button size="small" type="primary" onClick={()=>onReview(true)}>通过</Button>
+        </> : <Text type="secondary">{account.name}</Text>}
+      </Flex> : <AccountGroups groups={groups} onGroup={onGroup} />}
+      {(!account.pending || onReview) && <ModelRow {...{ account, app, icons, catalog, onReload }} onManageKeys={canManageAccount ? () => onOpen('overview') : null}
+        onTest={canExecute ? (model) => onOpen('test', model) : null} />}
       <StatusBars name={account.name} row={row} app={app} catalog={catalog} icons={icons} />
       <TestLine {...{account, app, catalog, icons, stream, latestRun}} />
     </Flex>

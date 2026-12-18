@@ -344,7 +344,6 @@ export default function ODAIApp() {
   }, [user?.id,updateAudit]);
   const isSuperadmin = user?.role === 'superadmin';
   const canRead = hasPermission(user, 'accounts:read');
-  const canCreate = hasPermission(user, 'accounts:create');
   const canUpdate = hasPermission(user, 'accounts:update');
   const canDelete = hasPermission(user, 'accounts:delete');
   const canExecute = hasPermission(user, 'accounts:execute');
@@ -358,6 +357,7 @@ export default function ODAIApp() {
   const walletLive = useWalletLive(user?.id, updateBalance, handleUnauthorized);
   const dashboardActive = ['accounts', 'admin-settings', 'admin-groups'].includes(activePage);
   const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead), dashboardActive);
+  const canCreate = canRead && (isSuperadmin || !data?.accounts?.some(a=>a.pending));
   const [group, setGroup] = useState('all');
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
@@ -370,7 +370,8 @@ export default function ODAIApp() {
   const apps = data?.apps || [];
   const appById = useMemo(() => new Map(apps.map((app) => [app.id, app])), [apps]);
   const runsById = useMemo(() => new Map(status?.accounts.map((a) => [a.id, a])), [status]);
-  const { catalogs, load, loadBalance, remember } = useModels(accounts, appById, dashboardActive);
+  const loadable = useMemo(()=>accounts.filter(a=>isSuperadmin || !a.pending),[accounts,isSuperadmin]);
+  const { catalogs, load, loadBalance, remember } = useModels(loadable, appById, dashboardActive);
   const detail = accounts.find((a) => a.id === panel?.id);
   const selected = accounts.some((a) => a.app === filter) ? filter : 'all';
   const activeGroup = accounts.some(a => appGroup(a.app) === group) ? group : 'all';
@@ -516,13 +517,21 @@ export default function ODAIApp() {
     finally { setBatch(null); }
   }
 
+  async function review(id, approve) {
+    try {
+      await api('/api/accounts/'+id+(approve?'/approve':'/reject'), {method:'POST'});
+      message.success(approve?'账户已通过':'申请已驳回');
+    } catch (err) { message.error(err.message); }
+    await refresh(true);
+  }
+
   async function saved(account, updated) {
     close();
     if (!panel.id) clearFilters();
-    message.success(updated ? '账户已更新' : '账户已添加');
+    message.success(account?.pending ? (updated ? '申请已更新' : '已提交账户申请') : updated ? '账户已更新' : '账户已添加');
     if (updated && account?.id) load(account.id, true, true);
     await refresh();
-    if (canExecute && account?.id && !panel.id && data.settings.auto_test_after_add &&
+    if (!account?.pending && canExecute && account?.id && !panel.id && data.settings.auto_test_after_add &&
         (appById.get(account.app)?.login_mode !== 'relay' || account.key_bound)) run(account, 'test', { auto: true });
   }
 
@@ -656,11 +665,11 @@ export default function ODAIApp() {
         </Suspense>}
         <div className="account-grid">
           {shown.map((account) => (
-            <AccountCard onGroup={isSuperadmin ? groupId => setQuickGroup({groupId, accountId:account.id}) : undefined}
+            <AccountCard onReview={isSuperadmin && account.pending ? pass=>review(account.id,pass) : null} onGroup={isSuperadmin && !account.pending ? groupId => setQuickGroup({groupId, accountId:account.id}) : undefined}
               groups={groupsByAccount.get(account.id)} key={account.id} account={account} app={appById.get(account.app)} today={data.today}
               row={runsById.get(account.id)} stream={streams[account.id]} catalog={catalogs[account.id]}
               icons={data.settings.model_icons} onReload={() => load(account.id, true)}
-              canManageAccount={canManageAccount} canExecute={canExecute}
+              canManageAccount={canManageAccount && (!account.pending || isSuperadmin)} canExecute={canExecute && (!account.pending || isSuperadmin)}
               onOpen={(tab, model) => openAccount(account, tab, model)} />
           ))}
           {canCreate && (

@@ -806,6 +806,9 @@ def init_db() -> None:
         )
         if "rules" not in {row["name"] for row in conn.execute("PRAGMA table_info(accounts)")}:
             conn.execute("ALTER TABLE accounts ADD COLUMN rules TEXT NOT NULL DEFAULT '{}'")
+        if "pending_by" not in {r["name"] for r in conn.execute("PRAGMA table_info(accounts)")}:
+            conn.execute("ALTER TABLE accounts ADD COLUMN pending_by INTEGER")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_pending_account ON accounts(pending_by) WHERE pending_by IS NOT NULL")
         user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
         if "content_audit" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN content_audit TEXT NOT NULL DEFAULT 'off'")
@@ -952,6 +955,7 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
     effective_multiplier = key_multipliers[0] if key_multipliers else credential.get("key_multiplier")
     account = {
         "id": row["id"],
+        "pending": row["pending_by"] is not None,
         "app": row["app"],
         "name": row["name"],
         "profile": profile,
@@ -1001,9 +1005,9 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
     return account
 
 
-def list_accounts() -> list[dict[str, Any]]:
+def list_accounts(*, reviewer=False, applicant=None) -> list[dict[str, Any]]:
     with db() as conn:
-        rows = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
+        rows = conn.execute("SELECT * FROM accounts WHERE pending_by IS NULL OR ? OR pending_by=? ORDER BY id ASC", (reviewer, applicant)).fetchall()
         return [row_to_account(conn, row) for row in rows]
 
 
@@ -1035,14 +1039,38 @@ def get_account_secret(account_id: int) -> dict[str, Any] | None:
         }
 
 
+def review_log(conn, actor, action, aid, name, app, owner):
+    from . import history
+    frozen = history.audit(conn, actor["id"], "account", aid)
+    frozen["target_name"] = name
+    label = {"submit":"提交", "approve":"通过", "reject":"驳回"}[action]
+    conn.execute("""INSERT INTO audit_logs(user_id,username,category,action,target_type,target_id,
+        summary,details_json,ip,created_at,archive_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        (actor["id"],actor["username"],"mutate","account."+action,"account",str(aid),
+         f"{label}账户申请 · {app} · {name}",json.dumps({"app":app,"applicant_id":owner}),"",now_str(),json.dumps(frozen)))
+
+
+def review_account(aid, actor, approve):
+    if actor.get("role") != "superadmin":
+        raise PermissionError
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM accounts WHERE id=? AND pending_by IS NOT NULL",(aid,)).fetchone()
+        if not row:
+            return False
+        review_log(conn,actor,"approve" if approve else "reject",aid,row["name"],row["app"],row["pending_by"])
+        conn.execute("UPDATE accounts SET pending_by=NULL WHERE id=?" if approve else "DELETE FROM accounts WHERE id=?", (aid,))
+        return True
+
+
 def create_account(
-    app: str, name: str, credential: dict[str, Any], profile: dict[str, Any]
+    app: str, name: str, credential: dict[str, Any], profile: dict[str, Any], *, applicant=None
 ) -> int:
     ts = now_str()
     with db() as conn:
         cur = conn.execute(
-            "INSERT INTO accounts(app, name, credential, profile, created_at, updated_at) "
-            "VALUES(?, ?, ?, ?, ?, ?)",
+            "INSERT INTO accounts(app, name, credential, profile, created_at, updated_at, pending_by) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)",
             (
                 app,
                 name,
@@ -1050,8 +1078,11 @@ def create_account(
                 json.dumps(profile, ensure_ascii=False),
                 ts,
                 ts,
+                applicant["id"] if applicant else None,
             ),
         )
+        if applicant:
+            review_log(conn,applicant,"submit",cur.lastrowid,name,app,applicant["id"])
         return int(cur.lastrowid)
 
 
@@ -1150,14 +1181,14 @@ def account_ids_for_kind(kind: str) -> list[int]:
     column = "enabled_checkin" if kind == "checkin" else "enabled_test"
     with db() as conn:
         rows = conn.execute(
-            f"SELECT id FROM accounts WHERE {column} = 1 ORDER BY id ASC"
+            f"SELECT id FROM accounts WHERE pending_by IS NULL AND {column} = 1 ORDER BY id ASC"
         ).fetchall()
         return [int(row["id"]) for row in rows]
 
 
 def scheduling_accounts() -> list[dict[str, Any]]:
     with db() as conn:
-        rows = conn.execute("SELECT id, app, credential, enabled_test, enabled_checkin, rules FROM accounts ORDER BY id")
+        rows = conn.execute("SELECT id, app, credential, enabled_test, enabled_checkin, rules FROM accounts WHERE pending_by IS NULL ORDER BY id")
         out = []
         for row in rows:
             item = dict(row)
@@ -1181,7 +1212,7 @@ def recent_runs(account_ids: list[int], limit: int = 60) -> dict[int, list[dict[
 
 def all_account_ids() -> list[int]:
     with db() as conn:
-        rows = conn.execute("SELECT id FROM accounts ORDER BY id ASC").fetchall()
+        rows = conn.execute("SELECT id FROM accounts WHERE pending_by IS NULL ORDER BY id ASC").fetchall()
         return [int(row["id"]) for row in rows]
 
 

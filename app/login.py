@@ -80,6 +80,10 @@ _LOGIN_PROXY: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
+applicant = contextvars.ContextVar("account_applicant", default=None)
+login_owner = contextvars.ContextVar("login_owner", default=None)
+
+
 class LoginError(Exception):
     def __init__(self, message: str, *, status_code: int = 400, field: str | None = None) -> None:
         super().__init__(message)
@@ -211,11 +215,13 @@ def _same_account(account: dict[str, Any], app: str, profile: dict[str, Any]) ->
 def _store_account(
     app: str, credential: dict[str, Any], profile: dict[str, Any], fallback_name: str
 ) -> tuple[dict[str, Any], bool]:
-    accounts = db.list_accounts()
+    accounts = db.list_accounts(reviewer=True)
     uid = profile.get("uid")
     if uid:
         for account in accounts:
             if _same_account(account, app, profile):
+                if applicant.get() or account.get("pending"):
+                    raise LoginError("账户已存在或正在审核",status_code=409)
                 db.update_account(account["id"], credential=credential, profile=profile)
                 return db.get_account(account["id"]), False
     names = {account["name"] for account in accounts if account["app"] == app}
@@ -226,7 +232,11 @@ def _store_account(
         suffix = f" {index}"
         name = base[: 60 - len(suffix)] + suffix
         index += 1
-    account_id = db.create_account(app, name, credential, profile)
+    import sqlite3
+    try:
+        account_id = db.create_account(app, name, credential, profile, applicant=applicant.get())
+    except sqlite3.IntegrityError:
+        raise LoginError("已有待审核申请或账户重名",status_code=409) from None
     return db.get_account(account_id), True
 
 
@@ -1093,6 +1103,7 @@ def start_login(app: str, proxy_id: str | None = None) -> dict[str, Any]:
     login_id = secrets.token_urlsafe(18)
     session = {
         "id": login_id,
+        "owner": login_owner.get(),
         "app": app,
         "proxy_id": clean_proxy_id,
         "status": "pending",
@@ -1772,6 +1783,8 @@ def relay_login(app: str, base_url: str, username: str, password: str) -> dict[s
             credential, profile, fallback = _login_sub2api(base, username.strip(), password)
         for existing in db.list_accounts():
             if _same_account(existing, app, profile):
+                if applicant.get():
+                    raise LoginError("该账户已存在",status_code=409)
                 old = db.get_account_secret(existing["id"])
                 if old:
                     for field in ("relay_keys", "bound_key_ids", "active_key_id", "api_key", "key_multiplier"):

@@ -1040,3 +1040,8 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .live-faces>*+*{margin-left:-4px}
 .live-faces:hover>*+*{margin-left:1px}
 .live-faces>span:last-child:not(.ant-avatar){margin-left:3px;box-shadow:none}
+
+.account-card.is-pending{border-style:dashed;background:#fafbfd}
+.is-pending .card-stack>:not(.pending-actions){opacity:.58}
+.is-pending:hover .card-stack>*,.is-pending:focus-within .card-stack>*{opacity:1}
+.pending-actions{height:60px;background:#f1f5fa;border-radius:10px}
