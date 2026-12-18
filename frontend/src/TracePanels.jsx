@@ -25,19 +25,23 @@ export function Billing({r}) {
   ].filter(([,n])=>n);
   const estimate=terms.reduce((v,[,n,k])=>v+n*Number(k),0)/1e6;
   const tokenMatch=m?.basis==='tokens' || (!m && rates && !r.legacy_cache_unverified && Math.abs(estimate-r.upstream_cost_od)<5.01e-9);
-  const debit=m?.credits!=null ? num(m.credits)+' 积分' : m ? '未回传' : '未留存';
+  const actual=m?.basis==='receipt' || m?.basis==='credits';
+  const debit=m?.receipt ? num(m.receipt.raw)+' '+m.receipt.unit : m?.credits!=null ? num(m.credits)+' 积分' : m ? '未回传' : '未留存';
   return <>
     <div className="od-bill">
       <div><small>原积分 / 余额扣减</small><strong>{debit}</strong></div>
-      <div><small>估算成本（OD币）</small><strong>{num(r.upstream_cost_od)}</strong></div>
+      <div><small>{actual?"实扣折算":"估算成本"}（OD币）</small><strong>{num(r.upstream_cost_od)}</strong></div>
       <div><small>毛利（OD币）</small><strong style={{color:r.profit_od<0?'#cb3547':r.profit_od>0?'#00865f':undefined}}>{num(r.profit_od)}</strong></div>
     </div>
     <div className="od-math">
-      {m?.basis==='credits' ? <><b>积分折算</b><p>{num(m.credits)} 积分 × {num(m.unit_credit_cost_od)} OD币 / 积分 = {num(r.upstream_cost_od)} OD币</p></>
+      {m?.basis==='receipt' ? <><b>消费流水 · 已匹配</b><p>{num(m.receipt.raw)} {m.receipt.unit} ÷ {num(m.receipt.divisor)} = {num(r.upstream_cost_od)} OD币</p><p>原估算 {num(m.estimated_od)} · 差额 {num(r.upstream_cost_od-m.estimated_od)} OD币</p></>
+       : m?.basis==='calibrated' ? <><b>同账户、模型及时段 · {m.samples} 笔积分样本</b><p>{num(m.token_estimate_od)} × {num(m.factor)} = {num(r.upstream_cost_od)} OD币</p></>
+       : m?.basis==='credits' ? <><b>积分折算</b><p>{num(m.credits)} 积分 × {num(m.unit_credit_cost_od)} OD币 / 积分 = {num(r.upstream_cost_od)} OD币</p></>
        : tokenMatch && terms.length ? <><b>{m?'按用量估算':'按历史单价复核'} · 每百万 Token</b>
         <p>（{terms.map(([label,n,k])=>label+' '+num(n)+' × '+num(k)).join(' + ')}）÷ 1,000,000 = {num(r.upstream_cost_od)} OD币</p></>
        : <p>{!rates && r.status_code>=400?'未生成计费明细':'缺少可核对的成本明细'}</p>}
-      <b>毛利 · 用户扣费 − 估算成本</b>
+      {m?.reconciliation && !actual && <p>对账 · {({pending:'等待上游流水',http_401:'需要上游登录授权',http_403:'上游未授权',no_session:'未连接账单账户'})[m.reconciliation] || '未匹配唯一流水'}</p>}
+      <b>毛利 · 用户扣费 − {actual?'实扣折算':'估算成本'}</b>
       <p>{num(r.cost_od)} − {num(r.upstream_cost_od)} = {num(r.profit_od)} OD币</p>
     </div>
     <Raw data={s}/>

@@ -43,12 +43,12 @@ export default function LogDetail({row:r, onClose}) {
       ...(r.backfilled ? [['身份信息','按迁移时可查信息补录']] : []),
       ['时间',r.created_at],['端点',r.endpoint],['协议',r.protocol],['推理强度',r.reasoning_effort],
       ['输入 / 输出',r.prompt_tokens+' / '+r.completion_tokens],['缓存读 / 写',(r.legacy_cache_unverified?'未知（旧记录为 0）':r.cache_read_tokens)+' / '+r.cache_write_tokens],
-      ['总耗时',r.latency_ms+' ms'],['扣费',fmtOD(r.cost_od)+' OD币'],['IP',r.client_ip]
+      ['总耗时',r.latency_ms == null?'—': r.latency_ms>=1000?(r.latency_ms/1000).toFixed(2)+' 秒':r.latency_ms+' ms'],['扣费',fmtOD(r.cost_od)+' OD币'],['IP',r.client_ip]
     ].map(([k,v])=><div key={k}><small>{k}</small><div>{v || '—'}</div></div>)}</div>],
     ...(r.price_snapshot?.route?.steps ? [['route','调度过程',<ol>{r.price_snapshot.route.steps.map((step,i)=>
       <li key={i} style={{paddingBlock:6}}>账户 #{step.account} · {step.reason} {step.app || step.model || ''}</li>)}</ol>]] : []),
     ['price','计费快照',<Billing r={r}/>],
-    ['client','客户端',<Client r={r} client={client}/>],
+    ['client','客户端',trace===undefined && !error ? <Skeleton active avatar title={{width:120}} paragraph={{rows:3,width:['85%','58%','70%']}}/> : <Client r={r} client={client}/>],
     ...(trace ? [
       ['context','上下文',<Conversation r={r} body={body} messages={messages}/>],
       ['sent','用户发送',<Conversation r={r} messages={latest} mode="sent"/>],
@@ -61,7 +61,7 @@ export default function LogDetail({row:r, onClose}) {
       {fields.map(([k,v])=><div key={k}><small>{k}</small><div>{v || '—'}</div></div>)}
     </div>
     <Tabs items={tabs.map(([key,label,children])=>({key,label,children}))}/>
-    {trace === undefined && !error && <Skeleton active paragraph={{rows:1}} title={false}/>}
+
     {(error || trace === null) && <div className="trace-note">{error || '此条记录无可用的审计内容'}</div>}
   </Modal>;
 }
