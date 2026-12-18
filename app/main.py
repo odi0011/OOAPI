@@ -1799,13 +1799,16 @@ def _warm_group_catalogs(ids):
         for aid in list(_card_retry):
             if _card_retry[aid] <= now:
                 del _card_retry[aid]
-        batch = [aid for aid in ids if aid not in _card_retry][:4]
+        batch = [aid for aid in ids if aid not in _card_retry][:16]
         if batch:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=2) as pool:
-                for aid in batch:
-                    _card_retry[aid] = now + 180
-                    pool.submit(chat.fetch_models_for_account, aid)
+                def load(aid):
+                    try:
+                        chat.fetch_models_for_account(aid)
+                    except Exception:
+                        _card_retry[aid] = time.monotonic() + 60
+                list(pool.map(load, batch))
     finally:
         _card_warm_lock.release()
 
@@ -1841,8 +1844,12 @@ def group_cards(user: dict = Depends(auth.require_permission("keys:manage"))):
         if k not in catalogs:
             catalogs[k] = list(pricing.member_catalog(dict(account_id=k[0], app=r["app"],
                 model_routes=model_registry.public_routes(json.loads(k[1])))))
-        if not catalogs[k] and not k[1].strip('{} '):
-            cold.setdefault(k[0], None)
+        if not json.loads(k[1]) and not chat.wb_catalog_fresh(k[0]):
+            if _card_retry.get(k[0], 0) > time.monotonic():
+                cards[gid]["failed"] = True
+            else:
+                cards[gid]["loading"] = True
+                cold.setdefault(k[0], None)
         for mid in catalogs[k]:
             if gateway_router.model_matches_rules(mid, rules[gid]):
                 cards[gid]["models"].setdefault(mid, r["app"])

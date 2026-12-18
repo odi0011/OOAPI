@@ -39,6 +39,18 @@ class ConsoleTest(unittest.TestCase):
                                        account_id=self.aid, protocol='openai', model='example',
                                        prompt_tokens=3, completion_tokens=5, cost_od=price)
 
+    def test_group_rail_cold_catalog(self):
+        from app import chat
+        import time
+        with patch.object(chat, "_models_cache", {}), patch.object(main, "_card_retry", {}), patch.object(main.threading,"Thread"):
+            self.assertTrue(main.group_cards(self.admin)["cards"][self.gid]["loading"])
+            main._card_retry[self.aid]=time.monotonic()+60
+            self.assertTrue(main.group_cards(self.admin)["cards"][self.gid]["failed"])
+            chat._models_cache[self.aid]=(time.time(),[{"id":"example"}])
+            card=main.group_cards(self.admin)["cards"][self.gid]
+            self.assertFalse(card.get("loading"))
+            self.assertEqual(card["models"],{"example":"zcode"})
+
     def test_group_rail(self):
         from app import activity
         key=self.key()
