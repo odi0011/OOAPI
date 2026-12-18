@@ -1,0 +1,29 @@
+/* Lobby layout only. Keep table art, score rules, visual tokens and existing account controls untouched. */
+.hub--dispatch { container: community-hub / inline-size; }
+.hub--dispatch .hub-surface { display:flex; flex-direction:column; gap:12px; background:none; border:0; border-radius:0; overflow:visible; }
+.hub--dispatch .hub-rank,.hub--dispatch .hub-games { width:100%; min-height:0; border:1px solid var(--rule,#e4e9f2); border-radius:10px; background:#fff; }
+.hub--dispatch .hub-games { order:0; }
+.hub--dispatch .hub-games-label { margin:0; font-size:16px; padding:14px 20px 0; }
+.hub--dispatch .hub-games-label.has-tables { position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+.hub--dispatch .hub-room { display:grid; grid-template-columns:minmax(145px,1fr) minmax(180px,1.3fr) auto; align-items:center; gap:8px 16px; padding:13px 20px; }
+.hub--dispatch .hub-room-title { grid-column:auto; align-items:center; }
+.hub--dispatch .hub-room-title h3 { overflow-wrap:anywhere; }
+.hub--dispatch .hub-deck { width:38px; height:43px; }
+.hub--dispatch .hub-rule-inline { margin-left:7px; min-height:26px; }
+.hub--dispatch .hub-roomline { padding:0; align-self:center; }
+.hub--dispatch .hub-roomline strong { display:flex; align-items:center; flex-wrap:wrap; column-gap:7px; }
+.hub--dispatch .hub-roomline .hub-phase { margin:0; }
+.hub--dispatch .hub-room-actions { grid-column:auto; align-self:center; margin:0; justify-content:flex-end; }
+.hub--dispatch .hub-counts { gap:8px; }
+.hub--dispatch .hub-counts span { white-space:nowrap; }
+@container community-hub (max-width:660px) {
+ .hub--dispatch .hub-room { grid-template-columns:minmax(0,1fr) auto; padding:12px 14px; }
+ .hub--dispatch .hub-room-title { grid-column:1; grid-row:1; }
+ .hub--dispatch .hub-room-actions { grid-column:2; grid-row:1; }
+ .hub--dispatch .hub-roomline { grid-column:1/-1; grid-row:2; }
+}
+@container community-hub (max-width:400px) {
+ .hub--dispatch .hub-room { gap:6px; }
+ .hub--dispatch .hub-room-actions { justify-content:flex-start; gap:5px; grid-column:1/-1; grid-row:3; }
+ .hub--dispatch .hub-room-title { grid-column:1/-1; }
+}
