@@ -34,3 +34,20 @@ class ReceiptTests(TestCase):
             rec.settle(c,self.row,rec.amount(self.row,[dict(self.item,actual_cost=price)]),None,1)
         self.assertEqual(c.execute('select cost_od,upstream_cost_od,profit_od from gateway_usage_logs').fetchone(),(.03,.02,.01))
         c.close()
+
+    def test_workbuddy_band(self):
+        from app import pricing
+        from unittest.mock import patch
+        from contextlib import nullcontext
+        c=sqlite3.connect(':memory:')
+        c.execute('create table gateway_usage_logs(id,account_id,native_model,status_code,native_app,created_at,prompt_tokens,cache_read_tokens,completion_tokens,price_snapshot)')
+        for band,credits in [('peak',2),('off_peak',1)]:
+            snapshot=json.dumps(dict(cost={},market=dict(rate_band=band),meter=dict(
+                basis='credits',unit_credit_cost_od='.01',token_estimate_od='.01',credits=credits)))
+            for i in range(9):
+                c.execute("insert into gateway_usage_logs values(?,1,'x',200,'workbuddy',datetime('now'),100,90,1,?)",(i,snapshot))
+        with patch.object(rec.db,'db',return_value=nullcontext(c)):
+            for band,value in [('peak',2),('off_peak',1)]:
+                self.assertEqual(pricing._credit_adjustment(1,'x',{},.01,100,90,1,band),(value,9))
+            self.assertIsNone(pricing._credit_adjustment(2,'x',{},.01,100,90,1,'peak'))
+        c.close()

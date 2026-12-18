@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+import json
 from . import official_rates, db, gateway_db, model_registry as registry, platform_db
 
 LITELLM_PRICING_URL = (
@@ -577,6 +578,40 @@ def compute_group_model_catalog(
     return catalog
 
 
+def _credit_adjustment(account_id, native, rates, unit, prompt, cached, output, band):
+    """Only use comparable measured requests, never prior predictions."""
+    from statistics import median
+    if not prompt or not unit:
+        return None
+    with db.db() as conn:
+        rows = conn.execute("""SELECT prompt_tokens,cache_read_tokens,completion_tokens,price_snapshot
+            FROM gateway_usage_logs WHERE account_id=? AND native_model=? AND status_code=200
+            AND native_app IN ('workbuddy','workbuddy_ai')
+            AND json_extract(price_snapshot,'$.market.rate_band') IS ?
+            AND json_extract(price_snapshot,'$.meter.basis')='credits' AND created_at>=datetime('now','-7 days','+8 hours')
+            ORDER BY id DESC LIMIT 120""",(account_id,native,band)).fetchall()
+    factors=[]
+    for n,hit,out,snapshot in rows:
+        if not n or not snapshot or abs(hit/n-cached/prompt)>.12 or abs(out/n-output/prompt)>.10:
+            continue
+        try:
+            snap=json.loads(snapshot)
+            m=snap['meter']
+            if m.get('basis')!='credits' or snap['cost']!=rates or _dec(m['unit_credit_cost_od'])!=_dec(unit):
+                continue
+            estimated=_dec(m['token_estimate_od'])
+            if estimated>0 and _dec(m['credits'])>=Decimal('0.1'):
+                factors.append(_dec(m['credits'])*_dec(unit)/estimated)
+        except (KeyError,ValueError,TypeError):
+            continue
+    if len(factors)<8:
+        return None
+    factor=median(factors)
+    if not Decimal('0.25') <= factor <= 4 or median(abs(x-factor) for x in factors)>factor*Decimal('.25'):
+        return None
+    return factor.quantize(Decimal('.000001')),len(factors)
+
+
 def calculate_request_billing(
     group_id: int,
     account_id: int,
@@ -617,6 +652,14 @@ def calculate_request_billing(
     }
     if by_credit:
         upstream_cost = (_dec(upstream_credits) * _dec(acct_q['unit_credit_cost_od'])).quantize(Decimal('0.00000001'))
+
+    elif acct_q['mode']=='cost' and upstream_cost>0 and acct_q['unit_credit_cost_od']>0:
+        correction=_credit_adjustment(account_id,native_id,acct_q['cost'],acct_q['unit_credit_cost_od'],
+                                      prompt_tokens,cache_read_tokens,completion_tokens,acct_q['market'].get('rate_band'))
+        if correction:
+            factor,samples=correction
+            upstream_cost=(upstream_cost*factor).quantize(Decimal('0.00000001'))
+            meter.update(basis='calibrated',factor=str(factor),samples=samples)
 
     unified_map = platform_db.list_group_unified_prices(group_id)
     u_row = unified_map.get(model_id) or unified_map.get(model_id.lower())
