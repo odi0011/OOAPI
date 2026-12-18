@@ -417,7 +417,9 @@ def select_candidates(
             aid = int(m["account_id"])
             price_metric = metrics.get(aid, 0.0)
             score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
-            return (bool(h.consecutive_errors), _pref_rank(aid), delay(h) > 10000,
+            complex_request = scope and len(scope)>4 and (scope[3] or scope[4])
+            unverified = bool(complex_request and not h.success_count)
+            return (bool(h.consecutive_errors), _pref_rank(aid), unverified, delay(h) > 10000,
                     round(price_metric, 6), -m["priority"], -score)
 
         pool.sort(key=_smart_key)

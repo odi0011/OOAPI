@@ -23,6 +23,19 @@ def restore():
     now = db.now_cn()
     cutoff = (now-timedelta(seconds=900)).strftime("%Y-%m-%d %H:%M:%S")
     with db.db() as c:
+        recent = (now-timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
+        for row in reversed(c.execute("""SELECT account_id,price_snapshot,latency_ms,ttft_ms
+                FROM gateway_usage_logs WHERE status_code=200 AND account_id IS NOT NULL
+                AND created_at>=? AND price_snapshot IS NOT NULL ORDER BY id DESC LIMIT 1000""",(recent,)).fetchall()):
+            try:
+                snap = json.loads(row["price_snapshot"])
+                scope = snap["route"]["scope"]
+                if len(scope)!=9 or not (scope[3] or scope[4]):
+                    continue
+                router.health_tracker.outcome(row["account_id"],tuple(scope),ok=True,
+                    latency=row["latency_ms"],first=row["ttft_ms"])
+            except (TypeError,ValueError,KeyError):
+                continue
         for row in c.execute("""SELECT account_id,price_snapshot,created_at FROM gateway_usage_logs
                 WHERE created_at>=? AND account_id IS NOT NULL AND error LIKE '%11128%'
                 ORDER BY id LIMIT 4096""",(cutoff,)):

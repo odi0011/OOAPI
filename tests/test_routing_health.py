@@ -78,3 +78,9 @@ class Routing(unittest.TestCase):
             self.assertEqual(self.first(strategy="smart",affinity=2),2)
             self.h.deny_channel(2,self.scope)
             self.assertEqual(self.first(strategy="smart",affinity=2),1)
+
+    def test_known_compatible_scope(self):
+        scope=('openai_responses',True,'model',True,'low',True,False,None,None)
+        self.h.outcome(2,scope,ok=True,latency=8000,first=6000)
+        self.assertEqual(self.first(scope,strategy="smart"),2)
+        self.assertEqual(self.first(scope[:4]+("high",)+scope[5:],strategy="smart"),1)

@@ -348,6 +348,23 @@ def _failed_usage(req, key, aid, native, usage, credits):
     return result
 
 
+def _validate_result(req, calls, finish):
+    _check_tools(calls)
+    if finish in ("content_filter", "error", "failed", "incomplete", "length", "max_tokens"):
+        raise router.GatewayError("上游结果被截断或拦截，本次未扣费", status_code=422,code="incomplete_response")
+    if req.tool_choice == "required" or isinstance(req.tool_choice,dict):
+        if not calls:
+            raise router.GatewayError("上游未返回必需的工具调用",status_code=502,code="missing_tool")
+    if calls:
+        names = {(t.get("function") or {}).get("name") for t in req.tools or [] if isinstance(t,dict)}
+        if isinstance(req.tool_choice,dict):
+            names = {req.tool_choice.get("function",{}).get("name")}
+        if req.tool_choice=="none" or any(c["function"]["name"] not in names for c in calls):
+            raise router.GatewayError("上游返回了未授权的工具名称",status_code=502,code="unexpected_tool")
+        if req.extra.get("parallel_tool_calls") is False and len(calls)>1:
+            raise router.GatewayError("上游未遵循串行工具约束",status_code=502,code="parallel_tools")
+
+
 def _record_output(bill, req, text, calls, finish):
     snapshot = bill.get("price_snapshot")
     if snapshot is not None:
@@ -407,13 +424,24 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
             pass
     expires, preferred = _sessions.get(key.get("_session"), (0, None))
     key["_route"] = {"scope": _scope(req), "steps": []}
-    return await asyncio.to_thread(router.select_candidates, key['group_id'], trace=key["_route"]["steps"],
+    try:
+        return await asyncio.to_thread(router.select_candidates, key['group_id'], trace=key["_route"]["steps"],
                                    affinity=preferred if expires > time.monotonic() else None, model=req.model,
                                    strategy=key['group_strategy'], key_prefs=key.get('model_price_prefs'),
                                    input_estimate=0 if _scope(req)[6] else proto.estimate_tokens(json.dumps(
                                        [req.messages,req.tools],ensure_ascii=False)),
                                    output_limit=req.max_tokens or 0,
                                    allowed_apps=allowed, scope=_scope(req))
+    except router.GatewayError as exc:
+        key["_route"]["steps"].append(dict(account="—",reason=exc.code))
+        key["_log_id"] = gateway_db.record_usage(
+            key_id=key["id"],user_id=key["user_id"],group_id=key["group_id"],account_id=None,
+            model=req.model,protocol=req.protocol,endpoint=req.endpoint,is_stream=req.stream,
+            reasoning_effort=req.reasoning_effort,client_ip=key.get("_ip",""),
+            prompt_tokens=0,completion_tokens=0,status_code=exc.status_code,error=exc.message,
+            price_snapshot={"route":key["_route"]})
+        raise
+
 
 
 def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request_id: str, output: int = 0,
@@ -493,9 +521,10 @@ async def _execute_nonstream(
                         credits = ev.get('credits')
                 text, tool_calls = ''.join(chunks), list(calls.values())
                 reasoning = ''.join(reasoning_parts)
-                finish = 'tool_calls' if tool_calls else finish
+                if tool_calls and finish=='stop':
+                    finish = 'tool_calls'
 
-            _check_tools(tool_calls)
+            _validate_result(req,tool_calls,finish)
             if not text.strip() and not tool_calls:
                 raise router.GatewayError('上游未返回正文或工具调用，本次未扣费', status_code=502, code='upstream_empty')
 
@@ -581,7 +610,8 @@ async def _execute_nonstream(
         error=msg,
         client_ip=client_ip,
     )
-    return JSONResponse(proto.format_protocol_error(req.protocol, msg, status_code=status), status_code=status)
+    code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
+    return JSONResponse(proto.format_protocol_error(req.protocol, msg, status_code=status, code=code), status_code=status)
 
 
 async def _execute_stream(
@@ -686,7 +716,7 @@ async def _execute_stream(
                             chunks.append(ev["text"])
                             yield proto.stream_delta_chunk(req.protocol, req_id, req.model, ev["text"])
 
-                _check_tools(calls.values())
+                _validate_result(req,list(calls.values()),finish)
                 full_text = "".join(chunks)
                 if not full_text.strip() and not calls:
                     raise router.GatewayError('上游未返回正文或工具调用，本次未扣费', status_code=502, code='upstream_empty')
@@ -917,6 +947,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             raise router.GatewayError(str(exc), status_code=400, code="invalid_request") from None
 
         key_info = router.validate_gateway_request(raw_key, client_ip=client_ip, model=canonical.model)
+        key_info["_ip"] = client_ip
         key_info["_session"] = _session_key(request.headers, key_info, canonical)
         if body.get("previous_response_id") and canonical.protocol == "openai_responses":
             raise router.GatewayError("当前适配器无法恢复 previous_response_id，请提供完整历史", status_code=400, code="unsupported_state")
