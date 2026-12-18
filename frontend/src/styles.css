@@ -1034,3 +1034,9 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .trace-body { white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.7 Consolas,monospace; color:#19273e; margin:0; }
 .trace-note { margin-top:18px; }
 @media(max-width:540px) { .trace-grid { grid-template-columns:1fr 1fr; gap:12px; } }
+
+.live-faces{display:inline-flex;align-items:center;flex:none;margin-right:6px;border-radius:6px;background:#f2f4f7;padding:2px 4px;font:11px system-ui;color:#57657a}
+.live-faces>*{border-radius:50%;box-shadow:0 0 0 1px white}
+.live-faces>*+*{margin-left:-4px}
+.live-faces:hover>*+*{margin-left:1px}
+.live-faces>span:last-child:not(.ant-avatar){margin-left:3px;box-shadow:none}

@@ -21,6 +21,8 @@ from . import native_stream, trace_store, chat, db, gateway_db, gateway_protocol
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
 
+from . import activity
+
 def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
     return usage_meter.extract(raw_usage)
 
@@ -527,12 +529,15 @@ async def _execute_nonstream(
                 protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
                 status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
         last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"])
+        tracking = False
         credits = None
         reasoning = ''
         usage = {}
         try:
             _reserve(req, key_info, aid, req_id, upstream_model=native.model)
             pending = True
+            activity.change(aid, key_info, 1)
+            tracking = True
             if secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api":
                 text, tool_calls, finish, usage, reasoning = await _call_relay_nonstream(secret, native, settings, timeout_sec)
             else:
@@ -627,6 +632,8 @@ async def _execute_nonstream(
                 break
             router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool)
         finally:
+            if tracking:
+                activity.change(aid, key_info, -1)
             if pending:
                 gateway_db.release_charge(req_id)
 
@@ -695,6 +702,7 @@ async def _execute_stream(
                     protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
                     status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
             last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"])
+            tracking = False
             credits = None
             chunks: list[str] = []
             reasoning_parts: list[str] = []
@@ -702,6 +710,8 @@ async def _execute_stream(
             try:
                 reserved_tokens = _reserve(req, key_info, aid, req_id, upstream_model=native.model)
                 pending = True
+                activity.change(aid, key_info, 1)
+                tracking = True
                 stream_iter = (
                     _stream_relay(secret, native, settings, timeout_sec)
                     if secret["app"] in db.RELAY_APPS and (secret["app"] != "sub2api" or native.use_native)
@@ -830,6 +840,8 @@ async def _execute_stream(
                     yield _sse_err(err_msg, status)
                     return
             finally:
+                if tracking:
+                    activity.change(aid, key_info, -1)
                 if pending:
                     gateway_db.release_charge(req_id)
 

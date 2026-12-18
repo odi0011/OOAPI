@@ -1,3 +1,4 @@
+import { updateActivity } from './TestLine';
 import { useEffect, useRef, useState } from 'react';
 import { fmtOD } from './shared';
 
@@ -65,12 +66,14 @@ export function useWalletLive(userId, onBalance, onExpired) {
       socket.onmessage = (event) => {
         let message;
         try { message = JSON.parse(event.data); } catch { return; }
+        if (message.type === 'activity') return updateActivity(message.rows);
         if (message.type !== 'wallet') return;
         setState({ connected: true, totals: message });
         balanceRef.current?.(message.balance_od);
       };
       socket.onerror = () => { try { socket.close(); } catch { /* ignore */ } };
       socket.onclose = (event) => {
+        updateActivity({});
         setState((prev) => ({ ...prev, connected: false }));
         if (event.code === 4401) {
           expiredRef.current?.();

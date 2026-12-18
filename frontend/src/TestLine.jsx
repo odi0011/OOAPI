@@ -1,6 +1,26 @@
 import React, { useEffect, useSyncExternalStore } from 'react';
 import { ModelIcon } from './Models';
 
+import LoadingIcon from './LoadingIcon';
+
+let active = {};
+export function updateActivity(rows) {
+  for (const id of Object.keys(rows)) {
+    if (JSON.stringify(active[id]) === JSON.stringify(rows[id])) rows[id] = active[id];
+  }
+  active = rows;
+  notify();
+}
+
+function Faces({id}) {
+  const data = useSyncExternalStore(subscribe, () => active[id]);
+  if (!data) return null;
+  return <span className="live-faces" aria-label={data.count+' 人正在调用'}>
+    {data.faces.map((face,i)=><LoadingIcon key={i} src={face.src} fallback={face.initial} size={17}/>)}
+    {data.count>3 && <span>+{data.count-2}</span>}
+  </span>;
+}
+
 const snapshots = new Map();
 const listeners = new Set();
 const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
@@ -58,8 +78,9 @@ export function TestLine({ account, app, catalog, icons, stream, latestRun }) {
   const label = model.name || model.id;
   const text = (item.text || '').slice(0,400).replace(/\s+/g,' ').trim();
   return <div className="test-line" aria-label="最新测试结果" aria-busy={!item.done}>
+    <Faces id={account.id}/>
     {label && <span className="test-model" title={label}>
-      <ModelIcon {...{app,model,icons}} size={15}/><span>{label}</span>
+      <ModelIcon {...{app,model,icons}} size={15}/>
     </span>}
     <span className="test-prompt" aria-hidden="true">›</span>
     <span className="test-output" title={item.done ? text : undefined}>{text || (item.done ? '—' : '')}</span>

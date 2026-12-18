@@ -1588,7 +1588,10 @@ async def wallet_socket(websocket: WebSocket) -> None:
                     data = {'type': 'heartbeat', 'ts': int(time.time())}
                 await websocket.send_json(data)
 
-        tasks = (asyncio.create_task(reader()), asyncio.create_task(writer()))
+        from . import activity
+        tasks = [asyncio.create_task(reader()), asyncio.create_task(writer())]
+        if auth.has_permission(user, "accounts:read"):
+            tasks.append(asyncio.create_task(activity.publish(websocket)))
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
