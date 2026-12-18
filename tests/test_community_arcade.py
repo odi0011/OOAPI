@@ -134,6 +134,38 @@ class Arcade(unittest.TestCase):
         self.assertEqual((live["name"],live["avatar"]),("NewName",avatar))
         self.assertFalse({"id","uid","user_id","email","balance","balance_od","tokens"} & live.keys())
 
+    def test_admin_config_contract_and_restart(self):
+        defaults=self.q(99,"settings").json()
+        self.assertEqual((defaults["enabled"],defaults["fill_seconds"],defaults["bot_min_ms"],defaults["bot_max_ms"]),(True,15,900,2500))
+        for uid,status in ((0,401),(1,403)):
+            self.assertEqual(self.q(uid,"settings","PUT",defaults).status_code,status)
+            self.assertEqual(self.q(uid,"settings").status_code,status)
+        for invalid in ({"fill_seconds":None},{"fill_seconds":False},{"fill_seconds":61},
+                        {"bot_min_ms":2501},{"bot_max_ms":5001},{"names":[]},
+                        {"names":["same"," same "]},{"names":["ok","a"*13]},{"balance_od":50}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.q(99,"settings","PUT",{**defaults,**invalid}).status_code,422)
+                self.assertEqual(self.q(99,"settings").json(),defaults)
+        desired={**defaults,"names":[" Maple ","Cedar","Maple"],"fill_seconds":30,"enabled":False}
+        saved=self.q(99,"settings","PUT",desired)
+        self.assertEqual(saved.status_code,200)
+        self.assertEqual(saved.json()["names"],["Maple","Cedar"])
+        with patch.object(api,"_initialized",None):
+            self.assertEqual(self.q(99,"settings").json(),saved.json())
+
+    def test_admin_two_tab_edit_no_silent_overwrite(self):
+        first=self.q(99,"settings").json()
+        edit_a={**first,"fill_seconds":18,"expected":first}
+        edit_b={**first,"bot_min_ms":1400,"expected":first}
+        self.assertEqual(self.q(99,"settings","PUT",edit_a).status_code,200)
+        self.assertEqual(self.q(99,"settings","PUT",edit_b).status_code,409)
+        self.assertEqual(self.q(99,"settings","PUT",edit_a).status_code,200)
+        latest=self.q(99,"settings").json()
+        self.assertEqual(latest,{**first,"fill_seconds":18})
+        self.assertEqual(self.q(99,"settings","PUT",{**latest,"bot_min_ms":1400,"expected":latest}).status_code,200)
+        with closing(sqlite3.connect(db.DB_PATH)) as c:
+            self.assertEqual(c.execute("select balance_od from users where id=1").fetchone()[0],151)
+
     def test_admin(self):
         self.assertEqual(self.q(3,"settings").status_code,403)
         cfg=self.q(99,"settings").json();cfg["bot_max_ms"]=1

@@ -336,6 +336,9 @@ def settings(response:Response,_=Depends(admin)):
 @router.put("/settings")
 def config(response:Response,body:dict=Body(...),_=Depends(admin)):
     header(response)
+    # New clients submit the snapshot they edited. Legacy clients keep the original contract.
+    has_expected="expected" in body
+    expected=body.pop("expected",None)
     if set(body)!=set(g.DEFAULT_CFG) or type(body["enabled"])!=bool:raise HTTPException(422,"配置字段无效")
     for key,lo,hi in (("fill_seconds",5,60),("bot_min_ms",400,5000),("bot_max_ms",400,5000)):
         if type(body[key])!=int or not lo<=body[key]<=hi:raise HTTPException(422,"等待时间或行动延迟超出范围")
@@ -344,5 +347,10 @@ def config(response:Response,body:dict=Body(...),_=Depends(admin)):
     if not isinstance(names,list) or not 2<=len(names)<=32 or not all(isinstance(n,str) and 1<=len(n.strip())<=12 and n.isprintable() for n in names):raise HTTPException(422,"请填写2至32个昵称，每个不超过12字")
     body["names"]=list(dict.fromkeys(n.strip() for n in names))
     if len(body["names"])<2:raise HTTPException(422,"昵称不能完全相同")
-    with session() as c:save(c,"cfg",body)
+    with session() as c:
+        current=json.loads(val(c,"cfg"))
+        # Compare-and-save in the same write transaction; repeated identical saves are safe.
+        if has_expected and current!=expected and current!=body:
+            raise HTTPException(409,"游戏设置已变更。当前草稿未保存，请重新载入最新设置后再编辑。")
+        save(c,"cfg",body)
     return body
