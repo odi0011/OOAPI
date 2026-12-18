@@ -30,10 +30,11 @@ function Cards({values=[],back=false,className=''}){return <div className={class
 function Pill({p,active,self,role,stage,roundMult}){const user=React.useContext(SiteUser);return <div className={'odc-pill '+(active?'odc-turn':'')}><PlayerIcon player={p} user={user} size={32}/><div><b>{seatName(p,user)}</b><small>{p?.mine&&p.tokens!=null?'Token '+compact(p.tokens):p?.bot?'系统补位':p?'牌桌玩家':'等待玩家'}</small>{p&&<small className="odc-role">{role?roleName(p.role)+' · ':''}{self?('本局 ×'+(roundMult||1)+(p.mult>1?' · 个人加倍 ×'+p.mult:'')):stage==='waiting'?'已入座':(p.count??0)+' 张'}{p.auto?' · 托管':''}</small>}</div></div>}
 function lineText(v){return ({pass:'不出',no_rob:'不抢',rob:'抢地主',call:'叫地主',decline:'不叫',double0:'不加倍',double2:'加倍',double4:'超级加倍'})[v]||v||''}
 function Slot({p,active,seconds,role,stage,right}){return <div className={'odc-slot '+(right?'right':'')}>{p?.revealed&&p?.public_hand?.length>0&&<Cards className="odc-mini" values={p.public_hand}/>}<Pill p={p} role={role} active={active} stage={stage}/><div className="odc-line">{p?.played?.length>0?<Cards className="odc-playcards" values={p.played}/>:<span className={'odc-utter '+(['pass','no_rob','decline','不出','不抢','不叫'].includes(p?.label)?'muted':'')}>{lineText(p?.label)}</span>}{active&&<span className={'odc-delay '+(seconds<=3?'urgent':'')}>{seconds}s</span>}</div></div>}
-function Table({id,close,onUpdate,onMini,wake}){
+function Table({id,close,onUpdate,onMini,wake,visible}){
  const user=React.useContext(SiteUser);
  const [mini,minimize]=useState(false),[hint,showHint]=useState(''),[busy,wait]=useState(false),[sel,choose]=useState([]),[note,say]=useState(''),[clock,time]=useState(Date.now()/1000),[confirm,confirmLeave]=useState(false),[hiddenEnd,hideEnd]=useState(null),[flash,setFlash]=useState('');
- useEffect(()=>{minimize(false)},[wake]);useEffect(()=>{onMini(mini)},[mini,onMini]);
+ useEffect(()=>{minimize(false)},[wake]);
+ useEffect(()=>{if(!visible)minimize(true)},[visible]);useEffect(()=>{onMini(mini)},[mini,onMini]);
  const feed=useFeed('/api/community/rooms/'+encodeURIComponent(id),1000,!busy),r=feed.value,locks=useRef(false),drag=useRef(null),offset=useRef(0),lastBomb=useRef(null),mounted=useRef(true);
  useEffect(()=>{mounted.current=true;const end=()=>{drag.current=null},t=setInterval(()=>time(Date.now()/1000),260);window.addEventListener('pointerup',end);window.addEventListener('pointercancel',end);return()=>{mounted.current=false;clearInterval(t);window.removeEventListener('pointerup',end);window.removeEventListener('pointercancel',end)}},[]);
  useEffect(()=>{if(r?.now!=null)offset.current=r.now-Date.now()/1000},[r]);
@@ -67,12 +68,13 @@ function Table({id,close,onUpdate,onMini,wake}){
  {note&&<div role="status" className="odc-note">{note}</div>}<details className="odc-rules"><summary>玩法与系统补位</summary><p>先叫地主，再抢地主，地主独自对抗两位农民。轮到你时出牌或选择不出；率先出完手牌的一方获胜。{r?.bot_enabled===false?'本桌仅限真人匹配。':'匹配超过 '+(r?.fill_seconds||15)+' 秒后，空位由标记为「系统」的玩家补齐。'}关闭窗口不等于离座。</p><p>局分按本局的公共倍率及个人加倍计算，只记本局结果，不涉及 OD 币或 API 余额。</p></details>
  <Modal zIndex={950} open={!!(!mini&&r&&cool&&r.settlement?.some(p=>p.mine)&&hiddenEnd!==endID)} onCancel={()=>hideEnd(endID)} title="本局结算" footer={<button className="odc-primary" onClick={close}>返回大厅</button>}><div className="odc-end"><h3>{r?.settlement?.find(x=>x.mine)?.delta>0?'本局获胜':r?.result||'本局结束'}</h3><p>总倍率 ×{r?.multiplier??1}</p></div><ol className="odc-scores">{r?.settlement?.map(x=><li key={x.seat}><b>{seatName(x,user)}{x.mine?'（我）':''}</b><span>{x.delta>0?'+':''}{x.delta} 分</span></li>)}</ol></Modal>
  </div></Modal></>}
-export default function CommunityPage({user}){
+export default function CommunityPage({user,visible=true,onWindowOwner}){
  const [game,open]=useState(null),[mini,setMini]=useState(false),[wake,restore]=useState(0),[info,showInfo]=useState(false),[pending,setPending]=useState(''),[notice,say]=useState('');
- const opener=useRef(null),lock=useRef(false),mounted=useRef(true),feed=useFeed('/api/community/lobby',5000,(!game||mini)&&!pending);
+ const opener=useRef(null),lock=useRef(false),mounted=useRef(true),feed=useFeed('/api/community/lobby',5000,visible&&(!game||mini)&&!pending);
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[]);
  useEffect(()=>{if(!notice)return;const t=setTimeout(()=>say(''),2600);return()=>clearTimeout(t)},[notice]);
- const view=(r,node)=>{opener.current=node;open(r.id);restore(n=>n+1)};
+ useEffect(()=>{if(!visible)showInfo(false)},[visible]);
+ const view=(r,node)=>{opener.current=node;onWindowOwner?.(user.id);open(r.id);restore(n=>n+1)};
  async function action(r,desired,node){
    if(lock.current||feed.error)return;
    lock.current=true;setPending(r.id);say('');const url='/api/community/rooms/'+encodeURIComponent(r.id);
@@ -90,7 +92,7 @@ export default function CommunityPage({user}){
    }catch(e){if(mounted.current){if(e.uncertain)feed.markStale(e.message);say(e.status===409?'座位发生变化，请重新确认。':e.message)}}
    finally{lock.current=false;if(mounted.current){setPending('');feed.refresh()}}
  }
- return <SiteUser.Provider value={user}><CommunityLobby data={feed.value} err={feed.error} user={user} retry={feed.refresh} busy={pending} act={action} view={view} notice={notice} rules={()=>showInfo(true)}/>
- <Modal title="斗地主玩法" open={info} onCancel={()=>showInfo(false)} footer={null} className="odc-community-rules"><p><b>入座与等待</b>　先到先入座，满桌可排队。每局结束后休息 20 秒，再按队列开放下一局。系统补位会明确标记，不算作真人。</p><p><b>对局</b>　一位地主对两位农民，先出完牌的一方获胜。关闭窗口不等于离座；暂离可在牌桌开启托管。</p><p><b>计分</b>　按本局倍率记分，不使用账户 OD 币。</p></Modal>
- {game&&<Table key={game} id={game} onMini={setMini} wake={wake} close={()=>{open(null);setMini(false);feed.refresh();requestAnimationFrame(()=>opener.current?.focus())}} onUpdate={feed.refresh}/>}</SiteUser.Provider>
+ return <SiteUser.Provider value={user}>{visible&&<CommunityLobby data={feed.value} err={feed.error} user={user} retry={feed.refresh} busy={pending} act={action} view={view} notice={notice} rules={()=>showInfo(true)}/>}
+ <Modal title="斗地主玩法" open={visible&&info} onCancel={()=>showInfo(false)} footer={null} className="odc-community-rules"><p><b>入座与等待</b>　先到先入座，满桌可排队。每局结束后休息 20 秒，再按队列开放下一局。系统补位会明确标记，不算作真人。</p><p><b>对局</b>　一位地主对两位农民，先出完牌的一方获胜。关闭窗口不等于离座；暂离可在牌桌开启托管。</p><p><b>计分</b>　按本局倍率记分，不使用账户 OD 币。</p></Modal>
+ {game&&<Table key={game} id={game} onMini={setMini} wake={wake} visible={visible} close={()=>{onWindowOwner?.(null);open(null);setMini(false);feed.refresh();requestAnimationFrame(()=>(opener.current?.isConnected?opener.current:document.querySelector('main h1[tabindex="-1"]'))?.focus())}} onUpdate={feed.refresh}/>}</SiteUser.Provider>
 }

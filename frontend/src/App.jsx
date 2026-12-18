@@ -332,6 +332,9 @@ export default function ODAIApp() {
   }, [handleUnauthorized]);
 
   const user = auth.user;
+  // An open room belongs to one signed-in account, not one navigation route.
+  const [communityOwner, setCommunityOwner] = useState(null);
+  useEffect(() => { setCommunityOwner(null); }, [user?.id]);
   const updateAudit = useCallback(state => setAuth(prev => prev.user && prev.user.content_audit !== state
     ? {...prev,user:{...prev.user,content_audit:state}} : prev), []);
   useEffect(() => {
@@ -714,7 +717,6 @@ export default function ODAIApp() {
           )}
           {activePage === 'keys' && canManageKeys && <KeysPage icons={data?.settings?.model_icons} isSuperadmin={isSuperadmin} />}
           {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
-          {activePage === 'community' && <CommunityPage user={user} />}
           {activePage === 'redeem' && <RedeemPage onBalanceChanged={updateBalance} />}
           {activePage === 'admin-settings' && isSuperadmin && data && canManageSettings && (
             <Settings
@@ -787,7 +789,14 @@ export default function ODAIApp() {
         )}
         <Layout.Content className="dashboard" aria-label="ODAI 控制台">
           {user ? <h1 ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</h1> : <h1 className="sr-only">ODAI</h1>}
-          {renderMainContent()}
+          {activePage !== 'community' && renderMainContent()}
+          {user && (activePage === 'community' || communityOwner === user.id) && (
+            <ErrorBoundary key={user.id} onReset={() => { setCommunityOwner(null); navigate('accounts'); }}>
+              <Suspense fallback={activePage === 'community' ? <Card aria-busy="true"><Skeleton active /></Card> : null}>
+                <CommunityPage user={user} visible={activePage === 'community'} onWindowOwner={setCommunityOwner} />
+              </Suspense>
+            </ErrorBoundary>
+          )}
         </Layout.Content>
       </Layout>
 
