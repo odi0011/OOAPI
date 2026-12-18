@@ -28,7 +28,7 @@ router=APIRouter(prefix="/api/community")
 _init_lock=threading.Lock()
 _initialized=None
 _cache_lock=threading.Lock()
-_rank_cache=(None,None,0,0,[])
+_rank_cache=(None,None,0,0,([],0))
 _RANK_LIMIT=20
 
 def schema(c):
@@ -181,10 +181,10 @@ def _own_read(key):
     return None
 
 
-def own_tokens(uid,day):
+def own_tokens(uid,day,*,through=None):
     # Hits are independent of unrelated cold reads. Bound DB scans to one
     # per worker, and refresh the same cold key only once.
-    key=(db.DB_PATH,day,uid)
+    key=(db.DB_PATH,day,uid) if through is None else (db.DB_PATH,day,uid,through)
     hit=_own_read(key)
     if hit is not None:return hit
     with _own_refresh_lock:
@@ -192,9 +192,13 @@ def own_tokens(uid,day):
         if hit is not None:return hit
         end=(datetime.fromisoformat(day)+timedelta(days=1)).date().isoformat()
         with closing(sqlite3.connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as c:
-            total=c.execute("""SELECT coalesce(sum(prompt_tokens+completion_tokens),0)
+            query="""SELECT coalesce(sum(prompt_tokens+completion_tokens),0)
              FROM gateway_usage_logs WHERE user_id=? AND created_at>=? AND created_at<?
-             AND status_code BETWEEN 200 AND 299 AND error=''""",(uid,day,end)).fetchone()[0]
+             AND status_code BETWEEN 200 AND 299 AND error=''"""
+            args=(uid,day,end)
+            if through is not None:
+                query+=" AND rowid<=?";args+=(through,)
+            total=c.execute(query,args).fetchone()[0]
         with _own_lock:
             _own_cache[key]=(time.monotonic(),total)
             _own_cache.move_to_end(key)
@@ -240,30 +244,34 @@ def personalize(ret,uid,seats):
 def day_leaders(day):
     global _rank_cache
     with _cache_lock:
-        key,dt,stamp,as_of,cached=_rank_cache
-        if key==db.DB_PATH and dt==day and time.monotonic()-stamp<15:return cached,as_of
+        key,dt,stamp,as_of,(cached,through)=_rank_cache
+        if key==db.DB_PATH and dt==day and time.monotonic()-stamp<15:return cached,as_of,through
         end=(datetime.fromisoformat(day)+timedelta(days=1)).date().isoformat()
         with closing(sqlite3.connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as c:
+            # Log IDs only advance; successful token counts are set at insert.
+            # Pin the row watermark and grouped board to one read transaction.
+            c.execute("BEGIN")
+            through=c.execute("SELECT coalesce(max(rowid),0) FROM gateway_usage_logs").fetchone()[0]
             rows=c.execute("""SELECT user_id,sum(prompt_tokens+completion_tokens) AS n FROM gateway_usage_logs
             WHERE created_at>=? AND created_at<? AND user_id IS NOT NULL AND user_id>0
             AND status_code BETWEEN 200 AND 299 AND error='' GROUP BY user_id HAVING n>0
             ORDER BY n DESC,user_id ASC LIMIT ?""",(day,end,_RANK_LIMIT)).fetchall()
         as_of=time.time()
-        _rank_cache=db.DB_PATH,day,time.monotonic(),as_of,rows
-        return rows,as_of
+        _rank_cache=db.DB_PATH,day,time.monotonic(),as_of,(rows,through)
+        return rows,as_of,through
 
 def rank_snapshot(uid,day):
     # Keep the top-N cache shared and bounded. A user outside the published
     # range gets ONLY their own aggregate, never a guessed rank or another ID.
     meta=dict(state="unavailable",limit=_RANK_LIMIT,as_of=None,my_tokens=None)
     try:
-        rows,as_of=day_leaders(day)
+        rows,as_of,through=day_leaders(day)
     except sqlite3.Error:
         return [],meta
     meta.update(state="ready",as_of=as_of)
     mine=next((n for u,n in rows if u==uid),None)
     if mine is None and len(rows)==_RANK_LIMIT:
-        try:mine=own_tokens(uid,day)
+        try:mine=own_tokens(uid,day,through=through)
         except sqlite3.Error:pass
     elif mine is None:mine=0
     meta["my_tokens"]=mine
