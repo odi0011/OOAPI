@@ -355,12 +355,17 @@ def select_candidates(
     for m in members:
         aid = m['account_id']
         h = health_tracker.route(aid,scope) if scope else health_tracker.get(aid)
-        if h.denied_until > now:
-            note(m, "11128 授权拒绝")
-            denied.append(h.denied_until)
+        # Do not begin a tool exchange whose result cannot be submitted.
+        follow = None
+        if scope and len(scope)>=6 and scope[3] and not scope[5]:
+            follow = health_tracker.route(aid,scope[:5]+(True,)+scope[6:])
+        until = max(h.denied_until,follow.denied_until if follow else 0)
+        if until > now:
+            note(m, "11128 工具回传拒绝" if h.denied_until<=now else "11128 授权拒绝")
+            denied.append(until)
             continue
-        if h.open_until > now:
-            note(m, "请求类型冷却")
+        if h.open_until > now or (follow and follow.open_until > now):
+            note(m, "请求或工具回传冷却")
             continue
         if m['app'] in ('qoder', 'qoder_global') and db.model_backoff(aid):
             note(m, "目录冷却")

@@ -319,7 +319,7 @@ def _remember(key, aid):
 
 
 def _scope(req):
-    tools = bool(req.tools or any(m.get('role')=='tool' or m.get('tool_calls') for m in req.messages))
+    tools = bool((req.tools and req.tool_choice!='none') or any(m.get('role')=='tool' or m.get('tool_calls') for m in req.messages))
     effort = req.extra.get("reasoning_effort") or req.extra.get("thinking", {}).get("type") or ""
     has_results = any(turn.get('role') == 'tool' for turn in req.messages)
     vision = any(isinstance(m.get('content'),list) and any(

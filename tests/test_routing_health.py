@@ -84,3 +84,14 @@ class Routing(unittest.TestCase):
         self.h.outcome(2,scope,ok=True,latency=8000,first=6000)
         self.assertEqual(self.first(scope,strategy="smart"),2)
         self.assertEqual(self.first(scope[:4]+("high",)+scope[5:],strategy="smart"),1)
+
+    def test_denied_followup_prevents_start(self):
+        start=('openai',True,'model',True,'',False,False,None,None)
+        result=start[:5]+(True,)+start[6:]
+        self.h.deny_channel(1,result)
+        self.assertEqual(self.first(start),2)
+        self.assertEqual(self.first(start[:3]+(False,)+start[4:]),1)
+        self.h.deny_channel(2,result)
+        with self.assertRaises(router.GatewayError) as error:
+            self.first(start)
+        self.assertEqual(error.exception.code,'policy_denied')
