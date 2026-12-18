@@ -27,3 +27,10 @@
  .hub--dispatch .hub-room-actions { justify-content:flex-start; gap:5px; grid-column:1/-1; grid-row:3; }
  .hub--dispatch .hub-room-title { grid-column:1/-1; }
 }
+/* One inline policy, from the current table configuration; no fabricated ETA. */
+.hub--dispatch .hub-counts .hub-match-policy {
+  white-space:normal;
+  overflow-wrap:anywhere;
+  color:var(--muted-foreground,#52637b);
+  line-height:1.55;
+}
