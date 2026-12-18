@@ -1075,7 +1075,7 @@ def record_usage(
     endpoint: str = "",
     is_stream: bool | None = None,
     reasoning_effort: str = "",
-    native_model: str = "", native_app: str = "",
+    native_model: str = "", native_app: str = "", native_multiplier: float | None = None,
     price_snapshot: dict | None = None,
     captured: tuple | None = None,
 ) -> int:
@@ -1096,6 +1096,9 @@ def record_usage(
                 rejected = exc
                 cost_val, profit_val = 0.0, -up_cost_val
                 status_code, error = exc.status_code, str(exc)
+        archive = history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured)
+        if type(native_multiplier) in (int,float) and 0 <= native_multiplier < float("inf"):
+            archive["native_multiplier"] = native_multiplier
         cur = conn.execute(
             """
             INSERT INTO gateway_usage_logs(
@@ -1127,7 +1130,7 @@ def record_usage(
                 str(error or "")[:300],
                 str(client_ip or "")[:64],
                 now, endpoint[:256], is_stream, reasoning_effort[:20], native_model[:256], native_app[:64], json.dumps(price_snapshot) if price_snapshot else None,
-                history.encode(history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured)),
+                history.encode(archive),
             ),
         )
         if key_id is not None:

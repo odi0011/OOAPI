@@ -530,7 +530,7 @@ async def _execute_nonstream(
                 **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                 protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
                 status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
-        last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"])
+        last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"], native_multiplier=member.get("_multiplier"))
         tracking = False
         credits = None
         reasoning = ''
@@ -590,7 +590,7 @@ async def _execute_nonstream(
             router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=latency_ms)
             key_info["_log_id"] = gateway_db.record_usage(
                 endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
-                native_model=native.model, native_app=secret["app"], request_id=req_id,
+                native_model=native.model, native_app=secret["app"], native_multiplier=member.get("_multiplier"), request_id=req_id,
                 captured=key_info.get("_history"), key_id=key_info["id"],
                 user_id=key_info["user_id"],
                 group_id=key_info["group_id"],
@@ -707,7 +707,7 @@ async def _execute_stream(
                     **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                     protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
                     status_code=getattr(last_err, "status_code", 502), error="上游失败，切换账户")
-            last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"])
+            last_route = dict(account_id=aid, native_model=native.model, native_app=secret["app"], native_multiplier=member.get("_multiplier"))
             tracking = False
             credits = None
             chunks: list[str] = []
@@ -791,7 +791,7 @@ async def _execute_stream(
                 router.health_tracker.outcome(aid,_scope(req),ok=True,latency=latency_ms,first=ttft_ms or latency_ms)
                 key_info["_log_id"] = gateway_db.record_usage(
                     endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
-                    native_model=native.model, native_app=secret["app"], request_id=req_id,
+                    native_model=native.model, native_app=secret["app"], native_multiplier=member.get("_multiplier"), request_id=req_id,
                     captured=key_info.get("_history"), key_id=key_info["id"],
                     user_id=key_info["user_id"],
                     group_id=key_info["group_id"],

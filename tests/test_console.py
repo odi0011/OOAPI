@@ -39,6 +39,17 @@ class ConsoleTest(unittest.TestCase):
                                        account_id=self.aid, protocol='openai', model='example',
                                        prompt_tokens=3, completion_tokens=5, cost_od=price)
 
+    def test_native_rate_is_frozen(self):
+        key=self.key()
+        for rate in (0,0.29,None):
+            gateway_db.record_usage(key_id=key["id"],user_id=self.uid,group_id=self.gid,
+                account_id=self.aid,protocol="openai",model="m",native_model="native",
+                native_multiplier=rate,prompt_tokens=1,completion_tokens=1)
+        db.delete_account(self.aid)
+        for admin in (True,False):
+            rows=gateway_db.list_usage_logs(user_id=self.uid,is_superadmin=admin)
+            self.assertEqual([r.get("native_multiplier") for r in rows],[None,0.29,0])
+
     def test_history_survives_removal(self):
         key,raw = gateway_db.create_gateway_key(self.uid,dict(group_id=self.gid,name="archive-key"))
         context = gateway_db.lookup_gateway_key(raw)["_history"]
