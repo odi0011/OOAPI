@@ -84,10 +84,12 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         log=self.enterContext(patch.object(api.gateway_db,'record_usage'))
         self.enterContext(patch.object(api.pricing,'calculate_request_billing',return_value=dict(
             sale_cost_od=0,upstream_cost_od=0,profit_od=0,pricing_source='optimal',billing_mode='standard')))
-        for mode in ('rejected','early','late'):
+        for mode in ('rejected','early','late','exhausted'):
             ids=[]
             async def source(aid,req):
                 ids.append(aid)
+                if mode=='exhausted':
+                    raise api.router.GatewayError('failed',status_code=502)
                 if aid==1:
                     if mode=='late':
                         yield dict(type='delta',text='partial')
@@ -98,9 +100,9 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             req=api.proto.CanonicalRequest('claude','model',[],True)
             with patch.object(api,'_stream_ide_bridge',source):
                 res=await api._execute_stream(req,dict(id=1,user_id=1,group_id=1),'')
-                wire=res.body.decode() if mode=='rejected' else ''.join([part async for part in res.body_iterator])
-            self.assertEqual(ids,[1,2] if mode=='early' else [1])
-            self.assertEqual(log.call_args.kwargs['status_code'],dict(early=200,rejected=400,late=502)[mode])
-            self.assertIn({'early':'message_stop','late':'event: error','rejected':'policy_denied'}[mode],wire)
+                wire=res.body.decode() if mode in ('rejected','exhausted') else ''.join([part async for part in res.body_iterator])
+            self.assertEqual(ids,[1,2] if mode in ('early','exhausted') else [1])
+            self.assertEqual(log.call_args.kwargs['status_code'],dict(early=200,rejected=400,late=502,exhausted=502)[mode])
+            self.assertIn({'early':'message_stop','late':'event: error','rejected':'policy_denied','exhausted':'failed'}[mode],wire)
             if mode=='late':
                 self.assertNotIn('message_stop',wire)

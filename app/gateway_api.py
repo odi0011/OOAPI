@@ -679,9 +679,11 @@ async def _execute_stream(
             **last_route, protocol=req.protocol, model=req.model,
             prompt_tokens=0, completion_tokens=0, status_code=status, error=msg, client_ip=client_ip,
         )
-        if _terminal(last_err):
-            early_error = JSONResponse(proto.format_protocol_error(req.protocol,msg,status_code=status,
-                                                                    code=last_err.code),status_code=status)
+        code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
+        early_error = JSONResponse(
+            proto.format_protocol_error(req.protocol, msg, status_code=status, code=code),
+            status_code=status,
+        )
         yield _sse_err(msg, status)
 
     events = _gen()
