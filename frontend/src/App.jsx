@@ -5,7 +5,7 @@ import { accountBalance } from './AccountFacts';
 import { Dropdown } from 'antd';
 import { SwapOutlined } from '@ant-design/icons';
 import AccountFilters from './AccountFilters';
-import { availability, matches } from './accountFilterUtils';
+import { accountStats, availability, matches, overall } from './accountFilterUtils';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, App as AntApp, Avatar, Button, Card, Drawer, Empty, Flex, Grid, Layout, Menu, Result, Skeleton, Spin,
@@ -389,7 +389,7 @@ export default function ODAIApp() {
   }, [data, accounts, appById]);
   const [quickGroup, setQuickGroup] = useState(null);
   const [fine, setFine] = useState({});
-  const [memberships, setMemberships] = useState([]);
+
   const scoped = accounts.filter((account) => {
     if (activeGroup !== 'all' && appGroup(account.app) !== activeGroup) return false;
     if (selected !== 'all' && account.app !== selected) return false;
@@ -399,9 +399,10 @@ export default function ODAIApp() {
   });
   const rows = scoped.map(account => {
     const app = appById.get(account.app);
-    const groups = canManageSettings ? memberships.filter(g =>
-      g.members?.some(m => m.account_id === account.id)).map(g => g.id) : [];
+    const linked = groupsByAccount.get(account.id) || [];
+    const groups = linked.map(g=>g.id);
     return {
+      ...accountStats(account), access: linked.length ? linked.map(g=>g.visibility) : ['none'],
       amount: accountBalance(account, app?.login_mode === 'relay', catalogs[account.id]?.balance, Number),
       account, region: app?.region, groups: groups.length ? groups : ['none'],
       text: [account.name, account.id, app?.name, app?.short, account.profile?.nickname,
@@ -410,16 +411,21 @@ export default function ODAIApp() {
       app, models: catalogs[account.id]?.models || [],
     };
   });
-  const defaultOrder = '可用率:desc';
+  const defaultOrder = '综合推荐:desc';
   const [order, setOrder] = useState(defaultOrder);
-  const fields = ['可用率', '积分', '余额', '余额（额度）'];
-  const sortItems = [...fields
-    .filter(field => ['可用率', '积分', '余额'].includes(field) || rows.some(r => r.amount[0] === field) || order.startsWith(field))
+  const fields = ['可用率','缓存命中率','今日调用','今日词元','今日缓存', '积分', '余额', '余额（额度）'];
+  const sortItems = [{key:defaultOrder,label:'综合推荐'},...fields
+    .filter(field => field !== '余额（额度）' || rows.some(r => r.amount[0] === field) || order.startsWith(field))
     .flatMap(field => ['desc', 'asc'].map(dir => ({
       key: field + ':' + dir, label: field + (dir === 'desc' ? '  ↓ 从高到低' : '  ↑ 从低到高'),
     })))];
   const [field, direction] = order.split(':');
-  const metric = row => field === '可用率' ? row.rate : row.amount[0] === field ? row.amount[1] : null;
+  const peak = rows.reduce((max,r)=>Math.max(max,r.calls),0);
+  const metric = row => {
+    if (field==='综合推荐') return overall(row,peak);
+    const prop = {可用率:'rate',缓存命中率:'hit',今日调用:'calls',今日词元:'tokens',今日缓存:'cached'}[field];
+    return prop ? row[prop] : row.amount[0] === field ? row.amount[1] : null;
+  };
   const filtered = rows.filter(row => matches(row, fine));
   if (direction) filtered.sort((a, b) => {
     const x = metric(a), y = metric(b);
@@ -429,7 +435,7 @@ export default function ODAIApp() {
   const shown = filtered.map(row => row.account);
   const close = () => setPanel(null);
   const add = () => { if (canCreate) setPanel({ type: 'editor' }); };
-  const clearFilters = () => { setFine({}); setMemberships([]); setGroup('all'); setFilter('all'); setQuery(''); };
+  const clearFilters = () => { setFine({}); setGroup('all'); setFilter('all'); setQuery(''); };
   const openAccount = (account, tab, model) => {
     if (tab === 'test') {
       if (canExecute) setPanel({ type: 'test', id: account.id, model });
@@ -758,8 +764,7 @@ export default function ODAIApp() {
             )}
             <Flex align="center" gap={8} className="header-account">
               {activePage === 'accounts' && <>
-                <AccountFilters appById={appById} icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} canManageSettings={canManageSettings}
-                  groups={memberships} setGroups={setMemberships} />
+                <AccountFilters icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} groups={[...new Map([...groupsByAccount.values()].flat().map(g=>[g.id,g])).values()]} />
                 <Dropdown trigger={['click']} placement="bottomRight"
                   menu={{ items: sortItems, selectable: true, selectedKeys: [order], onClick: ({key}) => setOrder(key) }}>
                   <button className="account-filter-button" data-active={order !== defaultOrder} aria-label="账户排序" title="账户排序">
