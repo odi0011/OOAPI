@@ -300,4 +300,3 @@ def main():
                           randomized=counts,constructed=opening_counts,paired_states=comparisons),sort_keys=True))
 if __name__=="__main__":
     main()
-

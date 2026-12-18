@@ -63,4 +63,3 @@ class AutomaticEndgame(unittest.TestCase):
         s["table_cards"] = [52,53]
         s["landlord"] = 1
         self.assertEqual(g.automatic_cards(s,2), [])
-
