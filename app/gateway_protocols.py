@@ -26,6 +26,8 @@ class CanonicalRequest:
     extra: dict[str, Any] = field(default_factory=dict)
     endpoint: str = ""
     reasoning_effort: str = ""
+    native_input: dict = field(default_factory=dict)
+    use_native: bool = False
 
     def to_openai_body(self, *, force_stream: bool | None = None) -> dict[str, Any]:
         stream = self.stream if force_stream is None else force_stream

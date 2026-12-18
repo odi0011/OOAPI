@@ -8,7 +8,7 @@ from dataclasses import replace
 from . import db, gateway_api as api, gateway_router as router, gateway_protocols as proto, providers
 
 ADVANCED = set(db.RELAY_APPS) | {'workbuddy','workbuddy_ai','codebuddy_ai'}
-CASES = ['普通','流式','多轮','工具','工具结果','并行工具','推理','长上下文','Responses','Compact','Messages','Gemini']
+CASES = ['普通','流式','多轮','工具','工具结果','并行工具','推理','长上下文','Responses','Compact','Messages','Gemini','原生 Responses','原生 Messages']
 _busy = set()
 
 
@@ -72,6 +72,7 @@ def matrix(items):
         if not any(r['app']==app for r in rows.values()):
             rows[None,app] = dict(app=app,checks={},observed={})
     for r in rows.values():
+        r['relay'] = r['app'] in db.RELAY_APPS
         r['advanced'] = r['app'] in ADVANCED
     return dict(items=list(rows.values()), cases=CASES)
 
@@ -83,6 +84,13 @@ def sample(name, model):
         msgs = [dict(role='user',content='Remember ORBIT71. '+('plain text. '*1800 if name=='长上下文' else '')),
                 dict(role='assistant',content='OK'),dict(role='user',content='Repeat the remembered code only.')]
     body = dict(model=model,messages=msgs,stream=name!='普通',max_tokens=256)
+    if name.startswith('原生'):
+        if name=='原生 Responses':
+            body = dict(model=model,input=prompt,stream=True,max_output_tokens=256)
+            req = proto.parse_openai_responses(body)
+        else:
+            req = proto.parse_claude_messages(body)
+        return replace(req,native_input=api.native_stream.safe_fields(req.protocol,body),use_native=True)
     if name=='Responses' or name=='Compact':
         parse = proto.parse_openai_responses if name=='Responses' else proto.parse_openai_responses_compact
         return parse(dict(model=model,input=prompt,stream=name=='Responses',max_output_tokens=256))
@@ -111,6 +119,8 @@ async def run(aid, app, native, model, name):
         raise ValueError('该账户正在测试')
     if app not in ADVANCED and name in ('工具','并行工具','工具结果','推理'):
         raise ValueError('当前适配器无法传递这些选项')
+    if name.startswith("原生") and app not in db.RELAY_APPS:
+        raise ValueError("仅限 API 中转账户")
     req = sample(name,model)
     scope = api._scope(req)
     if router.health_tracker.route(aid,scope).denied_until > time.monotonic():
@@ -126,7 +136,7 @@ async def run(aid, app, native, model, name):
             calls = dict(enumerate(tools or []))
         else:
             source = (api._stream_relay(db.get_account_secret(aid),upstream,db.load_settings(),60)
-                      if app in db.RELAY_APPS and app!='sub2api' else api._stream_ide_bridge(aid,upstream))
+                      if app in db.RELAY_APPS and (app!='sub2api' or req.use_native) else api._stream_ide_bridge(aid,upstream))
             async with asyncio.timeout(90):
                 async for ev in api._with_keepalive(source,60):
                     if ev['type']=='delta':

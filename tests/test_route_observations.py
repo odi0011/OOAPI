@@ -31,3 +31,30 @@ class Observations(unittest.TestCase):
             return api._session_key({'session_id':'private'},dict(user_id=2,id=key,group_id=1),req)
         self.assertNotEqual(sid(1),sid(2))
         self.assertNotIn('private',str(sid(1)))
+
+    def test_native_messages_tool(self):
+        d=api.native_stream.Decoder("claude")
+        events=[]
+        for frame in [
+            dict(type="content_block_start",index=3,content_block=dict(type="tool_use",id="a",name="lookup")),
+            dict(type="content_block_delta",index=3,delta=dict(type="input_json_delta",partial_json='{"n":')),
+            dict(type="content_block_delta",index=3,delta=dict(type="input_json_delta",partial_json='1}')),
+            dict(type="content_block_stop",index=3),
+            dict(type="message_stop")]:
+            events.extend(d.events(frame))
+        self.assertTrue(d.ended)
+        self.assertEqual(events[0]["calls"][0]["function"]["arguments"],'{"n":1}')
+
+    def test_native_responses(self):
+        d=api.native_stream.Decoder("openai_responses")
+        item=dict(type="function_call",call_id="t",name="lookup",arguments="{}")
+        self.assertEqual(len(list(d.events(dict(type="response.output_item.done",item=item)))),1)
+        self.assertFalse(d.ended)
+        self.assertEqual(list(d.events(dict(type="response.completed",response=dict(output=[item],status="completed")))),[])
+        self.assertTrue(d.ended)
+        self.assertEqual(api.native_stream.safe_fields("openai_responses",dict(input="hello",api_key="dummy")),dict(input="hello"))
+
+    def test_native_partial(self):
+        d=api.native_stream.Decoder("openai_responses")
+        with self.assertRaises(api.router.GatewayError):
+            list(d.events(dict(type="response.incomplete")))

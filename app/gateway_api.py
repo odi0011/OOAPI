@@ -15,7 +15,7 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
+from . import native_stream, trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
 
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
@@ -24,11 +24,13 @@ def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
     u = raw_usage if isinstance(raw_usage, dict) else {}
     pt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
     ct = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
-    details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+    details = u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
+    if not isinstance(details,dict):
+        details = {}
     cr = int(u.get("cache_read_input_tokens") or u.get('cache_read_tokens') or details.get("cached_tokens") or 0)
     cw = int(u.get("cache_creation_input_tokens") or u.get('cache_write_tokens') or 0)
-    if 'prompt_tokens' not in u and 'cache_read_input_tokens' in u:
-        pt += cr  # Anthropic reports non-cached input separately.
+    if 'prompt_tokens' not in u and ('cache_read_input_tokens' in u or 'cache_creation_input_tokens' in u):
+        pt += cr + cw  # Anthropic reports non-cached input separately.
     return {"prompt_tokens": pt, "completion_tokens": ct, "cache_read_tokens": cr, "cache_write_tokens": cw}
 
 
@@ -155,9 +157,14 @@ async def _stream_relay(
             "Authorization": f"Bearer {cand['key']}",
         }
         emitted = ended = False
+        decoder = native_stream.Decoder(req.protocol) if req.use_native else None
+        if decoder and req.protocol=='claude':
+            headers['anthropic-version']='2023-06-01'
+        path = native_stream.PATHS[req.protocol] if decoder else '/v1/chat/completions'
+        data = native_stream.payload(req) if decoder else req.to_openai_body(force_stream=True)
+        headers['Accept']='text/event-stream'
         try:
-            async with client.stream("POST", cand["base_url"] + "/v1/chat/completions", headers=headers,
-                                     json=req.to_openai_body(force_stream=True)) as resp:
+            async with client.stream("POST", cand["base_url"] + path, headers=headers, json=data) as resp:
                 if resp.is_redirect:
                     raise router.GatewayError("中转站返回重定向，请核对站点地址", status_code=502)
                 if resp.status_code in (429, 500, 502, 503, 504):
@@ -177,13 +184,26 @@ async def _stream_relay(
                     if not payload:
                         continue
                     if payload == "[DONE]":
-                        ended = True
+                        ended = decoder.ended if decoder else True
                         break
                     try:
                         chunk = json.loads(payload)
                     except ValueError as exc:
                         raise router.GatewayError("上游流数据损坏", status_code=502) from exc
                     _check_frame(chunk)
+                    if decoder:
+                        try:
+                            for event in decoder.events(chunk):
+                                emitted = True
+                                yield event
+                            if decoder.ended:
+                                ended = True
+                                yield dict(type='usage',usage=_extract_usage(decoder.usage))
+                                yield dict(type='finish',reason=decoder.finish)
+                                break
+                        except (TypeError, KeyError, AttributeError, ValueError):
+                            raise router.GatewayError("原生响应格式错误",status_code=502) from None
+                        continue
                     if isinstance(chunk.get("usage"), dict):
                         yield {"type": "usage", "usage": _extract_usage(chunk["usage"])}
                     choices = chunk.get("choices") or []
@@ -601,6 +621,9 @@ async def _execute_stream(
             chars = 0
             calls = {}
             native = _upstream_request(req, member)
+            if secret["app"] in db.RELAY_APPS and native_stream.verified(aid,native):
+                native = replace(native,use_native=True)
+                key_info["_route"]["steps"].append(dict(account=aid,reason="原生 "+native_stream.PATHS[req.protocol]))
             key_info.setdefault("_route", {"steps":[]})["steps"].append(dict(account=aid, reason="调用", model=native.model))
             if last_route.get("upstream_cost_od"):
                 gateway_db.record_usage(
@@ -617,7 +640,7 @@ async def _execute_stream(
                 pending = True
                 stream_iter = (
                     _stream_relay(secret, native, settings, timeout_sec)
-                    if secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api"
+                    if secret["app"] in db.RELAY_APPS and (secret["app"] != "sub2api" or native.use_native)
                     else _stream_ide_bridge(aid, native)
                 )
                 finish = 'stop'
@@ -878,6 +901,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                         status_code=404,
                     )
                 canonical = proto.parse_gemini_generate(gm.group(1), body, stream=(gm.group(2) == "streamGenerateContent"))
+            canonical.native_input = native_stream.safe_fields(canonical.protocol,body)
             canonical.endpoint = norm_path
             canonical.reasoning_effort = _effort(body)
             canonical.model = registry.canonical(canonical.model)
