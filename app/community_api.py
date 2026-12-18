@@ -240,17 +240,19 @@ def header(resp):
 
 @router.get("/lobby")
 def lobby(response:Response,user=Depends(auth.get_current_user)):
-    header(response);uid=user["id"];now=time.time();day=db.today_str()
+    header(response);uid=user["id"];day=db.today_str()
     rows,ranking=rank_snapshot(uid,day)
     with session() as c:
+        now=time.time()  # Clock at serialization, not request arrival before lock contention.
         s,cfg=roomscope(c,uid,now,True);salt=val(c,"salt")
         return dict(now=now,date=day,timezone="Asia/Shanghai",
             ranking=ranking,rooms=[summary(s,cfg,uid,now)],leaders=[dict(rank=i+1,name=alias(salt,u,day,scope="rank"),mine=u==uid,tokens=n) for i,(u,n) in enumerate(rows)])
 
 @router.get("/rooms/ddz")
 def room(response:Response,user=Depends(auth.get_current_user)):
-    header(response);uid=user["id"];now=time.time()
+    header(response);uid=user["id"]
     with session() as c:
+        now=time.time()  # Clock at serialization, not request arrival before lock contention.
         s,cfg=roomscope(c,uid,now,True);ret=project(c,s,cfg,uid,now)
     return personalize(ret,uid,s["seats"])
 
@@ -283,8 +285,9 @@ def membership_error(s, uid, name, body):
 
 @router.post("/rooms/ddz/action")
 def action(response:Response,body:dict=Body(...),user=Depends(auth.get_current_user)):
-    header(response);uid=user["id"];now=time.time();err=None
+    header(response);uid=user["id"];err=None
     with session() as c:
+        now=time.time()  # Clock at serialization, not request arrival before lock contention.
         s,cfg=roomscope(c,uid,now,True)
         name=body.get("action")
         matching=(body.get("round_id")==s.get("round_id",0) and body.get("stage")==s["stage"])
