@@ -248,6 +248,25 @@ def suggested(s,i):
     return [52,53] if 52 in hand and 53 in hand and last[0]!="rocket" else []
 
 
+def automatic_cards(s, i):
+    """Choose an automatic move, without inspecting anyone else's private cards.
+
+    The general hint intentionally prefers the same shape and conserves bombs;
+    an automated player can instead secure a win from public table facts.
+    """
+    if s["table_cards"]:
+        hand = s["hands"][i]
+        if beats(pattern(hand), pattern(s["table_cards"])):
+            return hand[:]
+        leader = s["last_actor"]
+        if (i != s["landlord"] and s["passed"] == 1 and
+                leader == order(i) and leader != s["landlord"] and
+                len(s["hands"][leader]) == 1):
+            # Landlord already passed; yield the lead to the one-card partner.
+            return []
+    return suggested(s, i)
+
+
 def tick(s,now,cfg):
     stage=s["stage"];t=s["turn"]
     if stage=="deal" and now>=s["deadline"]:
@@ -270,7 +289,7 @@ def tick(s,now,cfg):
         if stage=="bid":action="call" if realbot or s["bid_count"]==2 else "decline"
         elif stage=="rob":action="rob" if realbot and RNG.randrange(4)==0 else "no_rob"
         else:
-            cs=suggested(s,t) if realbot else ([] if s["table_cards"] else [s["hands"][t][0]])
+            cs=automatic_cards(s,t) if realbot else ([] if s["table_cards"] else [s["hands"][t][0]])
             act(s,s["seats"][t],"play" if cs else "pass",now,cfg,cs);return True
         act(s,s["seats"][t],action,now,cfg)
     else:return False
