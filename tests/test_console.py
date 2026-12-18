@@ -39,6 +39,50 @@ class ConsoleTest(unittest.TestCase):
                                        account_id=self.aid, protocol='openai', model='example',
                                        prompt_tokens=3, completion_tokens=5, cost_od=price)
 
+    def test_private_account_identity(self):
+        import copy
+        account = dict(id=7, name="hidden", profile={"email":"hidden"}, daily={"day":{"events":[dict(account_name="hidden")]}})
+        public = copy.deepcopy(account)
+        main._mask_account(public, {"role":"user"})
+        self.assertNotIn("hidden", str(public))
+        main._mask_account(account, {"role":"superadmin"})
+        self.assertEqual(account["name"],"hidden")
+
+    def test_private_routes_and_facets(self):
+        from app import route_modes, platform_api
+        import json
+        key = self.key()
+        gateway_db.update_group(self.gid, {"members":[{"account_id":self.aid,"model_routes":{"example":"real"}}]})
+        platform_db.adjust_user_balance(self.uid, 1)
+        self.charge(key, 0.01)
+        options = gateway_db.usage_facets(self.uid)
+        self.assertEqual(options["model"], ["example"])
+        self.assertEqual(gateway_db.usage_facets(self.admin["id"])["key"], [])
+        self.assertNotIn("user", options)
+        self.assertEqual(gateway_db.list_usage_logs(user_id=self.uid,filters={"model":"missing"}), [])
+        rows = gateway_db.list_usage_logs(user_id=self.uid,filters={"key":options["key"][0],"group":"test","status":"200"})
+        self.assertEqual(len(rows),1)
+        preview = platform_api.api_group_model_pricing(self.gid,key_id=key["id"],user=self.admin)
+        self.assertEqual(set(preview["models"][0]["routes"]),set(route_modes.LABELS))
+        for token in ("account_name","account_id","option_id","demo"):
+            self.assertNotIn(token,json.dumps(preview))
+        self.assertEqual(gateway_db._parse_price_prefs('{"example":42}'), {"example":"balanced"})
+        for mode in route_modes.LABELS:
+            saved = gateway_db.update_gateway_key(key["id"],{"model_price_prefs":{"example":mode}}, user_id=self.uid)
+            self.assertEqual(saved["model_price_prefs"],{"example":mode})
+
+    def test_modes_across_large_pool(self):
+        from app import route_modes
+        members = [dict(account_id=i, account_name="hidden", app="trae", enabled=True) for i in range(1,1001)]
+        group = dict(enabled=True, members=members, allowed_models=[])
+        with (patch.object(gateway_db, "get_group", return_value=group),
+              patch.object(pricing, "member_catalog", return_value={"model":{"_native":"x"}}),
+              patch.object(pricing, "resolve_model_price", wraps=pricing.resolve_model_price) as prices):
+            result = route_modes.preview(self.gid,{},[],with_routes=True)
+            self.assertEqual(prices.call_count,1)
+            self.assertEqual(len(result[0]["routes"]),5)
+            self.assertNotIn("hidden", str(result))
+
     def test_native_rate_is_frozen(self):
         key=self.key()
         for rate in (0,0.29,None):

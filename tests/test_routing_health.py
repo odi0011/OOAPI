@@ -19,6 +19,19 @@ class Routing(unittest.TestCase):
     def first(self,scope=None,**kw):
         return router.select_candidates(1,model='model',scope=scope or self.scope,**kw)[0]['account_id']
 
+    def test_route_preferences(self):
+        from app import route_modes
+        samples = {(1,"model","original"):dict(ms=150,hit=.15,success=.9,n=100),
+                   (2,"model","original"):dict(ms=2000,hit=.97,success=1,n=100)}
+        with (patch.object(route_modes,"samples",return_value=samples),
+              patch.object(pricing,"resolve_model_price",return_value={}),
+              patch.object(platform_db,"list_account_billings",return_value={}),
+              patch.object(pricing,"compute_account_model_pricing",side_effect=lambda aid,*a,**k:dict(composite_sale=aid))):
+            for mode, aid in (("cache",2),("speed",1),("price",1),("stable",2),("balanced",2)):
+                self.assertEqual(self.first(key_prefs={"model":mode}),aid)
+            self.members[1]["_holds"]={"original":dict(reason="冷却",until=9999999999)}
+            self.assertEqual(self.first(key_prefs={"model":"cache"}),1)
+
     def test_compatibility_before_attempt_limit(self):
         self.assertEqual(self.first(allowed_apps={'newapi'}),2)
         self.members[1]['model_routes']={'different':'native'}

@@ -567,27 +567,20 @@ def delete_group(group_id: int) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _parse_price_prefs(raw: str | None) -> dict[str, int]:
+ROUTE_MODES = ("balanced", "cache", "price", "speed", "stable")
+
+
+def _parse_price_prefs(raw: str | None) -> dict[str, str]:
     try:
-        parsed = json.loads(raw or "{}")
-        if isinstance(parsed, dict):
-            out: dict[str, int] = {}
-            for k, v in parsed.items():
-                mk = registry.canonical(str(k or "").strip()[:160])
-                if not mk:
-                    continue
-                if isinstance(v, dict):
-                    v = v.get("account_id")
-                try:
-                    aid = int(v)
-                    if aid > 0:
-                        out[mk] = aid
-                except (TypeError, ValueError):
-                    continue
-            return out
-    except ValueError:
-        pass
-    return {}
+        values = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(values, dict):
+        return {}
+    # Legacy numeric account preferences are no longer sent to clients or used for routing.
+    return {registry.canonical(k.strip()[:160]): v if v in ROUTE_MODES else "balanced"
+            for k, v in values.items() if k.strip() and (v in ROUTE_MODES or
+            isinstance(v, (int, dict)) or (isinstance(v, str) and v.isdigit()))}
 
 
 def _serialize_key(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
@@ -1224,12 +1217,41 @@ def _status_summary(item, snapshot):
     return None, None
 
 
+# Only these historical fields may be queried through the log filters.
+USAGE_FIELDS = {
+    "group": "json_extract(l.archive_json, '$.group_name')",
+    "key": "trim(coalesce(json_extract(l.archive_json,'$.key_name'),'') || ' ' || coalesce(json_extract(l.archive_json,'$.key_prefix'),''))",
+    "app": "coalesce(nullif(json_extract(l.archive_json,'$.native_label'),''),l.native_app)",
+    "model": "l.model", "native": "l.native_model", "endpoint": "l.endpoint",
+    "effort": "l.reasoning_effort", "status": "cast(l.status_code as text)",
+    "type": """CASE WHEN l.protocol IN ('ws','websocket') THEN 'WS'
+                  WHEN l.protocol='live' THEN 'Live' WHEN l.is_stream=1 THEN '流式'
+                  WHEN l.is_stream=0 THEN '同步' ELSE '—' END""",
+    "user": "json_extract(l.archive_json,'$.username')",
+}
+
+
+def usage_facets(uid):
+    fields = [k for k in USAGE_FIELDS if k not in ("type", "user") or (k=="user" and uid is None)]
+    out = {k:set() for k in fields}
+    columns = ", ".join(USAGE_FIELDS[k] for k in fields)
+    with db.db() as conn:
+        scope = "WHERE l.user_id=?" if uid is not None else ""
+        for row in conn.execute(f"SELECT DISTINCT {columns} FROM gateway_usage_logs l {scope}",
+                                (uid,) if uid is not None else ()):
+            for k, value in zip(fields, row):
+                if value:
+                    out[k].add(str(value))
+    return {k:sorted(v) for k,v in out.items()}
+
+
 def list_usage_logs(
     *,
     user_id: int | None = None,
     key_id: int | None = None,
     group_id: int | None = None,
     limit: int = 100,
+    filters=None,
     is_superadmin: bool = True,
 ) -> list[dict[str, Any]]:
     with db.db() as conn:
@@ -1245,6 +1267,15 @@ def list_usage_logs(
         if group_id is not None:
             clauses.append("l.group_id = ?")
             params.append(group_id)
+        for field, value in (filters or {}).items():
+            if not value:
+                continue
+            if field in ("from", "to"):
+                clauses.append("l.created_at>=?" if field=="from" else "l.created_at<=?")
+                params.append(value if field=="from" else value+" 23:59:59")
+            elif field in USAGE_FIELDS and (field!="user" or user_id is None):
+                clauses.append(USAGE_FIELDS[field]+"=?")
+                params.append(value)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
             f"""

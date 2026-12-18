@@ -308,13 +308,14 @@ def compute_account_model_pricing(
     billing: dict[str, Any] | None = None,
     credit_multiplier: float | None = None,
     price_at: float | None = None,
+    market=None,
 ) -> dict[str, Any]:
     """计算某账户下某模型的【成本价】与【自动最优销售价】（OD币 / 1M tokens）。"""
     native_id = model_id
     model_id = registry.canonical(model_id)
     cfg = billing if billing is not None else platform_db.get_account_billing(account_id)
     mode = str(cfg.get("mode") or "standard").lower()
-    market = resolve_model_price(model_id,price_at)
+    market = market or resolve_model_price(model_id,price_at)
     overrides = cfg.get("model_overrides") if isinstance(cfg.get("model_overrides"), dict) else {}
     ov = overrides.get(model_id) or overrides.get(model_id.lower()) or overrides.get(native_id) or next(
         (v for k, v in overrides.items() if registry.canonical(k) == model_id), {})
@@ -483,7 +484,7 @@ def compute_group_model_catalog(
     group_id: int,
     *,
     is_superadmin: bool = False,
-    key_prefs: dict[str, int] | None = None,
+    key_prefs: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """聚合分组内全部可用模型及其多账户计价 / 统一计价视图。
     - 普通用户只能看到销售价、是否统一价、可选销售档位（脱敏）和 Key 首选状态；
@@ -629,7 +630,7 @@ def calculate_request_billing(
     account_id: int,
     model_id: str,
     *,
-    key_prefs: dict[str, int] | None = None,
+    key_prefs: dict[str, str] | None = None,
     upstream_credits: float | None = None,
     upstream_model: str | None = None,
     price_at: float | None = None,
@@ -684,13 +685,8 @@ def calculate_request_billing(
         }
         pricing_source = "unified"
     else:
-        pref_aid = (key_prefs or {}).get(model_id)
-        if pref_aid and int(pref_aid) == int(account_id):
-            sale_rates = acct_q["sale"]
-            pricing_source = "key_preferred"
-        else:
-            sale_rates = acct_q["sale"]
-            pricing_source = "optimal"
+        sale_rates = acct_q["sale"]
+        pricing_source = "key_preferred" if (key_prefs or {}).get(model_id) in gateway_db.ROUTE_MODES else "optimal"
 
     sale_cost = _calc_tokens_od(
         sale_rates,

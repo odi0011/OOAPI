@@ -278,7 +278,7 @@ def select_candidates(
     *,
     model: str | None = None,
     strategy: str | None = None,
-    key_prefs: dict[str, int] | None = None,
+    key_prefs: dict[str, str] | None = None,
     allowed_apps: set[str] | None = None,
     scope: tuple | None = None, affinity=None, trace=None, input_estimate=0, output_limit=0,
     options=None, requested_effort="", smart_adapt=False,
@@ -476,22 +476,31 @@ def select_candidates(
     unified_map = platform_db.list_group_unified_prices(group_id) if raw_model else {}
     u_row = unified_map.get(raw_model) or unified_map.get(target_model)
     is_unified = bool(u_row and u_row.get("enabled"))
-    preferred_aid = None
-    if not is_unified and raw_model and key_prefs:
-        preferred_aid = key_prefs.get(raw_model) or key_prefs.get(target_model)
-
+    from . import route_modes
+    mode = (key_prefs or {}).get(raw_model) or (key_prefs or {}).get(target_model)
+    if mode not in gateway_db.ROUTE_MODES:
+        mode = None
     metrics = {}
-    if raw_model and strat not in ("lowest_latency","priority","weighted_rr"):
+    ranks = {}
+    if raw_model and (mode or strat not in ("lowest_latency","priority","weighted_rr")):
         billings = platform_db.list_account_billings()
-        for m, _ in pool:
+        market = pricing.resolve_model_price(raw_model)
+        samples = route_modes.samples(group_id) if mode else {}
+        for m, h in pool:
             aid = m["account_id"]
             native = m.get("upstream_model")
-            q = pricing.compute_account_model_pricing(aid, raw_model, billing=billings.get(aid),
-                                                       credit_multiplier=m.get('_multiplier'))
+            q = pricing.compute_account_model_pricing(aid, raw_model,
+                billing=billings.get(aid, platform_db.DEFAULT_ACCOUNT_BILLING), market=market,
+                credit_multiplier=m.get('_multiplier'))
             metrics[(aid, native)] = q["composite_cost" if is_unified else "composite_sale"]
+            if mode:
+                stats = samples.get((aid, raw_model, native or raw_model), {})
+                ranks[(aid,native)] = route_modes.rank(mode, stats, 0 if is_unified else q["composite_sale"])
+        if mode and trace is not None:
+            trace.append(dict(account="—",reason="Key 路线 · " + route_modes.LABELS[mode]))
 
-    def _pref_rank(aid: int) -> int:
-        return 0 if (preferred_aid is not None and int(aid) == int(preferred_aid)) else 1
+    def _pref_rank(member):
+        return ranks.get((member["account_id"],member.get("upstream_model")), ())
 
     def delay(h):
         return h.ewma_ttft_ms if scope and scope[1] else h.ewma_ms
@@ -506,7 +515,7 @@ def select_candidates(
         score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
         complex_request = scope and len(scope) > 4 and (scope[3] or scope[4])
         unverified = bool(complex_request and not h.success_count)
-        return (bool(h.consecutive_errors), unverified, delay(h) > 10000,
+        return (_pref_rank(m), bool(h.consecutive_errors), unverified, delay(h) > 10000,
                 round(price_metric, 6), mult_rank, m.get('_variant_rank', ()), -score)
 
     by_account: dict[int, list[tuple[dict[str, Any], AccountHealth]]] = {}
@@ -519,17 +528,18 @@ def select_candidates(
         acct_pool.append((best_m, best_h, variants))
 
     if strat == "lowest_latency":
-        acct_pool.sort(key=lambda item: (_pref_rank(item[0]["account_id"]), delay(item[1]), -item[0]["priority"], -item[0]["weight"]))
+        acct_pool.sort(key=lambda item: (_pref_rank(item[0]), delay(item[1]), -item[0]["priority"], -item[0]["weight"]))
     elif strat == "priority":
-        acct_pool.sort(key=lambda item: (_pref_rank(item[0]["account_id"]), -item[0]["priority"], -item[0]["weight"], delay(item[1])))
+        acct_pool.sort(key=lambda item: (_pref_rank(item[0]), -item[0]["priority"], -item[0]["weight"], delay(item[1])))
     elif strat == "weighted_rr":
-        acct_pool.sort(key=lambda item: (_pref_rank(item[0]["account_id"]), -item[0]["priority"], -item[0]["weight"], item[0]["account_id"]))
-        if len(acct_pool) > 1 and _pref_rank(acct_pool[0][0]['account_id']):
-            first = health_tracker.weighted_first(group_id, [item[0] for item in acct_pool])
+        acct_pool.sort(key=lambda item: (_pref_rank(item[0]), -item[0]["priority"], -item[0]["weight"], item[0]["account_id"]))
+        eligible = [item[0] for item in acct_pool if _pref_rank(item[0]) == _pref_rank(acct_pool[0][0])]
+        if len(eligible) > 1:
+            first = health_tracker.weighted_first(group_id, eligible)
             acct_pool.sort(key=lambda item: item[0]['account_id'] != first)
     else:
         # smart:
-        # 1) 若 Key 设定了首选价且非统一计价，首选账户置顶；
+        # Key 路线优先，同分时按分组策略调度。
         # 2) 若开启分组统一计价（价格统一但底层各账户成本不统一），后台优先路由给真实成本最低且健康的账户；
         # 3) 否则默认优先路由给对外销售价最低的最优解账户。
         def _smart_key(item: tuple[dict[str, Any], AccountHealth, Any]):
@@ -539,11 +549,11 @@ def select_candidates(
             score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
             complex_request = scope and len(scope)>4 and (scope[3] or scope[4])
             unverified = bool(complex_request and not h.success_count)
-            return (bool(h.consecutive_errors), _pref_rank(aid), unverified, delay(h) > 10000,
+            return (_pref_rank(m), bool(h.consecutive_errors), unverified, delay(h) > 10000,
                     round(price_metric, 6), -m["priority"], -score)
 
         acct_pool.sort(key=_smart_key)
-        if affinity and not preferred_aid:
+        if affinity and not mode:
             acct_pool.sort(key=lambda item: (bool(item[1].consecutive_errors), item[0]["account_id"] != affinity))
 
     selected_accounts = acct_pool[:max(1, max_attempts)]

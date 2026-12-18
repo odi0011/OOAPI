@@ -426,6 +426,30 @@ def _apps_meta() -> list[dict[str, Any]]:
     return [{**providers.APPS[app_id], "chat_supported": app_id in CHAT_SUPPORTED_APPS} for app_id in providers.APP_ORDER]
 
 
+def _history_view(data, user):
+    if user["role"] == "superadmin":
+        return data
+    def redact(value):
+        if isinstance(value, dict):
+            value.pop("account_name", None)
+            for child in value.values():
+                redact(child)
+        elif isinstance(value, list):
+            for child in value:
+                redact(child)
+    redact(data)
+    return data
+
+
+def _mask_account(account, user):
+    if user and user["role"] != "superadmin":
+        account["name"] = f"账户 #{account['id']}"
+        _history_view(account, user)
+        profile = account.get("profile") or {}
+        for field in ("email", "nickname", "username", "uid", "name", "user_id"):
+            profile.pop(field, None)
+
+
 def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
     accounts = db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"), applicant=user and user["id"])
     settings = db.load_settings()
@@ -435,6 +459,7 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
     can_edit_accounts = bool(user and auth.has_permission(user, "accounts:update"))
     can_manage_settings = bool(user and auth.has_permission(user, "settings:manage"))
     for account in accounts:
+        _mask_account(account, user)
         account["daily_usage"] = usage_today.get(account["id"], {})
         profile = account.get("profile") or {}
         proxy_item = db.find_proxy(settings, profile.get("proxy_id"))
@@ -548,11 +573,12 @@ def api_account_detail(
     account = db.get_account(account_id)
     if account is None:
         raise HTTPException(status_code=404, detail="账户不存在")
+    _mask_account(account, _user)
     if not auth.has_permission(_user, "accounts:update"):
         account["profile"].pop("proxy_id", None)
     runs = db.list_runs(account_id, 60)
     chats = db.list_chats(account_id, 30)
-    return {"account": account, "runs": runs, "chats": chats}
+    return _history_view({"account": account, "runs": runs, "chats": chats}, _user)
 
 
 _balance_cache: dict[int, tuple[float, dict[str, Any]]] = {}
@@ -1282,7 +1308,7 @@ def api_runs(
     limit: int = Query(default=50, ge=1, le=200),
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
 ) -> dict[str, Any]:
-    return {"runs": db.list_runs(account_id, limit)}
+    return _history_view({"runs": db.list_runs(account_id, limit)}, _user)
 
 
 @app.get("/api/settings")
@@ -1489,7 +1515,10 @@ def api_status(
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
 ) -> dict[str, Any]:
     if days is not None:
-        return _status_daily(days)
+        data = _status_daily(days)
+        for row in data["accounts"]:
+            _mask_account(row, _user)
+        return data
     recent = db.recent_runs(db.all_account_ids())
     return {"scope": "chat", "limit": 60, "accounts": [
         {"id": aid, "runs": [_status_entry(run) for run in runs]} for aid, runs in recent.items()
@@ -1754,6 +1783,9 @@ def api_my_groups(
     gw = db.load_settings().get("gateway") or {}
     is_admin = user["role"] == "superadmin"
     groups = gateway_db.list_groups(user_id=user["id"], is_superadmin=is_admin)
+    for g in groups:
+        g.pop("members", None)
+        g.pop("allowed_user_ids", None)
     group_apps = {g["id"]: [] for g in groups}
     with db.db() as conn:
         for gid, app_id in conn.execute("""

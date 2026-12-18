@@ -57,8 +57,20 @@ def api_me_summary(
 # ---------------------------------------------------------------------------
 
 
+@router.get("/api/logs/facets")
+def log_facets(global_view: bool = False, user: dict = Depends(auth.get_current_user)):
+    if global_view and user["role"] != "superadmin":
+        raise HTTPException(403, "无权读取全局日志")
+    return gateway_db.usage_facets(None if global_view else user["id"])
+
+
+def _log_filters(request: Request):
+    return {k[2:]: v for k,v in request.query_params.items() if k.startswith("f_")}
+
+
 @router.get("/api/logs/my")
 def api_my_logs(
+    request: Request,
     category: str = Query(default="all"),
     q: str = Query(default=""),
     limit: int = Query(default=100, ge=1, le=500),
@@ -74,7 +86,7 @@ def api_my_logs(
         )
     )
     usage_items = (
-        gateway_db.list_usage_logs(user_id=user["id"], limit=limit, is_superadmin=is_admin)
+        gateway_db.list_usage_logs(filters=_log_filters(request), user_id=user["id"], limit=limit, is_superadmin=is_admin)
         if cat in (None, "usage")
         else []
     )
@@ -90,6 +102,7 @@ def test_trace(log_id: int, user: dict = Depends(_require_superadmin)):
 
 @router.get("/api/admin/logs")
 def api_admin_logs(
+    request: Request,
     category: str = Query(default="all"),
     user_id: int | None = Query(default=None),
     q: str = Query(default=""),
@@ -105,7 +118,7 @@ def api_admin_logs(
         )
     )
     usage_items = (
-        gateway_db.list_usage_logs(user_id=user_id, limit=limit, is_superadmin=True)
+        gateway_db.list_usage_logs(filters=_log_filters(request), user_id=user_id, limit=limit, is_superadmin=True)
         if cat in (None, "usage")
         else []
     )
@@ -332,23 +345,37 @@ def api_group_model_pricing(
     is_admin = user["role"] == "superadmin"
     if not gateway_db.user_can_access_group(group_id, user["id"], is_admin):
         raise HTTPException(status_code=403, detail="无权访问该分组")
-    if warm:
+    key_prefs = {}
+    if key_id is not None:
+        keys = gateway_db.list_gateway_keys(user_id=None if is_admin else user["id"])
+        hit = next((k for k in keys if int(k["id"]) == int(key_id) and int(k["group_id"]) == int(group_id)), None)
+        if not hit:
+            raise HTTPException(404, "Key 不存在或不属于当前分组")
+        key_prefs = hit.get("model_price_prefs") or {}
+    if warm or key_id is not None:
         from concurrent.futures import ThreadPoolExecutor
         group = gateway_db.get_group(group_id) or {}
         missing = [m["account_id"] for m in group.get("members", [])
                    if m["enabled"] and not m.get("model_routes")
                    and chat.cached_model_ids(m["account_id"]) is None]
+        # Bound cold starts even for large pools.
+        if len(missing) > 8:
+            ids = set(missing)
+            reps = {}
+            for member in group["members"]:
+                if member["account_id"] in ids:
+                    reps.setdefault(member["app"], member["account_id"])
+            missing = list(reps.values())[:8]
         if missing:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 jobs = [pool.submit(chat.fetch_models_for_account, aid) for aid in missing]
                 for job in jobs:
                     job.exception()  # Keep the available models if one provider fails.
-    key_prefs: dict[str, int] = {}
-    if key_id is not None:
-        keys = gateway_db.list_gateway_keys(user_id=None if is_admin else user["id"])
-        hit = next((k for k in keys if int(k["id"]) == int(key_id) and int(k["group_id"]) == int(group_id)), None)
-        if hit:
-            key_prefs = hit.get("model_price_prefs") or {}
+    if key_id is not None or not is_admin or warm:
+        from . import route_modes
+        models = route_modes.preview(group_id, key_prefs, hit.get("allowed_models") if key_id is not None else None,
+                                     with_routes=key_id is not None)
+        return {"group_id":group_id, "models":models}
     models = pricing.compute_group_model_catalog(
         group_id, is_superadmin=is_admin, key_prefs=key_prefs
     )
@@ -442,19 +469,10 @@ def api_update_key_price_prefs(
     target = next((k for k in keys if int(k["id"]) == int(key_id)), None)
     if not target:
         raise HTTPException(status_code=404, detail="API Key 不存在或无权修改")
-    unified_map = platform_db.list_group_unified_prices(int(target["group_id"]))
-    prefs_in = body.get("model_price_prefs")
-    if not isinstance(prefs_in, dict):
-        raise HTTPException(status_code=400, detail="model_price_prefs 必须是对象")
-    cleaned: dict[str, int] = {}
-    for mid, opt_id in prefs_in.items():
-        mkey = str(mid or "").strip()
-        if not mkey or opt_id in (None, "", 0, "0"):
-            continue
-        u_row = unified_map.get(mkey)
-        if u_row and u_row.get("enabled"):
-            raise HTTPException(status_code=400, detail=f"模型 {mkey} 已由管理员设定统一计价，无法选择其他计价")
-        cleaned[mkey] = int(opt_id)
+    cleaned = body.get("model_price_prefs")
+    if not isinstance(cleaned, dict) or any(not k.strip() or len(k)>160 or v not in gateway_db.ROUTE_MODES
+                                            for k,v in cleaned.items()):
+        raise HTTPException(400, "请选择有效的模型路线")
     updated = gateway_db.update_gateway_key(key_id, {"model_price_prefs": cleaned}, user_id=uid)
     platform_db.log_audit(
         user_id=user["id"],
@@ -463,7 +481,7 @@ def api_update_key_price_prefs(
         action="key_price_prefs_update",
         target_type="gateway_key",
         target_id=key_id,
-        summary=f"更新 API Key #{key_id} 的模型首选计价（{len(cleaned)} 项）",
+        summary=f"更新 API Key #{key_id} 的模型路线（{len(cleaned)} 项）",
         ip=_req_ip(request),
     )
     return {"key": updated}
