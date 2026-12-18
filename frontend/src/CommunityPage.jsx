@@ -12,7 +12,7 @@ import {handDragState} from './communityHand.mjs';
 const SiteUser=React.createContext(null);
 const fmt=n=>Number(n??0).toLocaleString('zh-CN'), ranks=['3','4','5','6','7','8','9','10','J','Q','K','A','2'], suits=['S','H','C','D'];
 const card=c=>c<52?{rank:ranks[Math.floor(c/4)],suit:suits[c%4]}:{rank:c===52?'小王':'大王',suit:'★'};
-const labels={join:'立即匹配',leave:'取消匹配',reveal:'明牌',call:'叫地主',decline:'不叫',rob:'抢地主',no_rob:'不抢',double0:'不加倍',double2:'加倍 ×2',double4:'超级加倍 ×4',play:'出牌',pass:'不出',auto_on:'托管',auto_off:'取消托管'};
+const labels={join:'立即匹配',leave:'取消匹配',reveal:'明牌',call:'叫地主',decline:'不叫',rob:'抢地主',no_rob:'不抢',double0:'不加倍',double2:'加倍 ×2',double4:'超级加倍 ×4',play:'出牌',pass:'过',auto_on:'托管',auto_off:'取消托管'};
 const compact=n=>new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:1}).format(Number(n||0));
 function membershipIntent(action,mode){
  return action==='leave'?(mode==='queued'?'cancel_queue':'cancel_seat'):(mode==='join'?'seat_now':'queue_next');
@@ -30,8 +30,8 @@ const phaseName={waiting:'匹配候场',deal:'发牌',bid:'叫地主',rob:'抢�
 const roleName=v=>({landlord:'地主',farmer:'农民',地主:'地主',农民:'农民'})[v]||'';
 function Cards({values=[],back=false,className=''}){return <div className={className} aria-hidden="true">{values.map((c,i)=><CardArt key={String(c)+'_'+i} {...(!back?card(c):{})} back={back}/>)}</div>}
 function Pill({p,active,self,role,stage,roundMult}){const user=React.useContext(SiteUser);return <div className={'odc-pill '+(active?'odc-turn':'')}><PlayerIcon player={p} user={user} size={32}/><div><b>{seatName(p,user)}</b><small>{p?.mine&&p.tokens!=null?'Token '+compact(p.tokens):p?.bot?'系统补位':p?'牌桌玩家':'等待玩家'}</small>{p&&<small className="odc-role">{role?roleName(p.role)+' · ':''}{self?('本局 ×'+(roundMult||1)+(p.mult>1?' · 个人加倍 ×'+p.mult:'')):stage==='waiting'?'已入座':(p.count??0)+' 张'}{p.auto?' · 托管':''}</small>}</div></div>}
-function lineText(v){return ({pass:'不出',no_rob:'不抢',rob:'抢地主',call:'叫地主',decline:'不叫',double0:'不加倍',double2:'加倍',double4:'超级加倍'})[v]||v||''}
-function Slot({p,active,seconds,role,stage,right}){return <div className={'odc-slot '+(right?'right':'')}>{p?.revealed&&p?.public_hand?.length>0&&<Cards className="odc-mini" values={p.public_hand}/>}<Pill p={p} role={role} active={active} stage={stage}/><div className="odc-line">{p?.played?.length>0?<Cards className="odc-playcards" values={p.played}/>:<span className={'odc-utter '+(['pass','no_rob','decline','不出','不抢','不叫'].includes(p?.label)?'muted':'')}>{lineText(p?.label)}</span>}{active&&<span className={'odc-delay '+(seconds<=3?'urgent':'')}>{seconds}s</span>}</div></div>}
+function lineText(v){return ({'不出':'过',pass:'过',no_rob:'不抢',rob:'抢地主',call:'叫地主',decline:'不叫',double0:'不加倍',double2:'加倍',double4:'超级加倍'})[v]||v||''}
+function Slot({p,active,seconds,role,stage,right}){return <div className={'odc-slot '+(right?'right':'')}>{p?.revealed&&p?.public_hand?.length>0&&<Cards className="odc-mini" values={p.public_hand}/>}<Pill p={p} role={role} active={active} stage={stage}/><div className="odc-line">{p?.played?.length>0?<Cards className="odc-playcards" values={p.played}/>:<span className={'odc-utter '+(['不出','过','pass','no_rob','decline','不出','不抢','不叫'].includes(p?.label)?'muted':'')}>{lineText(p?.label)}</span>}{active&&<span className={'odc-delay '+(seconds<=3?'urgent':'')}>{seconds}s</span>}</div></div>}
 function Table({id,close,onUpdate,onMini,wake,visible}){
  const user=React.useContext(SiteUser);
  const [mini,minimize]=useState(false),[hint,showHint]=useState(''),[busy,wait]=useState(false),[sel,choose]=useState([]),[note,say]=useState(''),[clock,time]=useState(Date.now()/1000),[confirm,confirmLeave]=useState(false),[hiddenEnd,hideEnd]=useState(null),[flash,setFlash]=useState('');

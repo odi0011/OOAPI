@@ -1,5 +1,6 @@
 """Three-player Dou Dizhu rules, independent of IO and API billing."""
 from collections import Counter
+from itertools import combinations
 from secrets import SystemRandom
 
 RNG = SystemRandom()
@@ -162,7 +163,7 @@ def act(s,uid,action,now,cfg,cards=()):
         return
     if action=="pass":
         s["passed"]+=1
-        s["played"][i]=[];s["label"][i]="不出"
+        s["played"][i]=[];s["label"][i]="过"
         if s["passed"]==2:s.update(table_cards=[],passed=0)
     elif action=="play":
         hand=s["hands"][i]
@@ -184,13 +185,16 @@ def act(s,uid,action,now,cfg,cards=()):
             s.update(stage="settling",turn=-1,result="地主获胜" if won else "农民获胜")
             deadline(s,now,1,cfg);return
     s["turn"]=order(i)
+    # Only the new actor's previous displayed action expires. The actual
+    # winning play remains in table_cards until both opponents pass.
+    s["played"][s["turn"]]=[]
+    s["label"][s["turn"]]=""
     deadline(s,now,TURN,cfg)
 
 def suggested(s,i):
     hand=s["hands"][i];last=pattern(s["table_cards"])
     groups={}
     for card in hand:groups.setdefault(rank(card),[]).append(card)
-    candidates=[]
     if not last:
         if pattern(hand):return hand[:]
         # Lead longer straights instead of spending 20 turns playing singles.
@@ -198,19 +202,44 @@ def suggested(s,i):
             for k in range(13-n):
                 if all(r in groups for r in range(k,k+n)):return [groups[r][0] for r in range(k,k+n)]
         return groups[min(groups)][:]
-    # Match shape cheaply; no enumeration of exponential subsets.
-    for g in groups.values():
-        for n in range(1,len(g)+1):candidates.append(g[:n])
-        for tail in groups.values():
-            if g is tail or len(g)<3:continue
-            candidates.extend([g[:3]+tail[:1],g[:3]+tail[:2]])
-    for width in (1,2,3):
-        units=last[1]
-        for k in range(13-units):
-            if all(len(groups.get(r,[]))>=width for r in range(k,k+units)):
-                candidates.append([c for r in range(k,k+units) for c in groups[r][:width]])
-    if 52 in hand and 53 in hand:candidates.append([52,53])
-    return next((c for c in candidates if beats(pattern(c),last)),[])
+    kind, units, highest = last
+    # Generate only moves in the requested shape, then spend a bomb as
+    # a fallback. Never enumerate arbitrary subsets of a 20-card hand.
+    def same_shape():
+        basic={"single":1,"pair":2,"triple":3,"bomb":4}
+        if kind in basic:
+            for r in sorted(groups):
+                if r>highest and len(groups[r])>=basic[kind]:
+                    yield groups[r][:basic[kind]]
+            return
+        width=(int(kind[-1]) if kind.startswith("chain") else
+               3 if kind.startswith(("plane","triple+")) else 4)
+        chained=kind.startswith(("chain","plane"))
+        if not chained and kind not in ("triple+4","triple+5","quad+6","quad+8"):
+            return
+        for base in (range(13-units) if chained else sorted(groups)):
+            core=range(base,base+units)
+            if core[-1]<=highest or any(len(groups.get(r,()))<width for r in core):continue
+            parts=[c for r in core for c in groups[r][:width]]
+            if kind.startswith("chain"):
+                yield parts
+                continue
+            others=[r for r in sorted(groups) if r not in core]
+            pairs=kind in ("triple+5","quad+8","plane2")
+            n=2 if kind.startswith("quad+") else units
+            tails=([groups[r][:2] for r in others if len(groups[r])>=2] if pairs
+                   else [[c] for r in others for c in groups[r]])
+            for selected in combinations(tails,n):
+                yield parts+[c for piece in selected for c in piece]
+    for move in same_shape():
+        # Ambiguous wing selections can be parsed as a different shape;
+        # use exactly the same parser as the authoritative play validator.
+        combo=pattern(move)
+        if combo and combo[:2]==last[:2] and beats(combo,last):return move
+    for r in sorted(groups):
+        if len(groups[r])==4 and beats(("bomb",1,r),last):return groups[r][:]
+    return [52,53] if 52 in hand and 53 in hand and last[0]!="rocket" else []
+
 
 def tick(s,now,cfg):
     stage=s["stage"];t=s["turn"]

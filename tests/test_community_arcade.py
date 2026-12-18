@@ -227,7 +227,7 @@ class Arcade(unittest.TestCase):
         self.assertEqual(s["label"],["","",""])
         self.assertEqual(s["multiplier"],30)
         g.act(s,3,"pass",104,g.DEFAULT_CFG)
-        self.assertEqual(s["label"][2],"不出")
+        self.assertEqual(s["label"][2],"过")
 
     def test_card_table(self):
         def make(ranks):
