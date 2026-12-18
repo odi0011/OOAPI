@@ -5,6 +5,7 @@ import {CardArt,Cover} from './CommunityArt';
 import CommunityLobby,{PlayerIcon,roomIntent} from './CommunityLobby';
 import './community.css';
 import './communityHub.css';
+import './communityVisual.css';
 const SiteUser=React.createContext(null);
 const fmt=n=>Number(n??0).toLocaleString('zh-CN'), ranks=['3','4','5','6','7','8','9','10','J','Q','K','A','2'], suits=['S','H','C','D'];
 const card=c=>c<52?{rank:ranks[Math.floor(c/4)],suit:suits[c%4]}:{rank:c===52?'小王':'大王',suit:'★'};

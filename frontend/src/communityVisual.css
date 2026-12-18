@@ -1,0 +1,53 @@
+/* Lobby details only. Never apply these to the table window or other workspace pages. */
+.hub .hub-no:not(.tier-1) {
+  color: var(--muted-foreground, #667085);
+}
+
+.hub .hub-anon {
+  color: #50627b;
+  background-color: #eff2f6;
+  font-size: 12px;
+}
+
+.hub .hub-rows .hub-mine {
+  background-color: #f5f7fe;
+  box-shadow: inset 2px 0 var(--primary, #315fde);
+}
+
+.hub .hub-usage b {
+  color: var(--ink-soft, #344054);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Values are plain text, not links. Don't underline every number with a stubby bar. */
+.hub .hub-usage > i {
+  display: none;
+}
+
+.hub .hub-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hub .hub-phase::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  flex: none;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* Symbols supplement the existing Chinese label, not color alone. */
+.hub .hub-phase.cooldown::before {
+  border-inline: 2px solid currentColor;
+  border-radius: 0;
+  background: transparent;
+}
+
+.hub .hub-phase.stale::before {
+  border: 1px solid currentColor;
+  background: transparent;
+}
