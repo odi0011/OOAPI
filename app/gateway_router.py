@@ -281,6 +281,7 @@ def select_candidates(
     key_prefs: dict[str, int] | None = None,
     allowed_apps: set[str] | None = None,
     scope: tuple | None = None, affinity=None, trace=None, input_estimate=0, output_limit=0,
+    options=None, requested_effort="",
 ) -> list[dict[str, Any]]:
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
@@ -299,7 +300,7 @@ def select_candidates(
         raise GatewayError("该分组尚未绑定任何可用上游账户", status_code=503, code="no_group_members")
 
     # Explicit administrator mappings remain authoritative even on a cold cache.
-    confirmed, unknown, oversized = [], [], []
+    confirmed, unknown, oversized, incompatible = [], [], [], []
     for m in members:
         if not target_model:
             confirmed.append(m)
@@ -311,6 +312,19 @@ def select_candidates(
         cmap = pricing.member_catalog(m)
         meta = cmap.get(raw_model) or next((v for k,v in cmap.items() if k.lower() == target_model), None)
         if meta:
+            if m["app"] in chat.WB_APPS and options is not None:
+                current = chat.wb_cached_meta(aid,meta["_native"])
+                try:
+                    if scope and scope[3] and current.get("supports_tools") is False:
+                        raise ValueError("该上游模型不支持工具调用")
+                    if scope and len(scope)>6 and scope[6] and current.get("supports_images") is False:
+                        raise ValueError("该上游模型不支持图片")
+                    m["_wb_options"] = chat.wb_options(options, current, requested_effort)
+                except ValueError as exc:
+                    incompatible.append(str(exc))
+                    if trace is not None:
+                        trace.append(dict(account=aid, reason=str(exc)))
+                    continue
             context, maximum = meta.get('context_length'), meta.get('max_output_tokens')
             if ((type(context) is int and 0 < context < input_estimate) or
                     (type(maximum) is int and 0 < maximum < output_limit)):
@@ -324,6 +338,8 @@ def select_candidates(
 
     # A failed catalogue refresh must never displace known compatible routes,
     # even when a stale key preference or lower reference price points there.
+    if not confirmed and not unknown and incompatible:
+        raise GatewayError("；".join(dict.fromkeys(incompatible)),status_code=400,code="unsupported_options")
     if not confirmed and not unknown and oversized:
         raise GatewayError("请求超过当前分组模型目录的输入或输出限制",status_code=400,code="context_length_exceeded")
     if not confirmed and not unknown:

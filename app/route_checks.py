@@ -142,6 +142,8 @@ async def run(aid, app, native, model, name):
     start = time.monotonic()
     try:
         upstream = replace(req,model=native)
+        if app in api.chat.WB_APPS:
+            upstream.extra = api.chat.wb_options(req.extra, api.chat.wb_cached_meta(aid,native))
         text, calls = [], {}
         if app in db.RELAY_APPS and app!='sub2api' and not req.stream:
             out, tools, *_ = await api._call_relay_nonstream(db.get_account_secret(aid),upstream,db.load_settings(),60)

@@ -460,6 +460,77 @@ def _wb_chat_headers(
     return headers
 
 
+WB_APPS = frozenset(("workbuddy", "workbuddy_ai", "codebuddy_ai"))
+
+
+def _wb_limits(item):
+    """Only retain documented per-model controls; missing declarations are unknown."""
+    raw = item.get("reasoning")
+    raw = raw if isinstance(raw, dict) else {}
+    levels = raw.get("supportedEfforts")
+    valid = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+    cap = {}
+    if isinstance(levels, list):
+        levels = [x for x in levels if x in valid]
+        if levels:
+            cap["levels"] = levels
+    default = raw.get("defaultEffort")
+    if default in valid:
+        cap["default"] = default
+    if isinstance(raw.get("canDisableThinking"), bool):
+        cap["switch"] = raw["canDisableThinking"]
+    result = {"wb_reasoning": cap}
+    for key, field in (("supportsToolCall","supports_tools"), ("supportsImages","supports_images"),
+                       ("supportsReasoning","supports_reasoning")):
+        if isinstance(item.get(key), bool):
+            result[field] = item[key]
+    maximum = item.get("maxOutputTokens")
+    if type(maximum) is int and maximum > 0:
+        result["max_output_tokens"] = maximum
+    return result
+
+
+def wb_options(options, meta, requested=""):
+    """Convert an explicit thinking toggle to one supported control, never invent an effort."""
+    opts = dict(options or {})
+    cap = meta.get("wb_reasoning") or {}
+    levels = cap.get("levels", [])
+    thinking = (opts.get("thinking") or {}).get("type")
+    effort = opts.get("reasoning_effort")
+    if thinking == "disabled":
+        if cap.get("switch") is False:
+            raise ValueError("该上游模型不允许关闭思考")
+        opts.pop("reasoning_effort", None)
+    elif effort or thinking == "enabled":
+        if meta.get("supports_reasoning") is False:
+            raise ValueError("该上游模型未开放推理")
+        if effort and requested and requested in levels:
+            effort = requested
+        if not effort and thinking == "enabled" and cap.get("default") in levels:
+            effort = cap["default"]
+        if levels and effort and effort not in levels:
+            raise ValueError("该上游模型支持的推理强度为 " + " / ".join(levels))
+        if effort:
+            opts["reasoning_effort"] = effort
+            if thinking == "enabled" and effort in levels:
+                opts.pop("thinking", None)
+    return opts
+
+
+def wb_catalog_fresh(aid):
+    with _models_lock:
+        cached = _models_cache.get(aid)
+    return bool(cached and time.time() - cached[0] <= MODELS_TTL)
+
+
+def wb_cached_meta(aid, model):
+    with _models_lock:
+        cached = _models_cache.get(aid)
+    if not cached or time.time() - cached[0] > MODELS_TTL:
+        return {}
+    return next((m for m in cached[1] if m.get("id")==model), {})
+
+
 def _wb_models(
     app: str, credential: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -520,6 +591,7 @@ def _wb_models(
         if not mid or item.get("disabled") is True:
             continue
         by_id[mid] = {
+            **_wb_limits(item),
             "id": mid,
             "name": _clean(item.get("name")) or mid,
             "multiplier": _multiplier(item),

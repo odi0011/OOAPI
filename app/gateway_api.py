@@ -296,7 +296,10 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
 
 def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> proto.CanonicalRequest:
     native = member.get('upstream_model') or (member.get('model_routes') or {}).get(req.model.lower())
-    return replace(req, model=native) if native else req
+    upstream = replace(req, model=native) if native else req
+    if "_wb_options" in member:
+        upstream = replace(upstream, extra=member["_wb_options"])
+    return upstream
 
 
 _sessions = {}
@@ -413,8 +416,15 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
     allowed = advanced if tools or req.extra or req.tool_choice else None
     if _scope(req)[6]:
         allowed = advanced if allowed else advanced | {'trae','trae_global'}
-    missing = [m['account_id'] for m in group['members'] if m['enabled'] and not m.get('model_routes')
-               and (not allowed or m['app'] in allowed) and chat.cached_model_ids(m['account_id']) is None]
+    missing = []
+    for m in group['members']:
+        if not m['enabled'] or (allowed and m['app'] not in allowed):
+            continue
+        aid = m['account_id']
+        if (not m.get('model_routes') and chat.cached_model_ids(aid) is None) or (
+                m['app'] in chat.WB_APPS and (req.extra or tools or req.max_tokens or _scope(req)[6])
+                and not chat.wb_catalog_fresh(aid)):
+            missing.append(aid)
     if missing:
         try:
             await asyncio.wait_for(asyncio.gather(
@@ -431,7 +441,8 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
                                    input_estimate=0 if _scope(req)[6] else proto.estimate_tokens(json.dumps(
                                        [req.messages,req.tools],ensure_ascii=False)),
                                    output_limit=req.max_tokens or 0,
-                                   allowed_apps=allowed, scope=_scope(req))
+                                   allowed_apps=allowed, scope=_scope(req),
+                                   options=req.extra, requested_effort=req.reasoning_effort)
     except router.GatewayError as exc:
         key["_route"]["steps"].append(dict(account="—",reason=exc.code))
         key["_log_id"] = gateway_db.record_usage(
