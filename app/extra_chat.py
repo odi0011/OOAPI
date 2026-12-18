@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import httpx
+from . import usage as usage_meter
 
 from . import providers
 
@@ -193,7 +194,7 @@ def _stream_openai_sse(
             msg = err.get("message") if isinstance(err, dict) else str(err)
             raise ExtraChatError(f"{label} 错误：{msg[:240]}")
         if isinstance(data.get("usage"), dict):
-            usage = data["usage"]
+            usage_meter.merge(usage,data["usage"])
         for choice in data.get("choices") or []:
             if not isinstance(choice, dict):
                 continue
@@ -215,10 +216,8 @@ def _stream_openai_sse(
     yield {
         "type": "usage",
         "tokens": total,
-        "prompt_tokens": pt,
-        "cache_read_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+        **usage_meter.extract(usage),
         "credits": usage.get("credits"),
-        "completion_tokens": ct,
     }
 
 

@@ -522,6 +522,7 @@ def format_openai_chat(
         "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
         "usage": {
             "prompt_tokens": usage.get("prompt_tokens", 0),
+            "prompt_tokens_details": {"cached_tokens": usage.get("cache_read_tokens",0)},
             "completion_tokens": usage.get("completion_tokens", 0),
             "total_tokens": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
         },
@@ -548,6 +549,7 @@ def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str,
         "output_text": text,
         "usage": {
             "input_tokens": usage.get("prompt_tokens", 0),
+            "input_tokens_details": {"cached_tokens": usage.get("cache_read_tokens",0)},
             "output_tokens": usage.get("completion_tokens", 0),
             "total_tokens": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
         },
@@ -577,6 +579,7 @@ def format_openai_responses_compact(req_id: str, model: str, text: str, usage: d
         ],
         "usage": {
             "input_tokens": usage.get("prompt_tokens", 0),
+            "input_tokens_details": {"cached_tokens": usage.get("cache_read_tokens",0)},
             "output_tokens": usage.get("completion_tokens", 0),
             "total_tokens": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
         },
@@ -586,6 +589,15 @@ def format_openai_responses_compact(req_id: str, model: str, text: str, usage: d
 def _claude_stop_reason(finish_reason: str) -> str:
     mapping = {"length": "max_tokens", "tool_calls": "tool_use", "stop": "end_turn"}
     return mapping.get(finish_reason, "end_turn")
+
+
+def _claude_usage(usage):
+    return {
+        "input_tokens": max(0,usage.get("prompt_tokens",0)-usage.get("cache_read_tokens",0)-usage.get("cache_write_tokens",0)),
+        "output_tokens": usage.get("completion_tokens", 0),
+        "cache_read_input_tokens": usage.get("cache_read_tokens", 0),
+        "cache_creation_input_tokens": usage.get("cache_write_tokens", 0),
+    }
 
 
 def format_claude_message(
@@ -617,12 +629,7 @@ def format_claude_message(
         "content": blocks,
         "stop_reason": _claude_stop_reason(finish_reason),
         "stop_sequence": None,
-        "usage": {
-            "input_tokens": usage.get("prompt_tokens", 0),
-            "output_tokens": usage.get("completion_tokens", 0),
-            "cache_read_input_tokens": usage.get("cache_read_tokens", 0),
-            "cache_creation_input_tokens": usage.get("cache_write_tokens", 0),
-        },
+        "usage": _claude_usage(usage),
     }
 
 
@@ -642,6 +649,7 @@ def format_gemini_response(model: str, text: str, usage: dict[str, int], *, fini
         ],
         "usageMetadata": {
             "promptTokenCount": usage.get("prompt_tokens", 0),
+            "cachedContentTokenCount": usage.get("cache_read_tokens",0),
             "candidatesTokenCount": usage.get("completion_tokens", 0),
             "totalTokenCount": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
         },
@@ -656,6 +664,7 @@ def format_plain_response(req_id: str, model: str, text: str, usage: dict[str, i
         "content": text,
         "usage": {
             "prompt_tokens": usage.get("prompt_tokens", 0),
+            "prompt_tokens_details": {"cached_tokens": usage.get("cache_read_tokens",0)},
             "completion_tokens": usage.get("completion_tokens", 0),
             "total_tokens": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
         },
@@ -833,7 +842,7 @@ def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, us
                 {
                     "type": "message_delta",
                     "delta": {"stop_reason": "tool_use" if tool_calls else _claude_stop_reason(finish_reason), "stop_sequence": None},
-                    "usage": {"output_tokens": usage.get("completion_tokens", 0)},
+                    "usage": _claude_usage(usage),
                 },
             ),
             sse_event("message_stop", {"type": "message_stop"}),
@@ -876,6 +885,7 @@ def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, us
                 "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tool_calls else finish_reason}],
                 "usage": {
                     "prompt_tokens": usage.get("prompt_tokens", 0),
+                    "prompt_tokens_details": {"cached_tokens": usage.get("cache_read_tokens",0)},
                     "completion_tokens": usage.get("completion_tokens", 0),
                     "total_tokens": usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0),
                 },

@@ -24,6 +24,7 @@ from typing import Any, Iterator
 from urllib.parse import quote, urlsplit
 
 import httpx
+from . import usage as usage_meter
 from cryptography.hazmat.primitives import hashes, padding as sym_padding, serialization
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -745,7 +746,7 @@ def _stream_openai_sse(
                         msg = err.get("message") if isinstance(err, dict) else str(err)
                         raise ChatError(f"上游错误：{_redact_upstream(str(msg), headers)}")
                     if isinstance(chunk.get("usage"), dict):
-                        usage = chunk["usage"]
+                        usage_meter.merge(usage,chunk["usage"])
                     for choice in chunk.get("choices") or []:
                         if not isinstance(choice, dict):
                             continue
@@ -784,10 +785,7 @@ def _stream_openai_sse(
     yield {
         "type": "usage",
         "tokens": total,
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        'cache_read_tokens': usage['prompt_tokens_details'].get('cached_tokens', 0)
-        if isinstance(usage.get('prompt_tokens_details'), dict) else 0,
+        **usage_meter.extract(usage),
         "credits": credits,
     }
 
@@ -1203,8 +1201,7 @@ def _qoder_chat_stream(
     yield {
         "type": "usage",
         "tokens": total,
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
+        **usage_meter.extract(usage),
         "credits": credits,
     }
 

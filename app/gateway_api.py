@@ -15,23 +15,14 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from . import usage as usage_meter
 from . import native_stream, trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
 
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
 
 def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
-    u = raw_usage if isinstance(raw_usage, dict) else {}
-    pt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
-    ct = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
-    details = u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
-    if not isinstance(details,dict):
-        details = {}
-    cr = int(u.get("cache_read_input_tokens") or u.get('cache_read_tokens') or details.get("cached_tokens") or 0)
-    cw = int(u.get("cache_creation_input_tokens") or u.get('cache_write_tokens') or 0)
-    if 'prompt_tokens' not in u and ('cache_read_input_tokens' in u or 'cache_creation_input_tokens' in u):
-        pt += cr + cw  # Anthropic reports non-cached input separately.
-    return {"prompt_tokens": pt, "completion_tokens": ct, "cache_read_tokens": cr, "cache_write_tokens": cw}
+    return usage_meter.extract(raw_usage)
 
 
 def _account_proxy(secret: dict[str, Any], settings: dict[str, Any]) -> str | None:
@@ -157,6 +148,7 @@ async def _stream_relay(
             "Authorization": f"Bearer {cand['key']}",
         }
         emitted = ended = False
+        reported = {}
         decoder = native_stream.Decoder(req.protocol) if req.use_native else None
         if decoder and req.protocol=='claude':
             headers['anthropic-version']='2023-06-01'
@@ -205,7 +197,7 @@ async def _stream_relay(
                             raise router.GatewayError("原生响应格式错误",status_code=502) from None
                         continue
                     if isinstance(chunk.get("usage"), dict):
-                        yield {"type": "usage", "usage": _extract_usage(chunk["usage"])}
+                        yield {"type": "usage", "usage": _extract_usage(usage_meter.merge(reported,chunk["usage"]))}
                     choices = chunk.get("choices") or []
                     if choices:
                         if choices[0].get('finish_reason'):
