@@ -1,4 +1,5 @@
 import useCommunityClock from './useCommunityClock';
+import { finalFrameKey, afterFinalFrame, personalResult } from './communitySettlement.mjs';
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {Modal} from 'antd';
 import {communityRequest as api} from './communityRequest';
@@ -43,6 +44,9 @@ function Table({id,close,onUpdate,onMini,wake,visible}){
  const clock=useCommunityClock(r?.now,!!r,250);
  useEffect(()=>{if(!note)return;const t=setTimeout(()=>say(''),2600);return()=>clearTimeout(t)},[note]);
  const seats=r?.players||[],me=seats.find(x=>x.mine),base=me?.seat??0,prev=seats.find(x=>x.seat===(base+1)%3),next=seats.find(x=>x.seat===(base+2)%3),stage=r?.stage||'waiting',showRole=['double','play','settling','done'].includes(stage),playing=r?.phase==='playing',queued=Number(r?.position)>0,member=!!r?.seated,cool=r?.phase==='cooldown',acts=r?.valid_actions||[],cards=(r?.hand||[]),picks=sel.filter(c=>cards.includes(c)),now=clock,seconds=Math.max(0,Math.ceil((r?.deadline||now)-now)),mine=r?.turn!=null&&r.turn===me?.seat,dealing=stage==='deal',free=r?.phase==='waiting',endID=r?.round_id??r?.cooldown_until;
+ const finalKey=finalFrameKey(r,mini);
+ const [frameReady,setFrameReady]=useState(null);
+ useEffect(()=>{setFrameReady(null);return afterFinalFrame(finalKey,setFrameReady)},[finalKey]);
  useEffect(()=>{showHint('')},[r?.round_id,r?.turn,stage]);useEffect(()=>{if(stage==='waiting'||stage==='deal'){choose([]);confirmLeave(false);hideEnd(null)}},[stage]);
  // Only animate newly dealt cards; slide the existing, keyed cards into their
  // sorted positions. Snapshot polling must never replay a deal animation.
@@ -81,7 +85,7 @@ function Table({id,close,onUpdate,onMini,wake,visible}){
  {feed.error&&r&&<div className="odc-warn" role="alert">同步中断，当前是上次牌局。<button onClick={feed.refresh}>重新连接</button></div>}
  {r&&<div className="odc-control"><div><small>我的位置</small><b>{queued?'排队第 '+r.position+' 位':member?'已入座':'旁观中'}</b></div><span className="odc-scoreline">仅记录本局分数，不影响 OD 币余额。</span><div className="odc-menu">{(!playing||!member)&&<button className={queued||member?'odc-secondary':'odc-primary'} disabled={busy||!!feed.error||!acts.includes(queued||member?'leave':'join')} onClick={()=>act(queued||member?'leave':'join')}>{entry}</button>}{acts.filter(a=>a.startsWith('auto_')).map(a=><button key={a} className="odc-secondary" disabled={busy||!!feed.error} onClick={()=>act(a)}>{labels[a]}</button>)}{playing&&member&&acts.includes('leave')&&<button className="odc-discreet" disabled={busy||!!feed.error} onClick={()=>confirm?act('leave'):confirmLeave(true)}>{confirm?'确认离开':'离开牌桌'}</button>}</div></div>}
  {note&&<div role="status" className="odc-note">{note}</div>}<details className="odc-rules"><summary>玩法与系统补位</summary><p>先叫地主，再抢地主，地主独自对抗两位农民。轮到你时出牌或选择不出；率先出完手牌的一方获胜。{r?.bot_enabled===false?'本桌仅限真人匹配。':'匹配超过 '+(r?.fill_seconds||15)+' 秒后，空位由标记为「系统」的玩家补齐。'}关闭窗口不等于离座。</p><p>底分为 15。每位农民单独与地主计分：公共倍率 × 地主个人加倍 × 该农民个人加倍。两位农民互不影响，局分不动 OD 币或 API 余额。</p></details>
- <Modal zIndex={950} open={!!(!mini&&r&&cool&&r.settlement?.some(p=>p.mine)&&hiddenEnd!==endID)} onCancel={()=>hideEnd(endID)} title="本局结算" footer={<button className="odc-primary" onClick={close}>返回大厅</button>}><div className="odc-end"><h3>{r?.settlement?.find(x=>x.mine)?.delta>0?'本局获胜':r?.result||'本局结束'}</h3><p>总倍率 ×{r?.multiplier??1}</p></div><ol className="odc-scores">{r?.settlement?.map(x=><li key={x.seat}><b>{seatName(x,user)}{x.mine?'（我）':''}</b><span>{x.delta>0?'+':''}{x.delta} 分</span></li>)}</ol></Modal>
+ <Modal zIndex={950} open={!!(!mini&&r&&cool&&finalKey!=null&&frameReady===finalKey&&r.settlement?.some(p=>p.mine)&&hiddenEnd!==endID)} onCancel={()=>hideEnd(endID)} title="本局结算" footer={<button className="odc-primary" onClick={close}>返回大厅</button>}><div className="odc-end"><h3>{personalResult(r?.my_delta)}</h3><p>{r?.result} · 总倍率 ×{r?.multiplier??1}</p></div><ol className="odc-scores">{r?.settlement?.map(x=><li key={x.seat}><b>{seatName(x,user)}{x.mine?'（我）':''}</b><span>{x.delta>0?'+':''}{x.delta} 分</span></li>)}</ol></Modal>
  </div></Modal></>}
 export default function CommunityPage({user,visible=true,onWindowOwner}){
  const [game,open]=useState(null),[mini,setMini]=useState(false),[wake,restore]=useState(0),[info,showInfo]=useState(false),[pending,setPending]=useState(''),[notice,say]=useState('');

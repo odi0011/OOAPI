@@ -207,8 +207,21 @@ class Arcade(unittest.TestCase):
             p=self.q(uid).json();cards=p["hand"]
             op="pass" if "pass" in p["valid_actions"] else "play"
             self.assertEqual(self.act(uid,op,{"cards":[cards[0]]} if op=="play" else {}).status_code,200)
-        self.assertEqual(r["stage"],"settling");self.clock+=1
+        self.assertEqual(r["stage"],"settling")
+        last=r["last_actor"]; final_cards=r["players"][last]["played"]
+        self.assertTrue(final_cards); self.assertEqual(r["settlement"],[])
+        self.clock+=0.5
+        view=self.q(last+1).json()
+        self.assertEqual((view["stage"],view["players"][last]["played"]),("settling",final_cards))
+        self.clock+=0.5
         r=self.q().json();self.assertEqual(r["stage"],"done");sett=r["settlement"]
+        # Reload by each participant during the cooldown reads the same immutable result.
+        for seat in (1,2,3,1):
+            again=self.q(seat).json()
+            self.assertEqual(again["version"],r["version"])
+            self.assertEqual([p["delta"] for p in again["settlement"]],[p["delta"] for p in sett])
+            self.assertEqual(again["my_delta"],sett[seat-1]["delta"])
+            self.assertEqual(again["players"][last]["played"],final_cards)
         self.assertEqual(sum(p["delta"] for p in sett),0)
         self.assertFalse(any("balance" in p or "tier" in p for p in sett))
         with closing(sqlite3.connect(db.DB_PATH)) as c:
