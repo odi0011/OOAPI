@@ -1583,16 +1583,19 @@ async def wallet_socket(websocket: WebSocket) -> None:
                     data = {'type': 'heartbeat', 'ts': int(time.time())}
                 await websocket.send_json(data)
 
-        read_task, write_task = asyncio.create_task(reader()), asyncio.create_task(writer())
-        done, pending = await asyncio.wait({read_task, write_task}, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for task in done:
-            try:
-                task.result()
-            except (WebSocketDisconnect, RuntimeError):
-                pass
+        tasks = (asyncio.create_task(reader()), asyncio.create_task(writer()))
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # A disconnect can also cancel the parent while both children are alive.
+            import anyio
+            with anyio.CancelScope(shield=True):
+                for task in tasks:
+                    task.cancel()
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for err in results:
+                    if isinstance(err,Exception) and not isinstance(err,(WebSocketDisconnect,RuntimeError)):
+                        raise err
     finally:
         wallet_hub.unregister(uid, queue)
 
