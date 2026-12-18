@@ -1601,6 +1601,9 @@ def _relay_models_for_account(
     if not per_key:
         raise last_error or ChatError("模型清单为空")
     models, routes, _ = relay_util.merge_model_catalog(per_key, candidates)
+    if urlsplit(base).hostname == "api.tokenrouter.com":
+        for model in models:
+            model["_tokenrouter"] = True
     if account_id is not None:
         with _models_lock:
             _models_cache[account_id] = (time.time(), models)

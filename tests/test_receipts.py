@@ -51,3 +51,13 @@ class ReceiptTests(TestCase):
                 self.assertEqual(pricing._credit_adjustment(1,'x',{},.01,100,90,1,band),(value,9))
             self.assertIsNone(pricing._credit_adjustment(2,'x',{},.01,100,90,1,'peak'))
         c.close()
+
+    def test_dated_entitled_model(self):
+        from app import pricing
+        from unittest.mock import patch
+        short='deepseek/deepseek-v4.1-flash'
+        actual=short+'-1214-free'
+        member=dict(app='newapi',account_id=1,model_routes={'deepseek-flash':short})
+        with patch.object(pricing,'_account_cached_models_map',return_value={actual:dict(id=actual,_tokenrouter=True)}):
+            self.assertEqual(pricing.member_catalog(member)['deepseek-flash']['_native'],actual)
+        self.assertEqual(member['model_routes']['deepseek-flash'],short)

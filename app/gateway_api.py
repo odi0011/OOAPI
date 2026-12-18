@@ -448,7 +448,7 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
         if not m['enabled'] or (allowed and m['app'] not in allowed):
             continue
         aid = m['account_id']
-        if (not m.get('model_routes') and chat.cached_model_ids(aid) is None) or (
+        if ((not m.get('model_routes') or m['app'] in db.NEWAPI_FAMILY_APPS) and chat.cached_model_ids(aid) is None) or (
                 m['app'] in chat.WB_APPS and (req.extra or tools or req.max_tokens or _scope(req)[6])
                 and not chat.wb_catalog_fresh(aid)):
             missing.append(aid)

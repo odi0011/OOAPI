@@ -411,7 +411,19 @@ def _account_cached_models_map(account_id: int) -> dict[str, dict[str, Any]]:
 def member_catalog(member: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Project the account catalog onto the group's stable public model IDs."""
     cached = _account_cached_models_map(member['account_id'])
-    return registry.catalog(member['app'], list(cached.values()), member.get('model_routes'))
+    app = member['app']
+    routes = member.get('model_routes')
+    if routes and cached and app in db.NEWAPI_FAMILY_APPS and any(x.get('_tokenrouter') for x in cached.values()):
+        # A stale bare TokenRouter name must never override an entitled, dated free ID.
+        routes = dict(routes)
+        for public, native in routes.items():
+            if native in cached or not native.startswith('deepseek/'):
+                continue
+            free = [mid for mid in cached if mid.startswith(native+'-') and mid.endswith('-free')
+                    and registry.canonical(mid,app)==registry.canonical(native,app)]
+            if len(free)==1:
+                routes[public]=free[0]
+    return registry.catalog(app, list(cached.values()), routes)
 
 
 def compute_optimal_unified_price(
