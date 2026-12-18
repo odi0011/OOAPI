@@ -1101,7 +1101,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 /* Logs overview widgets */
 .logs-page { display:flex; flex-direction:column; gap:16px; min-width:0; }
 .logs-overview {
-  display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) minmax(0,2.8fr);
+  display:grid; grid-template-columns:minmax(320px,1fr) minmax(315px,1fr) minmax(0,2fr);
   gap:16px; align-items:stretch; min-width:0;
 }
 /* Scoped zero-specificity resets for Rare UI widgets (preflight is intentionally scoped). */
@@ -1115,7 +1115,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .logs-widget {
   position:relative; min-width:0; padding:16px; border-radius:20px;
   border:1px solid rgba(15,23,42,.07);
-  background:linear-gradient(150deg, rgba(49,95,222,.09), rgba(34,197,148,.065) 56%, rgba(139,92,246,.055));
+  background:white;
   box-shadow:0 1px 2px rgba(16,24,40,.03);
   overflow:hidden; font-variant-numeric:tabular-nums;
 }
@@ -1124,20 +1124,9 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .logs-toolbar .ant-segmented-group { flex-wrap:wrap; }
 
 /* Rare UI github-activity adapted for top models */
-.gh-activity-shell {
-  min-width:0;
-  background:linear-gradient(150deg, rgba(49,95,222,.09), rgba(34,197,148,.065) 56%, rgba(139,92,246,.055)) !important;
-  border:1px solid rgba(15,23,42,.07);
-  box-shadow:0 1px 2px rgba(16,24,40,.03);
-}
-.gh-activity-shell > p { color:#101828; font-size:14px; font-weight:650; line-height:1.35; padding-inline:4px; }
-.gh-activity-shell [data-slot="github-activity-panel"] { background:rgba(244,247,252,.88); }
-.gh-activity-shell [data-slot="github-activity-panel"] button { color:#52627d; }
-.gh-activity-shell [data-slot="github-activity-panel"] span.truncate { max-width:100%; }
-
-/* Rare UI subscription-calendar adapted for group details */
-.sub-cal-shell { display:flex; flex-direction:column; }
-.sub-cal-shell > [data-slot="subscription-calendar"] { flex:1; }
+.gh-activity-shell {min-width:0;align-self:start;border:1px solid #e3e8f0}
+.gh-activity-shell [data-slot="github-activity-panel"] {background:#f3f5f8}
+.sub-cal-shell {display:grid;justify-items:center;align-content:start;background:#edf1f6}
 .cal-group-detail { display:grid; gap:3px; width:100%; text-align:left; margin-top:1px; }
 .cal-group-detail .cal-kv { display:grid; grid-template-columns:40px minmax(0,1fr); gap:5px; align-items:start; min-width:0; }
 .cal-group-detail small { font-size:9.5px; line-height:1.45; font-weight:600; color:rgba(55,65,81,.5); white-space:nowrap; }
@@ -1184,7 +1173,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .logs-skeleton { pointer-events:none; }
 .logs-skeleton i {
   display:block; border-radius:6px;
-  background:linear-gradient(100deg, rgba(255,255,255,.24) 20%, rgba(255,255,255,.58) 45%, rgba(255,255,255,.24) 70%);
+  background:linear-gradient(100deg, #e7ecf4 20%, #f7f9fd 45%, #e7ecf4 70%);
   background-size:220% 100%; animation:logs-sk-shimmer 1.5s ease-in-out infinite;
 }
 .logs-sk-row { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:12px; }
@@ -1221,3 +1210,35 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
   .logs-overview { grid-template-columns:minmax(0,1fr); }
   .usage-kpis, .logs-sk-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
+
+.logs-page{container-type:inline-size}
+.logs-overview{align-items:start}
+.logs-overview .gh-activity-shell,.gh-skeleton{min-height:325px}
+.logs-overview .sub-cal-shell,.cal-skeleton{min-height:334px}
+.logs-overview .usage-trend,.trend-skeleton{min-height:350px}
+.logs-sk-heat{max-width:321px;margin:16px auto;width:100%}
+.usage-chart-legend button{display:inline-flex;align-items:center;gap:4px;background:none;color:#445570;border:0;padding:3px 0;cursor:pointer;font:inherit}
+.usage-chart-legend button[aria-pressed=false]{opacity:.48;text-decoration:line-through}
+.usage-chart-legend button i{width:7px;height:7px;border-radius:50%}
+.usage-trend-title small{display:inline;margin-left:10px;font-weight:400}
+.usage-chart-wrap{min-height:160px}
+.usage-kpi{background:#f6f8fc}
+.sk-records>div{display:grid;grid-template-columns:1fr 1.6fr 1.2fr 1fr 1.3fr .7fr;gap:5%;padding:18px 0;border-bottom:1px solid #edf1f6}
+.sk-records i{height:14px}
+@container (max-width:1180px){
+  .logs-overview{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .logs-overview>:last-child{grid-column:1/-1}
+}
+@container (max-width:640px){
+  .logs-overview{grid-template-columns:minmax(0,1fr)}
+  .usage-kpis,.logs-sk-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(prefers-reduced-motion:reduce){.logs-skeleton i{animation:none}}
+
+@container (min-width:1181px){
+ .logs-overview{align-items:stretch}
+ .logs-overview .gh-activity-shell{align-self:stretch}
+ .logs-overview .sub-cal-shell{align-content:center}
+}
+.logs-sk-heat{margin-block:24px 12px}
+.sub-cal-shell [data-slot=subscription-calendar] .group-glass{display:inline-block}

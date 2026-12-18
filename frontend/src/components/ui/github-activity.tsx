@@ -103,15 +103,15 @@ type LevelStyle = { backgroundColor: string; opacity: number };
 
 type HoveredDay = { day: Contribution; x: number; y: number };
 
-const DATE_FORMAT = new Intl.DateTimeFormat("en-US", {
+const DATE_FORMAT = new Intl.DateTimeFormat("zh-CN", {
   month: "short",
   day: "numeric",
   year: "numeric",
 });
 
 function describeDay({ count, date }: Contribution) {
-  const noun = count === 1 ? "contribution" : "contributions";
-  return `${count} ${noun} on ${DATE_FORMAT.format(new Date(`${date}T00:00:00`))}`;
+  const noun = "Token";
+  return `${count.toLocaleString()} ${noun} · ${DATE_FORMAT.format(new Date(`${date}T00:00:00`))}`;
 }
 
 const CALENDAR_API = "https://github-contributions-api.jogruber.de/v4";

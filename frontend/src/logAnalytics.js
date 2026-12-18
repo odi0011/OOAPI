@@ -200,21 +200,14 @@ export function buildTrendSeries(rows, maxBuckets = 14) {
       return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
     };
   }
-  const grouped = new Map();
-  for (const item of parsed) {
-    const bucket = Math.floor(item.time / step) * step;
-    if (!grouped.has(bucket)) grouped.set(bucket, []);
-    grouped.get(bucket).push(item.row);
+  if (span < step * 3) {
+    step = Math.max(1000,Math.ceil(span / (maxBuckets-1) / 1000)*1000);
+    labelOf = time => new Date(time).toTimeString().slice(0,8);
+  } else if (span / step >= maxBuckets) {
+    step *= Math.ceil(span / step / (maxBuckets-1));
   }
-  let buckets = [...grouped.entries()].sort((a, b) => a[0] - b[0]).map(([time, list]) => ({
-    time, label: labelOf(time), ...bucketValues(list),
-  }));
-  if (buckets.length < 2 && parsed.length > 1) {
-    buckets = parsed.slice(-maxBuckets).map(({ row, time }) => ({
-      time,
-      label: labelOf(time).slice(0, 5),
-      ...bucketValues([row]),
-    }));
-  }
-  return buckets.slice(-maxBuckets);
+  const start = Math.floor(parsed[0].time/step)*step;
+  const bins = Array.from({length:Math.floor((parsed.at(-1).time-start)/step)+1},()=>[]);
+  for (const item of parsed) bins[Math.floor((item.time-start)/step)].push(item.row);
+  return bins.map((list,i)=>({time:start+i*step,label:labelOf(start+i*step),...bucketValues(list)}));
 }

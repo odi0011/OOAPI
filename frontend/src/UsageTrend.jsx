@@ -3,7 +3,7 @@ import { fmtOD } from './shared';
 import { buildTrendSeries, formatLatency, formatTokens, summarizeUsage } from './logAnalytics';
 
 const SERIES = [
-  { key: 'input', label: '输入', color: '#315fde' },
+  { key: 'input', label: '未缓存输入', color: '#315fde' },
   { key: 'output', label: '输出', color: '#8b5cf6' },
   { key: 'cacheRead', label: '缓存读取', color: '#16a34a' },
   { key: 'cacheWrite', label: '缓存写入', color: '#f59e0b' },
@@ -94,21 +94,27 @@ export default function UsageTrend({ rows = [] }) {
     return () => observer.disconnect();
   }, []);
 
-  const height = 200;
-  const pad = { left: 44, right: 14, top: 14, bottom: 26 };
+  const [hidden,setHidden]=useState([]);
+  const visible=SERIES.filter(s=>!hidden.includes(s.key));
+  const height = 170;
+  const pad = { left: 44, right: 22, top: 14, bottom: 26 };
   const plotW = Math.max(20, width - pad.left - pad.right);
   const plotH = height - pad.top - pad.bottom;
-  const maxRaw = Math.max(1, ...series.flatMap(item => SERIES.map(s => item[s.key] || 0)));
+  const maxRaw = Math.max(1, ...series.flatMap(item => visible.map(s => item[s.key] || 0)));
   const yMax = niceMax(maxRaw);
   const xOf = index => (series.length <= 1 ? pad.left + plotW / 2 : pad.left + (plotW * index) / (series.length - 1));
-  const yOf = value => pad.top + plotH - (Math.min(value || 0, yMax) / yMax) * plotH;
-  const pointsBySeries = SERIES.map(segment => series.map((bucket, index) => ({
+  const compressed = visible.some(s=>seriesTotals[s.key]>0 && seriesTotals[s.key]*10<Math.max(...visible.map(v=>seriesTotals[v.key])));
+  const yOf = value => {
+    const fraction = Math.min(value || 0, yMax) / yMax;
+    return pad.top + plotH * (1 - (compressed ? Math.sqrt(fraction) : fraction));
+  };
+  const pointsBySeries = visible.map(segment => series.map((bucket, index) => ({
     x: xOf(index),
     y: yOf(bucket[segment.key] || 0),
     value: bucket[segment.key] || 0,
   })));
-  const ticks = [0, 0.25, 0.5, 0.75, 1].map(ratio => ratio * yMax);
-  const labelEvery = Math.max(1, Math.ceil(series.length / 6));
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map(ratio => (compressed ? ratio**2 : ratio) * yMax);
+  const labelEvery = Math.max(1, Math.ceil(series.length / (width<420?4:6)));
   const hovered = hover != null ? series[hover] : null;
   const hoverX = hover != null ? xOf(hover) : 0;
   const tooltipStyle = hover != null
@@ -132,8 +138,8 @@ export default function UsageTrend({ rows = [] }) {
     <section className="logs-widget usage-trend" aria-label="使用趋势">
       <div className="usage-trend-head">
         <div>
-          <p className="usage-trend-title">使用趋势</p>
-          <small>输入 / 输出 / 缓存命中读取多折线走势</small>
+          <p className="usage-trend-title">使用趋势{compressed && <small title="平方根刻度放大小数值，悬停查看实际用量">平方根刻度</small>}</p>
+
         </div>
         <span className="usage-hit-pill" title={`缓存读取 ${formatTokens(summary.cacheRead)} / 输入 ${formatTokens(summary.prompt)}`}>
           缓存命中 {summary.cacheHitRate.toFixed(1)}%
@@ -165,10 +171,11 @@ export default function UsageTrend({ rows = [] }) {
 
       <div className="usage-chart-legend">
         {SERIES.map(segment => (
-          <span key={segment.key}>
+          <button type="button" key={segment.key} aria-pressed={!hidden.includes(segment.key)}
+            onClick={()=>setHidden(prev=>prev.includes(segment.key)?prev.filter(k=>k!==segment.key):prev.length===SERIES.length-1?[]:[...prev,segment.key])}>
             <i style={{ background: segment.color }} />
             {segment.label} <b>{formatTokens(seriesTotals[segment.key], true)}</b>
-          </span>
+          </button>
         ))}
       </div>
 
@@ -195,7 +202,7 @@ export default function UsageTrend({ rows = [] }) {
               {hover != null && (
                 <line x1={hoverX} x2={hoverX} y1={pad.top} y2={pad.top + plotH} className="usage-hover-line" />
               )}
-              {SERIES.map((segment, seriesIndex) => {
+              {visible.map((segment, seriesIndex) => {
                 const points = pointsBySeries[seriesIndex];
                 return (
                   <g key={segment.key}>

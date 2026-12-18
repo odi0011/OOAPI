@@ -246,7 +246,7 @@ export function SubscriptionCalendar({
       ref={root}
       data-slot="subscription-calendar"
       className={cn(
-        "relative w-full select-none text-black antialiased [--tile:#ffffff] dark:text-white dark:[--tile:#1c1c1e]",
+        "relative w-full max-w-[324px] select-none font-runde text-black antialiased [--tile:#ffffff] dark:text-white dark:[--tile:#1c1c1e]",
         className,
       )}
       {...props}
@@ -261,7 +261,7 @@ export function SubscriptionCalendar({
         onKeyDown?.(event);
       }}
     >
-      <div inert={expandedKey !== null}>
+      <div inert={expandedKey !== null ? "" : undefined}>
         <div className="mb-[14px] flex items-end justify-between gap-4">
           <div className="flex items-center gap-1.5">
             <h2
@@ -299,8 +299,8 @@ export function SubscriptionCalendar({
             {showNavigation && (
               <div className="flex items-center">
                 {[
-                  { step: -1, label: "Previous month", Icon: ChevronLeft },
-                  { step: 1, label: "Next month", Icon: ChevronRight },
+                  { step: -1, label: "上个月", Icon: ChevronLeft },
+                  { step: 1, label: "下个月", Icon: ChevronRight },
                 ].map(({ step, label, Icon }) => (
                   <button
                     key={step}
@@ -431,18 +431,35 @@ export function SubscriptionCalendar({
                         )}
                       >
                         <span className="absolute inset-0">
-                          {renewals[0]?.icon ? (
+                          {renewals[0]?.icon && (
                             <span
                               aria-hidden
-                              className="absolute inset-[4px] grid place-items-center transition-transform duration-200 ease-out group-hover:scale-[1.06] [&>*]:max-h-full [&>*]:max-w-full"
+                              className="absolute left-1/2 -translate-x-1/2 top-[10%] size-[15px] transition-[scale] duration-200 ease-out group-hover:scale-[1.08] [&>*]:absolute [&>*]:inset-0 [&>*]:size-full [&>*]:object-contain"
                             >
                               {renewals[0].icon}
                             </span>
-                          ) : (
-                            <span className="absolute inset-0 grid place-items-center text-[10px] font-medium leading-none tabular-nums text-black/45 dark:text-white/55">
-                              {String(date.getDate()).padStart(2, "0")}
+                          )}
+                          {renewals.length > 0 && (
+                            <span
+                              aria-hidden
+                              className="absolute right-[5px] top-[5px] flex -space-x-[2px]"
+                            >
+                              {renewals
+                                .slice(0, MAX_DOTS)
+                                .map((renewal, dot) => (
+                                  <span
+                                    key={renewal.id ?? dot}
+                                    className="size-[5px] rounded-full shadow-[0_0_0_1.5px_var(--tile)] transition-shadow duration-150"
+                                    style={{
+                                      background: renewal.color ?? DEFAULT_DOT,
+                                    }}
+                                  />
+                                ))}
                             </span>
                           )}
+                          <span className="absolute inset-x-0 bottom-[4px] text-center text-[10px] font-medium leading-none tabular-nums text-black/55 dark:text-white/65">
+                            {String(date.getDate()).padStart(2, "0")}
+                          </span>
                         </span>
                       </motion.button>
                     )}
@@ -548,26 +565,24 @@ export function SubscriptionCalendar({
                           }
                           transition={{ layout: motionOf(SLIDE) }}
                           className={cn(
-                            "relative flex min-h-[60px] shrink-0 items-center gap-3 rounded-2xl py-2.5 pl-2.5 pr-2 transition-[background-color] duration-200 ease-out",
+                            "relative flex h-[60px] shrink-0 items-center gap-3 rounded-2xl pl-2.5 pr-2 transition-[background-color] duration-200 ease-out",
                             state === "confirm" || state === "cancelling"
                               ? "bg-[#ff3b30]/[0.07] dark:bg-[#ff453a]/[0.1]"
                               : "bg-black/[0.03] dark:bg-white/[0.04]",
                           )}
                         >
-                          {renewal.details == null && (
-                            <span
-                              className={cn(
-                                "relative size-10 shrink-0 rounded-xl bg-[var(--tile)] shadow-[0_0_0_1px_rgba(0,0,0,0.05),0_1px_2px_rgba(0,0,0,0.05)] transition-opacity duration-200 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]",
-                                state === "cancelled" && "opacity-50",
-                              )}
-                            >
-                              <span className="absolute left-[10px] top-[10px] size-5 [&>*]:absolute [&>*]:inset-0 [&>*]:size-full [&>*]:object-contain">
-                                {renewal.icon}
-                              </span>
+                          <span
+                            className={cn(
+                              "relative size-10 shrink-0 rounded-xl bg-[var(--tile)] shadow-[0_0_0_1px_rgba(0,0,0,0.05),0_1px_2px_rgba(0,0,0,0.05)] transition-opacity duration-200 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]",
+                              state === "cancelled" && "opacity-50",
+                            )}
+                          >
+                            <span className="absolute left-[10px] top-[10px] size-5 [&>*]:absolute [&>*]:inset-0 [&>*]:size-full [&>*]:object-contain">
+                              {renewal.icon}
                             </span>
-                          )}
+                          </span>
 
-                          <div className="relative flex min-h-0 min-w-0 flex-1 items-center">
+                          <div className="relative flex h-full min-w-0 flex-1 items-center">
                             <AnimatePresence initial={false} mode="popLayout">
                               {state === "idle" || state === "cancelled" ? (
                                 <motion.div
@@ -602,9 +617,8 @@ export function SubscriptionCalendar({
                                         />
                                       )}
                                     </span>
-                                    {renewal.details != null ? (
-                                      <span className="mt-1.5 block w-full">{renewal.details}</span>
-                                    ) : onCancel && (
+                                    {renewal.details}
+                                    {onCancel && (
                                       <span className="mt-0.5 block truncate text-[12px] tabular-nums text-black/45 dark:text-white/45">
                                         {state === "cancelled"
                                           ? "Cancelled, won't renew"
@@ -612,7 +626,7 @@ export function SubscriptionCalendar({
                                       </span>
                                     )}
                                   </span>
-                                  {renewal.details == null && (onCancel
+                                  {onCancel
                                     ? state === "idle" && (
                                         <button
                                           type="button"
@@ -630,7 +644,7 @@ export function SubscriptionCalendar({
                                         <span className="shrink-0 pr-1.5 text-[14px] font-semibold tabular-nums tracking-[-0.01em]">
                                           {renewal.price}
                                         </span>
-                                      ))}
+                                      )}
                                 </motion.div>
                               ) : (
                                 <motion.div

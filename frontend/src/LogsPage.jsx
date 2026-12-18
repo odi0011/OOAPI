@@ -137,7 +137,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   const [category, setCategory] = useState('all');
   const [typeFilter, setTypeFilter] = useState('全部类型');
   const [q, setQ] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [auditLogs, setAuditLogs] = useState([]);
   const [detail,setDetail] = useState(null);
   const host = useRef(null);
@@ -196,17 +196,19 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   })), [modelActivity]);
   const modelTokenTotal = useMemo(() => modelActivity.reduce((sum, item) => sum + item.tokens, 0), [modelActivity]);
   const calendarSubscriptions = useMemo(() => {
-    const now = new Date();
-    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-    return groupActivity.slice(0, daysInMonth).map((group, index) => ({
-      id: String(group.id ?? group.name),
-      date: new Date(now.getFullYear(), now.getMonth(), index + 1),
-      name: group.name,
-      icon: <GroupIcon apps={group.apps} size={18} />,
-      color: '#315fde',
-      details: <GroupDetail group={group} />,
-    }));
-  }, [groupActivity]);
+    const days = new Map();
+    for (const row of overviewLogs) {
+      const date = row.created_at?.slice(0,10);
+      if (!date) continue;
+      if (!days.has(date)) days.set(date, []);
+      days.get(date).push(row);
+    }
+    return [...days].flatMap(([date,logs])=>buildGroupActivity(logs).map(group=>({
+      id: date+'-'+group.id, date, name: group.name,
+      icon: <GroupIcon apps={group.apps} size={15}/>,
+      color:'#315fde', details:<GroupDetail group={group}/>
+    })));
+  },[overviewLogs]);
   const refresh = () => { load(); loadOverview(); };
 
   const visibleLogs = usageLogs.filter(r => typeFilter === '全部类型' || requestType(r) === typeFilter).filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.key_name,r.key_prefix,r.group_name,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
@@ -277,16 +279,16 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
             style={{ width: '100%' }}
             contributions={contributions}
             repos={modelRepos}
-            heading={`消耗最多的模型 · ${formatTokens(modelTokenTotal, true)} Token`}
+            heading={`模型用量 · ${formatTokens(modelTokenTotal, true)} Token`}
             label="模型排行"
-            cellSize={12}
-            months={3}
+            cellSize={width < 380 ? 16 : 20}
+            showMonths months={3}
             accent="#39d353"
           />
           <div className="logs-widget sub-cal-shell">
             <SubscriptionCalendar
               subscriptions={calendarSubscriptions}
-              showNavigation={false}
+              showNavigation
               summaryLabel="分组"
               summaryValue={groupActivity.length}
             />
@@ -333,7 +335,9 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
           </Button>
       </Flex>
 
-      <Tabs
+      {loading && !usageLogs.length && !auditLogs.length ? <div className="logs-widget logs-skeleton sk-records" aria-label="日志加载中" aria-busy="true">
+        {Array.from({length:6},(_,i)=><div key={i}>{Array.from({length:6},(_,j)=><i key={j}/>)}</div>)}
+      </div> : <Tabs
         activeKey={activeTab}
         onChange={setActiveTab}
         items={[
@@ -374,7 +378,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
             ),
           },
         ]}
-      />
+      />}
       {detail && showSensitive && <LogDetail key={detail.id} row={detail} onClose={()=>setDetail(null)}/>}
       </Card>
     </div>
