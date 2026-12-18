@@ -376,10 +376,10 @@ def select_candidates(
             aid = int(m["account_id"])
             price_metric = metrics.get(aid, 0.0)
             score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
-            # Prefer a configured API relay for translated agent tool requests.
+            # Prefer API relays for tool and explicit reasoning requests.
             # Explicit key preferences and group routing policies still apply.
-            translated_tools = scope and scope[0] in ('claude','openai_responses') and scope[3]
-            compat_rank = int(bool(translated_tools and m['app'] not in db.RELAY_APPS))
+            advanced = scope and (scope[3] or (len(scope) > 4 and scope[4]))
+            compat_rank = int(bool(advanced and m['app'] not in db.RELAY_APPS))
             return (bool(h.consecutive_errors), _pref_rank(aid), compat_rank, delay(h) > 10000,
                     round(price_metric, 6), -m["priority"], -score)
 
