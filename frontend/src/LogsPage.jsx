@@ -11,7 +11,7 @@ import UsageTrend from './UsageTrend';
 import { buildDailyContributions, buildGroupActivity, buildModelActivity, formatTokens } from './logAnalytics';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  App, Button, Card, Flex, Input, Segmented, Select, Table, Tabs, Tag, Tooltip, Typography,
+  App, Button, Card, DatePicker, Flex, Input, Segmented, Select, Table, Tabs, Tag, Tooltip, Typography,
 } from 'antd';
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { api } from './api';
@@ -76,7 +76,6 @@ const legacyPaths = {openai:'/chat/completions',openai_responses:'/responses',
 const effortNames = {none:'关闭',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',
   max:'最高',ultra:'超高',adaptive:'自适应',auto:'自动'};
 const typeColors = { WS:'purple', Live:'magenta', 流式:'blue', 同步:'default' };
-const typeOptions = ['全部类型', ...Object.keys(typeColors)].map(label => ({label, value:label}));
 function requestType(r) {
   const transport = String(r.request_type || r.protocol || '').toLowerCase();
   if (['ws','websocket'].includes(transport)) return 'WS';
@@ -147,7 +146,13 @@ function OverviewSkeleton() {
 export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   const { message } = App.useApp();
   const [category, setCategory] = useState('all');
-  const [typeFilter, setTypeFilter] = useState('全部类型');
+  const [filters,setFilters] = useState({});
+  const [dates,setDates] = useState(null);
+  const [facets,setFacets] = useState({});
+  const revision = useRef(0);
+  const loadFacets = useCallback(() => api('/api/logs/facets?global_view='+isAdminView)
+    .then(setFacets).catch(err=>message.error(err.message)), [isAdminView,message]);
+  useEffect(()=>{loadFacets();},[loadFacets]);
   const [q, setQ] = useState('');
   const [loading, setLoading] = useState(true);
   const [auditLogs, setAuditLogs] = useState([]);
@@ -168,20 +173,24 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
 
   const auditQuery = activeTab === 'usage' ? '' : q.trim();
   const load = useCallback(async () => {
+    const seq=++revision.current;
     setLoading(true);
     try {
       const endpoint = isAdminView ? '/api/admin/logs' : '/api/logs/my';
       const params = new URLSearchParams({ category, limit: isAdminView ? '150' : '100' });
+      for (const [k,v] of Object.entries(filters)) if(v) params.set('f_'+k,v);
+      if(dates){params.set('f_from',dates[0].format('YYYY-MM-DD'));params.set('f_to',dates[1].format('YYYY-MM-DD'));}
       if (auditQuery) params.set('q', auditQuery);
       const data = await api(`${endpoint}?${params.toString()}`);
+      if(seq!==revision.current) return;
       setAuditLogs(data.audit_logs || []);
       setUsageLogs(data.usage_logs || []);
     } catch (err) {
       message.error(err.message);
     } finally {
-      setLoading(false);
+      if(seq===revision.current) setLoading(false);
     }
-  }, [isAdminView, category, auditQuery, message]);
+  }, [isAdminView, category, auditQuery, message, filters, dates]);
   const loadOverview = useCallback(async () => {
     setOverviewLoading(true);
     try {
@@ -221,9 +230,9 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       color:'#315fde', details:<GroupDetail group={group}/>
     })));
   },[overviewLogs]);
-  const refresh = () => { load(); loadOverview(); };
+  const refresh = () => { load(); loadOverview(); loadFacets(); };
 
-  const visibleLogs = usageLogs.filter(r => typeFilter === '全部类型' || requestType(r) === typeFilter).filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.key_name,r.key_prefix,r.group_name,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
+  const visibleLogs = usageLogs.filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.status_label,r.key_name,r.key_prefix,r.group_name,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
   const mobile = width < 790;
   const user = r => <div className="log-identity log-user">
     <LoadingIcon src={r.avatar} fallback={r.username || '—'} size={28} />
@@ -321,8 +330,6 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
             onPressEnter={load}
             style={{ width: 180 }}
           />
-          {activeTab === 'usage' && <Select aria-label="请求类型" size="small" style={{width:112}}
-            value={typeFilter} options={typeOptions} onChange={setTypeFilter} />}
           <Segmented
             aria-label="日志分类"
             className="log-categories"
@@ -346,6 +353,21 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
             刷新
           </Button>
       </Flex>
+
+      {activeTab==='usage' && <Flex wrap gap={7} align="center" className="log-facets">
+        {Object.entries({group:'分组',app:'应用',key:'Key',model:'模型',native:'上游模型',
+          type:'请求类型',endpoint:'端点',effort:'推理强度',status:'状态',...(isAdminView ? {user:'用户'}:{})})
+          .map(([field,label])=><Select key={field} size="small" showSearch allowClear
+            aria-label={'筛选'+label} placeholder={label} optionFilterProp="search"
+            value={filters[field]} popupMatchSelectWidth={field==='key'?300:224}
+            onChange={v=>setFilters(prev=>({...prev,[field]:v}))}
+            options={(field==='type'?Object.keys(typeColors):facets[field]||[]).map(v=>{
+              const display=field==='effort'?effortNames[v]||v:field==='status'?({200:'200 成功',400:'400 请求错误',429:'429 限流',503:'503 暂不可用'})[v]||v:v;
+              return {value:v,search:v+' '+display,label:display};
+            })}/>)}
+        <DatePicker.RangePicker size="small" value={dates} onChange={setDates} placeholder={['开始日期','结束日期']}/>
+        <Button size="small" type="link" onClick={()=>{setFilters({});setDates(null);setQ('');}}>重置</Button>
+      </Flex>}
 
       {loading && !usageLogs.length && !auditLogs.length ? <div className="logs-widget logs-skeleton sk-records" aria-label="日志加载中" aria-busy="true">
         {Array.from({length:6},(_,i)=><div key={i}>{Array.from({length:6},(_,j)=><i key={j}/>)}</div>)}

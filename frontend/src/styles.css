@@ -1302,3 +1302,8 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .route-pair{display:grid;gap:3px;justify-items:start;font-size:12px;font-variant-numeric:tabular-nums}
 .route-pair small{color:#65748c;font-size:11px}
 .route-pair b,.route-model b{font-weight:550}
+
+.log-facets{margin:0 0 12px}
+.log-facets .ant-select{flex:1 1 106px;min-width:102px;max-width:220px}
+.log-facets .ant-picker{max-width:240px}
+.log-facets .ant-select-selection-placeholder{color:#52627b}
