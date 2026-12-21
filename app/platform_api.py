@@ -355,9 +355,16 @@ def api_group_model_pricing(
     if warm or key_id is not None:
         from concurrent.futures import ThreadPoolExecutor
         group = gateway_db.get_group(group_id) or {}
-        missing = [m["account_id"] for m in group.get("members", [])
-                   if m["enabled"] and not m.get("model_routes")
-                   and chat.cached_model_ids(m["account_id"]) is None]
+        missing = []
+        for m in group.get("members", []):
+            if not m["enabled"]:
+                continue
+            aid = m["account_id"]
+            if m["app"] == db.OPENAI_APP:
+                if db.official_keys_enabled() and not pricing.official_catalog_fresh(aid):
+                    missing.append(aid)
+            elif not m.get("model_routes") and chat.cached_model_ids(aid) is None:
+                missing.append(aid)
         # Bound cold starts even for large pools.
         if len(missing) > 8:
             ids = set(missing)

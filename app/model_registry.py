@@ -174,13 +174,13 @@ def directory(accounts: list[dict[str, Any]], cached: dict[int, list[dict[str, A
         route_map = routes.get(aid) or {}
         routed = {str(native).strip() for native in route_map.values() if str(native).strip()}
         for native, row in by_native.items():
-            if is_tier(native) or native in routed:
+            if is_tier(native) or native in routed or (account['app'] == 'openai' and route_map):
                 continue
             public = canonical(native, account['app'], str(row.get('name') or ''))
             add(account, public, native, row)
         for public_key, native in route_map.items():
             native = str(native or '').strip()
-            if not native or is_tier(native):
+            if not native or is_tier(native) or (account['app'] == 'openai' and native not in by_native):
                 continue
             add(account, canonical(str(public_key)), native, by_native.get(native))
     for entry in out.values():

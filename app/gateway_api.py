@@ -15,7 +15,7 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import usage as usage_meter
+from . import usage as usage_meter, openai_provider
 from . import native_stream, trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
 
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
@@ -42,7 +42,7 @@ def _reject_policy(message: str) -> None:
 
 
 def _terminal(exc: Exception) -> bool:
-    return isinstance(exc, router.GatewayError) and (exc.code in ('policy_denied','invalid_tools') or
+    return isinstance(exc, router.GatewayError) and (exc.code in ('policy_denied','invalid_tools','official_usage_unavailable','official_budget_mismatch') or
         (400 <= exc.status_code < 500 and exc.status_code not in (408,429)))
 
 
@@ -75,6 +75,14 @@ def _check_frame(frame):
     choices = frame.get('choices') or []
     if not isinstance(choices,list) or (choices and not isinstance(choices[0],dict)):
         raise router.GatewayError('上游候选格式错误', status_code=502)
+
+
+async def _stream_official(req, secret, timeout):
+    try:
+        async for ev in openai_provider.stream(req, secret["credential"], timeout):
+            yield ev
+    except openai_provider.OpenAIError as exc:
+        raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
 
 
 async def _call_relay_nonstream(
@@ -399,6 +407,24 @@ def _note_rejection(aid, req, exc):
     del aid, req, exc
 
 
+def _fill_missing_usage(usage, req, output):
+    sources = getattr(usage, "sources", {})
+    if sources.get("prompt_tokens", "estimated") != "reported" and not usage["prompt_tokens"]:
+        usage["prompt_tokens"] = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
+    if sources.get("completion_tokens", "estimated") != "reported" and not usage["completion_tokens"]:
+        usage["completion_tokens"] = proto.estimate_tokens(output)
+
+
+def _note_usage_source(bill, usage):
+    if isinstance(usage, openai_provider.UsageCounts):
+        bill.setdefault("price_snapshot", {})["usage_source"] = dict(usage.sources)
+
+
+def _market_kw(key):
+    market = key.get("_official_market")
+    return {"official_market": market} if market is not None else {}
+
+
 def _failed_usage(req, key, aid, native, usage, credits):
     # Never estimate missing tokens on a failed call. Only account for reported usage.
     result = dict(_extract_usage(usage), cost_od=0.0)
@@ -407,7 +433,7 @@ def _failed_usage(req, key, aid, native, usage, credits):
             quote = pricing.calculate_request_billing(
                 key["group_id"], aid, req.model, upstream_model=native.model,
                 key_prefs=key.get("model_price_prefs"), price_at=key.get("_price_time"),
-                upstream_credits=credits, **_extract_usage(usage))
+                upstream_credits=credits, **_market_kw(key), **_extract_usage(usage))
             result["upstream_cost_od"] = quote["upstream_cost_od"]
         except Exception:
             key["_route"]["steps"].append(dict(account=aid, reason="上游成本待核算"))
@@ -442,30 +468,43 @@ def _record_output(bill, req, text, calls, finish):
         }
 
 
-async def _with_keepalive(source, timeout):
+async def _with_keepalive(source, timeout, *, total_timeout=None):
     # Comments do not commit a model response. Only one upstream read is
     # pending at a time, and it is cancelled when the client disconnects.
     it = aiter(source)
-    while True:
-        task = asyncio.ensure_future(anext(it))
-        deadline = time.monotonic() + timeout
-        try:
-            while not task.done():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise router.GatewayError('上游响应超时', status_code=504)
-                done, _ = await asyncio.wait({task}, timeout=min(10,remaining))
-                if not done and remaining > 10:
-                    yield {'type':'keepalive'}
+    absolute = time.monotonic() + total_timeout if total_timeout is not None else None
+    try:
+        while True:
+            if absolute is not None and time.monotonic() >= absolute:
+                raise router.GatewayError("OpenAI 总响应时间超限，上游用量待核对",
+                                          status_code=504, code="official_usage_unavailable")
+            task = asyncio.ensure_future(anext(it))
+            deadline = time.monotonic() + timeout
+            if absolute is not None:
+                deadline = min(deadline, absolute)
             try:
-                event = task.result()
-            except StopAsyncIteration:
-                return
-            yield event
-        finally:
-            if not task.done():
-                task.cancel()
-                await asyncio.gather(task,return_exceptions=True)
+                while not task.done():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if absolute is not None:
+                            raise router.GatewayError("OpenAI 总响应时间超限，上游用量待核对",
+                                                      status_code=504, code="official_usage_unavailable")
+                        raise router.GatewayError('上游响应超时', status_code=504)
+                    done, _ = await asyncio.wait({task}, timeout=min(10,remaining))
+                    if not done and remaining > 10:
+                        yield {'type':'keepalive'}
+                try:
+                    event = task.result()
+                except StopAsyncIteration:
+                    return
+                yield event
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task,return_exceptions=True)
+    finally:
+        if absolute is not None and hasattr(it, "aclose"):
+            await it.aclose()
 
 
 def _input_estimate(req):
@@ -486,18 +525,27 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
     # after a restart. Explicit routes never depend on a directory refresh.
     tools = req.tools or any(turn.get('tool_calls') or turn.get('role') == 'tool' for turn in req.messages)
     advanced = {*db.RELAY_APPS,'workbuddy','workbuddy_ai','codebuddy_ai'}
+    if req.protocol in ('openai','openai_responses'):
+        advanced.add('openai')
     allowed = advanced if tools or req.extra or req.tool_choice else None
     if _scope(req)[6]:
         allowed = advanced if allowed else advanced | {'trae','trae_global'}
-    missing = []
+    missing, official_ids = [], []
     for m in group['members']:
         if not m['enabled'] or (allowed and m['app'] not in allowed):
             continue
         aid = m['account_id']
+        if m["app"] == "openai":
+            if req.protocol in ("openai","openai_responses") and db.official_keys_enabled():
+                official_ids.append(aid)
+            continue
         if ((not m.get('model_routes') or m['app'] in db.NEWAPI_FAMILY_APPS) and chat.cached_model_ids(aid) is None) or (
                 m['app'] in chat.WB_APPS and (req.extra or tools or req.max_tokens or _scope(req)[6])
                 and not chat.wb_catalog_fresh(aid)):
             missing.append(aid)
+    if official_ids:
+        missing.extend(await asyncio.to_thread(
+            lambda: [aid for aid in official_ids if not pricing.official_catalog_fresh(aid)]))
     if missing:
         try:
             await asyncio.wait_for(asyncio.gather(
@@ -527,24 +575,105 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
 
 
 
+def _prepare_official_budget(req, native, key, attempt):
+    if key.get("_official_invalid_limit"):
+        raise router.GatewayError("输出 Token 上限应为正整数", status_code=400, code="invalid_output_limit")
+    if key.get("_official_unsupported"):
+        raise router.GatewayError("OpenAI 官方接入不支持此请求中的状态、工具或输出选项",
+                                  status_code=400, code="unsupported_request")
+    if not key.get("_official_market"):
+        raise router.GatewayError("官方模型未配置有效的原生费率，本次未发起请求",
+                                  status_code=503, code="pricing_unavailable")
+    try:
+        native = replace(native, max_tokens=openai_provider.output_limit(native.max_tokens))
+        prompt, output = openai_provider.generation_budget(native)
+    except openai_provider.OpenAIError as exc:
+        raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
+    budget = {"requested_output_tokens": req.max_tokens, "effective_output_tokens": output,
+              "reserved_input_tokens": prompt, "basis": "wire_utf8_plus_framing"}
+    attempt["official_budget"] = budget
+    return native, budget
+
+
 def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request_id: str, output: int = 0,
-             *, upstream_model: str | None = None) -> int:
-    # Reserve the next output block, then settle with the upstream's actual usage.
-    if not output:
-        limit = req.max_tokens
-        if limit is not None and (type(limit) is not int or limit <= 0):
-            raise gateway_db.SettlementError(400, "输出 Token 上限应为正整数")
-        output = min(limit or 512, 512)
-    elif req.max_tokens:
-        output = min(output, req.max_tokens)
-    prompt = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
-    if req.tools:
-        prompt += proto.estimate_tokens(json.dumps(req.tools, ensure_ascii=False))
+             *, upstream_model: str | None = None, official_budget: dict | None = None) -> int:
+    if official_budget is not None:
+        # Reserve the whole upstream completion budget, including invisible reasoning, before POST.
+        output = official_budget["effective_output_tokens"]
+        prompt = official_budget["reserved_input_tokens"]
+    else:
+        # Legacy bridges reserve the next visible-output block as before.
+        if not output:
+            limit = req.max_tokens
+            if limit is not None and (type(limit) is not int or limit <= 0):
+                raise gateway_db.SettlementError(400, "输出 Token 上限应为正整数")
+            output = min(limit or 512, 512)
+        elif req.max_tokens:
+            output = min(output, req.max_tokens)
+        prompt = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
+        if req.tools:
+            prompt += proto.estimate_tokens(json.dumps(req.tools, ensure_ascii=False))
     key.setdefault('_price_time', time.time())
     quote = pricing.calculate_request_billing(key["group_id"], aid, req.model, key_prefs=key.get("model_price_prefs"),
-                                              price_at=key["_price_time"], prompt_tokens=prompt, completion_tokens=output, upstream_model=upstream_model)
-    gateway_db.reserve_charge(request_id, key, quote["sale_cost_od"])
+                                              price_at=key["_price_time"], prompt_tokens=prompt, completion_tokens=output, upstream_model=upstream_model, **_market_kw(key))
+    amount = quote["sale_cost_od"]
+    if official_budget is not None:
+        # A manually configured cache tariff can exceed the normal input tariff.
+        rates = quote.get("sale_rates", {})
+        for cache_rate, field in (("cache_read_per_m", "cache_read_tokens"),
+                                  ("cache_write_per_m", "cache_write_tokens")):
+            if rates.get(cache_rate, 0) > rates.get("input_per_m", 0):
+                amount = max(amount, float(pricing._calc_tokens_od(
+                    rates, prompt_tokens=prompt, completion_tokens=output, **{field: prompt})))
+    gateway_db.reserve_charge(request_id, key, amount)
+    if official_budget is not None:
+        official_budget["reserved_od"] = amount
     return output
+
+
+def _official_usage_state(usage):
+    sources = getattr(usage, "sources", {})
+    fields = ("prompt_tokens", "completion_tokens", "cache_read_tokens")
+    return {field: sources.get(field, "not_reported") for field in fields}
+
+
+def _validate_official_usage(usage, budget):
+    sources = _official_usage_state(usage)
+    if any(sources[k] != "reported" for k in ("prompt_tokens", "completion_tokens")):
+        raise router.GatewayError("OpenAI 未提供完整用量，本次未向用户结算，上游成本待核对",
+                                  status_code=502, code="official_usage_unavailable")
+    if usage["prompt_tokens"] > budget["reserved_input_tokens"] or usage["completion_tokens"] > budget["effective_output_tokens"]:
+        raise router.GatewayError("OpenAI 实报用量超出预留，本次未向用户结算，上游成本待核对",
+                                  status_code=502, code="official_budget_mismatch")
+
+
+def _remember_official_failure(key, usage):
+    sources = _official_usage_state(usage)
+    key["_official_usage_snapshot"] = {
+        "usage_source": sources,
+        "official_usage_state": ("measured" if sources["prompt_tokens"] == sources["completion_tokens"] == "reported"
+                                 else "unknown"),
+    }
+
+
+def _failure_price_snapshot(key):
+    return {"route": key.get("_route"), **(key.get("_official_usage_snapshot") or {})}
+
+
+def _official_route_changed(member: dict[str, Any], secret: dict[str, Any] | None,
+                            key: dict[str, Any]) -> bool:
+    if (member.get("app") or (secret or {}).get("app")) != db.OPENAI_APP:
+        return False
+    revision = member.get("_official_revision")
+    if revision and secret and secret.get("_official_revision") == revision and db.official_keys_enabled():
+        return False
+    key["_route"]["steps"].append(dict(account=member["account_id"], reason="官方凭据已变更或不可用"))
+    return True
+
+
+def _official_route_unavailable() -> router.GatewayError:
+    return router.GatewayError("OpenAI 凭据已变更或不可用，请重试以重新读取模型目录",
+                               status_code=503, code="catalog_unavailable")
 
 
 async def _execute_nonstream(
@@ -566,13 +695,21 @@ async def _execute_nonstream(
     for member in candidates:
         aid = member["account_id"]
         secret = db.get_account_secret(aid)
+        if _official_route_changed(member, secret, key_info):
+            last_err = last_err or _official_route_unavailable()
+            continue
         if not secret:
             continue
         t0 = time.monotonic()
         pending = False
         native = _upstream_request(req, member)
+        official = secret["app"] == db.OPENAI_APP
+        official_budget = None
+        key_info["_official_usage_snapshot"] = None
+        key_info["_official_market"] = member.get("_official_market")
         budget_req = replace(req, max_tokens=native.max_tokens)
-        key_info.setdefault("_route", {"steps":[]})["steps"].append(_attempt_step(aid,native,secret["app"],member))
+        attempt = _attempt_step(aid, native, secret["app"], member)
+        key_info.setdefault("_route", {"steps":[]})["steps"].append(attempt)
         if last_route.get("upstream_cost_od"):
             gateway_db.record_usage(
                 **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
@@ -586,11 +723,21 @@ async def _execute_nonstream(
         reasoning = ''
         usage = {}
         try:
-            _reserve(budget_req, key_info, aid, req_id, upstream_model=native.model)
+            if official:
+                native, official_budget = _prepare_official_budget(req, native, key_info, attempt)
+                _reserve(replace(budget_req, max_tokens=native.max_tokens), key_info, aid, req_id,
+                         upstream_model=native.model, official_budget=official_budget)
+            else:
+                _reserve(budget_req, key_info, aid, req_id, upstream_model=native.model)
             pending = True
             activity.change(aid, key_info, 1)
             tracking = True
-            if secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api":
+            if official:
+                try:
+                    text, tool_calls, finish, usage, reasoning = await openai_provider.complete(native, secret["credential"], timeout_sec)
+                except openai_provider.OpenAIError as exc:
+                    raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
+            elif secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api":
                 text, tool_calls, finish, usage, reasoning = await _call_relay_nonstream(secret, native, settings, timeout_sec)
             else:
                 chunks: list[str] = []
@@ -618,20 +765,26 @@ async def _execute_nonstream(
                 if tool_calls and finish=='stop':
                     finish = 'tool_calls'
 
-            _validate_result(req,tool_calls,finish)
-            if not text.strip() and not tool_calls:
+            if official_budget is not None:
+                _validate_official_usage(usage, official_budget)
+            limited = official and finish == "length"
+            if not limited:
+                _validate_result(req,tool_calls,finish)
+            elif tool_calls:
+                # A partial argument string must never be represented as a completed tool call.
+                raise router.GatewayError("OpenAI 工具参数因输出限制而不完整",status_code=422,code="incomplete_response")
+            if not limited and not text.strip() and not tool_calls:
                 raise router.GatewayError('上游未返回正文或工具调用，本次未扣费', status_code=502, code='upstream_empty')
 
             latency_ms = int((time.monotonic() - t0) * 1000)
-            if usage["prompt_tokens"] == 0:
-                usage["prompt_tokens"] = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
-            if usage["completion_tokens"] == 0:
-                usage["completion_tokens"] = proto.estimate_tokens(reasoning + text + (json.dumps(tool_calls) if tool_calls else ''))
+            if not official:
+                _fill_missing_usage(usage, req, reasoning + text + (json.dumps(tool_calls) if tool_calls else ''))
 
             bill = pricing.calculate_request_billing(
                 key_info["group_id"], aid, req.model,
-                key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **usage,
+                key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **_market_kw(key_info), **usage,
             )
+            _note_usage_source(bill, usage)
             reconciliation.attach(bill,secret)
             _record_output(bill, req, text, tool_calls, finish)
             bill.setdefault("price_snapshot", {})["route"] = key_info.get("_route")
@@ -676,6 +829,12 @@ async def _execute_nonstream(
             key_info["_reply"] = text
             return JSONResponse(body, headers={"X-ODAI-Cost-OD": f"{cost_od:.8f}", "X-ODAI-Protocol": req.protocol})
         except gateway_db.SettlementError as exc:
+            if official_budget is not None and not pending:
+                last_err = router.GatewayError(str(exc), status_code=exc.status_code,
+                                               code="official_reservation_rejected")
+                last_route.update(prompt_tokens=0, completion_tokens=0)
+                key_info["_route"]["steps"].append(_rejection_step(aid, last_err, model=native.model))
+                break
             return JSONResponse(proto.format_protocol_error(req.protocol, str(exc), status_code=exc.status_code),
                                 status_code=exc.status_code)
         except (router.GatewayError, httpx.HTTPError) as exc:
@@ -684,6 +843,8 @@ async def _execute_nonstream(
             _note_rejection(aid, req, exc)
             held = db.cool_on_error(aid, native.model, exc)
             last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
+            if official and pending:
+                _remember_official_failure(key_info, usage)
             key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
             if _terminal(exc) and not held:
                 break
@@ -702,7 +863,7 @@ async def _execute_nonstream(
         captured=key_info.get("_history"), key_id=key_info["id"],
         user_id=key_info["user_id"],
         group_id=key_info["group_id"],
-        **last_route, price_snapshot={"route":key_info.get("_route")},
+        **last_route, price_snapshot=_failure_price_snapshot(key_info),
         protocol=req.protocol,
         model=req.model,
         status_code=status,
@@ -726,10 +887,12 @@ async def _execute_stream(
     candidates = await _candidates(req, key_info)
     req_id = proto.new_req_id()
 
-    def _sse_err(err_msg: str, status_code: int) -> str:
+    def _sse_err(err_msg: str, status_code: int, code: str = "gateway_error") -> str:
+        metering_failure = code in ("official_usage_unavailable", "official_budget_mismatch")
         if req.protocol == "openai_responses":
-            return proto.response_failure(req_id, req.model, err_msg)
-        payload = proto.format_protocol_error(req.protocol, err_msg, status_code=status_code)
+            return proto.response_failure(req_id, req.model, err_msg, code=code if metering_failure else "server_error")
+        payload = proto.format_protocol_error(req.protocol, err_msg, status_code=status_code,
+                                              code=code if metering_failure else "gateway_error")
         return proto.sse_event("error", payload) if req.protocol == "claude" else proto.sse_data(payload)
 
     early_error = None
@@ -741,6 +904,9 @@ async def _execute_stream(
         for member in candidates:
             aid = member["account_id"]
             secret = db.get_account_secret(aid)
+            if _official_route_changed(member, secret, key_info):
+                last_err = last_err or _official_route_unavailable()
+                continue
             if not secret:
                 continue
             t0 = time.monotonic()
@@ -750,11 +916,16 @@ async def _execute_stream(
             chars = 0
             calls = {}
             native = _upstream_request(req, member)
+            official = secret["app"] == db.OPENAI_APP
+            official_budget = None
+            key_info["_official_usage_snapshot"] = None
+            key_info["_official_market"] = member.get("_official_market")
             budget_req = replace(req, max_tokens=native.max_tokens)
             if secret["app"] in db.RELAY_APPS and native_stream.verified(aid,native):
                 native = replace(native,use_native=True)
                 key_info["_route"]["steps"].append(dict(account=aid,reason="原生 "+native_stream.PATHS[req.protocol]))
-            key_info.setdefault("_route", {"steps":[]})["steps"].append(_attempt_step(aid,native,secret["app"],member))
+            attempt = _attempt_step(aid,native,secret["app"],member)
+            key_info.setdefault("_route", {"steps":[]})["steps"].append(attempt)
             if last_route.get("upstream_cost_od"):
                 gateway_db.record_usage(
                     **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
@@ -769,17 +940,25 @@ async def _execute_stream(
             reasoning_parts: list[str] = []
             usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
             try:
-                reserved_tokens = _reserve(budget_req, key_info, aid, req_id, upstream_model=native.model)
+                if official:
+                    native, official_budget = _prepare_official_budget(req, native, key_info, attempt)
+                    reserved_tokens = _reserve(replace(budget_req, max_tokens=native.max_tokens), key_info, aid, req_id,
+                                               upstream_model=native.model, official_budget=official_budget)
+                else:
+                    reserved_tokens = _reserve(budget_req, key_info, aid, req_id, upstream_model=native.model)
                 pending = True
                 activity.change(aid, key_info, 1)
                 tracking = True
                 stream_iter = (
+                    _stream_official(native, secret, timeout_sec) if secret["app"] == "openai" else
                     _stream_relay(secret, native, settings, timeout_sec)
                     if secret["app"] in db.RELAY_APPS and (secret["app"] != "sub2api" or native.use_native)
                     else _stream_ide_bridge(aid, native)
                 )
                 finish = 'stop'
-                async for ev in _with_keepalive(stream_iter,timeout_sec):
+                stream_events = (_with_keepalive(stream_iter, timeout_sec, total_timeout=openai_provider.request_timeout(timeout_sec))
+                                 if official else _with_keepalive(stream_iter, timeout_sec))
+                async for ev in stream_events:
                     if ev['type']=='keepalive':
                         yield ': keep-alive\n\n'
                         continue
@@ -797,7 +976,7 @@ async def _execute_stream(
                         reasoning_parts.append(ev['text'])
                         if req.protocol == 'openai':
                             chars += len(ev['text'])
-                            if chars > reserved_tokens * 3 and (not native.max_tokens or reserved_tokens < native.max_tokens):
+                            if not official and chars > reserved_tokens * 3 and (not native.max_tokens or reserved_tokens < native.max_tokens):
                                 reserved_tokens = _reserve(budget_req, key_info, aid, req_id, chars // 3 + 256, upstream_model=native.model)
                             if not started:
                                 started = True
@@ -808,7 +987,7 @@ async def _execute_stream(
                         continue
                     if ev['type'] in ('tool_calls', 'delta'):
                         chars += len(ev['text']) if ev['type'] == 'delta' else len(json.dumps(ev['calls']))
-                        if chars > reserved_tokens * 3 and (not native.max_tokens or reserved_tokens < native.max_tokens):
+                        if not official and chars > reserved_tokens * 3 and (not native.max_tokens or reserved_tokens < native.max_tokens):
                             reserved_tokens = _reserve(budget_req, key_info, aid, req_id, chars // 3 + 256, upstream_model=native.model)
                         if not started:
                             started = True
@@ -824,20 +1003,24 @@ async def _execute_stream(
                             chunks.append(ev["text"])
                             yield proto.stream_delta_chunk(req.protocol, req_id, req.model, ev["text"])
 
-                _validate_result(req,list(calls.values()),finish)
+                if official_budget is not None:
+                    _validate_official_usage(usage, official_budget)
+                limited = official and finish == "length"
+                if not limited:
+                    _validate_result(req,list(calls.values()),finish)
+                elif calls:
+                    raise router.GatewayError("OpenAI 工具参数因输出限制而不完整",status_code=422,code="incomplete_response")
                 full_text = "".join(chunks)
-                if not full_text.strip() and not calls:
+                if not limited and not full_text.strip() and not calls:
                     raise router.GatewayError('上游未返回正文或工具调用，本次未扣费', status_code=502, code='upstream_empty')
                 latency_ms = int((time.monotonic() - t0) * 1000)
-                if usage["prompt_tokens"] == 0:
-                    usage["prompt_tokens"] = proto.estimate_tokens(json.dumps(req.messages, ensure_ascii=False))
-                if usage["completion_tokens"] == 0:
-                    usage["completion_tokens"] = proto.estimate_tokens(
-                        ''.join(reasoning_parts) + full_text + (json.dumps(list(calls.values())) if calls else ''))
+                if not official:
+                    _fill_missing_usage(usage, req, ''.join(reasoning_parts) + full_text + (json.dumps(list(calls.values())) if calls else ''))
                 bill = pricing.calculate_request_billing(
                     key_info["group_id"], aid, req.model,
-                    key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **usage,
+                    key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **_market_kw(key_info), **usage,
                 )
+                _note_usage_source(bill, usage)
                 reconciliation.attach(bill,secret)
                 _record_output(bill, req, full_text, calls, finish)
                 bill.setdefault("price_snapshot", {})["route"] = key_info.get("_route")
@@ -867,20 +1050,33 @@ async def _execute_stream(
                 pending = False
                 _remember(key_info, aid)
                 key_info["_reply"] = full_text
+                if limited and not started:
+                    # A budget cutoff may spend reasoning tokens without visible text. Open the
+                    # protocol lifecycle before its incomplete terminal, without inventing a delta.
+                    for chunk in proto.stream_start_chunks(req.protocol, req_id, req.model):
+                        yield chunk
                 for end_chunk in proto.stream_end_chunks(req.protocol, req_id, req.model, full_text, usage, cost_od,
                                                         tool_calls=list(calls.values()),finish_reason=finish):
                     yield end_chunk
                 return
             except (GeneratorExit, asyncio.CancelledError):
                 if pending:
+                    if official:
+                        _remember_official_failure(key_info, usage)
                     gateway_db.record_usage(
                         captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                         **last_route, **_failed_usage(req,key_info,aid,native,usage,credits),
                         endpoint=req.endpoint, protocol=req.protocol, model=req.model, is_stream=True,
                         latency_ms=int((time.monotonic()-t0)*1000), ttft_ms=ttft_ms, client_ip=client_ip,
-                        price_snapshot={"route":key_info.get("_route")}, status_code=499, error="客户端取消")
+                        price_snapshot=_failure_price_snapshot(key_info), status_code=499, error="客户端取消")
                 raise
             except gateway_db.SettlementError as exc:
+                if official_budget is not None and not pending:
+                    last_err = router.GatewayError(str(exc), status_code=exc.status_code,
+                                                   code="official_reservation_rejected")
+                    last_route.update(prompt_tokens=0, completion_tokens=0)
+                    key_info["_route"]["steps"].append(_rejection_step(aid, last_err, model=native.model))
+                    break
                 yield _sse_err(str(exc), exc.status_code)
                 return
             except (router.GatewayError, httpx.HTTPError) as exc:
@@ -889,6 +1085,8 @@ async def _execute_stream(
                 _note_rejection(aid, req, exc)
                 held = db.cool_on_error(aid, native.model, exc)
                 last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
+                if official and pending:
+                    _remember_official_failure(key_info, usage)
                 key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
                 if _terminal(exc) and not held and not started:
                     break
@@ -901,9 +1099,9 @@ async def _execute_stream(
                         endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                         captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                         **last_route, protocol=req.protocol, model=req.model, ttft_ms=ttft_ms,
-                        price_snapshot={"route":key_info.get("_route")}, status_code=status, error=err_msg, client_ip=client_ip,
+                        price_snapshot=_failure_price_snapshot(key_info), status_code=status, error=err_msg, client_ip=client_ip,
                     )
-                    yield _sse_err(err_msg, status)
+                    yield _sse_err(err_msg, status, getattr(exc, "code", "gateway_error"))
                     return
             finally:
                 if tracking:
@@ -916,7 +1114,7 @@ async def _execute_stream(
         key_info["_log_id"] = gateway_db.record_usage(
             endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
             captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
-            **last_route, price_snapshot={"route":key_info.get("_route")}, protocol=req.protocol, model=req.model,
+            **last_route, price_snapshot=_failure_price_snapshot(key_info), protocol=req.protocol, model=req.model,
             status_code=status, error=msg, client_ip=client_ip,
         )
         code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
@@ -924,7 +1122,7 @@ async def _execute_stream(
             proto.format_protocol_error(req.protocol, msg, status_code=status, code=code),
             status_code=status,
         )
-        yield _sse_err(msg, status)
+        yield _sse_err(msg, status, code)
 
     events = _gen()
     first = await anext(events)
@@ -954,7 +1152,13 @@ async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
     for member in (group or {}).get("members") or []:
         if not member["enabled"]:
             continue
-        if member.get('model_routes'):
+        if member['app'] == 'openai':
+            try:
+                await asyncio.to_thread(chat.fetch_models_for_account, member['account_id'])
+                models = await asyncio.to_thread(pricing.member_catalog, member)
+            except chat.ChatError:
+                continue
+        elif member.get('model_routes'):
             models = pricing.member_catalog(member)
         else:
             try:
@@ -1061,6 +1265,8 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
 
         key_info = router.validate_gateway_request(raw_key, client_ip=client_ip, model=canonical.model)
         key_info["_ip"] = client_ip
+        key_info["_official_unsupported"] = openai_provider.unsupported_options(canonical.protocol, body)
+        key_info["_official_invalid_limit"] = openai_provider.invalid_requested_limit(canonical.protocol, body)
         key_info["_session"] = _session_key(request.headers, key_info, canonical)
         if body.get("previous_response_id") and canonical.protocol == "openai_responses":
             raise router.GatewayError("当前适配器无法恢复 previous_response_id，请提供完整历史", status_code=400, code="unsupported_state")

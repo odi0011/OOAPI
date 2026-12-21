@@ -912,10 +912,10 @@ def _response(req_id, model):
     return state
 
 
-def response_failure(req_id, model, message):
+def response_failure(req_id, model, message, *, code="server_error"):
     state = _response(req_id, model)
     failed = state.snapshot('failed')
-    failed['error'] = dict(code='server_error', message=message)
+    failed['error'] = dict(code=code, message=message)
     return state.event('failed', response=failed)
 
 

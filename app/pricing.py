@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+import time
 from decimal import Decimal
 from typing import Any
 
@@ -409,11 +411,63 @@ def _account_cached_models_map(account_id: int) -> dict[str, dict[str, Any]]:
     return out
 
 
+def official_catalog_fresh(account_id: int) -> bool:
+    from . import chat
+    return chat.cached_official_catalog(account_id) is not None
+
+
+def official_member_catalog(member: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]]] | None:
+    """Return the revision and public mapping from the same verified project directory."""
+    from . import chat
+    snapshot = chat.cached_official_catalog(member["account_id"])
+    if snapshot is None:
+        return None
+    revision, rows = snapshot
+    native = {r["id"]: r for r in rows if isinstance(r, dict)
+              and r.get("_official_openai") is True and isinstance(r.get("id"), str) and r["id"]}
+    routes = member.get("model_routes")
+    if routes:
+        # Registry.catalog treats {} as "use all"; never broaden a disjoint explicit map.
+        routes = {public: mid for public, mid in routes.items() if mid in native}
+        if not routes:
+            return revision, {}
+    return revision, registry.catalog(db.OPENAI_APP, list(native.values()), routes)
+
+
+def official_market_price(native: str, public: str, billing: dict[str, Any]) -> dict[str, Any] | None:
+    """Freeze a concrete native tariff, never the generic unknown-model or subscription-credit estimate."""
+    if (billing.get('mode') or 'standard') != 'standard':
+        return None
+    mid = registry.canonical(public)
+    overrides = billing.get('model_overrides') or {}
+    override = next((v for k, v in overrides.items() if registry.canonical(k).lower() == mid.lower()), {})
+    # Match the upstream ID exactly. ODAI aliases here can point to differently priced upstreams.
+    market = gateway_db.get_model_price_row(native)
+    keys = ('input_per_m', 'output_per_m', 'cache_read_per_m')
+    if not market or market.get('source') in (None, '', 'unknown', 'fallback'):
+        market = {'model_id': native, 'source': 'account_override', 'cache_write_per_m': 0.0}
+    else:
+        market = dict(market)
+    for k in keys:
+        v = override.get('cost_' + k, market.get(k))
+        if type(v) not in (float, int) or not math.isfinite(v) or v < 0:
+            return None
+        market[k] = v
+    # Preserve the per-model quote selected for this attempt through reserve and settlement.
+    market['_billing'] = {'mode': 'standard', 'sale_markup_pct': billing.get('sale_markup_pct', 20),
+                          'auto_optimal_cap_market': billing.get('auto_optimal_cap_market', True),
+                          'model_overrides': {mid: dict(override)}}
+    return market
+
+
 def member_catalog(member: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Project the account catalog onto the group's stable public model IDs."""
-    cached = _account_cached_models_map(member['account_id'])
     app = member['app']
     routes = member.get('model_routes')
+    if app == db.OPENAI_APP:
+        official = official_member_catalog(member)
+        return official[1] if official is not None else {}
+    cached = _account_cached_models_map(member['account_id'])
     if routes and cached and app in db.NEWAPI_FAMILY_APPS and any(x.get('_tokenrouter') for x in cached.values()):
         # A stale bare TokenRouter name must never override an entitled, dated free ID.
         routes = dict(routes)
@@ -446,11 +500,16 @@ def compute_optimal_unified_price(
     for m in members:
         aid = int(m["account_id"])
         cmap = member_catalog(m)
-        if cmap and model_id not in cmap and model_id.lower() not in {k.lower() for k in cmap}:
+        if (cmap or m.get("app") == "openai") and model_id not in cmap and model_id.lower() not in {k.lower() for k in cmap}:
             continue
         meta = cmap.get(model_id) or next((v for k, v in cmap.items() if k.lower() == model_id.lower()), None)
         mult = meta.get("multiplier") if isinstance(meta, dict) else None
-        q = compute_account_model_pricing(aid, model_id, billing=billings.get(aid), credit_multiplier=mult)
+        market = None
+        if m.get("app") == "openai":
+            market = official_market_price(meta["_native"], model_id, billings.get(aid) or {})
+            if market is None:
+                continue
+        q = compute_account_model_pricing(aid, model_id, billing=billings.get(aid), credit_multiplier=mult, market=market)
         quotes.append((max(1, int(m.get("weight") or 100)), q))
     if not quotes:
         raise ValueError('该分组没有支持此模型的可用账户')
@@ -513,7 +572,8 @@ def compute_group_model_catalog(
     # 确保已配置统一计价或显式白名单的模型也在目录中可见
     for mid in list(unified_map.keys()) + [x for x in allowed if "*" not in x]:
         if mid not in model_members and router.model_matches_rules(mid, allowed):
-            possible = [(m, None) for m in members if not m.get('model_routes') or mid.lower() in m['model_routes']]
+            possible = [(m, None) for m in members if m.get('app') != 'openai'
+                        and (not m.get('model_routes') or mid.lower() in m['model_routes'])]
             if possible:
                 model_members[mid] = possible
 
@@ -521,13 +581,19 @@ def compute_group_model_catalog(
     for mid in sorted(model_members.keys(), key=str.lower):
         pairs = model_members[mid]
         options: list[dict[str, Any]] = []
+        icon_app = None
         display_name = mid
         for m, meta in pairs:
             aid = int(m["account_id"])
             if isinstance(meta, dict) and meta.get("name"):
                 display_name = str(meta["name"])
             mult = meta.get("multiplier") if isinstance(meta, dict) else None
-            q = compute_account_model_pricing(aid, mid, billing=billings.get(aid), credit_multiplier=mult)
+            market = None
+            if m.get("app") == "openai":
+                market = official_market_price(meta["_native"], mid, billings.get(aid) or {})
+                if market is None:
+                    continue
+            q = compute_account_model_pricing(aid, mid, billing=billings.get(aid), credit_multiplier=mult, market=market)
             opt: dict[str, Any] = {
                 "option_id": aid,
                 "sale": q["sale"],
@@ -547,7 +613,11 @@ def compute_group_model_catalog(
                     }
                 )
             options.append(opt)
+            if icon_app is None:
+                icon_app = m['app']
 
+        if not options:
+            continue
         options.sort(key=lambda x: (x["composite_sale"], x["option_id"]))
         for idx, opt in enumerate(options, start=1):
             opt["label"] = f"通道 {idx}" + ("（最优最低价）" if idx == 1 else "")
@@ -586,7 +656,7 @@ def compute_group_model_catalog(
                 "selected_option_id": chosen["option_id"] if chosen else None,
                 "options": options,
             }
-        entry["icon_app"] = pairs[0][0]["app"]
+        entry["icon_app"] = icon_app
         catalog.append(entry)
     return catalog
 
@@ -634,6 +704,7 @@ def calculate_request_billing(
     upstream_credits: float | None = None,
     upstream_model: str | None = None,
     price_at: float | None = None,
+    official_market: dict[str, Any] | None = None,
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     cache_read_tokens: int = 0,
@@ -645,7 +716,9 @@ def calculate_request_billing(
     native_id = upstream_model or model_id
     meta = cmap.get(native_id) or next((v for k, v in cmap.items() if k.lower() == native_id.lower()), None)
     mult = meta.get("multiplier") if isinstance(meta, dict) else None
-    acct_q = compute_account_model_pricing(account_id, model_id, credit_multiplier=mult, price_at=price_at)
+    acct_q = compute_account_model_pricing(account_id, model_id, credit_multiplier=mult, price_at=price_at,
+                                           **({'market': official_market, 'billing': official_market['_billing']}
+                                              if official_market is not None else {}))
     upstream_cost = _calc_tokens_od(
         acct_q["cost"],
         prompt_tokens=prompt_tokens,
@@ -656,7 +729,7 @@ def calculate_request_billing(
 
     # A positive upstream credit meter already includes the actual model multiplier.
     # Rounded zero values on short requests still need the amortized estimate.
-    by_credit = acct_q['mode'] == 'cost' and _dec(upstream_credits) > 0 and acct_q['unit_credit_cost_od'] > 0
+    by_credit = official_market is None and acct_q['mode'] == 'cost' and _dec(upstream_credits) > 0 and acct_q['unit_credit_cost_od'] > 0
     meter = {
         'credits': None if upstream_credits is None else str(_dec(upstream_credits)),
         'unit_credit_cost_od': str(acct_q['unit_credit_cost_od']),
@@ -674,8 +747,11 @@ def calculate_request_billing(
             upstream_cost=(upstream_cost*factor).quantize(Decimal('0.00000001'))
             meter.update(basis='calibrated',factor=str(factor),samples=samples)
 
-    unified_map = platform_db.list_group_unified_prices(group_id)
-    u_row = unified_map.get(model_id) or unified_map.get(model_id.lower())
+    if official_market is not None and '_unified' in official_market:
+        u_row = official_market['_unified']
+    else:
+        unified_map = platform_db.list_group_unified_prices(group_id)
+        u_row = unified_map.get(model_id) or unified_map.get(model_id.lower())
     if u_row and u_row.get("enabled"):
         sale_rates = {
             "input_per_m": u_row["sale_input_per_m"],

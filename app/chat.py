@@ -24,7 +24,7 @@ from typing import Any, Iterator
 from urllib.parse import quote, urlsplit
 
 import httpx
-from . import usage as usage_meter
+from . import usage as usage_meter, openai_provider
 from cryptography.hazmat.primitives import hashes, padding as sym_padding, serialization
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -45,7 +45,10 @@ TRAE_CATALOG_INTL = APP_DIR / "trae_catalog_intl.json"
 _models_lock = threading.Lock()
 _qoder_busy: set[int] = set()
 _models_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+# Official rows always go through revision-checked reads; never expose them to legacy cache readers.
+_official_models_cache: dict[int, tuple[float, list[dict[str, Any]], str]] = {}
 _relay_routes_cache: dict[int, tuple[float, dict[str, list[str]], tuple[tuple[str, Any], ...]]] = {}
+_models_generation: dict[int, int] = {}
 MODELS_TTL = 600
 _job_transport = contextvars.ContextVar("odai_model_job_transport", default=None)
 
@@ -1951,16 +1954,62 @@ _EXTRA_CHAT_APPS = frozenset({
 })
 
 
+def cached_official_catalog(account_id: int) -> tuple[str, list[dict[str, Any]]] | None:
+    """Return one verified snapshot, including a successful but empty list."""
+    with _models_lock:
+        cached = _official_models_cache.get(account_id)
+    if cached is None or not 0 <= time.time() - cached[0] < MODELS_TTL:
+        return None
+    # SQLite access must stay outside the in-process cache lock. Other workers do
+    # not see invalidate_models(), but they do see the committed key revision.
+    if db.official_credential_revision(account_id) != cached[2]:
+        return None
+    return cached[2], cached[1]
+
+
+def _fetch_official_models(account_id: int, secret: dict[str, Any], generation: int,
+                           starting_cache: tuple[float, list[dict[str, Any]], str] | None) -> list[dict[str, Any]]:
+    revision = secret.get("_official_revision")
+    if not revision:
+        raise ChatError("OpenAI 官方凭据不可用", details={"status_code": 503, "code": "credential_unavailable"})
+    try:
+        models = [dict(row, _official_openai=True) for row in openai_provider.list_models(secret["credential"])]
+    except openai_provider.OpenAIError as exc:
+        with _models_lock:
+            if generation == _models_generation.get(account_id, 0):
+                latest = _official_models_cache.get(account_id)
+                if latest is starting_cache and latest and latest[2] == revision:
+                    _official_models_cache.pop(account_id, None)
+        raise ChatError(str(exc), details={"status_code": exc.status_code, "code": exc.code}) from None
+    current = db.official_credential_revision(account_id)
+    with _models_lock:
+        latest = _official_models_cache.get(account_id)
+        if (current != revision or generation != _models_generation.get(account_id, 0)
+                or (latest is not None and latest is not starting_cache and latest[2] != revision)):
+            raise ChatError("OpenAI 凭据已变更，请重新读取模型",
+                            details={"status_code": 503, "code": "catalog_unavailable"})
+        _official_models_cache[account_id] = (time.time(), models, revision)
+    return models
+
+
 def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[dict[str, Any]]:
     now = time.time()
     with _models_lock:
+        generation = _models_generation.get(account_id, 0)
+        starting_cache = _official_models_cache.get(account_id)
         cached = _models_cache.get(account_id)
         if cached and not force and now - cached[0] < MODELS_TTL:
             return cached[1]
+    if starting_cache is not None and not force:
+        official = cached_official_catalog(account_id)
+        if official is not None:
+            return official[1]
     secret = db.get_account_secret(account_id)
     if secret is None:
         raise ChatError("账户不存在")
     app = secret["app"]
+    if app == db.OPENAI_APP:
+        return _fetch_official_models(account_id, secret, generation, starting_cache)
     credential = secret["credential"]
     profile = {**(secret.get("profile") or {}), "_account_id": account_id}
     settings = db.load_settings()
@@ -2038,6 +2087,15 @@ def chat_stream_for_account_messages(
         yield from _zcode_chat_stream(app, credential, profile, settings, model, messages, max_tokens=(options or {}).get("max_tokens"))
     elif app in _EXTRA_CHAT_APPS:
         yield from _extra_chat_stream(app, credential, profile, model, messages, max_tokens=(options or {}).get("max_tokens"))
+    elif app == 'openai':
+        from . import gateway_protocols as proto
+        options = dict(options or {})
+        args = {k: options[k] for k in ("max_tokens","temperature","top_p","tools","tool_choice","stop") if k in options}
+        req = proto.CanonicalRequest("openai", model, messages, stream=True, **args)
+        try:
+            yield from openai_provider.panel_stream(req, credential)
+        except openai_provider.OpenAIError as exc:
+            raise ChatError(str(exc), details={'status_code': exc.status_code, 'code': exc.code}) from None
     elif app in db.RELAY_APPS:
         yield from _relay_chat_stream(app, credential, profile, settings, model, messages, options)
     else:
@@ -2054,7 +2112,9 @@ def chat_stream_for_account(
 
 def invalidate_models(account_id: int) -> None:
     with _models_lock:
+        _models_generation[account_id] = _models_generation.get(account_id, 0) + 1
         _models_cache.pop(account_id, None)
+        _official_models_cache.pop(account_id, None)
         _relay_routes_cache.pop(account_id, None)
 
 

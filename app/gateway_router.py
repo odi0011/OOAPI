@@ -303,12 +303,35 @@ def select_candidates(
     confirmed, unknown, oversized, incompatible = [], [], [], []
     input_errors = []
     missing_directory = False
+    unpriced_official = False
+    disabled_official = False
+    official_billings = None
     for m in members:
+        if m['app'] == 'openai' and not db.official_keys_enabled():
+            disabled_official = True
+            if trace is not None:
+                trace.append(dict(account=m['account_id'], reason="OpenAI 官方接入未启用"))
+            continue
+        if m['app'] == 'openai' and scope and scope[0] not in ('openai', 'openai_responses'):
+            incompatible.append("OpenAI 官方接入仅支持 Chat Completions 和 Responses")
+            continue
         if not target_model:
+            if m['app'] == 'openai':
+                incompatible.append("OpenAI 官方接入需要明确指定模型")
+                continue
             confirmed.append(m)
             continue
         aid = m['account_id']
-        if not m.get('model_routes') and chat.cached_model_ids(aid) is None:
+        revision = None
+        if m['app'] == 'openai':
+            snapshot = pricing.official_member_catalog(m)
+            if snapshot is None:
+                missing_directory = True
+                if trace is not None:
+                    trace.append(dict(account=aid, reason="官方项目模型目录不可用"))
+                continue
+            revision, cmap = snapshot
+        elif not m.get('model_routes') and chat.cached_model_ids(aid) is None:
             # Public aliases on IDE channels are not necessarily native IDs.
             if m["app"] not in db.RELAY_APPS:
                 missing_directory = True
@@ -317,13 +340,25 @@ def select_candidates(
                 continue
             unknown.append(m)
             continue
-        cmap = pricing.member_catalog(m)
+        else:
+            cmap = pricing.member_catalog(m)
         meta = cmap.get(raw_model) or next((v for k,v in cmap.items() if k.lower() == target_model), None)
         if not meta:
             continue
         for variant in (meta.get('_variants') or [meta]):
             native_id = variant['_native']
             cand = dict(m)
+            if m["app"] == "openai":
+                if official_billings is None:
+                    official_billings = platform_db.list_account_billings()
+                market = pricing.official_market_price(native_id, raw_model, official_billings.get(aid) or {})
+                if market is None:
+                    unpriced_official = True
+                    if trace is not None:
+                        trace.append(dict(account=aid, reason="官方模型原生费率未配置"))
+                    continue
+                cand["_official_market"] = market
+                cand["_official_revision"] = revision
             if m["app"] in chat.WB_APPS and options is not None:
                 current = chat.wb_cached_meta(aid, native_id)
                 try:
@@ -383,9 +418,14 @@ def select_candidates(
             message = f"没有变体可满足请求长度（估算输入 {input_estimate}，请求输出 {output_limit}），请降低输出上限或在客户端缩短上下文"
         raise GatewayError(message, status_code=400, code="context_length_exceeded")
     if not confirmed and not unknown:
+        if unpriced_official:
+            raise GatewayError("官方模型未配置有效的原生费率，本次未发起请求",
+                               status_code=503, code="pricing_unavailable")
         if missing_directory:
             raise GatewayError("模型目录尚未就绪，无法确认上游模型 ID，请稍后重试",
                                status_code=503, code="catalog_unavailable")
+        if disabled_official and all(m['app'] == 'openai' for m in members):
+            raise GatewayError("OpenAI 官方接入未启用", status_code=503, code="provider_disabled")
         raise GatewayError('分组内没有支持该模型的账户', status_code=404, code='model_not_found')
     def note(member, reason):
         if trace is not None:
@@ -476,6 +516,9 @@ def select_candidates(
     unified_map = platform_db.list_group_unified_prices(group_id) if raw_model else {}
     u_row = unified_map.get(raw_model) or unified_map.get(target_model)
     is_unified = bool(u_row and u_row.get("enabled"))
+    for candidate, _ in pool:
+        if '_official_market' in candidate:
+            candidate['_official_market']['_unified'] = dict(u_row) if is_unified else None
     from . import route_modes
     mode = (key_prefs or {}).get(raw_model) or (key_prefs or {}).get(target_model)
     if mode not in gateway_db.ROUTE_MODES:
@@ -484,13 +527,13 @@ def select_candidates(
     ranks = {}
     if raw_model and (mode or strat not in ("lowest_latency","priority","weighted_rr")):
         billings = platform_db.list_account_billings()
-        market = pricing.resolve_model_price(raw_model)
+        market = pricing.resolve_model_price(raw_model) if any(m['app'] != 'openai' for m, _ in pool) else None
         samples = route_modes.samples(group_id) if mode else {}
         for m, h in pool:
             aid = m["account_id"]
             native = m.get("upstream_model")
             q = pricing.compute_account_model_pricing(aid, raw_model,
-                billing=billings.get(aid, platform_db.DEFAULT_ACCOUNT_BILLING), market=market,
+                billing=billings.get(aid, platform_db.DEFAULT_ACCOUNT_BILLING), market=m.get("_official_market") or market,
                 credit_multiplier=m.get('_multiplier'))
             metrics[(aid, native)] = q["composite_cost" if is_unified else "composite_sale"]
             if mode:

@@ -26,9 +26,10 @@ import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from . import codebuddy_proxy, relay_http
-from .db import NEWAPI_FAMILY_APPS, RELAY_APPS, TZ
+from .db import NEWAPI_FAMILY_APPS, OPENAI_API_BASE, OPENAI_APP, RELAY_APPS, TZ
 
 APP_ORDER = (
+    OPENAI_APP,
     "workbuddy",
     "workbuddy_ai",
     "codebuddy_ai",
@@ -61,6 +62,13 @@ APP_ORDER = (
 )
 
 APPS: dict[str, dict[str, Any]] = {
+    OPENAI_APP: {
+        "id": OPENAI_APP, "name": "OpenAI 官方 API", "short": "OpenAI",
+        "region": "官方", "badge": "OA", "icon": "",
+        "credential_placeholder": "官方项目 API Key",
+        "device_id": False, "login_mode": "api_key", "base_url": OPENAI_API_BASE,
+        "checkin_supported": False, "test_supported": False,
+    },
     "workbuddy": {
         "id": "workbuddy",
         "short": "WorkBuddy",
@@ -719,6 +727,8 @@ def parse_credential(
     """解析用户输入，返回 (存储用凭据, 用于展示的档案)。失败抛 ValueError。"""
     if app not in APPS:
         raise ValueError("不支持的应用")
+    if app == OPENAI_APP:
+        raise ValueError("请通过官方 API Key 专用表单添加")
     text = (raw or "").strip()
     if not text:
         raise ValueError("请填写凭据")
@@ -2590,6 +2600,8 @@ def _relay_base(credential: dict[str, Any]) -> str:
 
 def relay_has_session(app: str, credential: dict[str, Any]) -> bool:
     """Whether a relay account has a logged-in web session (required for check-in)."""
+    if app == OPENAI_APP:
+        return False
     if app in NEWAPI_FAMILY_APPS:
         return bool(_clean_str(credential.get("cookie")) or _clean_str(credential.get("token")))
     if app == "voapi":
@@ -4741,6 +4753,8 @@ def _voapi_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> dict[
 def read_balance(account: dict[str, Any], proxy: str | None) -> dict[str, Any]:
     """Read account metadata without claiming rewards or recording a synthetic test."""
     app = account["app"]
+    if app == OPENAI_APP:
+        return {}  # Project keys do not expose a wallet or transferable credit balance.
     credential = account["credential"]
     profile = account["profile"]
     context = set_http_context(proxy, 10, None, {})
@@ -4839,6 +4853,8 @@ def run_provider(
     timeout: float | None = None,
     metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if app == OPENAI_APP:
+        return _outcome("info", "UNSUPPORTED", "官方项目 Key 不支持签到或此类自动测试", {})
     tokens = set_http_context(proxy, timeout, progress, metrics if metrics is not None else {})
     try:
         if app in RELAY_APPS and not relay_has_session(app, credential):

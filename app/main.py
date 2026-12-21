@@ -17,6 +17,8 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -126,6 +128,56 @@ class AccountPatch(BaseModel):
     proxy_id: str | None = None
     proxy_mode: str | None = None
     proxy_url: str | None = None
+
+
+
+
+# Account forms accept secrets even when the request is invalid. Pydantic's
+# input, context, messages or nested locations can include submitted data.
+_ACCOUNT_FORM_SCHEMAS = {
+    ("POST", "/api/accounts"): AccountCreate,
+    ("PATCH", "/api/accounts/{account_id}"): AccountPatch,
+}
+_ACCOUNT_FORM_ERRORS = {
+    "missing": "Field required",
+    "string_type": "Input should be a valid string",
+    "string_too_short": "String is too short",
+    "string_too_long": "String is too long",
+    "dict_type": "Input should be a valid dictionary",
+    "bool_type": "Input should be a valid boolean",
+    "bool_parsing": "Input should be a valid boolean",
+    "int_type": "Input should be a valid integer",
+    "int_parsing": "Input should be a valid integer",
+    "int_parsing_size": "Input should be a valid integer",
+    "int_from_float": "Input should be a valid integer",
+    "json_invalid": "Invalid JSON",
+    "model_attributes_type": "Input should be a valid object",
+    "model_type": "Input should be a valid object",
+}
+
+
+@app.exception_handler(RequestValidationError)
+async def _redact_account_form_validation(request: Request, exc: RequestValidationError):
+    route = request.scope.get("route")
+    schema = _ACCOUNT_FORM_SCHEMAS.get((request.method, getattr(route, "path", None)))
+    if schema is None:
+        return await request_validation_exception_handler(request, exc)
+    detail = []
+    for error in exc.errors():
+        code = error.get("type")
+        if code not in _ACCOUNT_FORM_ERRORS:
+            code = "value_error"
+        location = error.get("loc") or ()
+        loc = ["body"]
+        if len(location) >= 2:
+            if location[0] == "body" and isinstance(location[1], str) and location[1] in schema.model_fields:
+                loc = ["body", location[1]]
+            elif code == "json_invalid" and location[0] == "body" and type(location[1]) is int:
+                loc = ["body", location[1]]
+            elif schema is AccountPatch and location[:2] == ("path", "account_id"):
+                loc = ["path", "account_id"]
+        detail.append({"loc": loc, "type": code, "msg": _ACCOUNT_FORM_ERRORS.get(code, "Invalid value")})
+    return JSONResponse({"detail": detail}, status_code=422)
 
 
 def _require_new_proxy(app_id, proxy_id):
@@ -409,6 +461,7 @@ def api_update_user(
 
 
 CHAT_SUPPORTED_APPS: set[str] = {
+    db.OPENAI_APP,
     "workbuddy", "workbuddy_ai", "codebuddy_ai",
     "qoder", "qoder_global",
     "trae", "trae_global",
@@ -422,8 +475,19 @@ CHAT_SUPPORTED_APPS: set[str] = {
 }
 
 
-def _apps_meta() -> list[dict[str, Any]]:
-    return [{**providers.APPS[app_id], "chat_supported": app_id in CHAT_SUPPORTED_APPS} for app_id in providers.APP_ORDER]
+def _official_entry_enabled(request: Request | None, user: dict[str, Any] | None) -> bool:
+    # Use the server-resolved scheme, never parse a client-supplied forwarding header here.
+    return bool(request and user and user.get("role") == "superadmin"
+                and request.scope.get("scheme") == "https" and db.official_keys_enabled())
+
+
+def _apps_meta(request: Request | None = None, user: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    apps = [{**providers.APPS[app_id], "chat_supported": app_id in CHAT_SUPPORTED_APPS}
+            for app_id in providers.APP_ORDER]
+    for meta in apps:
+        if meta["id"] == db.OPENAI_APP:
+            meta["credential_entry_enabled"] = _official_entry_enabled(request, user)
+    return apps
 
 
 def _history_view(data, user):
@@ -450,8 +514,10 @@ def _mask_account(account, user):
             profile.pop(field, None)
 
 
-def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
+def _overview(user: dict[str, Any] | None = None, request: Request | None = None) -> dict[str, Any]:
     accounts = db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"), applicant=user and user["id"])
+    if not user or user.get("role") != "superadmin":
+        accounts = [account for account in accounts if account["app"] != db.OPENAI_APP]
     settings = db.load_settings()
     today = db.today_str()
     usage_today = gateway_db.account_usage_today(today)
@@ -520,7 +586,7 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
                 group = card_groups.setdefault(gid, {"id":gid, "name":name, "description":description, "visibility":visibility, "ids":[]})
                 group["ids"].append(aid)
     return {
-        "apps": _apps_meta(),
+        "apps": _apps_meta(request, user),
         "card_groups": list(card_groups.values()),
         "accounts": accounts,
         "settings": exposed_settings,
@@ -535,8 +601,8 @@ def _overview(user: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 @app.get("/api/overview")
-def api_overview(user: dict[str, Any] = Depends(auth.require_permission("accounts:read"))) -> dict[str, Any]:
-    return _overview(user)
+def api_overview(request: Request, user: dict[str, Any] = Depends(auth.require_permission("accounts:read"))) -> dict[str, Any]:
+    return _overview(user, request)
 
 
 @app.post("/api/accounts/{account_id}/resume-model")
@@ -561,8 +627,13 @@ def resume_model(account_id: int, body: dict = Body(...), user=Depends(auth.get_
 def _account_access(account_id: int, user=Depends(auth.get_current_user)):
     if user["role"] != "superadmin":
         with db.db() as conn:
-            if conn.execute("SELECT 1 FROM accounts WHERE id=? AND pending_by IS NOT NULL",(account_id,)).fetchone():
+            row = conn.execute("SELECT app, pending_by FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if row and row["pending_by"] is not None:
                 raise HTTPException(404, "账户不存在")
+            if row and row["app"] == db.OPENAI_APP:
+                # Gateway group permissions, billing and quotas apply at /v1. Non-admins
+                # must not be able to call this managed upstream through diagnostics.
+                raise HTTPException(403, "官方上游账户只允许超管管理")
 
 
 @app.get("/api/accounts/{account_id}", dependencies=[Depends(_account_access)])
@@ -710,7 +781,7 @@ def _chat_sse(account_id: int, body: ChatBody):
             endpoint = chat.compact_endpoint(app_id, body.protocol)
         elif gateway_compact:
             endpoint = "/v1/responses/compact (网关智能压缩)"
-        elif app_id in db.RELAY_APPS:
+        elif app_id in db.RELAY_APPS or app_id == db.OPENAI_APP:
             endpoint = "/v1/chat/completions"
         elif app_id in ("qoder", "qoder_global"):
             endpoint = "/algo/api/v2/service/pro/sse/agent_chat_generation"
@@ -857,9 +928,28 @@ def approve_account(account_id: int, user=Depends(auth.get_current_user)):
     return {"ok": True}
 
 
+def _official_account_input(body: AccountCreate | AccountPatch, user: dict[str, Any]) -> None:
+    if user.get("role") != "superadmin":
+        raise HTTPException(403, "仅超管可管理官方项目 API Key")
+    for field in ("credential", "base_url", "device_id", "extra_headers", "proxy_id", "proxy_mode", "proxy_url"):
+        if getattr(body, field, None) is not None:
+            raise _input_error("官方 API 仅接受项目 Key，地址固定且不可覆盖请求参数", field)
+
+
+def _official_secret(request: Request, user: dict[str, Any], raw: str | None) -> dict[str, str]:
+    if not _official_entry_enabled(request, user):
+        raise HTTPException(403, "请先配置可信 HTTPS 管理入口并启用官方 Key 保险库")
+    key = (raw or "").strip()
+    if (not key.startswith("sk-") or key.startswith("sk-admin-") or len(key) <= 3 or len(key) > 2048
+            or not key.isascii() or not all(ch.isalnum() or ch in "-_" for ch in key)):
+        raise _input_error("请输入有效格式的项目 API Key，而非管理密钥或订阅凭据", "api_key")
+    return {"api_key": key, "base_url": db.OPENAI_API_BASE}
+
+
 @app.post("/api/accounts")
 def api_create_account(
     body: AccountCreate,
+    request: Request,
     _user: dict[str, Any] = Depends(_submission_user),
 ) -> dict[str, Any]:
     if (body.proxy_url or body.proxy_mode == 'custom') and not auth.has_permission(_user, 'settings:manage'):
@@ -876,7 +966,11 @@ def api_create_account(
     relay = app_id in db.RELAY_APPS
     raw_key = (body.api_key or "").strip()
     key_only = relay and (body.api_key is not None or not body.credential)
-    if key_only:
+    if app_id == db.OPENAI_APP:
+        _official_account_input(body, _user)
+        credential = _official_secret(request, _user, raw_key)
+        profile = {"base_url": db.OPENAI_API_BASE}
+    elif key_only:
         try:
             validated = chat.validate_relay_key(app_id, body.base_url or "", raw_key, body.extra_headers)
         except chat.ChatError as exc:
@@ -910,6 +1004,7 @@ def api_create_account(
 def api_update_account(
     account_id: int,
     body: AccountPatch,
+    request: Request,
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
 ) -> dict[str, Any]:
     if (body.proxy_url or body.proxy_mode == 'custom') and not auth.has_permission(_user, 'settings:manage'):
@@ -929,7 +1024,14 @@ def api_update_account(
     old_credential = existing.get("credential") or {}
     old_profile = existing.get("profile") or {}
     app_id = existing["app"]
-    if body.credential is not None and body.credential.strip():
+    if app_id == db.OPENAI_APP:
+        _official_account_input(body, _user)
+        if body.enabled_test or body.enabled_checkin or body.rules is not None:
+            raise _input_error("官方 API 不支持自动签到或此类自动测试", "rules")
+        if body.api_key and body.api_key.strip():
+            credential = _official_secret(request, _user, body.api_key)
+            profile = {"base_url": db.OPENAI_API_BASE}
+    elif body.credential is not None and body.credential.strip():
         try:
             credential, profile = providers.parse_credential(
                 app_id,
@@ -1207,7 +1309,8 @@ def api_run_all(
 ) -> dict[str, Any]:
     if body.kind not in ("test", "checkin"):
         raise HTTPException(status_code=400, detail="任务类型只能是 test 或 checkin")
-    ids = db.all_account_ids()
+    # A "run all" status/check-in operation must not accidentally spend project funds.
+    ids = db.all_account_ids(exclude_managed_official=True)
     if body.kind == "checkin":
         checkable: list[int] = []
         for aid in ids:
@@ -1228,6 +1331,8 @@ def api_login_start(
     _require_new_proxy(app_id, body.proxy_id)
     if app_id not in providers.APPS:
         raise HTTPException(status_code=400, detail="不支持的应用")
+    if app_id == db.OPENAI_APP:
+        raise HTTPException(400, "官方 API 不支持账号订阅登录，请使用项目 API Key")
     if providers.APPS[app_id].get("login_mode") == "relay":
         raise HTTPException(status_code=400, detail="中转站请使用 API Key 添加或账号密码登录")
     if providers.APPS[app_id].get("login_mode") == "manual":
@@ -1609,7 +1714,8 @@ def api_pricing_adapters(
     _user: dict[str, Any] = Depends(auth.require_permission('settings:manage')),
 ) -> dict[str, Any]:
     all_accounts = db.list_accounts()
-    accounts = [{k: a[k] for k in ('id', 'name', 'app')} for a in all_accounts]
+    accounts = [{k: a[k] for k in ('id', 'name', 'app')} for a in all_accounts
+                if a['app'] != db.OPENAI_APP or (_user.get("role") == "superadmin" and db.official_keys_enabled())]
     if refresh and accounts:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -1621,9 +1727,14 @@ def api_pricing_adapters(
 
         with ThreadPoolExecutor(max_workers=min(6, len(accounts))) as pool:
             list(pool.map(_load, [a['id'] for a in accounts]))
-    account_ids = {a['id'] for a in accounts}
+    legacy_ids = {a["id"] for a in accounts if a["app"] != db.OPENAI_APP}
     with chat._models_lock:
-        cached = {aid: list(row[1]) for aid, row in chat._models_cache.items() if aid in account_ids}
+        cached = {aid: list(row[1]) for aid, row in chat._models_cache.items() if aid in legacy_ids}
+    for a in accounts:
+        if a["app"] == db.OPENAI_APP:
+            snapshot = chat.cached_official_catalog(a["id"])
+            if snapshot is not None:
+                cached[a["id"]] = snapshot[1]
     # Route mappings stay visible even right after a restart, before any directory warm-up.
     routes: dict[int, dict[str, str]] = {}
     for group in gateway_db.list_groups(is_superadmin=True):
@@ -1846,7 +1957,11 @@ def group_cards(user: dict = Depends(auth.require_permission("keys:manage"))):
         if k not in catalogs:
             catalogs[k] = list(pricing.member_catalog(dict(account_id=k[0], app=r["app"],
                 model_routes=model_registry.public_routes(json.loads(k[1])))))
-        if not json.loads(k[1]) and not chat.wb_catalog_fresh(k[0]):
+        if r["app"] == db.OPENAI_APP:
+            needs_directory = db.official_keys_enabled() and not pricing.official_catalog_fresh(k[0])
+        else:
+            needs_directory = not json.loads(k[1]) and not chat.wb_catalog_fresh(k[0])
+        if needs_directory:
             if _card_retry.get(k[0], 0) > time.monotonic():
                 cards[gid]["failed"] = True
             else:

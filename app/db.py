@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 import os
 import re
@@ -49,6 +50,69 @@ NEWAPI_FAMILY_APPS = (
     "shellapi",
 )
 RELAY_APPS = (*NEWAPI_FAMILY_APPS, "voapi", "sub2api")
+OPENAI_APP = "openai"
+OPENAI_API_BASE = "https://api.openai.com/v1"
+
+
+def _official_vault():
+    """Deployment-owned key; never generated implicitly or stored beside the SQLite file."""
+    from cryptography.fernet import Fernet
+    value = os.environ.get("ODAI_OPENAI_CREDENTIAL_KEY", "")
+    if not value:
+        return None
+    try:
+        return Fernet(value.encode("ascii"))
+    except (ValueError, TypeError, UnicodeError):
+        return None
+
+
+def official_keys_enabled() -> bool:
+    return os.environ.get("ODAI_OPENAI_KEY_ENABLED") == "1" and _official_vault() is not None
+
+
+def _stored_credentials(app: str, credential: dict[str, Any]) -> str:
+    if app == OPENAI_APP:
+        vault = _official_vault()
+        key = credential.get("api_key")
+        if not official_keys_enabled() or vault is None:
+            raise ValueError("官方 Key 保险库未启用")
+        if not isinstance(key, str) or not key.isascii() or not key:
+            raise ValueError("缺少官方项目 API Key")
+        credential = {"base_url": OPENAI_API_BASE,
+                      "official_key_v1": vault.encrypt(key.encode("ascii")).decode("ascii")}
+    return json.dumps(credential, ensure_ascii=False)
+
+
+def _official_credential_revision(stored: Any) -> str | None:
+    """An internal version of the randomized ciphertext, never a digest of the key."""
+    token = stored.get("official_key_v1") if isinstance(stored, dict) else None
+    if not isinstance(token, str) or not token or not token.isascii():
+        return None
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def official_credential_revision(account_id: int) -> str | None:
+    """Read committed state shared by workers without decrypting or returning a secret."""
+    if not official_keys_enabled():
+        return None
+    with db() as conn:
+        row = conn.execute("SELECT credential FROM accounts WHERE id=? AND app=?", (account_id, OPENAI_APP)).fetchone()
+    return _official_credential_revision(_json_loads(row["credential"], {})) if row else None
+
+
+def _official_runtime_credentials(stored: dict[str, Any]) -> dict[str, Any]:
+    from cryptography.fernet import InvalidToken
+    runtime = {"base_url": OPENAI_API_BASE}
+    vault = _official_vault()
+    token = stored.get("official_key_v1") if isinstance(stored, dict) else None
+    if official_keys_enabled() and vault is not None and isinstance(token, str):
+        try:
+            runtime["api_key"] = vault.decrypt(token.encode("ascii")).decode("ascii")
+        except (InvalidToken, UnicodeError):
+            pass  # Locked or damaged envelope: never send a fallback credential.
+    return runtime
+
+
 LOCAL_PROXY = "http://127.0.0.1:10809"
 RULE_DEFAULTS = {"mode": "daily", "start": "00:00", "interval": 60, "weekdays": list(range(1, 8))}
 DEFAULT_PROMPT = "ciallo~"
@@ -903,6 +967,8 @@ def _token_hint(credential: dict[str, Any]) -> str:
 
 
 def relay_has_session(app: str, credential: dict[str, Any]) -> bool:
+    if app == OPENAI_APP:
+        return False
     if app in NEWAPI_FAMILY_APPS:
         return bool(credential.get("cookie") or credential.get("token"))
     if app == "voapi":
@@ -956,7 +1022,8 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
     key_multipliers = sorted({float(item["multiplier"]) for item in bound_keys
                               if isinstance(item.get("multiplier"), (int, float))
                               and not isinstance(item.get("multiplier"), bool)})
-    key_bound = bool(credential.get("api_key")) or bool(bound_keys)
+    key_bound = (bool(credential.get("official_key_v1")) if row["app"] == OPENAI_APP
+                 else bool(credential.get("api_key")) or bool(bound_keys))
     if not keys and key_bound:
         fallback_multiplier = credential.get("key_multiplier")
         if isinstance(fallback_multiplier, (int, float)) and not isinstance(fallback_multiplier, bool):
@@ -1036,6 +1103,13 @@ def get_account_secret(account_id: int) -> dict[str, Any] | None:
         if not row:
             return None
         credential = _json_loads(row["credential"], {})
+        internal = {}
+        if row["app"] == OPENAI_APP:
+            stored = credential
+            credential = _official_runtime_credentials(stored)
+            # Use the same database row as the decrypted credential, not a later lookup.
+            if credential.get("api_key"):
+                internal["_official_revision"] = _official_credential_revision(stored)
         profile = _json_loads(row["profile"], {})
         return {
             "id": row["id"],
@@ -1046,6 +1120,7 @@ def get_account_secret(account_id: int) -> dict[str, Any] | None:
             "rules": _json_loads(row["rules"], {}),
             "enabled_checkin": bool(row["enabled_checkin"]),
             "enabled_test": bool(row["enabled_test"]),
+            **internal,
         }
 
 
@@ -1079,16 +1154,17 @@ def create_account(
     ts = now_str()
     with db() as conn:
         cur = conn.execute(
-            "INSERT INTO accounts(app, name, credential, profile, created_at, updated_at, pending_by) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO accounts(app, name, credential, profile, created_at, updated_at, pending_by, enabled_checkin, enabled_test) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 app,
                 name,
-                json.dumps(credential, ensure_ascii=False),
+                _stored_credentials(app, credential),
                 json.dumps(profile, ensure_ascii=False),
                 ts,
                 ts,
                 applicant["id"] if applicant else None,
+                int(app != OPENAI_APP), int(app != OPENAI_APP),
             ),
         )
         if applicant:
@@ -1114,9 +1190,6 @@ def update_account(
     if name is not None:
         fields.append("name = ?")
         values.append(name)
-    if credential is not None:
-        fields.append("credential = ?")
-        values.append(json.dumps(credential, ensure_ascii=False))
     if profile is not None:
         fields.append("profile = ?")
         values.append(json.dumps(profile, ensure_ascii=False))
@@ -1126,12 +1199,17 @@ def update_account(
     if enabled_test is not None:
         fields.append("enabled_test = ?")
         values.append(1 if enabled_test else 0)
-    if not fields:
+    if not fields and credential is None:
         return
-    fields.append("updated_at = ?")
-    values.append(now_str())
-    values.append(account_id)
     with db() as conn:
+        if credential is not None:
+            row = conn.execute("SELECT app FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if not row:
+                return
+            fields.append("credential = ?")
+            values.append(_stored_credentials(row["app"], credential))
+        fields.append("updated_at = ?")
+        values.extend((now_str(), account_id))
         conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", values)
         if credential is not None:
             conn.execute("DELETE FROM model_backoff WHERE account_id=? AND result IN ('AUTH_EXPIRED','NO_ENTITLEMENT','FORBIDDEN')", (account_id,))
@@ -1221,9 +1299,10 @@ def recent_runs(account_ids: list[int], limit: int = 60) -> dict[int, list[dict[
         )][::-1] for aid in account_ids}
 
 
-def all_account_ids() -> list[int]:
+def all_account_ids(*, exclude_managed_official: bool = False) -> list[int]:
     with db() as conn:
-        rows = conn.execute("SELECT id FROM accounts WHERE pending_by IS NULL ORDER BY id ASC").fetchall()
+        rows = conn.execute("SELECT id FROM accounts WHERE pending_by IS NULL AND (NOT ? OR app != ?) ORDER BY id ASC",
+                            (exclude_managed_official, OPENAI_APP)).fetchall()
         return [int(row["id"]) for row in rows]
 
 
