@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, App as AntApp, Button, Col, Collapse, Empty, Flex, Form, Grid, Image,
-  Input, Modal, Row, Segmented, Spin, Typography,
+  Input, Modal, Row, Segmented, Select, Spin, Typography,
 } from 'antd';
 import { ArrowLeftOutlined, ExportOutlined, LoginOutlined, SearchOutlined } from '@ant-design/icons';
 import { AppIcon, AppLabel } from './shared';
 import RelayKeyTags from './RelayKeyTags';
+import OpenAIOfficialFields from './OpenAIOfficialFields';
+import { canEnterOpenAIKey, isLegacyRelay, isOfficialOpenAI, officialAccountPayload, pickerApps } from './openaiAccount.mjs';
 import { ProxySelect } from './proxyTags';
 import { api } from './api';
 
@@ -50,7 +52,9 @@ function emailError(value) {
   return text && (!EMAIL_RE.test(text) || /^\.|\.\.|\.@|\.\d+$/.test(text)) ? '邮箱格式不正确' : null;
 }
 
-function loginModeMeta(loginMode) {
+function loginModeMeta(app) {
+  if (isOfficialOpenAI(app)) return { label: '官方项目 Key', category: 'official', color: 'blue' };
+  const loginMode = app.login_mode;
   if (loginMode === 'qr') return { label: '一键扫码登录', category: 'oauth', color: 'blue' };
   if (loginMode === 'callback') return { label: '一键回调登录', category: 'oauth', color: 'cyan' };
   if (loginMode === 'relay') return { label: 'Key / 密码登录', category: 'relay', color: 'purple' };
@@ -156,12 +160,13 @@ function manualPayload(values, account, app) {
 
 function defaultModeForApp(item) {
   if (!item) return 'login';
+  if (isOfficialOpenAI(item)) return 'official';
   if (item.login_mode === 'relay') return 'relay-key';
   if (item.login_mode === 'manual') return 'manual';
   return 'login';
 }
 
-export default function AccountEditor({ apps, account, initialApp, proxies = [], onBack, onClose, onSaved }) {
+export default function AccountEditor({ apps, account, initialApp, proxies = [], isSuperadmin = false, onBack, onClose, onSaved }) {
   const { message } = AntApp.useApp();
   const startingApp = apps.find((item) => item.id === (account?.app || (initialApp === 'all' ? apps[0]?.id : initialApp))) || apps[0];
   const [step, setStep] = useState(() => (account ? 'configure' : 'pick'));
@@ -171,6 +176,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     : defaultModeForApp(startingApp)));
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('all');
+  const [showLegacy, setShowLegacy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [session, setSession] = useState(null);
   const [keyChoice, setKeyChoice] = useState(null);
@@ -178,27 +184,33 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   const [form] = Form.useForm();
   const { sm } = Grid.useBreakpoint();
   const app = apps.find((item) => item.id === appId) || startingApp;
-  const relay = app?.login_mode === 'relay';
+  const official = isOfficialOpenAI(app);
+  const secureBrowser = typeof window !== 'undefined' && window.location.protocol === 'https:' && window.isSecureContext === true;
+  const officialAllowed = isSuperadmin && canEnterOpenAIKey(app, typeof window === 'undefined' ? null : window);
+  const allowOfficialRename = Boolean(account && isSuperadmin);
+  const relay = !official && app?.login_mode === 'relay';
   const manualOnly = app?.login_mode === 'manual';
   const oauth = app?.login_mode === 'qr' || app?.login_mode === 'callback';
   const manual = mode === 'manual' || manualOnly;
   const relayKey = relay && mode === 'relay-key';
   const selectedProxy = Form.useWatch('proxy_id', form);
-  const needsProxy = !account && app?.region === '国际' && !session;
+  const needsProxy = !official && !account && app?.region === '国际' && !session;
   const finished = useRef(false);
   const carried = useRef(null);
   const savedRef = useRef(onSaved);
   savedRef.current = onSaved;
 
-  const filteredApps = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return apps.filter((item) => {
-      const meta = loginModeMeta(item.login_mode);
-      if (category !== 'all' && meta.category !== category) return false;
-      if (!q) return true;
-      return `${item.name} ${item.short} ${item.id} ${item.region}`.toLowerCase().includes(q);
-    });
-  }, [apps, search, category]);
+  const filteredApps = useMemo(() => pickerApps(apps, search, showLegacy)
+    .filter((item) => category === 'all' || loginModeMeta(item).category === category),
+    [apps, search, category, showLegacy]);
+  const legacyCount = apps.filter(isLegacyRelay).length;
+  const categoryOptions = [
+    { value: 'all', label: `全部 (${apps.length})` },
+    ...(apps.some(isOfficialOpenAI) ? [{ value: 'official', label: '官方 API' }] : []),
+    { value: 'oauth', label: '一键登录' },
+    { value: 'relay', label: '中转站' },
+    { value: 'manual', label: 'Cookie/凭据' },
+  ];
 
   function pickApp(id) {
     const next = apps.find((item) => item.id === id);
@@ -313,7 +325,14 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     if (busy) return;
     setBusy(true);
     try {
-      if (manual) {
+      if (official) {
+        const payload = officialAccountPayload(values, Boolean(account));
+        if (!officialAllowed && (!allowOfficialRename || payload.api_key)) throw new Error('当前管理入口不接收官方项目密钥');
+        const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
+          method: account ? 'PATCH' : 'POST', body: payload,
+        });
+        finish(result);
+      } else if (manual) {
         const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
           method: account ? 'PATCH' : 'POST', body: manualPayload(values, account, app),
         });
@@ -377,7 +396,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
 
   const canGoBack = (!account && (step === 'configure' || !!session)) || (Boolean(account) && Boolean(onBack));
   const waiting = session?.status === 'pending';
-  const primary = account ? '保存' : manual ? '添加账户' : relayKey ? '验证并添加' : relay ? '登录并导入' :
+  const primary = account ? '保存' : official ? '添加官方账户' : manual ? '添加账户' : relayKey ? '验证并添加' : relay ? '登录并导入' :
     session?.status === 'error' ? '重试' : session ? '导入' : '一键登录';
 
   const modalTitle = canGoBack ? (
@@ -406,7 +425,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
             {canGoBack ? '返回' : '取消'}
           </Button>
           {(!waiting || session.mode === 'callback') && (
-            <Button type="primary" loading={busy} disabled={needsProxy && !proxies.some(p=>p.id===selectedProxy)} onClick={form.submit}
+            <Button type="primary" loading={busy} disabled={(official && !officialAllowed && !allowOfficialRename) || (needsProxy && !proxies.some(p=>p.id===selectedProxy))} onClick={form.submit}
               icon={primary === '一键登录' && sm ? <LoginOutlined aria-hidden /> : undefined}>
               {primary}
             </Button>
@@ -425,22 +444,23 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
               onChange={(e) => setSearch(e.target.value)}
               style={{ flex: 1, minWidth: 200 }}
             />
-            <Segmented
-              aria-label="按登录方式筛选应用"
-              value={category}
-              onChange={setCategory}
-              options={[
-                { value: 'all', label: `全部 (${apps.length})` },
-                { value: 'oauth', label: '一键登录' },
-                { value: 'relay', label: '中转站' },
-                { value: 'manual', label: 'Cookie/凭据' },
-              ]}
-            />
+            {sm ? (
+              <Segmented aria-label="按登录方式筛选应用" value={category} onChange={setCategory} options={categoryOptions} />
+            ) : (
+              <Select aria-label="按登录方式筛选应用" value={category} onChange={setCategory}
+                options={categoryOptions} style={{ width: '100%' }} />
+            )}
           </Flex>
+          {!search.trim() && legacyCount > 0 && (category === 'all' || category === 'relay') && (
+            <Button type="link" size="small" style={{ alignSelf: 'flex-start', padding: 0 }}
+              aria-expanded={showLegacy} onClick={() => setShowLegacy((v) => !v)}>
+              {showLegacy ? '收起其他兼容中转' : `其他兼容中转（${legacyCount}）`}
+            </Button>
+          )}
           {filteredApps.length ? (
             <Row gutter={[8, 8]} role="list" aria-label="选择应用" className="app-picker">
               {filteredApps.map((item) => {
-                const meta = loginModeMeta(item.login_mode);
+                const meta = loginModeMeta(item);
                 return (
                   <Col key={item.id} xs={12} sm={8} role="listitem">
                     <Button block className="app-choice"
@@ -475,7 +495,8 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
           }}
           onFinish={submit} scrollToFirstError={{ focus: true }} 
           disabled={busy} preserve={false} requiredMark={false} autoComplete="off">
-          {session ? waiting ? <>
+          {official ? <OpenAIOfficialFields key={account?.id || appId} editing={Boolean(account)}
+            allowed={officialAllowed} canRename={allowOfficialRename} browserSecure={secureBrowser} validateKey={rule(keyError)} /> : session ? waiting ? <>
             <Flex vertical align="center" gap={12} className="authorization">
               <Image preview={false} src={`/api/login/${session.id}/qr.svg`} alt="授权二维码" width={180} height={180} />
               {session.user_code && (

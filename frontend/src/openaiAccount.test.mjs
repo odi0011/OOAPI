@@ -1,0 +1,33 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { canEnterOpenAIKey, isLegacyRelay, officialAccountPayload, pickerApps } from './openaiAccount.mjs';
+
+const official = { id: 'openai', name: 'OpenAI 官方', credential_entry_enabled: true, login_mode: 'api_key' };
+const https = { location: { protocol: 'https:' }, isSecureContext: true };
+test('official entry requires explicit server permission, HTTPS and a secure context', () => {
+  assert.ok(canEnterOpenAIKey(official, https));
+  for (const enabled of [false, undefined, 'false', 'true', 1]) {
+    assert.equal(canEnterOpenAIKey({ ...official, credential_entry_enabled: enabled }, https), false);
+  }
+  for (const browser of [null, { ...https, isSecureContext: false }, { ...https, location: { protocol: 'http:' } }]) {
+    assert.equal(canEnterOpenAIKey(official, browser), false);
+  }
+  assert.equal(canEnterOpenAIKey({ id: 'sub2api', credential_entry_enabled: true }, https), false);
+});
+test('official payload has an allowlist and an omitted edit key is never replaced', () => {
+  const values = { name: ' My project ', api_key: ' test-fixture-key ', base_url: 'https://invalid.example', proxy_id:'foreign', credential:'ignored', extra_headers:{ Ignore:'this' } };
+  assert.deepEqual(officialAccountPayload(values, false), { app:'openai', name:'My project', api_key:'test-fixture-key' });
+  assert.deepEqual(officialAccountPayload({ ...values, api_key:'  ' }, true), { name:'My project' });
+  assert.deepEqual(officialAccountPayload(values, true), { name:'My project', api_key:'test-fixture-key' });
+  assert.throws(() => officialAccountPayload({ name:'demo' }, false));
+  assert.throws(() => officialAccountPayload({ name:'  ', api_key:'test' }, false));
+});
+test('picker promotes two relay presets without modifying the registry; legacy is searchable', () => {
+  const registry=[{id:'workbuddy',login_mode:'callback'},{id:'voapi',login_mode:'relay'},{id:'newapi',login_mode:'relay'},{id:'oneapi',login_mode:'relay'},{id:'sub2api',login_mode:'relay'},official];
+  const before=registry.map(a=>a.id);
+  assert.deepEqual(pickerApps(registry,'',false).map(a=>a.id),['openai','sub2api','newapi','workbuddy']);
+  assert.equal(pickerApps(registry,' VoApi ',false)[0].id,'voapi');
+  assert.deepEqual(pickerApps(registry,'',true).slice(-2).map(a=>a.id),['voapi','oneapi']);
+  assert.deepEqual(registry.map(a=>a.id),before);
+  assert.equal(isLegacyRelay({ ...official, login_mode:'relay' }),false);
+});

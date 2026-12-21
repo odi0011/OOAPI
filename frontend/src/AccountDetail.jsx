@@ -114,7 +114,7 @@ export default function AccountDetail(props) {
   } = props;
   const { message } = AntApp.useApp();
   const [form] = Form.useForm();
-  const availableKinds = canUpdate ? (account.checkin_supported === false ? ['test'] : kinds) : [];
+  const availableKinds = canUpdate && account.app !== 'openai' ? (account.checkin_supported === false ? ['test'] : kinds) : [];
   const [initial] = useState(() => canUpdate ? initialRules(account, settings) : {});
   const [tab, setTab] = useState(() => (account.checkin_supported === false && initialTab === 'checkin'
     ? 'overview' : initialTab || 'overview'));
