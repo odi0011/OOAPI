@@ -1,0 +1,59 @@
+# OpenAI 官方 API：上线门禁与回退
+
+**状态：候选接入，默认关闭。** 以下是功能范围和上线条件，不表示已经发布或已通过真实 OpenAI、生产 TLS、恢复演练或计费对账验证。
+
+## 接入范围
+
+- 应用类型 `openai`（「OpenAI 官方 API」）与 New API、Sub2API 和兼容中转类型分开。只使用该账户所属的 OpenAI Platform 项目 API Key；ODAI 网关 Key 仍只用于客户调用 ODAI，不是 OpenAI 项目 Key。保存或更换凭据不会自动做生成测试。没有签到、余额接口或订阅额度换算。
+- 仅向 `https://api.openai.com/v1` 发送模型目录和生成请求：`GET /models`、`POST /chat/completions`、`POST /responses`。启用 TLS 校验，不跟随重定向，不继承环境代理，不收自定义地址、头或代理。管理用途的组织 Key、ChatGPT 密码、Cookie 和订阅令牌不得录入。
+- 支持无状态文本和调用方定义的函数工具，支持 JSON 与 SSE。ODAI 会重新组装下游事件；Responses 函数参数等到终态确认后才下发，不承诺逐帧或资源 ID 与官方一致。达到输出预算可返回明确的 `length` / `response.incomplete`；未完成工具参数不会作为可执行调用交付。不是完整 OpenAI API：不提供上游会话续接、存储、后台生成、托管工具、文件/图像、原生压缩、其他协议或多候选 Chat。请求显式 `store: false` 不等于 OpenAI 零数据保留承诺。
+- 官方路由以凭据对应项目实际可见且新鲜的目录为准；显式别名须命中真实模型。仅列出可见模型不等于已验证该模型的端点、能力、权限或峰值。使用原生模型已确认的标准费率（含输入、输出和缓存读取）或批准的显式覆盖；不套用通用未知费率或订阅换算。单组灰度优先使用独立官方组，不默认把现有中转流量、模型别名或用户 Key 改绑。
+
+- 官方生成的输出上限未指定时为 **2,048 Token**，最高 **8,192 Token**；更低的有效请求不被抬高，现有模型窗口限制仍然生效。按照**相同的实际输出上限**（含不可见推理 Token）和对实际请求序列化字节数、消息/工具开销作出的保守输入估算，一次性预留余额和 Key/分组限额；预留失败不发送生成请求。该输入估算不是提供方精确分词或账单保证，不适用于多模态等未支持用法。官方网关不会按已在客户端显示多少字符来续付预留。
+
+## 开启前必检
+
+1. **可信 HTTPS 管理入口。** 生产证书有效、浏览器与服务两端均验证 HTTPS、仅限超管。阻止公网和不可信邻居直达明文应用端口；遵循受信代理边界，入口丢弃客户端传入的转发头，再由经验证的入口提供可信协议信息。禁止在应用内直接把任意 `X-Forwarded-Proto: https` 当作 HTTPS。现有 `deploy/rolling.py` 的 Uvicorn worker 设置了 `proxy_headers=False`，所以仅在外面终止 TLS 再用 HTTP 转发**不能**让 ASGI `scheme` 成为 `https`。当前发布配置没有证明可信接入已就绪，必须先验收实际拓扑；用模拟凭据确认直连 HTTP、伪造转发头和普通角色禁止录入，真实可信 HTTPS 超管才可录入。未通过就保持关闭。
+2. **独立保险库与开关。** 只通过受控运维密钥存储为服务注入有效的 `ODAI_OPENAI_CREDENTIAL_KEY`（Fernet），与 OpenAI 项目 Key 不同；不要写进仓库、浏览器配置、镜像、聊天、日志或数据库。需要相同密钥的 worker 使用同一个受控版本。只有 `ODAI_OPENAI_KEY_ENABLED=1` 且保险库可用时才开启。缺失、非法或不匹配的保险库密钥应使官方接入不可用，不允许解密失败后找别的凭据转发。密钥只由超管经受信入口录入或更换；前端表单不回显旧值。对入口、反代、应用、监控与追踪验证不记录授权头、管理请求体、模型请求内容或秘密。
+3. **服务/数据恢复。** 确认生产实际 `SIGNIN_PANEL_DATA_DIR`，对活动 SQLite 使用在线备份或一致快照，不只复制 WAL 主文件。保留既有账号、分组、路由、账目和整个数据目录内的服务状态；保险库密钥在另一个受控位置具备恢复能力，不与数据库备份同包。先在隔离环境演练恢复、检查灰度及上一发布版本能否读取同一份副本。更换项目 Key 与轮换保险库密钥是不同操作；未验证现存密文迁移和恢复前，不直接替换保险库密钥。
+4. **滚动发布与真实接口门禁。** 用候选提交和对应构建产物在隔离 Linux 完成验证。对照 [滚动发布说明](README.md)：发布归档须有 `static/app/index.html`；有上一版资产时 `deploy/release.sh` 还检查发行包的 `requirements.txt` 与上一版兼容（脚本以 `cmp` 比较）。这次本地源码快照省略了 `requirements.txt`，原远端版本库跟踪该文件，功能补丁不修改它。已取得对照件 `qa-evidence/baseline-requirements.txt`（SHA-256：`92C4084FB8B0514DAF63CD33CC58952CF4ADB13F01D82D65186CEACBB2E7CA20`），它只用于核对，不应用于覆盖正式文件；在完整候选发行包中确保原依赖文件未变、构建资产已收录。一切通过后再单独确认生产发布、真实费用和验证凭据；先以一个限制权限/用量的自有项目及独立灰度组验证真实目录、两种协议、费用与尾帧，再决定扩量。不要用用户的生产余额或流量做演练。
+
+## 停用和回退
+
+- 首选隔离官方分组，禁用官方成员，使新请求不再选中；保留原有中转分组和账号，不删除历史和密文。验证新请求的候选路由和模型列表；已发出的请求可能仍在进行，应等待正常排空。若怀疑凭据泄露，按安全事件流程撤销/更换受影响的项目 Key，并审阅项目用量；不能只靠隐藏 UI。
+- 保持官方开关为关闭。当前滚动 supervisor 派生 worker 时传递自己的环境：编辑 service 环境再仅做普通 HUP reload **不会**让旧 supervisor 采用新环境。预先演练经过批准的停用方式，核实所有服务进程已接收状态；紧急时先隔离路由和必要的上游访问，不把 reload 当作已生效的停用。
+- 必须回退代码时，按发布流程滚动回到已确认兼容的上一提交，核对 active 和新 worker；等待旧 worker 正常排空，不常规重启或强制清请求。早期版本未必识别官方项：先在隔离数据库验证保留官方行回退的行为。普通代码回退不覆盖数据库、不迁移旧中转账号、不回滚真钱义务或账单；仅在确认数据损坏、验证备份并获批时按恢复流程处理。默认展示 New API、Sub2API 与「其他兼容中转」的变化是入口分组，不是账户迁移。详见 [中转应用清单](OPENAI-RELAY-INVENTORY.md)。
+
+## 隔离复验
+
+在一次性 Linux 候选检出中执行。激活与候选发行环境版本一致的隔离 Python 环境（含 `pytest`），准备 Node/npm 和前端锁文件。`baseline-requirements.txt` 记录的是最小版本约束，并非分辨率确定的环境锁；实际复验记录 Python、安装的依赖版本和 Node 版本。不要载入生产服务的环境文件；不给测试进程出站权限，只有依赖准备可使用批准的制品库。模版维护一条测试路径，而非生产发布指令：
+
+```sh
+export SIGNIN_PANEL_DATA_DIR="$(mktemp -d)"
+unset ODAI_OPENAI_KEY_ENABLED ODAI_OPENAI_CREDENTIAL_KEY OPENAI_API_KEY
+python -B -m pytest -q -p no:cacheprovider tests/test_openai_app_contract.py tests/test_openai_app_e2e.py tests/test_openai_app_protocol.py tests/test_openai_router_contract.py
+python -B -m pytest -q -p no:cacheprovider tests
+python -B qa-evidence/openai_provider_limits.py
+python -B deploy/check_rolling.py
+node --test frontend/src/openaiAccount.test.mjs frontend/test/*.test.mjs frontend/tests/*.test.mjs tests/*.test.mjs
+(cd frontend && npm ci && npm run build)
+git diff --check
+```
+
+公开网关端到端用 ASGI、临时 SQLite、实际路由和结算，替换上游 HTTP transport；不会向 OpenAI 发真实请求。滚动脚本自检用回环端口和自己的临时目录，不证明生产 HTTPS／systemd 配置。记录提交及构建产物、命令结果、失败用例和各环境范围。
+
+浏览器复验应打开**实际构建的前端**，仅拦截本地或 `.invalid` 的模拟请求，阻断所有真实出站。配套 Chromium CDP runner 是 QA 工件（不假设已经随仓库分发），准备支持全局 `WebSocket` 的 Node、兼容 Chromium 和该脚本后，在候选根目录运行：
+
+```sh
+QA_OUT="$(mktemp -d)"
+CHROME_PATH="$CHROMIUM" node "$OPENAI_UI_SMOKE_RUNNER" "$PWD/static/app" "$QA_OUT"
+```
+
+其中 `CHROMIUM` 和 `OPENAI_UI_SMOKE_RUNNER` 是本地 Chromium 可执行文件与 QA 工件 `ui-smoke.mjs` 的路径。没有工件时记录为未自动复验；手动等效检查：HTTP/关闭开关/普通角色下无 Key 输入；可信 HTTPS 超管才可新建或显式更换 Key，不回显旧 Key；只改名或取消轮换均不发送新凭据；没有隐式付费生成；旧中转可编辑；375px 无横向溢出。保存脱敏截图和控制台结果。CDP 模拟 HTTPS 不是生产 TLS 证明。
+
+## 故障定位与来源边界
+
+- 优先用 ODAI 请求 ID、时间、路由候选、应用类型、**真实模型 ID** 与状态码关联。`provider_disabled` 看开关/保险库；`catalog_unavailable` 看项目凭据、目录刷新及窗口；`model_not_found` 检查目录实有模型与别名交集；`pricing_unavailable` 先核对费率来源再调度。上游 `upstream_auth` / `upstream_permission`、`upstream_throttled`、`upstream_quota` 和 `upstream_interrupted` 不混为一类；缺上游终态的 SSE 不当作成功。诊断只记必要结构、计量和错误类别，不存凭据或模型请求原文，不通过新增回退绕过平台权限或限额。
+- 查账时区分预留的保守估算和官方实报（含明确报 0）；核对 `price_snapshot.route.steps[*].official_budget` 的请求值、有效值和预留金额，以及 `price_snapshot.usage_source` 和原生费率。输入或输出实报缺失时返回 `official_usage_unavailable`，实报超出预留预算时返回 `official_budget_mismatch`，不把估算当作成功结算，不自动重复请求。已发送内容的 SSE 会用失败事件结束。有部分实报就只保留已知部分；`official_usage_state=unknown` 下的数值 0 不代表没有上游费用。ODAI 日志与项目账单是不同证据，不根据兼容 URL、站点品牌或模型别名推断来源和项目权益。
+- ChatGPT 订阅和 API 计费相互独立；合格订阅若有 API 赠额，也是进入 API 组织另行使用。官方 **Sign in with ChatGPT** 的用户授权产品不等于共享网关：适用条款要求用户控制的运行环境并限制跨用户代用、池化和通用 API 转发。本候选没有订阅登录方式，不从其他中转项目复制非官方凭据流程。参考：[API 与 ChatGPT 计费](https://help.openai.com/en/articles/9039756-managing-billing-for-chatgpt-and-the-api-platform)、[项目与 Key 权限](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)、[Sign in with ChatGPT 条款 §1、§3.1](https://openai.com/policies/sign-in-with-chatgpt-terms/)。
+- 协议字段以官方文档为准：[Models](https://developers.openai.com/api/reference/resources/models/methods/list/)、[Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)、[Responses](https://developers.openai.com/api/reference/resources/responses/methods/create)。这些文档描述的是官方 API 能力，不是本站承诺完整透传。
