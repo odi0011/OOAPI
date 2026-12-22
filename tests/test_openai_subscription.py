@@ -1,0 +1,769 @@
+"""OpenAI ChatGPT subscription OAuth/import tests with synthetic secrets only."""
+import asyncio
+import base64
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+
+from app import auth, chat, db, gateway_db, gateway_protocols as proto, main, openai_provider, openai_subscription, platform_db
+
+
+def b64(value):
+    return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=").decode()
+
+
+def jwt(claims):
+    return b64({"alg": "none", "typ": "JWT"}) + "." + b64(claims) + ".sig"
+
+
+def access_token(account="acct_fixture", user="user_fixture", email="fixture@example.invalid",
+                 plan="plus", exp=None, offset=3600):
+    return jwt({
+        "email": email,
+        "exp": int(time.time()) + (offset if exp is None else exp),
+        "sub": user,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": account,
+            "chatgpt_user_id": user,
+            "chatgpt_plan_type": plan,
+        },
+    })
+
+
+def token_payload(account="acct_fixture", user="user_fixture", email="fixture@example.invalid",
+                  plan="plus", refresh="rt_fixture_secret", offset=3600):
+    return {
+        "access_token": access_token(account, user, email, plan, offset=offset),
+        "refresh_token": refresh,
+        "id_token": access_token(account, user, email, plan, offset=offset),
+        "expires_in": offset,
+        "token_type": "Bearer",
+    }
+
+
+def sse(value):
+    return ("data: " + json.dumps(value, separators=(",", ":")) + "\n\n").encode()
+
+
+class AsyncChunks(httpx.AsyncByteStream):
+    def __init__(self, content):
+        self.content = content
+
+    async def __aiter__(self):
+        yield self.content
+
+
+class SyncChunks(httpx.SyncByteStream):
+    def __init__(self, content):
+        self.content = content
+
+    def __iter__(self):
+        yield self.content
+
+
+class SubscriptionAPI(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(db, DATA_DIR=scratch, DB_PATH=scratch / "panel.db"))
+        self.enterContext(patch.object(chat, "_models_cache", {}))
+        self.enterContext(patch.object(chat, "_official_models_cache", {}))
+        self.enterContext(patch.dict(os.environ, {
+            "ODAI_OPENAI_KEY_ENABLED": "1",
+            "ODAI_OPENAI_CREDENTIAL_KEY": Fernet.generate_key().decode("ascii"),
+        }))
+        self.enterContext(patch.object(httpx.HTTPTransport, "handle_request",
+                                       side_effect=AssertionError("unexpected network")))
+        self.enterContext(patch.object(httpx.AsyncHTTPTransport, "handle_async_request",
+                                       side_effect=AssertionError("unexpected network")))
+        db.init_db()
+        gateway_db.ensure_tables()
+        platform_db.ensure_tables()
+        self.user = {"id": 10, "username": "fixture-admin", "role": "superadmin", "permissions": []}
+        self.enterContext(patch.dict(main.app.dependency_overrides, {auth.get_current_user: lambda: self.user}))
+        self.secure = TestClient(main.app, base_url="https://odai.test")
+        self.plain = TestClient(main.app, base_url="http://odai.test")
+        self.addCleanup(self.secure.close)
+        self.addCleanup(self.plain.close)
+
+    def start_login(self, client=None, **extra):
+        return (client or self.secure).post("/api/login/start", json={"app": "openai", **extra})
+
+    def test_login_start_is_gated_and_returns_fixed_oauth_url(self):
+        self.assertEqual(self.start_login(self.plain).status_code, 403)
+        with patch.dict(os.environ, {"ODAI_OPENAI_KEY_ENABLED": "0"}):
+            self.assertEqual(self.start_login().status_code, 403)
+        response = self.start_login(proxy_id="")
+        self.assertEqual(response.status_code, 200, response.text)
+        login = response.json()["login"]
+        self.assertEqual(login["mode"], "callback")
+        self.assertIn("callback_hint", login)
+        self.assertNotIn("verifier", login)
+        parsed = urlsplit(login["auth_url"])
+        self.assertEqual((parsed.scheme, parsed.netloc, parsed.path),
+                         ("https", "auth.openai.com", "/oauth/authorize"))
+        params = parse_qs(parsed.query)
+        self.assertEqual(params["client_id"], [openai_subscription.CLIENT_ID])
+        self.assertEqual(params["redirect_uri"], [openai_subscription.REDIRECT_URI])
+        self.assertEqual(params["scope"], [openai_subscription.SCOPES])
+        self.assertEqual(params["code_challenge_method"], ["S256"])
+        self.assertEqual(params["codex_cli_simplified_flow"], ["true"])
+        self.assertEqual(params["id_token_add_organizations"], ["true"])
+        self.assertGreaterEqual(len(params["state"][0]), 32)
+        self.assertGreaterEqual(len(params["code_challenge"][0]), 43)
+        sid = login["id"]
+        polled = self.secure.get(f"/api/login/{sid}")
+        self.assertEqual(polled.status_code, 200)
+        self.assertEqual(polled.json()["login"]["status"], "pending")
+
+    def test_login_callback_exchanges_code_and_never_echoes_or_stores_plaintext(self):
+        started = self.start_login().json()["login"]
+        state = parse_qs(urlsplit(started["auth_url"]).query)["state"][0]
+        payload = token_payload()
+        seen = []
+
+        def token_request(form, proxy, timeout=20.0):
+            seen.append(dict(form))
+            return payload
+
+        with patch.object(openai_subscription, "_token_request", side_effect=token_request):
+            wrong = self.secure.post(f"/api/login/{started['id']}/callback",
+                                     json={"callback_url": f"http://localhost:1455/auth/callback?code=c&state=wrong"})
+            self.assertEqual(wrong.status_code, 400)
+            self.assertEqual(seen, [])
+            callback = f"http://localhost:1455/auth/callback?code=code-fixture&state={state}"
+            response = self.secure.post(f"/api/login/{started['id']}/callback", json={"callback_url": callback})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()["login"]
+        self.assertEqual(result["status"], "success")
+        account = result["account"]
+        self.assertEqual(account["app"], "openai")
+        self.assertEqual(account["profile"]["official_auth_mode"], "chatgpt_oauth")
+        self.assertEqual(account["profile"]["email"], "fixture@example.invalid")
+        self.assertEqual(account["profile"]["plan_type"], "plus")
+        self.assertEqual(account["profile"]["uid"], "acct_fixture")
+        self.assertTrue(account["key_bound"])
+        self.assertEqual(seen[0]["grant_type"], "authorization_code")
+        self.assertEqual(seen[0]["code"], "code-fixture")
+        self.assertEqual(seen[0]["redirect_uri"], openai_subscription.REDIRECT_URI)
+        for secret in (payload["access_token"], payload["refresh_token"], payload["id_token"]):
+            self.assertNotIn(secret, response.text)
+        with db.db() as conn:
+            stored = conn.execute("select credential from accounts where id=?", (account["id"],)).fetchone()[0]
+        for secret in (payload["access_token"], payload["refresh_token"], payload["id_token"]):
+            self.assertNotIn(secret, stored)
+        self.assertIn("official_oauth_v1", stored)
+        self.assertNotIn("official_key_v1", stored)
+        secret = db.get_account_secret(account["id"])
+        self.assertEqual(secret["credential"]["auth_mode"], "chatgpt_oauth")
+        self.assertEqual(secret["credential"]["refresh_token"], "rt_fixture_secret")
+        self.assertEqual(secret["credential"]["access_token"], payload["access_token"])
+        self.assertTrue(secret["_official_revision"])
+        self.assertTrue(secret["_official_credential_id"])
+
+        # Re-authorizing the same ChatGPT account updates the existing row and replaces the revision.
+        revision = secret["_official_revision"]
+        started2 = self.start_login().json()["login"]
+        state2 = parse_qs(urlsplit(started2["auth_url"]).query)["state"][0]
+        with patch.object(openai_subscription, "_token_request", return_value=payload):
+            again = self.secure.post(f"/api/login/{started2['id']}/callback", json={
+                "callback_url": f"http://localhost:1455/auth/callback?code=code-2&state={state2}"
+            })
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertTrue(again.json()["login"]["updated"])
+        self.assertEqual(len([a for a in db.list_accounts() if a["app"] == "openai"]), 1)
+        self.assertNotEqual(db.official_credential_revision(account["id"]), revision)
+
+    def test_login_start_can_refresh_existing_account_and_rejects_identity_mismatch(self):
+        created = self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "Existing sub", "credential": token_payload()["access_token"],
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        aid = created.json()["account"]["id"]
+        started = self.start_login(account_id=aid).json()["login"]
+        state = parse_qs(urlsplit(started["auth_url"]).query)["state"][0]
+        with patch.object(openai_subscription, "_token_request", return_value=token_payload(account="acct_other")):
+            mismatch = self.secure.post(f"/api/login/{started['id']}/callback", json={
+                "callback_url": f"http://localhost:1455/auth/callback?code=code&state={state}"
+            })
+        self.assertEqual(mismatch.status_code, 400)
+        self.assertIn("不一致", mismatch.json()["detail"])
+        started2 = self.start_login(account_id=aid, name="Renamed sub").json()["login"]
+        state2 = parse_qs(urlsplit(started2["auth_url"]).query)["state"][0]
+        with patch.object(openai_subscription, "_token_request", return_value=token_payload(account="acct_fixture")):
+            ok = self.secure.post(f"/api/login/{started2['id']}/callback", json={
+                "callback_url": f"http://localhost:1455/auth/callback?code=code&state={state2}"
+            })
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(ok.json()["login"]["account"]["name"], "Existing sub")
+        self.assertEqual(db.get_account(aid)["name"], "Existing sub")
+        self.assertEqual(db.get_account(list(a for a in db.list_accounts() if a["app"] == "openai")[0]["id"])["id"], aid)
+
+    def test_import_access_token_plain_and_json_forms(self):
+        at = access_token()
+        response = self.secure.post("/api/accounts", json={"app": "openai", "name": "AT sub", "credential": at})
+        self.assertEqual(response.status_code, 200, response.text)
+        account = response.json()["account"]
+        self.assertEqual(account["profile"]["official_auth_mode"], "chatgpt_oauth")
+        self.assertNotIn(at, response.text)
+        self.assertFalse(account["profile"]["has_refresh_token"])
+        self.assertEqual(db.get_account_secret(account["id"])["credential"]["access_token"], at)
+
+        auth_json = {
+            "OPENAI_API_KEY": None,
+            "last_refresh": "2026-12-22T00:00:00Z",
+            "tokens": {
+                "id_token": access_token(email="json@example.invalid"),
+                "access_token": access_token(email="json@example.invalid"),
+                "refresh_token": "rt_json_secret",
+                "account_id": "acct_fixture",
+            },
+        }
+        response = self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "JSON sub", "credential": json.dumps(auth_json),
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        aid = response.json()["account"]["id"]
+        secret = db.get_account_secret(aid)["credential"]
+        self.assertEqual(secret["refresh_token"], "rt_json_secret")
+        self.assertEqual(db.get_account(aid)["profile"]["email"], "json@example.invalid")
+
+        exported = {"accounts": [{
+            "platform": "openai", "type": "oauth",
+            "credentials": {
+                "access_token": access_token(email="export@example.invalid"),
+                "refresh_token": "rt_export_secret",
+                "account_id": "acct_fixture",
+                "email": "export@example.invalid",
+            },
+        }]}
+        response = self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "Export sub", "credential": json.dumps(exported),
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(db.get_account_secret(response.json()["account"]["id"])["credential"]["refresh_token"],
+                         "rt_export_secret")
+
+    def test_import_refresh_token_exchanges_and_rejects_invalid_inputs(self):
+        calls = []
+
+        def token_request(form, proxy, timeout=20.0):
+            calls.append(dict(form))
+            return token_payload(refresh="rt_rotated")
+
+        with patch.object(openai_subscription, "_token_request", side_effect=token_request) as mock:
+            response = self.secure.post("/api/accounts", json={
+                "app": "openai", "name": "RT sub", "credential": "rt_only_secret",
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(mock.call_count, 1)
+        self.assertEqual(calls[0]["grant_type"], "refresh_token")
+        self.assertEqual(calls[0]["refresh_token"], "rt_only_secret")
+        self.assertEqual(calls[0]["client_id"], openai_subscription.CLIENT_ID)
+        aid = response.json()["account"]["id"]
+        secret = db.get_account_secret(aid)["credential"]
+        self.assertEqual(secret["refresh_token"], "rt_rotated")
+
+        expired = access_token(offset=-3600)
+        cases = [
+            ("{bad json", 400),
+            (json.dumps({"OPENAI_API_KEY": "sk-proj-fake"}), 400),
+            (expired, 400),
+            (json.dumps({"tokens": {"access_token": expired}}), 400),
+            (json.dumps({"credentials": {"account_id": "acct_fixture"}}), 400),
+        ]
+        for raw, status in cases:
+            result = self.secure.post("/api/accounts", json={"app": "openai", "name": f"bad {status}", "credential": raw})
+            self.assertEqual(result.status_code, status, (raw, result.text))
+            self.assertNotIn("rt_only_secret", result.text)
+            self.assertNotIn("sk-proj-fake", result.text)
+
+        self.assertEqual(self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "plain", "credential": access_token(),
+        }, headers={}).status_code, 200)
+        self.assertEqual(self.plain.post("/api/accounts", json={
+            "app": "openai", "name": "plain-http", "credential": access_token(),
+        }).status_code, 403)
+        with patch.dict(os.environ, {"ODAI_OPENAI_KEY_ENABLED": "0"}):
+            self.assertEqual(self.secure.post("/api/accounts", json={
+                "app": "openai", "name": "disabled", "credential": access_token(),
+            }).status_code, 403)
+
+    def test_import_refresh_token_can_use_configured_proxy(self):
+        settings = db.load_settings()
+        settings["proxies"] = [{"id": "px_fixture", "region": "US", "url": "http://127.0.0.1:10809", "enabled": True}]
+        db.save_settings({"proxies": settings["proxies"]})
+        seen = {}
+
+        def token_request(form, proxy, timeout=20.0):
+            seen["proxy"] = proxy
+            return token_payload()
+
+        with patch.object(openai_subscription, "_token_request", side_effect=token_request):
+            response = self.secure.post("/api/accounts", json={
+                "app": "openai", "name": "Proxied sub", "credential": "rt_proxy",
+                "proxy_id": "px_fixture",
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(seen["proxy"], "http://127.0.0.1:10809")
+        self.assertEqual(response.json()["account"]["profile"]["proxy_id"], "px_fixture")
+        # Project keys keep the stricter no-proxy rule.
+        rejected = self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "Key no proxy", "api_key": "sk-proj-fixture-key",
+            "proxy_id": "px_fixture",
+        })
+        self.assertEqual(rejected.status_code, 400)
+
+    def test_update_oauth_account_import_and_rename(self):
+        created = self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "Sub edit", "credential": access_token(email="old@example.invalid"),
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        aid = created.json()["account"]["id"]
+        old_rev = db.official_credential_revision(aid)
+        renamed = self.secure.patch(f"/api/accounts/{aid}", json={"name": "Sub renamed"})
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["account"]["name"], "Sub renamed")
+        self.assertEqual(db.official_credential_revision(aid), old_rev)
+
+        new_json = json.dumps({
+            "access_token": access_token(email="new@example.invalid"),
+            "refresh_token": "rt_new_secret",
+            "account_id": "acct_fixture",
+        })
+        replaced = self.secure.patch(f"/api/accounts/{aid}", json={"credential": new_json})
+        self.assertEqual(replaced.status_code, 200, replaced.text)
+        self.assertEqual(replaced.json()["account"]["profile"]["email"], "new@example.invalid")
+        self.assertNotEqual(db.official_credential_revision(aid), old_rev)
+        self.assertEqual(db.get_account_secret(aid)["credential"]["refresh_token"], "rt_new_secret")
+
+        # OAuth accounts cannot be switched to project keys through PATCH.
+        refused = self.secure.patch(f"/api/accounts/{aid}", json={"api_key": "sk-proj-fixture-key"})
+        self.assertEqual(refused.status_code, 400)
+        self.assertEqual(db.get_account_secret(aid)["credential"]["auth_mode"], "chatgpt_oauth")
+
+    def test_refresh_is_single_flight_and_preserves_revision(self):
+        bundle = openai_subscription.credential_from_bundle({
+            "access_token": access_token(offset=30),
+            "refresh_token": "rt_old",
+            "id_token": "",
+            "account_id": "acct_fixture",
+            "user_id": "user_fixture",
+            "email": "fixture@example.invalid",
+            "plan_type": "plus",
+            "expires_at": int(time.time()) + 30,
+        })
+        profile = openai_subscription.profile_from_bundle(bundle)
+        aid = db.create_account(db.OPENAI_APP, "Refresh sub", bundle, profile)
+        revision = db.official_credential_revision(aid)
+        new_payload = token_payload(refresh="rt_new", offset=7200)
+        calls = []
+
+        def token_request(form, proxy, timeout=20.0):
+            calls.append(dict(form))
+            return new_payload
+
+        with patch.object(openai_subscription, "_token_request", side_effect=token_request):
+            fresh = chat.ensure_official_credential(aid)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["refresh_token"], "rt_old")
+        self.assertEqual(fresh["credential"]["access_token"], new_payload["access_token"])
+        self.assertEqual(fresh["credential"]["refresh_token"], "rt_new")
+        self.assertEqual(db.official_credential_revision(aid), revision)
+        with patch.object(openai_subscription, "_token_request", side_effect=AssertionError("must not refresh")):
+            second = chat.ensure_official_credential(aid)
+        self.assertEqual(second["credential"]["access_token"], new_payload["access_token"])
+        with db.db() as conn:
+            locks = conn.execute("select count(*) from official_oauth_refresh_locks").fetchone()[0]
+        self.assertEqual(locks, 0)
+
+    def test_expired_token_without_refresh_fails_safely(self):
+        bundle = openai_subscription.credential_from_bundle({
+            "access_token": access_token(offset=-60),
+            "refresh_token": "",
+            "id_token": "",
+            "account_id": "acct_fixture",
+            "expires_at": int(time.time()) - 60,
+        })
+        aid = db.create_account(db.OPENAI_APP, "AT only expired", bundle,
+                                openai_subscription.profile_from_bundle(bundle))
+        with self.assertRaises(chat.ChatError) as caught:
+            chat.ensure_official_credential(aid)
+        self.assertEqual(caught.exception.details["code"], "subscription_reauth_required")
+        self.assertEqual(caught.exception.details["status_code"], 401)
+        self.assertNotIn(bundle["access_token"], caught.exception.message)
+
+    def test_import_expired_access_token_with_refresh_token_refreshes(self):
+        stale = json.dumps({
+            "access_token": access_token(offset=-3600),
+            "refresh_token": "rt_stale",
+            "account_id": "acct_fixture",
+        })
+        fresh = token_payload(offset=7200, refresh="rt_fresh")
+        with patch.object(openai_subscription, "_token_request", return_value=fresh) as token_mock:
+            response = self.secure.post("/api/accounts", json={
+                "app": "openai", "name": "Stale JSON", "credential": stale,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(token_mock.call_count, 1)
+        self.assertEqual(token_mock.call_args[0][0]["refresh_token"], "rt_stale")
+        aid = response.json()["account"]["id"]
+        self.assertEqual(db.get_account_secret(aid)["credential"]["refresh_token"], "rt_fresh")
+
+    def test_plain_http_superadmin_can_rename_but_cannot_replace_credentials(self):
+        created = self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "Rename before", "credential": access_token(),
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        aid = created.json()["account"]["id"]
+        old_credential = db.get_account_secret(aid)["credential"]
+        renamed = self.plain.patch(f"/api/accounts/{aid}", json={"name": "Rename after"})
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["account"]["name"], "Rename after")
+        replaced = self.plain.patch(f"/api/accounts/{aid}", json={"credential": access_token(email="x@example.invalid")})
+        self.assertEqual(replaced.status_code, 403)
+        self.assertEqual(db.get_account_secret(aid)["credential"], old_credential)
+
+
+class SubscriptionTransport(unittest.TestCase):
+    def test_unsupported_options_for_oauth_are_strict(self):
+        chat_body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+        self.assertFalse(openai_provider.unsupported_options("openai", chat_body, auth_mode="chatgpt_oauth"))
+        self.assertFalse(openai_provider.unsupported_options("openai", {**chat_body, "temperature": 0.2}))
+        self.assertTrue(openai_provider.unsupported_options(
+            "openai", {**chat_body, "temperature": 0.2}, auth_mode="chatgpt_oauth"))
+        self.assertTrue(openai_provider.unsupported_options(
+            "openai", {**chat_body, "messages": [{"role": "user", "content": [{"type": "image_url"}]}]},
+            auth_mode="chatgpt_oauth"))
+        responses_body = {"model": "m", "input": "hello", "reasoning": {"effort": "high"}}
+        self.assertFalse(openai_provider.unsupported_options(
+            "openai_responses", responses_body, auth_mode="chatgpt_oauth"))
+        self.assertTrue(openai_provider.unsupported_options(
+            "openai_responses", {"model": "m", "input": [{"type": "reasoning"}]}, auth_mode="chatgpt_oauth"))
+
+    def test_oauth_catalogue_uses_chatgpt_backend_headers(self):
+        captured = []
+
+        def handler(request):
+            captured.append((request.method, str(request.url), dict(request.headers)))
+            return httpx.Response(200, json={"models": [
+                {"slug": "gpt-5.4", "display_name": "GPT-5.4", "context_window": 400000},
+                {"slug": "gpt-image-1"},
+                {"slug": "codex-auto-review"},
+                {"slug": "hidden-model", "visibility": "hide"},
+                {"slug": "gpt-5.4"},
+            ]})
+
+        def fake_client(*args, **kwargs):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
+        with patch.object(openai_provider, "_sync_client", side_effect=fake_client):
+            models = openai_provider.list_models(cred)
+        self.assertEqual([m["id"] for m in models], ["gpt-5.4"])
+        self.assertEqual(models[0]["context_length"], 400000)
+        method, url, headers = captured[0]
+        parsed = urlsplit(url)
+        self.assertEqual((method, parsed.scheme, parsed.netloc, parsed.path),
+                         ("GET", "https", "chatgpt.com", "/backend-api/codex/models"))
+        self.assertEqual(parse_qs(parsed.query)["client_version"], [openai_subscription.CLIENT_VERSION])
+        self.assertEqual(headers["authorization"], "Bearer at-fixture")
+        self.assertEqual(headers["chatgpt-account-id"], "acct_fixture")
+        self.assertEqual(headers["originator"], openai_subscription.ORIGINATOR)
+        self.assertEqual(headers["version"], openai_subscription.CLIENT_VERSION)
+        self.assertEqual(headers["openai-beta"], "responses=experimental")
+        self.assertIn(openai_subscription.ORIGINATOR + "/", headers["user-agent"])
+
+    def test_oauth_complete_translates_chat_into_streamed_responses(self):
+        captured = []
+        reply = (
+            sse({"type": "response.output_text.delta", "delta": "hello"}) +
+            sse({"type": "response.completed", "response": {
+                "id": "resp_fixture", "object": "response", "model": "gpt-5.4", "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "hello"},
+                ]}],
+                "usage": {"input_tokens": 12, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 2}},
+            }})
+        )
+
+        def handler(request):
+            captured.append((request.method, str(request.url), dict(request.headers), json.loads(request.content)))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  stream=httpx.AsyncByteStream() if False else AsyncChunks(reply))
+
+        def fake_async_client(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        req = proto.CanonicalRequest(
+            "openai", "gpt-5.4",
+            [{"role": "system", "content": "be brief"},
+             {"role": "user", "content": "hi"}],
+            tools=[{"type": "function", "function": {"name": "lookup", "description": "find",
+                                                      "parameters": {"type": "object", "properties": {}}}}],
+            tool_choice={"type": "function", "function": {"name": "lookup"}},
+            max_tokens=64,
+            extra={"reasoning_effort": "high"},
+        )
+        cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
+        with patch.object(openai_provider, "_async_client", side_effect=fake_async_client):
+            text, calls, finish, usage, reasoning = asyncio.run(openai_provider.complete(req, cred, 30))
+        self.assertEqual((text, calls, finish, reasoning), ("hello", None, "stop", ""))
+        self.assertEqual(usage["prompt_tokens"], 12)
+        self.assertEqual(usage["completion_tokens"], 3)
+        self.assertEqual(usage["cache_read_tokens"], 2)
+        method, url, headers, body = captured[0]
+        self.assertEqual((method, url), ("POST", "https://chatgpt.com/backend-api/codex/responses"))
+        self.assertEqual(headers["authorization"], "Bearer at-fixture")
+        self.assertEqual(headers["chatgpt-account-id"], "acct_fixture")
+        self.assertEqual(headers["accept"], "text/event-stream")
+        self.assertEqual(headers["openai-beta"], "responses=experimental")
+        self.assertEqual(body["model"], "gpt-5.4")
+        self.assertIs(body["stream"], True)
+        self.assertIs(body["store"], False)
+        self.assertEqual(body["max_output_tokens"], 64)
+        self.assertEqual(body["instructions"], "be brief")
+        self.assertEqual(body["reasoning"], {"effort": "high"})
+        self.assertEqual(body["input"], [{"type": "message", "role": "user",
+                                         "content": [{"type": "input_text", "text": "hi"}]}])
+        self.assertEqual(body["tool_choice"], {"type": "function", "name": "lookup"})
+        self.assertEqual(body["tools"][0]["name"], "lookup")
+        self.assertEqual(body["tools"][0]["parameters"], {"type": "object", "properties": {}})
+
+    def test_oauth_stream_emits_deltas_and_usage(self):
+        reply = (
+            sse({"type": "response.output_text.delta", "delta": "hi"}) +
+            sse({"type": "response.completed", "response": {
+                "id": "resp_fixture", "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "hi"},
+                ]}],
+                "usage": {"input_tokens": 5, "output_tokens": 1},
+            }})
+        )
+
+        def handler(request):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  stream=AsyncChunks(reply))
+
+        def fake_async_client(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        req = proto.CanonicalRequest("openai", "gpt-5.4", [{"role": "user", "content": "hi"}], stream=True)
+        cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
+
+        async def collect():
+            return [event async for event in openai_provider.stream(req, cred, 30)]
+
+        with patch.object(openai_provider, "_async_client", side_effect=fake_async_client):
+            events = asyncio.run(collect())
+        self.assertEqual([e["type"] for e in events], ["delta", "usage", "finish"])
+        self.assertEqual(events[0]["text"], "hi")
+        self.assertEqual(events[1]["usage"]["prompt_tokens"], 5)
+        self.assertEqual(events[-1]["reason"], "stop")
+
+    def test_oauth_panel_stream_uses_subscription_transport(self):
+        reply = (
+            sse({"type": "response.output_text.delta", "delta": "panel"}) +
+            sse({"type": "response.completed", "response": {
+                "id": "resp_fixture", "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "panel"},
+                ]}],
+                "usage": {"input_tokens": 4, "output_tokens": 1},
+            }})
+        )
+
+        def handler(request):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  stream=SyncChunks(reply))
+
+        def fake_sync_client(*args, **kwargs):
+            return httpx.Client(transport=httpx.MockTransport(handler))
+
+        req = proto.CanonicalRequest("openai", "gpt-5.4", [{"role": "user", "content": "hi"}], stream=True)
+        cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
+        with patch.object(openai_provider, "_sync_client", side_effect=fake_sync_client):
+            events = list(openai_provider.panel_stream(req, cred))
+        self.assertEqual(events[0], {"type": "connected"})
+        self.assertTrue(any(e.get("type") == "delta" and e.get("text") == "panel" for e in events))
+        self.assertTrue(any(e.get("type") == "finish" and e.get("reason") == "stop" for e in events))
+
+    def test_token_request_sends_expected_form_and_never_exposes_upstream_body(self):
+        seen = []
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                seen.append(kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def post(self, url, data=None):
+                seen.append({"url": url, "data": dict(data or {})})
+                return httpx.Response(400, json={"error": {"code": "invalid_grant", "message": "secret-token-leak"}})
+
+        with patch.object(openai_subscription.httpx, "Client", FakeClient):
+            with self.assertRaises(openai_subscription.SubscriptionError) as caught:
+                openai_subscription.refresh_bundle({"refresh_token": "rt_fixture", "account_id": "acct_fixture"})
+        self.assertEqual(caught.exception.code, "subscription_reauth_required")
+        self.assertNotIn("secret-token-leak", caught.exception.message)
+        self.assertNotIn("rt_fixture", caught.exception.message)
+        request_call = seen[1]
+        self.assertEqual(request_call["url"], openai_subscription.TOKEN_URL)
+        self.assertEqual(request_call["data"]["grant_type"], "refresh_token")
+        self.assertEqual(request_call["data"]["client_id"], openai_subscription.CLIENT_ID)
+        self.assertEqual(seen[0]["headers"]["originator"], openai_subscription.ORIGINATOR)
+
+
+class SubscriptionGateway(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(db, DATA_DIR=scratch, DB_PATH=scratch / "gateway.db"))
+        self.enterContext(patch.object(chat, "_models_cache", {}))
+        self.enterContext(patch.object(chat, "_official_models_cache", {}))
+        self.enterContext(patch.object(chat, "_models_generation", {}))
+        self.enterContext(patch.dict(os.environ, {
+            "ODAI_OPENAI_KEY_ENABLED": "1",
+            "ODAI_OPENAI_CREDENTIAL_KEY": Fernet.generate_key().decode("ascii"),
+        }))
+        self.enterContext(patch.object(httpx.HTTPTransport, "handle_request",
+                                       side_effect=AssertionError("unexpected network")))
+        self.enterContext(patch.object(httpx.AsyncHTTPTransport, "handle_async_request",
+                                       side_effect=AssertionError("unexpected network")))
+        db.init_db()
+        gateway_db.ensure_tables()
+        platform_db.ensure_tables()
+        self.admin = auth.register_user("fixture-sub-admin", "fixture-password-123")
+        self.user = auth.register_user("fixture-sub-user", "fixture-password-123")
+        self.enterContext(patch.dict(main.app.dependency_overrides, {auth.get_current_user: lambda: self.admin}))
+        self.client = TestClient(main.app, base_url="https://odai.test")
+        self.addCleanup(self.client.close)
+        self.wire = []
+
+        def models(request):
+            self.assertEqual((request.method, str(request.url).split("?")[0]),
+                             ("GET", "https://chatgpt.com/backend-api/codex/models"))
+            self.assertEqual(request.headers["chatgpt-account-id"], "acct_fixture")
+            return httpx.Response(200, json={"models": [{"slug": "gpt-5.4", "display_name": "GPT-5.4"}]})
+
+        def generate(request):
+            self.wire.append((request.method, str(request.url), dict(request.headers), json.loads(request.content)))
+            return self._reply()
+
+        self.enterContext(patch.object(openai_provider, "_sync_client", side_effect=lambda *a, **k:
+            httpx.Client(transport=httpx.MockTransport(models))))
+        self.enterContext(patch.object(openai_provider, "_async_client", side_effect=lambda *a, **k:
+            httpx.AsyncClient(transport=httpx.MockTransport(generate))))
+
+    def _reply(self):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=AsyncChunks(
+            sse({"type": "response.output_text.delta", "delta": "sub reply"}) +
+            sse({"type": "response.completed", "response": {
+                "id": "resp_sub", "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "sub reply"},
+                ]}],
+                "usage": {"input_tokens": 100, "output_tokens": 20,
+                          "input_tokens_details": {"cached_tokens": 40}},
+            }})
+        ))
+
+    def snapshot(self):
+        with db.db() as conn:
+            wallet = conn.execute("select balance_od from users where id=?", (self.user["id"],)).fetchone()[0]
+            holds = conn.execute("select count(*) from gateway_charge_holds").fetchone()[0]
+            logs = [dict(r) for r in conn.execute("select * from gateway_usage_logs order by id")]
+        return wallet, holds, logs
+
+    def test_oauth_gateway_chat_bills_and_refreshes_before_request(self):
+        at = access_token(offset=7200)
+        created = self.client.post("/api/accounts", json={
+            "app": "openai", "name": "Gateway sub", "credential": at,
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        aid = created.json()["account"]["id"]
+        platform_db.save_account_billing(aid, {"mode": "standard", "sale_markup_pct": 0.0})
+        gateway_db.upsert_model_price_override("gpt-5.4", {
+            "input_per_m": 10.0, "output_per_m": 20.0, "cache_read_per_m": 2.0,
+        })
+        listed = self.client.get(f"/api/accounts/{aid}/models?refresh=true")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual([m["id"] for m in listed.json()["models"]], ["gpt-5.4"])
+        public = "public-sub-gpt"
+        gid = gateway_db.create_group({
+            "name": "Subscription group",
+            "members": [{"account_id": aid, "model_routes": {public: "gpt-5.4"}}],
+            "allowed_models": [public],
+        })["id"]
+        key, raw = gateway_db.create_gateway_key(self.user["id"], {"group_id": gid, "name": "sub-client"})
+        platform_db.adjust_user_balance(self.user["id"], 10.0)
+
+        response = self.client.post("/v1/chat/completions",
+            headers={"Authorization": "Bearer " + raw},
+            json={"model": public, "messages": [{"role": "user", "content": "hi"}],
+                  "max_completion_tokens": 32})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["choices"][0]["message"]["content"], "sub reply")
+        self.assertEqual(len(self.wire), 1)
+        method, url, headers, body = self.wire[0]
+        self.assertEqual((method, url), ("POST", "https://chatgpt.com/backend-api/codex/responses"))
+        self.assertEqual(headers["authorization"], "Bearer " + at)
+        self.assertEqual(headers["chatgpt-account-id"], "acct_fixture")
+        self.assertEqual(headers["originator"], openai_subscription.ORIGINATOR)
+        self.assertTrue(body["stream"])
+        self.assertFalse(body["store"])
+        self.assertEqual(body["model"], "gpt-5.4")
+        wallet, holds, logs = self.snapshot()
+        self.assertEqual((holds, len(logs)), (0, 1))
+        self.assertEqual((logs[0]["status_code"], logs[0]["prompt_tokens"], logs[0]["completion_tokens"]),
+                         (200, 100, 20))
+        expected = (60 * 10 + 40 * 2 + 20 * 20) / 1_000_000
+        self.assertAlmostEqual(logs[0]["cost_od"], expected, places=7)
+        self.assertAlmostEqual(wallet, 10.0 - expected, places=7)
+
+        # Make the stored token near expiry; the next request must refresh first without invalidating the directory.
+        secret = db.get_account_secret(aid)
+        revision = db.official_credential_revision(aid)
+        near_bundle = openai_subscription.credential_from_bundle({
+            "access_token": access_token(offset=20),
+            "refresh_token": "rt_old_gateway",
+            "id_token": "",
+            "account_id": "acct_fixture",
+            "user_id": "user_fixture",
+            "email": "fixture@example.invalid",
+            "plan_type": "plus",
+            "expires_at": int(time.time()) + 20,
+        })
+        self.assertTrue(db.update_official_oauth_tokens(aid, secret["_official_credential_id"], near_bundle))
+        self.assertEqual(db.official_credential_revision(aid), revision)
+        refreshed = token_payload(offset=7200, refresh="rt_new_gateway")
+        with patch.object(openai_subscription, "_token_request", return_value=refreshed) as token_mock:
+            response2 = self.client.post("/v1/chat/completions",
+                headers={"Authorization": "Bearer " + raw},
+                json={"model": public, "messages": [{"role": "user", "content": "again"}]})
+        self.assertEqual(response2.status_code, 200, response2.text)
+        self.assertEqual(token_mock.call_count, 1)
+        self.assertEqual(self.wire[-1][2]["authorization"], "Bearer " + refreshed["access_token"])
+        stored = db.get_account_secret(aid)
+        self.assertEqual(stored["credential"]["refresh_token"], "rt_new_gateway")
+        self.assertEqual(db.official_credential_revision(aid), revision)
+        self.assertTrue(chat.cached_official_catalog(aid) is not None)
+        wallet, holds, logs = self.snapshot()
+        self.assertEqual((holds, len(logs)), (0, 2))
+        self.assertEqual(logs[-1]["status_code"], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

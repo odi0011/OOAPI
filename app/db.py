@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 from . import history
 import time
@@ -70,8 +71,64 @@ def official_keys_enabled() -> bool:
     return os.environ.get("ODAI_OPENAI_KEY_ENABLED") == "1" and _official_vault() is not None
 
 
+_OFFICIAL_OAUTH_KEYS = (
+    "auth_mode", "client_id", "access_token", "refresh_token", "id_token", "account_id",
+    "user_id", "email", "plan_type", "subscription_expires_at", "expires_at", "last_refresh",
+)
+
+
+def _official_oauth_payload(credential: dict[str, Any]) -> dict[str, Any]:
+    payload: dict[str, Any] = {"auth_mode": "chatgpt_oauth"}
+    for key in _OFFICIAL_OAUTH_KEYS:
+        if key == "auth_mode":
+            continue
+        value = credential.get(key)
+        if value is None:
+            continue
+        if key in ("expires_at", "last_refresh"):
+            if type(value) in (int, float) and value > 0:
+                payload[key] = int(value)
+            continue
+        if not isinstance(value, str):
+            continue
+        if len(value) > 32768 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("OpenAI 订阅凭据格式无效")
+        if value:
+            payload[key] = value
+    if not payload.get("access_token"):
+        raise ValueError("缺少 OpenAI 订阅访问令牌")
+    if not payload.get("account_id"):
+        raise ValueError("缺少 OpenAI 订阅账号标识")
+    return payload
+
+
+def _official_oauth_id(stored: Any) -> str | None:
+    if not isinstance(stored, dict):
+        return None
+    value = stored.get("official_credential_id")
+    return value if isinstance(value, str) and value and value.isascii() else None
+
+
+def _stored_official_oauth(credential: dict[str, Any]) -> str:
+    vault = _official_vault()
+    if not official_keys_enabled() or vault is None:
+        raise ValueError("官方 Key 保险库未启用")
+    payload = _official_oauth_payload(credential)
+    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    cid = _official_oauth_id(credential) or secrets.token_hex(16)
+    stored = {
+        "base_url": OPENAI_API_BASE,
+        "official_auth_mode": "chatgpt_oauth",
+        "official_credential_id": cid,
+        "official_oauth_v1": vault.encrypt(blob).decode("ascii"),
+    }
+    return json.dumps(stored, ensure_ascii=False)
+
+
 def _stored_credentials(app: str, credential: dict[str, Any]) -> str:
     if app == OPENAI_APP:
+        if credential.get("auth_mode") == "chatgpt_oauth":
+            return _stored_official_oauth(credential)
         vault = _official_vault()
         key = credential.get("api_key")
         if not official_keys_enabled() or vault is None:
@@ -85,7 +142,12 @@ def _stored_credentials(app: str, credential: dict[str, Any]) -> str:
 
 def _official_credential_revision(stored: Any) -> str | None:
     """An internal version of the randomized ciphertext, never a digest of the key."""
-    token = stored.get("official_key_v1") if isinstance(stored, dict) else None
+    if not isinstance(stored, dict):
+        return None
+    cid = _official_oauth_id(stored)
+    if cid and isinstance(stored.get("official_oauth_v1"), str) and stored["official_oauth_v1"]:
+        return hashlib.sha256(("oauth:" + cid).encode("ascii")).hexdigest()
+    token = stored.get("official_key_v1")
     if not isinstance(token, str) or not token or not token.isascii():
         return None
     return hashlib.sha256(token.encode("ascii")).hexdigest()
@@ -104,13 +166,79 @@ def _official_runtime_credentials(stored: dict[str, Any]) -> dict[str, Any]:
     from cryptography.fernet import InvalidToken
     runtime = {"base_url": OPENAI_API_BASE}
     vault = _official_vault()
-    token = stored.get("official_key_v1") if isinstance(stored, dict) else None
+    if not isinstance(stored, dict):
+        return runtime
+    oauth_token = stored.get("official_oauth_v1")
+    if isinstance(oauth_token, str) and oauth_token:
+        runtime["auth_mode"] = "chatgpt_oauth"
+        if official_keys_enabled() and vault is not None:
+            try:
+                payload = json.loads(vault.decrypt(oauth_token.encode("ascii")).decode("utf-8"))
+                if isinstance(payload, dict):
+                    for key in _OFFICIAL_OAUTH_KEYS:
+                        if key in payload and key != "auth_mode":
+                            runtime[key] = payload[key]
+            except (InvalidToken, UnicodeError, ValueError, TypeError):
+                pass  # Locked or damaged envelope: never send a fallback credential.
+        return runtime
+    token = stored.get("official_key_v1")
     if official_keys_enabled() and vault is not None and isinstance(token, str):
         try:
             runtime["api_key"] = vault.decrypt(token.encode("ascii")).decode("ascii")
         except (InvalidToken, UnicodeError):
             pass  # Locked or damaged envelope: never send a fallback credential.
     return runtime
+
+
+def claim_official_oauth_refresh(account_id: int, owner: str, ttl: float = 60.0) -> bool:
+    now = time.time()
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM official_oauth_refresh_locks WHERE expires_at<=?", (now,))
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO official_oauth_refresh_locks(account_id, owner, expires_at) VALUES(?,?,?)",
+            (account_id, owner, now + max(5.0, float(ttl))),
+        )
+        return cur.rowcount == 1
+
+
+def release_official_oauth_refresh(account_id: int, owner: str) -> None:
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM official_oauth_refresh_locks WHERE account_id=? AND owner=?",
+            (account_id, owner),
+        )
+
+
+def update_official_oauth_tokens(account_id: int, expected_credential_id: str | None, bundle: dict[str, Any]) -> bool:
+    """Persist rotated tokens without changing the account's stable revision."""
+    vault = _official_vault()
+    if not official_keys_enabled() or vault is None:
+        raise ValueError("官方 Key 保险库未启用")
+    payload = _official_oauth_payload(bundle)
+    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT app, credential FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if not row or row["app"] != OPENAI_APP:
+            return False
+        stored = _json_loads(row["credential"], {})
+        if not isinstance(stored, dict) or not isinstance(stored.get("official_oauth_v1"), str):
+            return False
+        cid = _official_oauth_id(stored)
+        if expected_credential_id and cid != expected_credential_id:
+            return False
+        new_stored = {
+            "base_url": OPENAI_API_BASE,
+            "official_auth_mode": "chatgpt_oauth",
+            "official_credential_id": cid or secrets.token_hex(16),
+            "official_oauth_v1": vault.encrypt(blob).decode("ascii"),
+        }
+        cur = conn.execute(
+            "UPDATE accounts SET credential=? WHERE id=? AND credential=?",
+            (json.dumps(new_stored, ensure_ascii=False), account_id, row["credential"]),
+        )
+        return cur.rowcount > 0
 
 
 LOCAL_PROXY = "http://127.0.0.1:10809"
@@ -806,6 +934,12 @@ def init_db() -> None:
                 failures INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS official_oauth_refresh_locks (
+                account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                owner TEXT NOT NULL,
+                expires_at REAL NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS model_variant_backoff (
                 account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
                 model TEXT NOT NULL,
@@ -1022,7 +1156,8 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
     key_multipliers = sorted({float(item["multiplier"]) for item in bound_keys
                               if isinstance(item.get("multiplier"), (int, float))
                               and not isinstance(item.get("multiplier"), bool)})
-    key_bound = (bool(credential.get("official_key_v1")) if row["app"] == OPENAI_APP
+    key_bound = (bool(credential.get("official_key_v1")) or bool(credential.get("official_oauth_v1"))
+                 if row["app"] == OPENAI_APP
                  else bool(credential.get("api_key")) or bool(bound_keys))
     if not keys and key_bound:
         fallback_multiplier = credential.get("key_multiplier")
@@ -1108,8 +1243,13 @@ def get_account_secret(account_id: int) -> dict[str, Any] | None:
             stored = credential
             credential = _official_runtime_credentials(stored)
             # Use the same database row as the decrypted credential, not a later lookup.
-            if credential.get("api_key"):
+            if credential.get("api_key") or (
+                credential.get("auth_mode") == "chatgpt_oauth" and credential.get("access_token")
+            ):
                 internal["_official_revision"] = _official_credential_revision(stored)
+                cid = _official_oauth_id(stored)
+                if cid:
+                    internal["_official_credential_id"] = cid
         profile = _json_loads(row["profile"], {})
         return {
             "id": row["id"],

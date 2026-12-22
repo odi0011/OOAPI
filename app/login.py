@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from . import codebuddy_proxy, db, providers, relay_http, relay_keys as relay_util
+from . import codebuddy_proxy, db, openai_subscription, providers, relay_http, relay_keys as relay_util
 
 SESSION_SECONDS = 600
 TERMINAL_KEEP_SECONDS = 900
@@ -1075,7 +1075,8 @@ def _poll_zcode(secret: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def start_login(app: str, proxy_id: str | None = None) -> dict[str, Any]:
+def start_login(app: str, proxy_id: str | None = None, account_id: int | None = None,
+                name: str | None = None) -> dict[str, Any]:
     clean_proxy_id = str(proxy_id or "").strip()
     login_profile = {"proxy_id": clean_proxy_id} if clean_proxy_id else None
     token = _with_login_proxy(app, login_profile)
@@ -1095,6 +1096,9 @@ def start_login(app: str, proxy_id: str | None = None) -> dict[str, Any]:
         elif app in ("zcode", "zcode_global"):
             auth_url, secret = _start_zcode(app == "zcode_global")
             mode = "qr"
+        elif app == db.OPENAI_APP:
+            auth_url, secret = openai_subscription.start_auth()
+            mode = "callback"
         else:
             raise LoginError("不支持的应用")
     finally:
@@ -1106,6 +1110,8 @@ def start_login(app: str, proxy_id: str | None = None) -> dict[str, Any]:
         "owner": login_owner.get(),
         "app": app,
         "proxy_id": clean_proxy_id,
+        "account_id": account_id,
+        "name": _clean_name(name)[:60] if app == db.OPENAI_APP else "",
         "status": "pending",
         "mode": mode,
         "auth_url": auth_url,
@@ -1125,6 +1131,8 @@ def start_login(app: str, proxy_id: str | None = None) -> dict[str, Any]:
         view = _public_session(session)
     if app in ("trae", "trae_global"):
         view["callback_hint"] = "授权后浏览器会跳转到 127.0.0.1 并提示无法访问，请复制地址栏的完整链接"
+    elif app == db.OPENAI_APP:
+        view["callback_hint"] = "授权后浏览器会跳转到 localhost:1455 并提示无法访问，请复制地址栏完整链接（包含 code 和 state）"
     return view
 
 
@@ -1140,7 +1148,7 @@ def poll_login(login_id: str) -> dict[str, Any]:
         if session["polling"]:
             return _public_session(session)
         app = session["app"]
-        if app in ("trae", "trae_global"):
+        if app in ("trae", "trae_global", db.OPENAI_APP):
             return _public_session(session)
         if now >= session["expires_at"]:
             session["status"] = "error"
@@ -1210,13 +1218,98 @@ def poll_login(login_id: str) -> dict[str, Any]:
         return _public_session(session)
 
 
+def _store_openai_subscription(
+    credential: dict[str, Any], profile: dict[str, Any], *, session: dict[str, Any]
+) -> tuple[dict[str, Any], bool]:
+    app = db.OPENAI_APP
+    target_id = session.get("account_id")
+    if target_id:
+        existing = db.get_account_secret(int(target_id))
+        if not existing or existing["app"] != app:
+            raise LoginError("要更新的 OpenAI 订阅账户不存在", status_code=404)
+        old_cred = existing.get("credential") or {}
+        old_profile = existing.get("profile") or {}
+        if old_cred.get("auth_mode") != "chatgpt_oauth" and old_profile.get("official_auth_mode") != "chatgpt_oauth":
+            raise LoginError("当前账户不是 ChatGPT 订阅账户", status_code=400)
+        old_uid = str(old_profile.get("uid") or "")
+        new_uid = str(profile.get("uid") or "")
+        if old_uid and new_uid and old_uid != new_uid:
+            raise LoginError("授权账号与当前账户不一致，请重新授权或新建账户", status_code=400)
+        merged = {**old_profile, **profile}
+        db.update_account(int(target_id), credential=credential, profile=merged)
+        return db.get_account(int(target_id)), False
+    accounts = db.list_accounts(reviewer=True)
+    uid = str(profile.get("uid") or "")
+    if uid:
+        for account in accounts:
+            saved = account.get("profile") or {}
+            if (account["app"] == app and saved.get("official_auth_mode") == "chatgpt_oauth"
+                    and str(saved.get("uid") or "") == uid):
+                merged = {**saved, **profile}
+                db.update_account(account["id"], credential=credential, profile=merged)
+                return db.get_account(account["id"]), False
+    names = {account["name"] for account in accounts if account["app"] == app}
+    base = session.get("name") or _account_base_name(profile, "OpenAI 订阅") or "OpenAI 订阅"
+    base = base[:60]
+    name = base
+    index = 2
+    while name in names:
+        suffix = f" {index}"
+        name = base[: 60 - len(suffix)] + suffix
+        index += 1
+    import sqlite3
+    try:
+        account_id = db.create_account(app, name, credential, profile)
+    except sqlite3.IntegrityError:
+        raise LoginError("已有同名 OpenAI 账户，请修改账户名称", status_code=409) from None
+    return db.get_account(account_id), True
+
+
+def _submit_openai_callback(
+    login_id: str, callback_url: str, snapshot: dict[str, Any], proxy_id: str
+) -> dict[str, Any]:
+    try:
+        parsed = openai_subscription.parse_callback(callback_url, snapshot["secret"].get("state") or "")
+    except openai_subscription.SubscriptionError as exc:
+        raise LoginError(exc.message, status_code=400) from None
+    proxy_url = _login_proxy_for(db.OPENAI_APP, {"proxy_id": proxy_id} if proxy_id else None)
+    try:
+        bundle = openai_subscription.exchange_code(parsed["code"], snapshot["secret"]["verifier"], proxy_url)
+    except openai_subscription.SubscriptionError as exc:
+        raise LoginError(exc.message, status_code=400 if exc.status_code in (400, 401) else exc.status_code) from None
+    credential, profile = openai_subscription.credential_for_login(bundle)
+    if proxy_id:
+        profile["proxy_id"] = proxy_id
+    with _LOCK:
+        session = _SESSIONS.get(login_id)
+        if session is None:
+            raise LoginError("登录会话不存在或已过期，请重新发起", status_code=404)
+        if session["status"] == "success":
+            return _public_session(session)
+        if session["status"] != "pending":
+            raise LoginError("登录会话已结束，请重新发起")
+        try:
+            account, created = _store_openai_subscription(credential, profile, session=snapshot)
+        except LoginError:
+            raise
+        except Exception:
+            raise LoginError("保存账户失败，请重试") from None
+        session["status"] = "success"
+        session["account"] = account
+        session["updated"] = not created
+        session["message"] = "已更新凭据" if not created else "已导入账户"
+        session["finished_at"] = time.time()
+        session["secret"] = {}
+        return _public_session(session)
+
+
 def submit_trae_callback(login_id: str, callback_url: str) -> dict[str, Any]:
     with _LOCK:
         _prune_locked(time.time())
         session = _SESSIONS.get(login_id)
         if session is None:
             raise LoginError("登录会话不存在或已过期，请重新发起", status_code=404)
-        if session["app"] not in ("trae", "trae_global"):
+        if session["app"] not in ("trae", "trae_global", db.OPENAI_APP):
             raise LoginError("该登录会话不需要提交回调链接")
         if session["status"] == "success":
             return _public_session(session)
@@ -1230,7 +1323,8 @@ def submit_trae_callback(login_id: str, callback_url: str) -> dict[str, Any]:
         snapshot = {**session, "secret": dict(session["secret"])}
         app = session["app"]
         proxy_id = str(session.get("proxy_id") or "")
-
+    if app == db.OPENAI_APP:
+        return _submit_openai_callback(login_id, callback_url, snapshot, proxy_id)
     token = _with_login_proxy(app, {"proxy_id": proxy_id} if proxy_id else None)
     try:
         parsed = _trae_extract_callback(callback_url, snapshot)

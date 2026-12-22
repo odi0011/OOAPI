@@ -78,8 +78,12 @@ def _check_frame(frame):
 
 
 async def _stream_official(req, secret, timeout):
+    credential = secret["credential"]
+    proxy = _account_proxy(secret, db.load_settings()) if credential.get("auth_mode") == "chatgpt_oauth" else None
     try:
-        async for ev in openai_provider.stream(req, secret["credential"], timeout):
+        events = (openai_provider.stream(req, credential, timeout, proxy=proxy) if proxy
+                  else openai_provider.stream(req, credential, timeout))
+        async for ev in events:
             yield ev
     except openai_provider.OpenAIError as exc:
         raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
@@ -575,10 +579,14 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
 
 
 
-def _prepare_official_budget(req, native, key, attempt):
+def _prepare_official_budget(req, native, key, attempt, credential):
+    mode = "chatgpt_oauth" if isinstance(credential, dict) and credential.get("auth_mode") == "chatgpt_oauth" else "api_key"
     if key.get("_official_invalid_limit"):
         raise router.GatewayError("输出 Token 上限应为正整数", status_code=400, code="invalid_output_limit")
-    if key.get("_official_unsupported"):
+    unsupported = key.get("_official_unsupported_oauth") if mode == "chatgpt_oauth" else key.get("_official_unsupported")
+    if unsupported is None:
+        unsupported = key.get("_official_unsupported")
+    if unsupported:
         raise router.GatewayError("OpenAI 官方接入不支持此请求中的状态、工具或输出选项",
                                   status_code=400, code="unsupported_request")
     if not key.get("_official_market"):
@@ -586,7 +594,7 @@ def _prepare_official_budget(req, native, key, attempt):
                                   status_code=503, code="pricing_unavailable")
     try:
         native = replace(native, max_tokens=openai_provider.output_limit(native.max_tokens))
-        prompt, output = openai_provider.generation_budget(native)
+        prompt, output = openai_provider.generation_budget(native, auth_mode=mode)
     except openai_provider.OpenAIError as exc:
         raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
     budget = {"requested_output_tokens": req.max_tokens, "effective_output_tokens": output,
@@ -724,7 +732,15 @@ async def _execute_nonstream(
         usage = {}
         try:
             if official:
-                native, official_budget = _prepare_official_budget(req, native, key_info, attempt)
+                if secret["credential"].get("auth_mode") == "chatgpt_oauth":
+                    try:
+                        secret = await asyncio.to_thread(chat.ensure_official_credential, aid)
+                    except chat.ChatError as exc:
+                        raise router.GatewayError(
+                            str(exc), status_code=exc.details.get("status_code", 502),
+                            code=exc.details.get("code", "upstream_error"),
+                        ) from None
+                native, official_budget = _prepare_official_budget(req, native, key_info, attempt, secret["credential"])
                 _reserve(replace(budget_req, max_tokens=native.max_tokens), key_info, aid, req_id,
                          upstream_model=native.model, official_budget=official_budget)
             else:
@@ -733,8 +749,16 @@ async def _execute_nonstream(
             activity.change(aid, key_info, 1)
             tracking = True
             if official:
+                proxy = _account_proxy(secret, settings) if secret["credential"].get("auth_mode") == "chatgpt_oauth" else None
                 try:
-                    text, tool_calls, finish, usage, reasoning = await openai_provider.complete(native, secret["credential"], timeout_sec)
+                    if proxy:
+                        text, tool_calls, finish, usage, reasoning = await openai_provider.complete(
+                            native, secret["credential"], timeout_sec, proxy=proxy
+                        )
+                    else:
+                        text, tool_calls, finish, usage, reasoning = await openai_provider.complete(
+                            native, secret["credential"], timeout_sec
+                        )
                 except openai_provider.OpenAIError as exc:
                     raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
             elif secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api":
@@ -941,7 +965,15 @@ async def _execute_stream(
             usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
             try:
                 if official:
-                    native, official_budget = _prepare_official_budget(req, native, key_info, attempt)
+                    if secret["credential"].get("auth_mode") == "chatgpt_oauth":
+                        try:
+                            secret = await asyncio.to_thread(chat.ensure_official_credential, aid)
+                        except chat.ChatError as exc:
+                            raise router.GatewayError(
+                                str(exc), status_code=exc.details.get("status_code", 502),
+                                code=exc.details.get("code", "upstream_error"),
+                            ) from None
+                    native, official_budget = _prepare_official_budget(req, native, key_info, attempt, secret["credential"])
                     reserved_tokens = _reserve(replace(budget_req, max_tokens=native.max_tokens), key_info, aid, req_id,
                                                upstream_model=native.model, official_budget=official_budget)
                 else:
@@ -1266,6 +1298,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         key_info = router.validate_gateway_request(raw_key, client_ip=client_ip, model=canonical.model)
         key_info["_ip"] = client_ip
         key_info["_official_unsupported"] = openai_provider.unsupported_options(canonical.protocol, body)
+        key_info["_official_unsupported_oauth"] = openai_provider.unsupported_options(
+            canonical.protocol, body, auth_mode="chatgpt_oauth"
+        )
         key_info["_official_invalid_limit"] = openai_provider.invalid_requested_limit(canonical.protocol, body)
         key_info["_session"] = _session_key(request.headers, key_info, canonical)
         if body.get("previous_response_id") and canonical.protocol == "openai_responses":

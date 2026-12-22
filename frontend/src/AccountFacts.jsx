@@ -8,7 +8,9 @@ const amount = (value, precision = 6) => value == null ? '—' : Number(value).t
 const numeric = (value) => typeof value === 'number' && Number.isFinite(value);
 
 export function accountBalance(account, relay, snapshot, format = amount) {
-  if (account.app === 'openai') return ['API 余额', '—']; // No billing balance endpoint for project keys.
+  if (account.app === 'openai') {
+    return [account.profile?.official_auth_mode === 'chatgpt_oauth' ? '订阅额度' : 'API 余额', '—'];
+  }
   const p = account.profile || {};
   const current = snapshot && { kind: 'test', details: snapshot.values, created_at: snapshot.updated_at };
   const records = [current, account.latest_test, account.latest_checkin].filter(Boolean)
@@ -59,7 +61,11 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
     if (!values.length && fallback != null && Number.isFinite(Number(fallback))) values.push(Number(fallback));
     return [...new Set(values)].sort((a, b) => a - b);
   })();
-  const credential = account.app === 'openai' ? '项目密钥（不显示）' : (account.credential_hint || '—');
+  const credential = account.app === 'openai'
+    ? (profile.official_auth_mode === 'chatgpt_oauth'
+      ? (profile.has_refresh_token === false ? 'ChatGPT 订阅（仅 AT，已加密）' : 'ChatGPT 订阅（已加密）')
+      : '项目密钥（不显示）')
+    : (account.credential_hint || '—');
   const credentialValue = multiKey ? '多key调度' : credential;
   const [balanceLabel, balanceValue] = accountBalance(account, relay, catalog?.balance);
   const keyValue = !account.key_bound
@@ -74,6 +80,7 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
     const entries = [
       ['账号', identity],
       ['凭据', credentialNode],
+      ...(account.app === 'openai' && profile.plan_type ? [['订阅套餐', profile.plan_type]] : []),
       relay ? ['Key 倍率', keyValue] : ['到期时间', profile.expires_at || '—'],
       [balanceLabel, <Flex wrap gap={6}>{balanceValue}{catalog?.balanceWarning && <Text type="warning">{catalog.balanceWarning}</Text>}</Flex>],
       ...(relay ? [['站点', profile.site || profile.base_url || '—']] : []),

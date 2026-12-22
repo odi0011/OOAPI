@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import route_checks, notices, test_feed, auth, chat, db, gateway_api, gateway_db, gateway_router, login, model_registry, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
+from . import route_checks, notices, test_feed, auth, chat, db, gateway_api, gateway_db, gateway_router, login, model_registry, openai_subscription, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
 
 logging.basicConfig(
     level=logging.INFO,
@@ -239,6 +239,8 @@ class RunAllBody(BaseModel):
 class LoginStart(BaseModel):
     app: str
     proxy_id: str | None = None
+    account_id: int | None = None
+    name: str | None = Field(default=None, max_length=60)
 
 
 class TraeCallbackBody(BaseModel):
@@ -928,12 +930,22 @@ def approve_account(account_id: int, user=Depends(auth.get_current_user)):
     return {"ok": True}
 
 
-def _official_account_input(body: AccountCreate | AccountPatch, user: dict[str, Any]) -> None:
+def _official_account_input(
+    body: AccountCreate | AccountPatch,
+    user: dict[str, Any],
+    *,
+    allow_credential: bool = False,
+    allow_proxy: bool = False,
+) -> None:
     if user.get("role") != "superadmin":
-        raise HTTPException(403, "仅超管可管理官方项目 API Key")
-    for field in ("credential", "base_url", "device_id", "extra_headers", "proxy_id", "proxy_mode", "proxy_url"):
+        raise HTTPException(403, "仅超管可管理官方 OpenAI 账户")
+    for field in ("base_url", "device_id", "extra_headers", "proxy_mode", "proxy_url"):
         if getattr(body, field, None) is not None:
-            raise _input_error("官方 API 仅接受项目 Key，地址固定且不可覆盖请求参数", field)
+            raise _input_error("官方 OpenAI 接入地址固定且不可覆盖请求参数", field)
+    if not allow_credential and getattr(body, "credential", None) is not None:
+        raise _input_error("官方 OpenAI 接入请使用对应的凭据表单", "credential")
+    if not allow_proxy and getattr(body, "proxy_id", None) is not None:
+        raise _input_error("官方项目 API Key 不支持配置代理", "proxy_id")
 
 
 def _official_secret(request: Request, user: dict[str, Any], raw: str | None) -> dict[str, str]:
@@ -944,6 +956,26 @@ def _official_secret(request: Request, user: dict[str, Any], raw: str | None) ->
             or not key.isascii() or not all(ch.isalnum() or ch in "-_" for ch in key)):
         raise _input_error("请输入有效格式的项目 API Key，而非管理密钥或订阅凭据", "api_key")
     return {"api_key": key, "base_url": db.OPENAI_API_BASE}
+
+
+def _official_subscription_secret(
+    request: Request, user: dict[str, Any], raw: str, proxy_id: str | None
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    if not _official_entry_enabled(request, user):
+        raise HTTPException(403, "请先配置可信 HTTPS 管理入口并启用官方 Key 保险库")
+    clean_proxy = str(proxy_id or "").strip()
+    proxy_url = None
+    if clean_proxy:
+        item = db.find_proxy(db.load_settings(), clean_proxy)
+        if not item or not item.get("url"):
+            raise _input_error("所选代理不存在，请先在「设置 → 代理设置」中添加", "proxy_id")
+        proxy_url = str(item["url"])
+    try:
+        credential, profile = openai_subscription.import_credential(raw, proxy=proxy_url)
+    except openai_subscription.SubscriptionError as exc:
+        status = 400 if exc.status_code in (400, 401, 403) else exc.status_code
+        raise _input_error(exc.message, exc.field or "credential", status) from None
+    return credential, profile, clean_proxy
 
 
 @app.post("/api/accounts")
@@ -967,9 +999,24 @@ def api_create_account(
     raw_key = (body.api_key or "").strip()
     key_only = relay and (body.api_key is not None or not body.credential)
     if app_id == db.OPENAI_APP:
-        _official_account_input(body, _user)
-        credential = _official_secret(request, _user, raw_key)
-        profile = {"base_url": db.OPENAI_API_BASE}
+        if not _official_entry_enabled(request, _user):
+            raise HTTPException(403, "请先配置可信 HTTPS 管理入口并启用官方 Key 保险库")
+        _official_account_input(body, _user, allow_credential=True, allow_proxy=True)
+        if raw_key and body.credential and body.credential.strip():
+            raise _input_error("请选择一种 OpenAI 凭据，不要同时提交项目 Key 和订阅凭据", "credential")
+        if raw_key:
+            if body.proxy_id is not None:
+                raise _input_error("官方项目 API Key 不支持配置代理", "proxy_id")
+            credential = _official_secret(request, _user, raw_key)
+            profile = {"base_url": db.OPENAI_API_BASE}
+        elif body.credential and body.credential.strip():
+            credential, profile, clean_proxy = _official_subscription_secret(
+                request, _user, body.credential, body.proxy_id
+            )
+            if clean_proxy:
+                profile["proxy_id"] = clean_proxy
+        else:
+            raise _input_error("请输入项目 API Key，或粘贴 ChatGPT 订阅凭据", "api_key")
     elif key_only:
         try:
             validated = chat.validate_relay_key(app_id, body.base_url or "", raw_key, body.extra_headers)
@@ -1025,12 +1072,30 @@ def api_update_account(
     old_profile = existing.get("profile") or {}
     app_id = existing["app"]
     if app_id == db.OPENAI_APP:
-        _official_account_input(body, _user)
+        old_is_oauth = (old_credential.get("auth_mode") == "chatgpt_oauth"
+                        or old_profile.get("official_auth_mode") == "chatgpt_oauth")
+        _official_account_input(body, _user, allow_credential=old_is_oauth, allow_proxy=old_is_oauth)
+        if (body.api_key and body.api_key.strip()) or (body.credential and body.credential.strip()) or body.proxy_id is not None:
+            if not _official_entry_enabled(request, _user):
+                raise HTTPException(403, "请先配置可信 HTTPS 管理入口并启用官方 Key 保险库")
         if body.enabled_test or body.enabled_checkin or body.rules is not None:
             raise _input_error("官方 API 不支持自动签到或此类自动测试", "rules")
         if body.api_key and body.api_key.strip():
+            if old_is_oauth:
+                raise _input_error("该账户为 ChatGPT 订阅账户，请重新授权或导入订阅凭据", "api_key")
+            if body.credential and body.credential.strip():
+                raise _input_error("请选择一种 OpenAI 凭据，不要同时提交项目 Key 和订阅凭据", "credential")
+            if body.proxy_id is not None:
+                raise _input_error("官方项目 API Key 不支持配置代理", "proxy_id")
             credential = _official_secret(request, _user, body.api_key)
             profile = {"base_url": db.OPENAI_API_BASE}
+        elif body.credential and body.credential.strip():
+            if not old_is_oauth:
+                raise _input_error("项目 API Key 账户不能直接切换为订阅凭据，请新建订阅账户", "credential")
+            credential, new_profile, _clean_proxy = _official_subscription_secret(
+                request, _user, body.credential, body.proxy_id
+            )
+            profile = {**old_profile, **new_profile}
     elif body.credential is not None and body.credential.strip():
         try:
             credential, profile = providers.parse_credential(
@@ -1325,14 +1390,31 @@ def api_run_all(
 @app.post("/api/login/start")
 def api_login_start(
     body: LoginStart,
+    request: Request,
     _user: dict[str, Any] = Depends(_submission_user),
 ) -> dict[str, Any]:
     app_id = body.app.strip()
-    _require_new_proxy(app_id, body.proxy_id)
     if app_id not in providers.APPS:
         raise HTTPException(status_code=400, detail="不支持的应用")
     if app_id == db.OPENAI_APP:
-        raise HTTPException(400, "官方 API 不支持账号订阅登录，请使用项目 API Key")
+        if not _official_entry_enabled(request, _user):
+            raise HTTPException(403, "请先配置可信 HTTPS 管理入口并启用官方 Key 保险库")
+        proxy_id = str(body.proxy_id or "").strip()
+        if proxy_id and db.find_proxy(db.load_settings(), proxy_id) is None:
+            raise _input_error("所选代理不存在，请先在「设置 → 代理设置」中添加", "proxy_id")
+        account_id = body.account_id
+        if account_id is not None:
+            existing = db.get_account_secret(account_id)
+            if (not existing or existing["app"] != db.OPENAI_APP
+                    or existing.get("credential", {}).get("auth_mode") != "chatgpt_oauth"):
+                raise _input_error("要更新的 ChatGPT 订阅账户不存在", "account_id")
+        try:
+            return {"login": login.start_login(
+                app_id, proxy_id=proxy_id or None, account_id=account_id, name=body.name
+            )}
+        except login.LoginError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+    _require_new_proxy(app_id, body.proxy_id)
     if providers.APPS[app_id].get("login_mode") == "relay":
         raise HTTPException(status_code=400, detail="中转站请使用 API Key 添加或账号密码登录")
     if providers.APPS[app_id].get("login_mode") == "manual":
@@ -1374,8 +1456,12 @@ def api_login_poll(
 def api_login_callback(
     login_id: str,
     body: TraeCallbackBody,
+    request: Request,
     _user: dict[str, Any] = Depends(_submission_user),
 ) -> dict[str, Any]:
+    session = login._SESSIONS.get(login_id)
+    if session and session.get("app") == db.OPENAI_APP and not _official_entry_enabled(request, _user):
+        raise HTTPException(403, "请先配置可信 HTTPS 管理入口并启用官方 Key 保险库")
     try:
         return {"login": login.submit_trae_callback(login_id, body.callback_url)}
     except login.LoginError as exc:

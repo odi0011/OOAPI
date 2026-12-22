@@ -4,10 +4,12 @@
 
 ## 接入范围
 
-- 应用类型 `openai`（「OpenAI 官方 API」）与 New API、Sub2API 和兼容中转类型分开。只使用该账户所属的 OpenAI Platform 项目 API Key；ODAI 网关 Key 仍只用于客户调用 ODAI，不是 OpenAI 项目 Key。保存或更换凭据不会自动做生成测试。没有签到、余额接口或订阅额度换算。
-- 仅向 `https://api.openai.com/v1` 发送模型目录和生成请求：`GET /models`、`POST /chat/completions`、`POST /responses`。启用 TLS 校验，不跟随重定向，不继承环境代理，不收自定义地址、头或代理。管理用途的组织 Key、ChatGPT 密码、Cookie 和订阅令牌不得录入。
-- 支持无状态文本和调用方定义的函数工具，支持 JSON 与 SSE。ODAI 会重新组装下游事件；Responses 函数参数等到终态确认后才下发，不承诺逐帧或资源 ID 与官方一致。达到输出预算可返回明确的 `length` / `response.incomplete`；未完成工具参数不会作为可执行调用交付。不是完整 OpenAI API：不提供上游会话续接、存储、后台生成、托管工具、文件/图像、原生压缩、其他协议或多候选 Chat。请求显式 `store: false` 不等于 OpenAI 零数据保留承诺。
-- 官方路由以凭据对应项目实际可见且新鲜的目录为准；显式别名须命中真实模型。仅列出可见模型不等于已验证该模型的端点、能力、权限或峰值。使用原生模型已确认的标准费率（含输入、输出和缓存读取）或批准的显式覆盖；不套用通用未知费率或订阅换算。单组灰度优先使用独立官方组，不默认把现有中转流量、模型别名或用户 Key 改绑。
+- 应用类型 `openai`（「OpenAI 官方 API」）与 New API、Sub2API 和兼容中转类型分开。支持两种互不混用的凭据：**OpenAI Platform 项目 API Key**，以及 **ChatGPT / Codex 订阅 OAuth**（官方授权码 + PKCE 一键登录，或导入 refresh token、access token、Codex `auth.json` / Sub2API / CLIProxyAPI 凭据 JSON）。ODAI 网关 Key 仍只用于客户调用 ODAI，不是 OpenAI 凭据。保存或更换凭据不会自动做生成测试。没有签到、余额接口或订阅额度换算。
+- 项目 API Key 仅向 `https://api.openai.com/v1` 发送模型目录和生成请求：`GET /models`、`POST /chat/completions`、`POST /responses`。启用 TLS 校验，不跟随重定向，不继承环境代理，不收自定义地址、头或代理。管理用途的组织 Key、ChatGPT 密码和 Cookie 不得录入。
+- ChatGPT 订阅 OAuth 仅使用固定客户端 `app_EMoamEEZ73f0CkXaXp7hrann` 与 OpenAI 授权端点 `https://auth.openai.com/oauth/authorize`、`/oauth/token`，模型目录与生成固定发往 `https://chatgpt.com/backend-api/codex/models` 和 `/responses`。启用 TLS 校验，不跟随重定向，不继承环境代理；仅超管可为订阅账户选择已配置的代理节点（项目 API Key 仍不允许代理），不接受自定义上游地址、请求头或任意代理地址。授权链接与回调由后端生成、校验 state/PKCE；回调链接由用户复制粘贴。令牌只经现有官方保险库加密保存，API、日志、审计与错误消息均不返回 access/refresh/id token；刷新失败要求重新授权。订阅账户可与项目 Key 账户并存，但不可在管理接口中互相替换凭据。
+- 两种凭据都支持无状态文本和调用方定义的函数工具，支持 JSON 与 SSE。订阅上游始终按流式 Responses 调用并在网关侧重组为客户端请求的 JSON/SSE；ODAI 会重新组装下游事件，Responses 函数参数等到终态确认后才下发，不承诺逐帧或资源 ID 与官方一致。达到输出预算可返回明确的 `length` / `response.incomplete`；未完成工具参数不会作为可执行调用交付。不是完整 OpenAI API：不提供上游会话续接、存储、后台生成、托管工具、文件/图像、原生压缩、其他协议或多候选 Chat。请求显式 `store: false` 不等于 OpenAI 零数据保留承诺。订阅模式拒绝 sampling 等 Codex 后端不支持参数，避免静默丢弃语义。
+- 官方路由以凭据对应项目或订阅实际可见且新鲜的目录为准；显式别名须命中真实模型。订阅目录不会列出媒体/自动分流项，只保留文本响应模型。仅列出可见模型不等于已验证该模型的端点、能力、权限或峰值。使用原生模型已确认的标准费率（含输入、输出和缓存读取）或批准的显式覆盖；不套用通用未知费率或订阅换算。单组灰度优先使用独立官方组，不默认把现有中转流量、模型别名或用户 Key 改绑。
+- 订阅访问令牌在每次模型目录/生成调用前检查有效期并提前刷新；多个 worker 通过 SQLite 短租约串行刷新，刷新会保留账户的稳定凭据版本，不使已验证的目录或正在排空的请求失效。仅保存 access token 的导入在到期后必须重新授权。
 
 - 官方生成的输出上限未指定时为 **2,048 Token**，最高 **8,192 Token**；更低的有效请求不被抬高，现有模型窗口限制仍然生效。按照**相同的实际输出上限**（含不可见推理 Token）和对实际请求序列化字节数、消息/工具开销作出的保守输入估算，一次性预留余额和 Key/分组限额；预留失败不发送生成请求。该输入估算不是提供方精确分词或账单保证，不适用于多模态等未支持用法。官方网关不会按已在客户端显示多少字符来续付预留。
 
@@ -31,7 +33,7 @@
 ```sh
 export SIGNIN_PANEL_DATA_DIR="$(mktemp -d)"
 unset ODAI_OPENAI_KEY_ENABLED ODAI_OPENAI_CREDENTIAL_KEY OPENAI_API_KEY
-python -B -m pytest -q -p no:cacheprovider tests/test_openai_app_contract.py tests/test_openai_app_e2e.py tests/test_openai_app_protocol.py tests/test_openai_router_contract.py
+python -B -m pytest -q -p no:cacheprovider tests/test_openai_app_contract.py tests/test_openai_app_e2e.py tests/test_openai_app_protocol.py tests/test_openai_router_contract.py tests/test_openai_subscription.py
 python -B -m pytest -q -p no:cacheprovider tests
 python -B qa-evidence/openai_provider_limits.py
 python -B deploy/check_rolling.py
@@ -55,5 +57,5 @@ CHROME_PATH="$CHROMIUM" node "$OPENAI_UI_SMOKE_RUNNER" "$PWD/static/app" "$QA_OU
 
 - 优先用 ODAI 请求 ID、时间、路由候选、应用类型、**真实模型 ID** 与状态码关联。`provider_disabled` 看开关/保险库；`catalog_unavailable` 看项目凭据、目录刷新及窗口；`model_not_found` 检查目录实有模型与别名交集；`pricing_unavailable` 先核对费率来源再调度。上游 `upstream_auth` / `upstream_permission`、`upstream_throttled`、`upstream_quota` 和 `upstream_interrupted` 不混为一类；缺上游终态的 SSE 不当作成功。诊断只记必要结构、计量和错误类别，不存凭据或模型请求原文，不通过新增回退绕过平台权限或限额。
 - 查账时区分预留的保守估算和官方实报（含明确报 0）；核对 `price_snapshot.route.steps[*].official_budget` 的请求值、有效值和预留金额，以及 `price_snapshot.usage_source` 和原生费率。输入或输出实报缺失时返回 `official_usage_unavailable`，实报超出预留预算时返回 `official_budget_mismatch`，不把估算当作成功结算，不自动重复请求。已发送内容的 SSE 会用失败事件结束。有部分实报就只保留已知部分；`official_usage_state=unknown` 下的数值 0 不代表没有上游费用。ODAI 日志与项目账单是不同证据，不根据兼容 URL、站点品牌或模型别名推断来源和项目权益。
-- ChatGPT 订阅和 API 计费相互独立；合格订阅若有 API 赠额，也是进入 API 组织另行使用。官方 **Sign in with ChatGPT** 的用户授权产品不等于共享网关：适用条款要求用户控制的运行环境并限制跨用户代用、池化和通用 API 转发。本候选没有订阅登录方式，不从其他中转项目复制非官方凭据流程。参考：[API 与 ChatGPT 计费](https://help.openai.com/en/articles/9039756-managing-billing-for-chatgpt-and-the-api-platform)、[项目与 Key 权限](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)、[Sign in with ChatGPT 条款 §1、§3.1](https://openai.com/policies/sign-in-with-chatgpt-terms/)。
+- ChatGPT 订阅和 API 计费相互独立；合格订阅若有 API 赠额，也是进入 API 组织另行使用。当前订阅接入使用 Codex OAuth 客户端/回调与 ChatGPT Codex 后端协议，由超管录入其有权使用的账户凭据并作为自管网关上游；对外仍须遵守 ODAI 分组与 Key 授权。使用前请自行核对 OpenAI 条款、共享网关限制与账户授权范围。参考：[API 与 ChatGPT 计费](https://help.openai.com/en/articles/9039756-managing-billing-for-chatgpt-and-the-api-platform)、[项目与 Key 权限](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)、[Codex 认证](https://developers.openai.com/codex/auth)、[Sign in with ChatGPT 条款](https://openai.com/policies/sign-in-with-chatgpt-terms/)。
 - 协议字段以官方文档为准：[Models](https://developers.openai.com/api/reference/resources/models/methods/list/)、[Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)、[Responses](https://developers.openai.com/api/reference/resources/responses/methods/create)。这些文档描述的是官方 API 能力，不是本站承诺完整透传。

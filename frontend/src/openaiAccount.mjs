@@ -10,10 +10,29 @@ export function canEnterOpenAIKey(app, browser) {
     browser?.location?.protocol === 'https:' && browser?.isSecureContext === true;
 }
 
-export function officialAccountPayload(values, editing) {
-  const name = String(values.name || '').trim();
+export const canEnterOpenAISubscription = canEnterOpenAIKey;
+
+const trimmed = (value) => String(value ?? '').trim();
+
+export function officialAccountPayload(values, editing, options = {}) {
+  const name = trimmed(values.name);
   if (!name) throw new Error('请输入账户名称');
-  const apiKey = String(values.api_key || '').trim();
+  const kind = options.kind || 'api_key';
+  if (kind === 'oauth') {
+    const body = { name, ...(editing ? {} : { app: 'openai' }) };
+    const credential = trimmed(values.credential);
+    if (credential) body.credential = credential;
+    if (!editing && !credential) throw new Error('请粘贴订阅凭据');
+    const proxyId = trimmed(values.proxy_id);
+    const previousProxy = trimmed(options.account?.profile?.proxy_id);
+    if (!editing) {
+      if (proxyId) body.proxy_id = proxyId;
+    } else if (proxyId !== previousProxy) {
+      body.proxy_id = proxyId;
+    }
+    return body;
+  }
+  const apiKey = trimmed(values.api_key);
   if (!editing && !apiKey) throw new Error('请输入 OpenAI 项目 API Key');
   return { name, ...(editing ? {} : { app: 'openai' }), ...(apiKey ? { api_key: apiKey } : {}) };
 }

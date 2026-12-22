@@ -4,17 +4,24 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
+from urllib.parse import urlencode
 
 import httpx
 
-from . import usage as usage_meter
+from . import openai_subscription, usage as usage_meter
 
 ORIGIN = "https://api.openai.com/v1"
+CHATGPT_ORIGIN = openai_subscription.CODEX_ORIGIN
 DEFAULT_OUTPUT_TOKENS = 2048
 MAX_OUTPUT_TOKENS = 8192
 # The shared gateway reservation expires after 20 minutes. Do not keep an
 # official generation in flight for longer than half that window.
 MAX_REQUEST_SECONDS = 600.0
+_OAUTH_EXCLUDED_MODEL = re.compile(
+    r"(?:^|[-_/])(?:image|audio|realtime|transcribe|tts|embedding|embed|moderation|sora|dall-?e|whisper)(?:$|[-_.])",
+    re.IGNORECASE,
+)
 
 
 class OpenAIError(Exception):
@@ -24,21 +31,64 @@ class OpenAIError(Exception):
         self.code = code
 
 
-def _sync_client(timeout):
-    return httpx.Client(timeout=httpx.Timeout(timeout, connect=min(timeout, 10)), trust_env=False,
-                        follow_redirects=False, verify=True)
+def _auth_mode(credential):
+    return "chatgpt_oauth" if isinstance(credential, dict) and credential.get("auth_mode") == "chatgpt_oauth" else "api_key"
 
 
-def _async_client(timeout):
-    return httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=min(timeout, 10)), trust_env=False,
-                             follow_redirects=False, verify=True)
+def _client_proxy(credential, proxy):
+    return proxy if _auth_mode(credential) == "chatgpt_oauth" and proxy else None
+
+
+def _sync_client(timeout, proxy=None):
+    kwargs = dict(timeout=httpx.Timeout(timeout, connect=min(timeout, 10)), trust_env=False,
+                  follow_redirects=False, verify=True)
+    if proxy:
+        kwargs["proxy"] = proxy
+    return httpx.Client(**kwargs)
+
+
+def _async_client(timeout, proxy=None):
+    kwargs = dict(timeout=httpx.Timeout(timeout, connect=min(timeout, 10)), trust_env=False,
+                  follow_redirects=False, verify=True)
+    if proxy:
+        kwargs["proxy"] = proxy
+    return httpx.AsyncClient(**kwargs)
+
+
+def _printable_token(value, *, label, max_len=32768):
+    if (not isinstance(value, str) or not value or len(value) > max_len or not value.isascii()
+            or not all(33 <= ord(c) <= 126 for c in value)):
+        raise OpenAIError(f"OpenAI 订阅凭据缺少有效的 {label}", 401, "invalid_upstream_credential")
+    return value
+
+
+def _oauth_headers(credential, stream=False):
+    token = _printable_token(credential.get("access_token"), label="access_token")
+    account_id = _printable_token(credential.get("account_id"), label="chatgpt_account_id", max_len=256)
+    if any(ch.isspace() for ch in account_id):
+        raise OpenAIError("OpenAI 订阅账号标识无效", 401, "invalid_upstream_credential")
+    return {
+        "Authorization": "Bearer " + token,
+        "Accept": "text/event-stream" if stream else "application/json",
+        "User-Agent": openai_subscription.USER_AGENT,
+        "Originator": openai_subscription.ORIGINATOR,
+        "Version": openai_subscription.CLIENT_VERSION,
+        "OpenAI-Beta": "responses=experimental",
+        "chatgpt-account-id": account_id,
+    }
 
 
 def _headers(credential, stream=False):
+    if _auth_mode(credential) == "chatgpt_oauth":
+        return _oauth_headers(credential, stream)
     key = credential.get("api_key") if isinstance(credential, dict) else None
     if not isinstance(key, str) or not key.startswith("sk-") or key.startswith("sk-admin-") or not key.isascii() or not all(33 <= ord(c) <= 126 for c in key):
         raise OpenAIError("需要 OpenAI 项目 API Key", 401, "invalid_upstream_credential")
     return {"Authorization": "Bearer " + key, "Accept": "text/event-stream" if stream else "application/json"}
+
+
+def _origin(credential):
+    return CHATGPT_ORIGIN if _auth_mode(credential) == "chatgpt_oauth" else ORIGIN
 
 
 def _status(resp):
@@ -69,14 +119,63 @@ def _json_obj(resp):
     return data
 
 
-def list_models(credential):
+def _excluded_subscription_model(model_id):
+    lowered = model_id.strip().lower()
+    if lowered.startswith("codex-auto-"):
+        return True
+    return bool(_OAUTH_EXCLUDED_MODEL.search(lowered))
+
+
+def _subscription_models(data):
+    rows = data.get("models")
+    if rows is None:
+        rows = data.get("data")
+    if not isinstance(rows, list):
+        raise OpenAIError("OpenAI 模型目录格式不正确")
+    out = []
+    seen = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        if item.get("visibility") in ("hide", "none") or item.get("supported_in_api") is False:
+            continue
+        model_id = item.get("slug") or item.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        model_id = model_id.strip()
+        if len(model_id) > 200 or _excluded_subscription_model(model_id) or model_id in seen:
+            continue
+        seen.add(model_id)
+        row = {"id": model_id, "name": str(item.get("display_name") or item.get("name") or model_id).strip() or model_id}
+        context = item.get("context_window") or item.get("max_context_window")
+        if type(context) is int and context > 0:
+            row["context_length"] = context
+        maximum = item.get("max_output_tokens")
+        if type(maximum) is int and maximum > 0:
+            row["max_output_tokens"] = maximum
+        out.append(row)
+    return out
+
+
+def list_models(credential, proxy=None):
+    oauth = _auth_mode(credential) == "chatgpt_oauth"
     try:
-        with _sync_client(20.0) as client:
-            resp = client.get(ORIGIN + "/models", headers=_headers(credential))
+        client_proxy = _client_proxy(credential, proxy)
+        with (_sync_client(20.0, client_proxy) if client_proxy else _sync_client(20.0)) as client:
+            if oauth:
+                url = CHATGPT_ORIGIN + "/models?" + urlencode(
+                    {"client_version": openai_subscription.CLIENT_VERSION}
+                )
+                resp = client.get(url, headers=_headers(credential))
+            else:
+                resp = client.get(ORIGIN + "/models", headers=_headers(credential))
             _status(resp)
-            data = _json_obj(resp).get("data")
+            payload = _json_obj(resp)
     except httpx.HTTPError:
         raise OpenAIError("无法连接 OpenAI 模型目录", 502, "upstream_retryable") from None
+    if oauth:
+        return _subscription_models(payload)
+    data = payload.get("data")
     if not isinstance(data, list):
         raise OpenAIError("OpenAI 模型目录格式不正确")
     ids = dict.fromkeys(item["id"] for item in data if isinstance(item, dict)
@@ -107,9 +206,9 @@ def request_timeout(configured):
     return min(max(configured, 1.0), MAX_REQUEST_SECONDS) if math.isfinite(configured) else MAX_REQUEST_SECONDS
 
 
-def generation_budget(req):
+def generation_budget(req, auth_mode="api_key"):
     """Conservative pre-quote for the supported text/function subset, not tokenization."""
-    _, payload = _request(req, req.stream)
+    _, payload = _request(req, req.stream, auth_mode=auth_mode)
     turns = payload.get("messages", payload.get("input"))
     try:
         wire_bytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
@@ -121,25 +220,229 @@ def generation_budget(req):
     return input_quote, payload.get("max_completion_tokens", payload.get("max_output_tokens"))
 
 
-def unsupported_options(protocol, body):
+def _oauth_messages_supported(messages):
+    if not isinstance(messages, list) or not messages:
+        return False
+    for message in messages:
+        if not isinstance(message, dict):
+            return False
+        role = message.get("role")
+        if role not in ("system", "developer", "user", "assistant", "tool"):
+            return False
+        content = message.get("content")
+        if content is not None:
+            if isinstance(content, str):
+                pass
+            elif isinstance(content, list):
+                if any(not isinstance(part, dict) or part.get("type") not in ("text", "input_text", "output_text")
+                       or not isinstance(part.get("text"), str) for part in content):
+                    return False
+            else:
+                return False
+        if message.get("audio") is not None:
+            return False
+        calls = message.get("tool_calls")
+        if calls is not None:
+            if not isinstance(calls, list) or any(
+                not isinstance(call, dict) or call.get("type", "function") != "function"
+                or not isinstance(call.get("id"), str) or not call["id"]
+                or not isinstance(call.get("function"), dict)
+                or not isinstance(call["function"].get("name"), str)
+                or not call["function"]["name"]
+                or not isinstance(call["function"].get("arguments"), str)
+                for call in calls
+            ):
+                return False
+        if role == "tool" and not isinstance(message.get("tool_call_id"), str):
+            return False
+    return True
+
+
+def _oauth_responses_input_supported(body):
+    instructions = body.get("instructions")
+    if instructions is not None and not isinstance(instructions, str):
+        return False
+    inp = body.get("input")
+    if isinstance(inp, str):
+        return True
+    if not isinstance(inp, list):
+        return False
+    for item in inp:
+        if not isinstance(item, dict):
+            return False
+        kind = item.get("type", "message")
+        if kind not in ("message", "function_call", "function_call_output") or "id" in item:
+            return False
+        if kind == "function_call":
+            if not all(isinstance(item.get(key), str) and item[key] for key in ("call_id", "name")):
+                return False
+            if not isinstance(item.get("arguments"), str):
+                return False
+            continue
+        if kind == "function_call_output":
+            if not isinstance(item.get("call_id"), str) or not isinstance(item.get("output"), str):
+                return False
+            continue
+        if item.get("role") not in (None, "system", "developer", "user", "assistant"):
+            return False
+        content = item.get("content")
+        if content is not None:
+            if isinstance(content, str):
+                continue
+            if not isinstance(content, list):
+                return False
+            if any(not isinstance(part, dict) or part.get("type") not in ("input_text", "output_text", "text")
+                   or not isinstance(part.get("text"), str) for part in content):
+                return False
+    return True
+
+
+def unsupported_options(protocol, body, auth_mode="api_key"):
     """Inspect raw fields before the cross-provider parser can discard their semantics."""
+    oauth = auth_mode == "chatgpt_oauth"
     common = {"model","stream","temperature","top_p","tools","tool_choice","parallel_tool_calls","store"}
     if body.get("store") is not None and body.get("store") is not False:
+        return True
+    if oauth and any(body.get(k) is not None for k in ("temperature", "top_p")):
         return True
     if protocol == "openai":
         allowed = common | {"messages","max_tokens","max_completion_tokens","stop","reasoning_effort","n","stream_options"}
         so = body.get("stream_options")
-        return bool(set(body) - allowed or body.get("n",1) != 1 or
-                    (so is not None and (not isinstance(so,dict) or set(so) - {"include_usage"})))
+        if set(body) - allowed or body.get("n",1) != 1 or (
+                so is not None and (not isinstance(so,dict) or set(so) - {"include_usage"})):
+            return True
+        if oauth and (body.get("stop") not in (None, "", []) or not _oauth_messages_supported(body.get("messages"))):
+            return True
+        return False
     if protocol == "openai_responses":
         allowed = common | {"input","instructions","max_output_tokens","max_tokens","reasoning","text","previous_response_id"}
         r = body.get("reasoning")
-        return bool(set(body) - allowed or body.get("previous_response_id") or
-                    (r is not None and (not isinstance(r,dict) or set(r) - {"effort"})))
+        if set(body) - allowed or body.get("previous_response_id") or (
+                r is not None and (not isinstance(r,dict) or set(r) - {"effort"})):
+            return True
+        if oauth and (body.get("text") is not None or not _oauth_responses_input_supported(body)):
+            return True
+        return False
     return True
 
 
-def _request(req, stream):
+def _content_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for part in value:
+            if (not isinstance(part, dict) or part.get("type") not in ("text", "input_text", "output_text")
+                    or not isinstance(part.get("text"), str)):
+                raise _unsupported()
+            parts.append(part["text"])
+        return "\n".join(parts)
+    raise _unsupported()
+
+
+def _subscription_request(req):
+    if req.protocol not in ("openai", "openai_responses"):
+        raise _unsupported()
+    instructions = []
+    items = []
+    for message in req.messages or []:
+        if not isinstance(message, dict):
+            raise _unsupported()
+        role = message.get("role")
+        if role in ("system", "developer"):
+            text = _content_text(message.get("content"))
+            if text.strip():
+                instructions.append(text)
+            continue
+        if role == "user":
+            text = _content_text(message.get("content"))
+            if text:
+                items.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
+            continue
+        if role == "assistant":
+            text = _content_text(message.get("content"))
+            if text:
+                items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+            calls = message.get("tool_calls") or []
+            if not isinstance(calls, list):
+                raise _unsupported()
+            for call in calls:
+                if not isinstance(call, dict) or call.get("type", "function") != "function":
+                    raise _unsupported()
+                fn = call.get("function")
+                if (not isinstance(fn, dict) or not isinstance(call.get("id"), str) or not call["id"]
+                        or not isinstance(fn.get("name"), str) or not fn["name"]
+                        or not isinstance(fn.get("arguments"), str)):
+                    raise _unsupported()
+                items.append({"type": "function_call", "call_id": call["id"],
+                              "name": fn["name"], "arguments": fn["arguments"]})
+            continue
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            if not isinstance(call_id, str) or not call_id:
+                raise _unsupported()
+            items.append({"type": "function_call_output", "call_id": call_id,
+                          "output": _content_text(message.get("content"))})
+            continue
+        raise _unsupported()
+    if not items:
+        raise _unsupported()
+    data = {
+        "model": req.model,
+        "input": items,
+        "instructions": "\n\n".join(instructions),
+        "stream": True,
+        "store": False,
+        "max_output_tokens": output_limit(req.max_tokens),
+    }
+    tools = []
+    for tool in req.tools or []:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            raise _unsupported()
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = fn.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise _unsupported()
+        parameters = fn.get("parameters") or {"type": "object", "properties": {}}
+        if not isinstance(parameters, dict):
+            raise _unsupported()
+        item = {"type": "function", "name": name.strip(), "parameters": parameters}
+        if isinstance(fn.get("description"), str) and fn["description"]:
+            item["description"] = fn["description"]
+        if isinstance(fn.get("strict"), bool):
+            item["strict"] = fn["strict"]
+        tools.append(item)
+    if tools:
+        data["tools"] = tools
+    if req.tool_choice is not None:
+        choice = req.tool_choice
+        if isinstance(choice, str):
+            if choice not in ("auto", "none", "required"):
+                raise _unsupported()
+            data["tool_choice"] = choice
+        elif isinstance(choice, dict) and choice.get("type") == "function":
+            fn = choice.get("function") if isinstance(choice.get("function"), dict) else {}
+            name = fn.get("name") or choice.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise _unsupported()
+            data["tool_choice"] = {"type": "function", "name": name.strip()}
+        else:
+            raise _unsupported()
+    extra = req.extra if isinstance(req.extra, dict) else {}
+    if isinstance(extra.get("parallel_tool_calls"), bool):
+        data["parallel_tool_calls"] = extra["parallel_tool_calls"]
+    effort = extra.get("reasoning_effort")
+    if isinstance(effort, str) and effort.strip():
+        data["reasoning"] = {"effort": effort.strip()}
+        data["include"] = ["reasoning.encrypted_content"]
+    return "/responses", data
+
+
+def _request(req, stream, auth_mode="api_key"):
+    if auth_mode == "chatgpt_oauth":
+        return _subscription_request(req)
     maximum = output_limit(req.max_tokens)
     if req.protocol == "openai_responses":
         src = req.native_input or {}
@@ -165,7 +468,7 @@ def _request(req, stream):
                     if (not isinstance(part, dict) or part.get("type") not in ("input_text", "output_text") or
                             not isinstance(part.get("text"), str)):
                         raise _unsupported()
-                if "id" in item:  # References to stored items aren't portable between ODAI users/projects.
+                if "id" in item:  # References to stored items are not portable between ODAI users/projects.
                     raise _unsupported()
         elif not isinstance(inp, str):
             raise _unsupported()
@@ -255,7 +558,54 @@ def _chat_result(data):
     return msg.get("content") or "", calls, choice["finish_reason"], UsageCounts(data.get("usage")), ""
 
 
-async def complete(req, credential, timeout):
+async def _complete_from_sse(resp):
+    decoder = _Decoder(True)
+    parts = []
+    calls = []
+    usage = UsageCounts({})
+    finish = None
+    async for line in resp.aiter_lines():
+        if line.startswith("data:") and line[5:].strip():
+            raw = line[5:].strip()
+            for event in decoder.events(raw):
+                if event["type"] == "delta":
+                    parts.append(event["text"])
+                elif event["type"] == "tool_calls":
+                    calls.extend({k: v for k, v in call.items() if k != "index"} for call in event["calls"])
+                elif event["type"] == "usage":
+                    usage = event["usage"]
+            if decoder.ended:
+                break
+    for event in decoder.finish_events():
+        if event["type"] == "finish":
+            finish = event["reason"]
+        elif event["type"] == "usage":
+            usage = event["usage"]
+    return "".join(parts), calls or None, finish, usage, ""
+
+
+async def complete(req, credential, timeout, proxy=None):
+    oauth = _auth_mode(credential) == "chatgpt_oauth"
+    if oauth:
+        path, data = _request(req, True, auth_mode="chatgpt_oauth")
+        client_proxy = _client_proxy(credential, proxy)
+        try:
+            async def run():
+                async with (_async_client(timeout, client_proxy) if client_proxy else _async_client(timeout)) as client:
+                    async with client.stream("POST", _origin(credential) + path,
+                                             headers=_headers(credential, True), json=data) as resp:
+                        if not resp.is_success:
+                            if resp.status_code == 429:
+                                await resp.aread()
+                            _status(resp)
+                        if "text/event-stream" not in resp.headers.get("content-type", "").lower():
+                            raise OpenAIError("OpenAI 未返回事件流")
+                        return await _complete_from_sse(resp)
+            return await asyncio.wait_for(run(), timeout=request_timeout(timeout))
+        except TimeoutError:
+            raise OpenAIError("OpenAI 总响应时间超限，上游用量待核对", 504, "official_usage_unavailable") from None
+        except httpx.HTTPError:
+            raise OpenAIError("OpenAI 官方接口连接失败", 502, "upstream_retryable") from None
     path, data = _request(req, False)
     try:
         async with _async_client(timeout) as client:
@@ -358,12 +708,14 @@ class _Decoder:
         yield {"type":"finish","reason":self.finish}
 
 
-async def stream(req, credential, timeout):
-    path,data=_request(req,True)
+async def stream(req, credential, timeout, proxy=None):
+    oauth = _auth_mode(credential) == "chatgpt_oauth"
+    path,data=_request(req,True,auth_mode="chatgpt_oauth" if oauth else "api_key")
     dec=_Decoder(path=="/responses")
+    client_proxy = _client_proxy(credential, proxy)
     try:
-        async with _async_client(timeout) as client:
-            async with client.stream("POST",ORIGIN+path,headers=_headers(credential,True),json=data) as resp:
+        async with (_async_client(timeout, client_proxy) if client_proxy else _async_client(timeout)) as client:
+            async with client.stream("POST",_origin(credential)+path,headers=_headers(credential,True),json=data) as resp:
                 if not resp.is_success:
                     if resp.status_code == 429:
                         await resp.aread()
@@ -382,12 +734,14 @@ async def stream(req, credential, timeout):
         raise OpenAIError("OpenAI 流连接失败",502,"upstream_interrupted") from None
 
 
-def panel_stream(req, credential, timeout=60.0):
-    path,data=_request(req,True)
-    dec=_Decoder(False)
+def panel_stream(req, credential, timeout=60.0, proxy=None):
+    oauth = _auth_mode(credential) == "chatgpt_oauth"
+    path,data=_request(req,True,auth_mode="chatgpt_oauth" if oauth else "api_key")
+    dec=_Decoder(path=="/responses")
+    client_proxy = _client_proxy(credential, proxy)
     try:
-        with _sync_client(timeout) as client:
-            with client.stream("POST",ORIGIN+path,headers=_headers(credential,True),json=data) as resp:
+        with (_sync_client(timeout, client_proxy) if client_proxy else _sync_client(timeout)) as client:
+            with client.stream("POST",_origin(credential)+path,headers=_headers(credential,True),json=data) as resp:
                 _status(resp)
                 if "text/event-stream" not in resp.headers.get("content-type","").lower():
                     raise OpenAIError("OpenAI 未返回事件流")

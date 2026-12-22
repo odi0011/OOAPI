@@ -1967,13 +1967,40 @@ def cached_official_catalog(account_id: int) -> tuple[str, list[dict[str, Any]]]
     return cached[2], cached[1]
 
 
+def ensure_official_credential(account_id: int, *, force: bool = False) -> dict[str, Any] | None:
+    secret = db.get_account_secret(account_id)
+    if secret is None:
+        raise ChatError("账户不存在")
+    credential = secret.get("credential") or {}
+    if secret["app"] != db.OPENAI_APP or credential.get("auth_mode") != "chatgpt_oauth":
+        return secret
+    from . import openai_subscription
+    try:
+        fresh = openai_subscription.ensure_fresh_credential(
+            account_id, force=force, proxy=_proxy_for(db.OPENAI_APP, secret.get("profile"))
+        )
+    except openai_subscription.SubscriptionError as exc:
+        raise ChatError(exc.message, details={"status_code": exc.status_code, "code": exc.code}) from None
+    return fresh or secret
+
+
+def _official_proxy(secret: dict[str, Any]) -> str | None:
+    credential = secret.get("credential") or {}
+    if credential.get("auth_mode") != "chatgpt_oauth":
+        return None
+    return _proxy_for(secret["app"], secret.get("profile"))
+
+
 def _fetch_official_models(account_id: int, secret: dict[str, Any], generation: int,
                            starting_cache: tuple[float, list[dict[str, Any]], str] | None) -> list[dict[str, Any]]:
     revision = secret.get("_official_revision")
     if not revision:
         raise ChatError("OpenAI 官方凭据不可用", details={"status_code": 503, "code": "credential_unavailable"})
     try:
-        models = [dict(row, _official_openai=True) for row in openai_provider.list_models(secret["credential"])]
+        proxy = _official_proxy(secret)
+        rows = (openai_provider.list_models(secret["credential"], proxy=proxy) if proxy
+                else openai_provider.list_models(secret["credential"]))
+        models = [dict(row, _official_openai=True) for row in rows]
     except openai_provider.OpenAIError as exc:
         with _models_lock:
             if generation == _models_generation.get(account_id, 0):
@@ -2009,6 +2036,7 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
         raise ChatError("账户不存在")
     app = secret["app"]
     if app == db.OPENAI_APP:
+        secret = ensure_official_credential(account_id)
         return _fetch_official_models(account_id, secret, generation, starting_cache)
     credential = secret["credential"]
     profile = {**(secret.get("profile") or {}), "_account_id": account_id}
@@ -2074,6 +2102,8 @@ def chat_stream_for_account_messages(
     if secret is None:
         raise ChatError("账户不存在")
     app = secret["app"]
+    if app == db.OPENAI_APP:
+        secret = ensure_official_credential(account_id)
     credential = secret["credential"]
     profile = {**(secret.get("profile") or {}), "_account_id": account_id}
     settings = db.load_settings()
@@ -2092,8 +2122,11 @@ def chat_stream_for_account_messages(
         options = dict(options or {})
         args = {k: options[k] for k in ("max_tokens","temperature","top_p","tools","tool_choice","stop") if k in options}
         req = proto.CanonicalRequest("openai", model, messages, stream=True, **args)
+        proxy = _official_proxy(secret)
         try:
-            yield from openai_provider.panel_stream(req, credential)
+            events = (openai_provider.panel_stream(req, credential, proxy=proxy) if proxy
+                      else openai_provider.panel_stream(req, credential))
+            yield from events
         except openai_provider.OpenAIError as exc:
             raise ChatError(str(exc), details={'status_code': exc.status_code, 'code': exc.code}) from None
     elif app in db.RELAY_APPS:

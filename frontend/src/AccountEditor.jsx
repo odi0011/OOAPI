@@ -53,7 +53,7 @@ function emailError(value) {
 }
 
 function loginModeMeta(app) {
-  if (isOfficialOpenAI(app)) return { label: '官方项目 Key', category: 'official', color: 'blue' };
+  if (isOfficialOpenAI(app)) return { label: '官方 Key / ChatGPT 订阅', category: 'official', color: 'blue' };
   const loginMode = app.login_mode;
   if (loginMode === 'qr') return { label: '一键扫码登录', category: 'oauth', color: 'blue' };
   if (loginMode === 'callback') return { label: '一键回调登录', category: 'oauth', color: 'cyan' };
@@ -174,6 +174,12 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   const [mode, setMode] = useState(() => (account
     ? (startingApp?.login_mode === 'relay' ? 'relay-key' : 'manual')
     : defaultModeForApp(startingApp)));
+  const [openaiKind, setOpenaiKind] = useState(() => (
+    account?.app === 'openai'
+      ? (account?.profile?.official_auth_mode === 'chatgpt_oauth' ? 'oauth' : 'api_key')
+      : 'oauth'
+  ));
+  const [openaiOauthMode, setOpenaiOauthMode] = useState('login');
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('all');
   const [showLegacy, setShowLegacy] = useState(false);
@@ -185,6 +191,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   const { sm } = Grid.useBreakpoint();
   const app = apps.find((item) => item.id === appId) || startingApp;
   const official = isOfficialOpenAI(app);
+  const officialOauth = official && openaiKind === 'oauth';
   const secureBrowser = typeof window !== 'undefined' && window.location.protocol === 'https:' && window.isSecureContext === true;
   const officialAllowed = isSuperadmin && canEnterOpenAIKey(app, typeof window === 'undefined' ? null : window);
   const allowOfficialRename = Boolean(account && isSuperadmin);
@@ -194,7 +201,9 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   const manual = mode === 'manual' || manualOnly;
   const relayKey = relay && mode === 'relay-key';
   const selectedProxy = Form.useWatch('proxy_id', form);
-  const needsProxy = !official && !account && app?.region === '国际' && !session;
+  const needsProxy = !account && !session && (
+    (!official && app?.region === '国际') || (officialOauth && proxies.length > 0)
+  );
   const finished = useRef(false);
   const carried = useRef(null);
   const savedRef = useRef(onSaved);
@@ -218,15 +227,52 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     form.resetFields();
     setAppId(id);
     setMode(defaultModeForApp(next));
+    setOpenaiKind('oauth');
+    setOpenaiOauthMode('login');
     setSession(null);
     setStep('configure');
     requestAnimationFrame(() => {
       form.setFieldsValue({
         name: '',
         base_url: next.default_base_url || '',
-        proxy_id: next.region === '国际' ? proxies[0]?.id || '' : '',
+        proxy_id: next.region === '国际' || next.id === 'openai' ? proxies[0]?.id || '' : '',
       });
     });
+  }
+
+  function changeOpenAIKind(next) {
+    if (busy) return;
+    setOpenaiKind(next);
+    setOpenaiOauthMode('login');
+    form.setFieldsValue({ api_key: undefined, credential: undefined, callback_url: undefined });
+    if (next === 'oauth' && !form.getFieldValue('proxy_id') && proxies[0]?.id) {
+      form.setFieldValue('proxy_id', proxies[0].id);
+    }
+  }
+
+  function changeOpenAIOauthMode(next) {
+    if (busy) return;
+    setOpenaiOauthMode(next);
+    form.setFieldsValue({ credential: undefined, callback_url: undefined });
+  }
+
+  async function startOfficialOAuth() {
+    if (busy || !account) return;
+    setBusy(true);
+    try {
+      const values = form.getFieldsValue();
+      const proxy_id = (values.proxy_id || account?.profile?.proxy_id || '').trim();
+      const { login: result } = await api('/api/login/start', {
+        method: 'POST',
+        body: { app: 'openai', account_id: account.id, proxy_id: proxy_id || undefined, name: values.name?.trim() || undefined },
+      });
+      if (result.status === 'success') finish(result);
+      else setSession(result);
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setBusy(false);
+    }
   }
 
   function goBack() {
@@ -326,12 +372,40 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     setBusy(true);
     try {
       if (official) {
-        const payload = officialAccountPayload(values, Boolean(account));
-        if (!officialAllowed && (!allowOfficialRename || payload.api_key)) throw new Error('当前管理入口不接收官方项目密钥');
-        const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
-          method: account ? 'PATCH' : 'POST', body: payload,
-        });
-        finish(result);
+        if (officialOauth) {
+          const callback = session?.status === 'pending' && session.mode === 'callback';
+          if (callback) {
+            const { login: result } = await api(`/api/login/${session.id}/callback`, {
+              method: 'POST', body: { callback_url: values.callback_url.trim() },
+            });
+            if (result.status === 'success') finish(result);
+            else setSession(result);
+          } else if (!account && openaiOauthMode === 'login') {
+            const proxy_id = (values.proxy_id || '').trim();
+            const { login: result } = await api('/api/login/start', {
+              method: 'POST',
+              body: { app: 'openai', name: values.name.trim(), proxy_id: proxy_id || undefined },
+            });
+            if (result.status === 'success') finish(result);
+            else setSession(result);
+          } else {
+            const payload = officialAccountPayload(values, Boolean(account), { kind: 'oauth', account });
+            if (!officialAllowed && (!allowOfficialRename || payload.credential || Object.hasOwn(payload, 'proxy_id'))) {
+              throw new Error('当前管理入口不接收 ChatGPT 订阅凭据');
+            }
+            const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
+              method: account ? 'PATCH' : 'POST', body: payload,
+            });
+            finish(result);
+          }
+        } else {
+          const payload = officialAccountPayload(values, Boolean(account));
+          if (!officialAllowed && (!allowOfficialRename || payload.api_key)) throw new Error('当前管理入口不接收官方项目密钥');
+          const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
+            method: account ? 'PATCH' : 'POST', body: payload,
+          });
+          finish(result);
+        }
       } else if (manual) {
         const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
           method: account ? 'PATCH' : 'POST', body: manualPayload(values, account, app),
@@ -396,8 +470,11 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
 
   const canGoBack = (!account && (step === 'configure' || !!session)) || (Boolean(account) && Boolean(onBack));
   const waiting = session?.status === 'pending';
-  const primary = account ? '保存' : official ? '添加官方账户' : manual ? '添加账户' : relayKey ? '验证并添加' : relay ? '登录并导入' :
-    session?.status === 'error' ? '重试' : session ? '导入' : '一键登录';
+  const callbackSession = waiting && session.mode === 'callback';
+  const primary = callbackSession ? (officialOauth ? '完成授权' : '导入') :
+    account ? '保存' : official ? (officialOauth ? (openaiOauthMode === 'login' ? '一键登录' : '导入订阅账户') : '添加官方账户') :
+      manual ? '添加账户' : relayKey ? '验证并添加' : relay ? '登录并导入' :
+        session?.status === 'error' ? '重试' : session ? '导入' : '一键登录';
 
   const modalTitle = canGoBack ? (
     <Flex align="center" gap={8}>
@@ -491,12 +568,16 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
           initialValues={{
             name: account?.name,
             base_url: account?.profile?.base_url || app?.default_base_url || '',
-            proxy_id: account?.profile?.proxy_id || (!account && app?.region==='国际' ? proxies[0]?.id : '') || '',
+            proxy_id: account?.profile?.proxy_id || (!account && (app?.region === '国际' || (isOfficialOpenAI(app) && openaiKind === 'oauth')) ? proxies[0]?.id : '') || '',
           }}
           onFinish={submit} scrollToFirstError={{ focus: true }} 
           disabled={busy} preserve={false} requiredMark={false} autoComplete="off">
           {official ? <OpenAIOfficialFields key={account?.id || appId} editing={Boolean(account)}
-            allowed={officialAllowed} canRename={allowOfficialRename} browserSecure={secureBrowser} validateKey={rule(keyError)} /> : session ? waiting ? <>
+            allowed={officialAllowed} canRename={allowOfficialRename} browserSecure={secureBrowser} validateKey={rule(keyError)}
+            kind={openaiKind} onKindChange={changeOpenAIKind}
+            oauthMode={openaiOauthMode} onOauthModeChange={changeOpenAIOauthMode}
+            account={account} proxies={proxies} session={session}
+            onStartOAuth={startOfficialOAuth} oauthStarting={busy} /> : session ? waiting ? <>
             <Flex vertical align="center" gap={12} className="authorization">
               <Image preview={false} src={`/api/login/${session.id}/qr.svg`} alt="授权二维码" width={180} height={180} />
               {session.user_code && (

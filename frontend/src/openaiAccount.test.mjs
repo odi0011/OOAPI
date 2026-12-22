@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canEnterOpenAIKey, isLegacyRelay, officialAccountPayload, pickerApps } from './openaiAccount.mjs';
+import { canEnterOpenAIKey, canEnterOpenAISubscription, isLegacyRelay, officialAccountPayload, pickerApps } from './openaiAccount.mjs';
 
 const official = { id: 'openai', name: 'OpenAI 官方', credential_entry_enabled: true, login_mode: 'api_key' };
 const https = { location: { protocol: 'https:' }, isSecureContext: true };
@@ -13,6 +13,8 @@ test('official entry requires explicit server permission, HTTPS and a secure con
     assert.equal(canEnterOpenAIKey(official, browser), false);
   }
   assert.equal(canEnterOpenAIKey({ id: 'sub2api', credential_entry_enabled: true }, https), false);
+  assert.equal(canEnterOpenAISubscription(official, https), true);
+  assert.equal(canEnterOpenAISubscription({ ...official, credential_entry_enabled: false }, https), false);
 });
 test('official payload has an allowlist and an omitted edit key is never replaced', () => {
   const values = { name: ' My project ', api_key: ' test-fixture-key ', base_url: 'https://invalid.example', proxy_id:'foreign', credential:'ignored', extra_headers:{ Ignore:'this' } };
@@ -21,6 +23,16 @@ test('official payload has an allowlist and an omitted edit key is never replace
   assert.deepEqual(officialAccountPayload(values, true), { name:'My project', api_key:'test-fixture-key' });
   assert.throws(() => officialAccountPayload({ name:'demo' }, false));
   assert.throws(() => officialAccountPayload({ name:'  ', api_key:'test' }, false));
+});
+test('subscription payload supports import and only sends changed proxy on edit', () => {
+  const values = { name: ' Sub ', credential: ' rt_fixture ', proxy_id: 'px_1', api_key: 'ignored', base_url: 'https://invalid.example' };
+  assert.deepEqual(officialAccountPayload(values, false, { kind: 'oauth' }),
+    { name: 'Sub', app: 'openai', credential: 'rt_fixture', proxy_id: 'px_1' });
+  const account = { profile: { proxy_id: 'px_1' } };
+  assert.deepEqual(officialAccountPayload({ name: 'Sub', proxy_id: 'px_1' }, true, { kind: 'oauth', account }), { name: 'Sub' });
+  assert.deepEqual(officialAccountPayload({ name: 'Sub', proxy_id: '', credential: ' at ' }, true, { kind: 'oauth', account }),
+    { name: 'Sub', credential: 'at', proxy_id: '' });
+  assert.throws(() => officialAccountPayload({ name: 'Sub' }, false, { kind: 'oauth' }));
 });
 test('picker promotes two relay presets without modifying the registry; legacy is searchable', () => {
   const registry=[{id:'workbuddy',login_mode:'callback'},{id:'voapi',login_mode:'relay'},{id:'newapi',login_mode:'relay'},{id:'oneapi',login_mode:'relay'},{id:'sub2api',login_mode:'relay'},official];
