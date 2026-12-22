@@ -64,7 +64,7 @@ APP_ORDER = (
 APPS: dict[str, dict[str, Any]] = {
     OPENAI_APP: {
         "id": OPENAI_APP, "name": "OpenAI 官方 API", "short": "OpenAI",
-        "region": "官方", "badge": "OA", "icon": "",
+        "region": "官方", "badge": "OA", "icon": "/static/icons/models/openai.svg",
         "credential_placeholder": "官方项目 API Key",
         "device_id": False, "login_mode": "api_key", "base_url": OPENAI_API_BASE,
         "checkin_supported": False, "test_supported": False,

@@ -62,6 +62,14 @@ class OfficialAccountAPI(unittest.TestCase):
             self.assertIn(relay, rows)
         self.assertIs(self.metadata(self.plain)["openai"]["credential_entry_enabled"], False)
 
+    def test_official_account_uses_the_bundled_openai_logo(self):
+        icon = self.metadata(self.secure)["openai"]["icon"]
+        self.assertEqual(icon, "/static/icons/models/openai.svg")
+        response = self.plain.get(icon)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"].split(";")[0], "image/svg+xml")
+        self.assertIn("<title>OpenAI</title>", response.text)
+
     def test_disabled_credential_entry_has_no_row(self):
         with patch.dict(os.environ, {"ODAI_OPENAI_KEY_ENABLED": "0"}):
             self.assertIs(self.metadata(self.secure)["openai"]["credential_entry_enabled"], False)
