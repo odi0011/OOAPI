@@ -105,7 +105,7 @@ export default function OpenAIOfficialFields({
     <div>
       <div><Typography.Text type="secondary">固定上游：</Typography.Text><Typography.Text code>{OPENAI_API_BASE}</Typography.Text></div>
       <Typography.Paragraph type="secondary" style={{ margin: '6px 0' }}>
-        使用 OpenAI 项目 API Key，费用由对应 API 项目承担。ChatGPT 订阅不能作为项目 API Key 使用；不要填写密码、Cookie 或订阅令牌。
+        当前为项目 API Key 接入，费用由对应 OpenAI API 项目承担。如需使用 ChatGPT 订阅，请切换到上方「接入方式 → ChatGPT 订阅」；此模式不要填写密码、Cookie 或订阅令牌。
       </Typography.Paragraph>
     </div>
     {!editing && <Form.Item label="接入方式">
