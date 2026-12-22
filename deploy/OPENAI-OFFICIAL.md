@@ -13,6 +13,16 @@
 
 - 官方生成的输出上限未指定时为 **2,048 Token**，最高 **8,192 Token**；更低的有效请求不被抬高，现有模型窗口限制仍然生效。按照**相同的实际输出上限**（含不可见推理 Token）和对实际请求序列化字节数、消息/工具开销作出的保守输入估算，一次性预留余额和 Key/分组限额；预留失败不发送生成请求。该输入估算不是提供方精确分词或账单保证，不适用于多模态等未支持用法。官方网关不会按已在客户端显示多少字符来续付预留。
 
+## Dot 模型（ChatGPT Dots 桥接）
+
+- 同一 OpenAI 账户可由超管单独打开/关闭 **Dot 模型**（`profile.dots_enabled`）。开启后，该账户的模型目录追加公共模型 ID `dot`；关闭后目录立即移除并撤销连接器。开关与连接器信息接口沿用可信 HTTPS 超管入口门控，需要 `ODAI_OPENAI_KEY_ENABLED=1` 与有效的官方保险库密钥。
+- 开启时为账户生成独立 MCP 连接器令牌（URL：`<站点>/dot/mcp/<token>`，也可用 `Authorization: Bearer` 访问 `/dot/mcp`）。令牌、订阅签名密钥和队列消息/结果均使用官方保险库加密存储；令牌只在超管 HTTPS 的账户详情接口中按需返回，列表与日志不返回。停用或重置地址会立即失效旧令牌、停用订阅并取消排队/运行任务。
+- 本地桥接实现 MCP 2.0 无状态 JSON-RPC（`server/discover`、`initialize`、`ping`、`tools/list`、`tools/call`、`events/list`、`events/subscribe`、`events/unsubscribe`）与 MCP Events 签名 webhook 投递。ChatGPT 侧在 Plugins → Add → Create custom MCP server 填入接入地址，选择无 OAuth 鉴权，然后让 Dot 订阅 `task.available`（queue=`dot`）并使用账户详情里提供的指令调用 `list_tasks` / `claim_task` / `heartbeat_task` / `complete_task` / `release_task`。回调验证和事件投递仅允许公网 HTTPS 443、不跟随重定向、不继承环境代理；部署需保证服务器可直连 ChatGPT 回调域名。
+- `dot` 模型仅支持纯文本 system/user/assistant 对话，拒绝工具、工具结果、图片和音频。流式请求在等待期间发送 keep-alive，Dot 完成后一次性返回文本增量，不是逐 token 输出。它不调用 OpenAI 官方接口，也不依赖账户的 OpenAI 项目/订阅令牌完成生成。
+- Dot 不提供真实 token 用量。网关按请求消息与回复文本估算输入/输出 Token 后进行预留、结算与限额校验，日志中记录 `model=dot`、`native_model=dot`、`native_app=openai` 并归属于对应账户，`price_snapshot.usage_source` 标明估算。未配置 `dot` 的模型价格覆盖时使用网关 `fallback_input_per_m` / `fallback_output_per_m` 作为内置费率；超管可在模型定价中为 `dot` 配置手动覆盖。该估算不适合作为精确账单。
+- 反向代理必须把 `/dot/mcp` 与 `/dot/mcp/*` 转发到 ODAI 应用，保持 HTTPS `scheme` 可信（见滚动发布的本机 nginx 转发头配置），并且不要在该路径记录访问日志、请求体、查询串或令牌；建议对 `/dot/` 关闭 access log 或在日志中脱敏。`ODAI_OPENAI_CREDENTIAL_KEY` 是令牌/订阅/队列密文的解密密钥，不能直接轮换；备份和恢复时数据库与保险库密钥需分开妥善保管。
+- 自动化回归覆盖开关门控、令牌泄漏检查、MCP 工具/事件验证与签名、任务生命周期、计时取消、网关同步/流式/Claude 协议调度与计量。ChatGPT 真实 Dot 的 MCP 连接器和事件投递仍需用自有账号在线验收。
+
 ## 开启前必检
 
 1. **可信 HTTPS 管理入口。** 生产证书有效、浏览器与服务两端均验证 HTTPS、仅限超管。阻止公网和不可信邻居直达明文应用端口；遵循受信代理边界，入口丢弃客户端传入的转发头，再由经验证的入口提供可信协议信息。禁止在应用内直接把任意 `X-Forwarded-Proto: https` 当作 HTTPS。现有 `deploy/rolling.py` 的 Uvicorn worker 设置了 `proxy_headers=False`，所以仅在外面终止 TLS 再用 HTTP 转发**不能**让 ASGI `scheme` 成为 `https`。当前发布配置没有证明可信接入已就绪，必须先验收实际拓扑；用模拟凭据确认直连 HTTP、伪造转发头和普通角色禁止录入，真实可信 HTTPS 超管才可录入。未通过就保持关闭。

@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import route_checks, notices, test_feed, auth, chat, db, gateway_api, gateway_db, gateway_router, login, model_registry, openai_subscription, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
+from . import route_checks, notices, test_feed, auth, chat, db, dot_bridge, gateway_api, gateway_db, gateway_router, login, model_registry, openai_subscription, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
 
 logging.basicConfig(
     level=logging.INFO,
@@ -52,6 +52,7 @@ async def lifespan(_app: FastAPI):
     trace_store.start()
     from . import reconciliation
     reconciliation.init()
+    dot_task = asyncio.create_task(dot_bridge.worker())
     async def jobs():
         receipts = asyncio.create_task(reconciliation.worker())
         scheduler.start_scheduler()
@@ -80,7 +81,8 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         leader.cancel()
-        await asyncio.gather(leader, return_exceptions=True)
+        dot_task.cancel()
+        await asyncio.gather(leader, dot_task, return_exceptions=True)
         await asyncio.to_thread(trace_store._jobs.join)
 
 
@@ -113,6 +115,7 @@ class AccountCreate(BaseModel):
     proxy_id: str | None = None
     proxy_mode: str | None = None
     proxy_url: str | None = None
+    dots_enabled: bool | None = None
 
 
 class AccountPatch(BaseModel):
@@ -128,6 +131,7 @@ class AccountPatch(BaseModel):
     proxy_id: str | None = None
     proxy_mode: str | None = None
     proxy_url: str | None = None
+    dots_enabled: bool | None = None
 
 
 
@@ -241,6 +245,7 @@ class LoginStart(BaseModel):
     proxy_id: str | None = None
     account_id: int | None = None
     name: str | None = Field(default=None, max_length=60)
+    dots_enabled: bool | None = None
 
 
 class TraeCallbackBody(BaseModel):
@@ -727,6 +732,149 @@ def api_account_models(
             "key_bound": account.get("key_bound")}
 
 
+def _dot_base_url(request: Request) -> str:
+    settings = db.load_settings()
+    base = str(((settings.get("gateway") or {}).get("public_base_url") or "")).strip().rstrip("/")
+    if not base:
+        base = str(request.base_url).rstrip("/")
+    return base
+
+
+def _dot_connection_payload(request: Request, account_id: int) -> dict[str, Any]:
+    token = dot_bridge.connection_token(account_id)
+    return {
+        "enabled": True,
+        "model": dot_bridge.MODEL,
+        "queue": dot_bridge.QUEUE,
+        "mcp_url": _dot_base_url(request) + "/dot/mcp/" + token,
+        "instructions": dot_bridge.DOT_INSTRUCTIONS,
+        **dot_bridge.status(account_id),
+    }
+
+
+def _dot_http_error(exc: dot_bridge.DotError) -> HTTPException:
+    status = exc.status_code if 400 <= exc.status_code <= 599 else 503
+    return HTTPException(status_code=status, detail=exc.message)
+
+
+@app.get("/api/accounts/{account_id}/dot", dependencies=[Depends(_account_access)])
+def api_account_dot(
+    account_id: int,
+    request: Request,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
+) -> Response:
+    if _user.get("role") != "superadmin":
+        raise HTTPException(403, "仅超管可管理 Dot 连接")
+    account = db.get_account(account_id)
+    if account is None:
+        raise HTTPException(404, "账户不存在")
+    if account["app"] != db.OPENAI_APP:
+        raise HTTPException(400, "仅 OpenAI 账户支持 Dot 模型")
+    if not dot_bridge.is_enabled(account_id):
+        return JSONResponse({"enabled": False, "model": dot_bridge.MODEL},
+                            headers={"Cache-Control": "no-store, private"})
+    if not _official_entry_enabled(request, _user):
+        raise HTTPException(403, "请通过可信 HTTPS 超管入口查看 Dot 接入信息")
+    try:
+        payload = _dot_connection_payload(request, account_id)
+    except dot_bridge.DotError as exc:
+        raise _dot_http_error(exc) from None
+    return JSONResponse(payload, headers={"Cache-Control": "no-store, private"})
+
+
+@app.post("/api/accounts/{account_id}/dot/rotate", dependencies=[Depends(_account_access)])
+def api_rotate_account_dot(
+    account_id: int,
+    request: Request,
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
+) -> Response:
+    if _user.get("role") != "superadmin":
+        raise HTTPException(403, "仅超管可管理 Dot 连接")
+    account = db.get_account(account_id)
+    if account is None:
+        raise HTTPException(404, "账户不存在")
+    if account["app"] != db.OPENAI_APP:
+        raise HTTPException(400, "仅 OpenAI 账户支持 Dot 模型")
+    if not dot_bridge.is_enabled(account_id):
+        raise HTTPException(400, "请先启用该账户的 Dot 模型")
+    if not _official_entry_enabled(request, _user):
+        raise HTTPException(403, "请通过可信 HTTPS 超管入口管理 Dot 接入地址")
+    try:
+        dot_bridge.rotate(account_id)
+        chat.invalidate_models(account_id)
+        payload = _dot_connection_payload(request, account_id)
+    except dot_bridge.DotError as exc:
+        raise _dot_http_error(exc) from None
+    return JSONResponse(payload, headers={"Cache-Control": "no-store, private"})
+
+
+async def _dot_mcp_response(request: Request, capability_token: str | None = None) -> Response:
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    if request.headers.get("origin"):
+        return JSONResponse(
+            {"error": {"code": "origin_rejected", "message": "Origin not allowed"}},
+            status_code=403, headers=headers,
+        )
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type != "application/json":
+        return JSONResponse(
+            {"error": {"code": "unsupported_media_type", "message": "Content-Type must be application/json"}},
+            status_code=415, headers=headers,
+        )
+    try:
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        declared = 0
+    if declared > dot_bridge.MAX_REQUEST_BYTES:
+        return JSONResponse(
+            {"error": {"code": "request_too_large", "message": "Request too large"}},
+            status_code=413, headers=headers,
+        )
+    raw = await request.body()
+    if len(raw) > dot_bridge.MAX_REQUEST_BYTES:
+        return JSONResponse(
+            {"error": {"code": "request_too_large", "message": "Request too large"}},
+            status_code=413, headers=headers,
+        )
+    token = capability_token
+    if token is None:
+        authorization = request.headers.get("authorization", "")
+        if authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        else:
+            token = request.headers.get("x-api-key", "").strip()
+    if not token:
+        return JSONResponse(
+            {"error": {"code": "unauthorized", "message": "Authentication required"}},
+            status_code=401, headers={**headers, "WWW-Authenticate": "Bearer"},
+        )
+    try:
+        account_id = await asyncio.to_thread(dot_bridge.authenticate, token)
+    except dot_bridge.DotError as exc:
+        status = exc.status_code if 400 <= exc.status_code <= 599 else 503
+        extra = {**headers, **({"WWW-Authenticate": "Bearer"} if status == 401 else {})}
+        message = "Authentication required" if status == 401 else exc.message
+        return JSONResponse({"error": {"code": exc.code, "message": message}}, status_code=status, headers=extra)
+    try:
+        status, response = await asyncio.to_thread(dot_bridge.handle_mcp_raw, account_id, raw)
+    except dot_bridge.DotError as exc:
+        status = exc.status_code if 400 <= exc.status_code <= 599 else 503
+        return JSONResponse({"error": {"code": exc.code, "message": exc.message}}, status_code=status, headers=headers)
+    if response is None:
+        return Response(status_code=202, headers=headers)
+    return JSONResponse(response, status_code=status, headers=headers)
+
+
+@app.post("/dot/mcp")
+async def dot_mcp_bearer(request: Request) -> Response:
+    return await _dot_mcp_response(request)
+
+
+@app.post("/dot/mcp/{token}")
+async def dot_mcp_capability(token: str, request: Request) -> Response:
+    return await _dot_mcp_response(request, token)
+
+
 @app.post("/api/accounts/{account_id}/model", dependencies=[Depends(_account_access)])
 def api_account_select_model(
     account_id: int,
@@ -990,6 +1138,8 @@ def api_create_account(
     _require_new_proxy(app_id, body.proxy_id)
     if app_id not in providers.APPS:
         raise HTTPException(status_code=400, detail="不支持的应用")
+    if app_id != db.OPENAI_APP and body.dots_enabled is not None:
+        raise _input_error("仅 OpenAI 账户支持 Dot 模型", "dots_enabled")
     name = body.name.strip()
     if not name:
         raise _input_error("账户名称不能为空", "name")
@@ -1044,6 +1194,12 @@ def api_create_account(
     if key_only:
         db.update_account(account_id, enabled_checkin=False)
         chat.invalidate_models(account_id)
+    if app_id == db.OPENAI_APP and body.dots_enabled:
+        try:
+            dot_bridge.set_enabled(account_id, True)
+        except dot_bridge.DotError as exc:
+            db.delete_account(account_id)
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
     return {"account": db.get_account(account_id)}
 
 
@@ -1071,6 +1227,15 @@ def api_update_account(
     old_credential = existing.get("credential") or {}
     old_profile = existing.get("profile") or {}
     app_id = existing["app"]
+    dots_change: bool | None = None
+    if body.dots_enabled is not None:
+        if app_id != db.OPENAI_APP:
+            raise _input_error("仅 OpenAI 账户支持 Dot 模型", "dots_enabled")
+        old_dots = bool(old_profile.get("dots_enabled"))
+        if bool(body.dots_enabled) != old_dots:
+            if not _official_entry_enabled(request, _user):
+                raise HTTPException(403, "请通过可信 HTTPS 超管入口配置 Dot 模型")
+            dots_change = bool(body.dots_enabled)
     if app_id == db.OPENAI_APP:
         old_is_oauth = (old_credential.get("auth_mode") == "chatgpt_oauth"
                         or old_profile.get("official_auth_mode") == "chatgpt_oauth")
@@ -1089,6 +1254,8 @@ def api_update_account(
                 raise _input_error("官方项目 API Key 不支持配置代理", "proxy_id")
             credential = _official_secret(request, _user, body.api_key)
             profile = {"base_url": db.OPENAI_API_BASE}
+            if old_profile.get("dots_enabled"):
+                profile["dots_enabled"] = True
         elif body.credential and body.credential.strip():
             if not old_is_oauth:
                 raise _input_error("项目 API Key 账户不能直接切换为订阅凭据，请新建订阅账户", "credential")
@@ -1224,7 +1391,12 @@ def api_update_account(
             enabled_checkin=enabled_checkin,
             enabled_test=enabled_test,
         )
-        if credential is not None or proxy_changed:
+        if dots_change is not None:
+            try:
+                dot_bridge.set_enabled(account_id, dots_change)
+            except dot_bridge.DotError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        if credential is not None or proxy_changed or dots_change is not None:
             chat.invalidate_models(account_id)
             with _balance_lock:
                 _balance_cache.pop(account_id, None)
@@ -1410,7 +1582,8 @@ def api_login_start(
                 raise _input_error("要更新的 ChatGPT 订阅账户不存在", "account_id")
         try:
             return {"login": login.start_login(
-                app_id, proxy_id=proxy_id or None, account_id=account_id, name=body.name
+                app_id, proxy_id=proxy_id or None, account_id=account_id, name=body.name,
+                dots_enabled=body.dots_enabled,
             )}
         except login.LoginError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
@@ -1820,7 +1993,18 @@ def api_pricing_adapters(
         if a["app"] == db.OPENAI_APP:
             snapshot = chat.cached_official_catalog(a["id"])
             if snapshot is not None:
-                cached[a["id"]] = snapshot[1]
+                rows = list(snapshot[1])
+            elif dot_bridge.is_enabled(a["id"]):
+                rows = []
+            else:
+                rows = None
+            if rows is not None:
+                if dot_bridge.is_enabled(a["id"]) and not any(
+                    str(r.get("id") or "").strip().lower() == dot_bridge.MODEL for r in rows
+                    if isinstance(r, dict)
+                ):
+                    rows.append(dot_bridge.model_row())
+                cached[a["id"]] = rows
     # Route mappings stay visible even right after a restart, before any directory warm-up.
     routes: dict[int, dict[str, str]] = {}
     for group in gateway_db.list_groups(is_superadmin=True):
@@ -2024,7 +2208,8 @@ def group_cards(user: dict = Depends(auth.require_permission("keys:manage"))):
             FROM gateway_usage_logs WHERE created_at>=? AND created_at<? GROUP BY group_id
         """, (today, today+" 24:00:00"))}
         members = conn.execute("""
-            SELECT g.id, g.allowed_models, m.account_id, a.app, m.model_routes
+            SELECT g.id, g.allowed_models, m.account_id, a.app, a.profile AS account_profile,
+                   m.model_routes
             FROM account_groups g LEFT JOIN account_group_members m ON m.group_id=g.id AND m.enabled=1
             LEFT JOIN accounts a ON a.id=m.account_id WHERE g.enabled=1
             ORDER BY g.id,m.priority DESC,m.account_id""").fetchall()
@@ -2041,8 +2226,12 @@ def group_cards(user: dict = Depends(auth.require_permission("keys:manage"))):
             continue
         k = (r["account_id"], r["model_routes"])
         if k not in catalogs:
-            catalogs[k] = list(pricing.member_catalog(dict(account_id=k[0], app=r["app"],
-                model_routes=model_registry.public_routes(json.loads(k[1])))))
+            profile = json.loads(r["account_profile"]) if r["account_profile"] else {}
+            catalogs[k] = list(pricing.member_catalog(dict(
+                account_id=k[0], app=r["app"],
+                model_routes=model_registry.public_routes(json.loads(k[1])),
+                _dots_enabled=bool(isinstance(profile, dict) and profile.get("dots_enabled") is True),
+            )))
         if r["app"] == db.OPENAI_APP:
             needs_directory = db.official_keys_enabled() and not pricing.official_catalog_fresh(k[0])
         else:

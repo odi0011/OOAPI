@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from . import codebuddy_proxy, db, openai_subscription, providers, relay_http, relay_keys as relay_util
+from . import codebuddy_proxy, db, dot_bridge, openai_subscription, providers, relay_http, relay_keys as relay_util
 
 SESSION_SECONDS = 600
 TERMINAL_KEEP_SECONDS = 900
@@ -1076,7 +1076,7 @@ def _poll_zcode(secret: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def start_login(app: str, proxy_id: str | None = None, account_id: int | None = None,
-                name: str | None = None) -> dict[str, Any]:
+                name: str | None = None, dots_enabled: bool | None = None) -> dict[str, Any]:
     clean_proxy_id = str(proxy_id or "").strip()
     login_profile = {"proxy_id": clean_proxy_id} if clean_proxy_id else None
     token = _with_login_proxy(app, login_profile)
@@ -1112,6 +1112,7 @@ def start_login(app: str, proxy_id: str | None = None, account_id: int | None = 
         "proxy_id": clean_proxy_id,
         "account_id": account_id,
         "name": _clean_name(name)[:60] if app == db.OPENAI_APP else "",
+        "dots_enabled": bool(dots_enabled) if app == db.OPENAI_APP and dots_enabled is not None else None,
         "status": "pending",
         "mode": mode,
         "auth_url": auth_url,
@@ -1237,6 +1238,11 @@ def _store_openai_subscription(
             raise LoginError("授权账号与当前账户不一致，请重新授权或新建账户", status_code=400)
         merged = {**old_profile, **profile}
         db.update_account(int(target_id), credential=credential, profile=merged)
+        if session.get("dots_enabled") is True and not old_profile.get("dots_enabled"):
+            try:
+                dot_bridge.set_enabled(int(target_id), True)
+            except dot_bridge.DotError as exc:
+                raise LoginError(exc.message, status_code=exc.status_code) from None
         return db.get_account(int(target_id)), False
     accounts = db.list_accounts(reviewer=True)
     uid = str(profile.get("uid") or "")
@@ -1247,6 +1253,11 @@ def _store_openai_subscription(
                     and str(saved.get("uid") or "") == uid):
                 merged = {**saved, **profile}
                 db.update_account(account["id"], credential=credential, profile=merged)
+                if session.get("dots_enabled") is True and not saved.get("dots_enabled"):
+                    try:
+                        dot_bridge.set_enabled(account["id"], True)
+                    except dot_bridge.DotError as exc:
+                        raise LoginError(exc.message, status_code=exc.status_code) from None
                 return db.get_account(account["id"]), False
     names = {account["name"] for account in accounts if account["app"] == app}
     base = session.get("name") or _account_base_name(profile, "OpenAI 订阅") or "OpenAI 订阅"
@@ -1257,11 +1268,19 @@ def _store_openai_subscription(
         suffix = f" {index}"
         name = base[: 60 - len(suffix)] + suffix
         index += 1
+    enable_dots = session.get("dots_enabled") is True
+    create_profile = {**profile, "dots_enabled": True} if enable_dots else profile
     import sqlite3
     try:
-        account_id = db.create_account(app, name, credential, profile)
+        account_id = db.create_account(app, name, credential, create_profile)
     except sqlite3.IntegrityError:
         raise LoginError("已有同名 OpenAI 账户，请修改账户名称", status_code=409) from None
+    if enable_dots:
+        try:
+            dot_bridge.set_enabled(account_id, True)
+        except dot_bridge.DotError as exc:
+            db.delete_account(account_id)
+            raise LoginError(exc.message, status_code=exc.status_code) from None
     return db.get_account(account_id), True
 
 

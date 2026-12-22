@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives import hashes, padding as sym_padding, seria
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import codebuddy_proxy, db, login, providers, qoder_limits, relay_http, relay_keys as relay_util, wb_compat
+from . import codebuddy_proxy, db, dot_bridge, login, providers, qoder_limits, relay_http, relay_keys as relay_util, wb_compat
 
 APP_DIR = Path(__file__).resolve().parent
 QODER_BASEPROMPT = APP_DIR / "qoder_baseprompt.json"
@@ -2021,6 +2021,16 @@ def _fetch_official_models(account_id: int, secret: dict[str, Any], generation: 
     return models
 
 
+def _with_dot_model(account_id: int, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Append the local Dot model only when the account explicitly enabled it."""
+    out = [dict(row) for row in rows]
+    if dot_bridge.is_enabled(account_id) and not any(
+        str(row.get("id") or "").strip().lower() == dot_bridge.MODEL for row in out
+    ):
+        out.append(dot_bridge.model_row())
+    return out
+
+
 def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[dict[str, Any]]:
     now = time.time()
     with _models_lock:
@@ -2032,14 +2042,14 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
     if starting_cache is not None and not force:
         official = cached_official_catalog(account_id)
         if official is not None:
-            return official[1]
+            return _with_dot_model(account_id, official[1])
     secret = db.get_account_secret(account_id)
     if secret is None:
         raise ChatError("账户不存在")
     app = secret["app"]
     if app == db.OPENAI_APP:
         secret = ensure_official_credential(account_id)
-        return _fetch_official_models(account_id, secret, generation, starting_cache)
+        return _with_dot_model(account_id, _fetch_official_models(account_id, secret, generation, starting_cache))
     credential = secret["credential"]
     profile = {**(secret.get("profile") or {}), "_account_id": account_id}
     settings = db.load_settings()
@@ -2104,6 +2114,8 @@ def chat_stream_for_account_messages(
     if secret is None:
         raise ChatError("账户不存在")
     app = secret["app"]
+    if app == db.OPENAI_APP and str(model or "").strip().lower() == dot_bridge.MODEL:
+        raise ChatError("Dot 模型请通过统一 API 网关调用")
     if app == db.OPENAI_APP:
         secret = ensure_official_credential(account_id)
     credential = secret["credential"]

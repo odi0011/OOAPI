@@ -18,8 +18,9 @@ export function officialAccountPayload(values, editing, options = {}) {
   const name = trimmed(values.name);
   if (!name) throw new Error('请输入账户名称');
   const kind = options.kind || 'api_key';
+  const dots = typeof values.dots_enabled === 'boolean' ? { dots_enabled: values.dots_enabled } : {};
   if (kind === 'oauth') {
-    const body = { name, ...(editing ? {} : { app: 'openai' }) };
+    const body = { name, ...(editing ? {} : { app: 'openai' }), ...dots };
     const credential = trimmed(values.credential);
     if (credential) body.credential = credential;
     if (!editing && !credential) throw new Error('请粘贴订阅凭据');
@@ -34,7 +35,7 @@ export function officialAccountPayload(values, editing, options = {}) {
   }
   const apiKey = trimmed(values.api_key);
   if (!editing && !apiKey) throw new Error('请输入 OpenAI 项目 API Key');
-  return { name, ...(editing ? {} : { app: 'openai' }), ...(apiKey ? { api_key: apiKey } : {}) };
+  return { name, ...(editing ? {} : { app: 'openai' }), ...dots, ...(apiKey ? { api_key: apiKey } : {}) };
 }
 
 export function pickerApps(apps, query, includeLegacy) {

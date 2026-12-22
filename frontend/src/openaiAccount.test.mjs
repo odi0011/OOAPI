@@ -34,6 +34,19 @@ test('subscription payload supports import and only sends changed proxy on edit'
     { name: 'Sub', credential: 'at', proxy_id: '' });
   assert.throws(() => officialAccountPayload({ name: 'Sub' }, false, { kind: 'oauth' }));
 });
+test('official payload includes the Dot toggle only when it is a boolean', () => {
+  const base = { name: 'Dot account', api_key: 'sk-proj-fixture', dots_enabled: true };
+  assert.deepEqual(officialAccountPayload(base, false), {
+    app: 'openai', name: 'Dot account', dots_enabled: true, api_key: 'sk-proj-fixture',
+  });
+  const oauth = { name: 'Dot sub', credential: 'rt_fixture', dots_enabled: false };
+  assert.deepEqual(officialAccountPayload(oauth, false, { kind: 'oauth' }), {
+    name: 'Dot sub', app: 'openai', dots_enabled: false, credential: 'rt_fixture',
+  });
+  assert.deepEqual(officialAccountPayload({ ...base, dots_enabled: undefined }, false), {
+    app: 'openai', name: 'Dot account', api_key: 'sk-proj-fixture',
+  });
+});
 test('picker promotes two relay presets without modifying the registry; legacy is searchable', () => {
   const registry=[{id:'workbuddy',login_mode:'callback'},{id:'voapi',login_mode:'relay'},{id:'newapi',login_mode:'relay'},{id:'oneapi',login_mode:'relay'},{id:'sub2api',login_mode:'relay'},official];
   const before=registry.map(a=>a.id);

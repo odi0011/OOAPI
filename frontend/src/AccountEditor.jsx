@@ -299,8 +299,8 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   }
 
   function switchMode(next) {
-    const { name, base_url, proxy_id } = form.getFieldsValue();
-    carried.current = { name, base_url: base_url || app?.default_base_url || '', proxy_id: proxy_id || '' };
+    const { name, base_url, proxy_id, dots_enabled } = form.getFieldsValue();
+    carried.current = { name, base_url: base_url || app?.default_base_url || '', proxy_id: proxy_id || '', dots_enabled };
     form.resetFields();
     setMode(next);
   }
@@ -384,12 +384,16 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
             const proxy_id = (values.proxy_id || '').trim();
             const { login: result } = await api('/api/login/start', {
               method: 'POST',
-              body: { app: 'openai', name: values.name.trim(), proxy_id: proxy_id || undefined },
+              body: {
+                app: 'openai', name: values.name.trim(), proxy_id: proxy_id || undefined,
+                ...(officialAllowed && typeof values.dots_enabled === 'boolean' ? { dots_enabled: values.dots_enabled } : {}),
+              },
             });
             if (result.status === 'success') finish(result);
             else setSession(result);
           } else {
-            const payload = officialAccountPayload(values, Boolean(account), { kind: 'oauth', account });
+            const payloadValues = officialAllowed ? values : { ...values, dots_enabled: undefined };
+            const payload = officialAccountPayload(payloadValues, Boolean(account), { kind: 'oauth', account });
             if (!officialAllowed && (!allowOfficialRename || payload.credential || Object.hasOwn(payload, 'proxy_id'))) {
               throw new Error('当前管理入口不接收 ChatGPT 订阅凭据');
             }
@@ -399,7 +403,8 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
             finish(result);
           }
         } else {
-          const payload = officialAccountPayload(values, Boolean(account));
+          const payloadValues = officialAllowed ? values : { ...values, dots_enabled: undefined };
+          const payload = officialAccountPayload(payloadValues, Boolean(account));
           if (!officialAllowed && (!allowOfficialRename || payload.api_key)) throw new Error('当前管理入口不接收官方项目密钥');
           const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
             method: account ? 'PATCH' : 'POST', body: payload,
@@ -569,6 +574,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
             name: account?.name,
             base_url: account?.profile?.base_url || app?.default_base_url || '',
             proxy_id: account?.profile?.proxy_id || (!account && (app?.region === '国际' || (isOfficialOpenAI(app) && openaiKind === 'oauth')) ? proxies[0]?.id : '') || '',
+            dots_enabled: Boolean(account?.profile?.dots_enabled),
           }}
           onFinish={submit} scrollToFirstError={{ focus: true }} 
           disabled={busy} preserve={false} requiredMark={false} autoComplete="off">

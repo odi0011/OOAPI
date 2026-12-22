@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Alert, Button, Flex, Form, Input, Segmented, Spin, Typography } from 'antd';
+import { Alert, Button, Flex, Form, Input, Segmented, Spin, Switch, Typography } from 'antd';
 import { ExportOutlined } from '@ant-design/icons';
 import { OPENAI_API_BASE } from './openaiAccount.mjs';
 import { ProxySelect } from './proxyTags';
@@ -41,6 +41,15 @@ export default function OpenAIOfficialFields({
   const gateWarning = !allowed && <Alert type="warning" showIcon message={browserSecure ? '此处未开放官方 OpenAI 凭据录入' : '请通过 HTTPS 管理入口添加或更换凭据'}
     description={browserSecure ? '仅限超管在已启用官方接入的受信入口操作。' : '当前页面不接收 OpenAI 密钥或订阅令牌。'} />;
 
+  const dotField = allowed && <>
+    <Form.Item name="dots_enabled" valuePropName="checked" label="Dot 模型">
+      <Switch checkedChildren="已启用" unCheckedChildren="未启用" aria-label="启用 Dot 模型" />
+    </Form.Item>
+    <Typography.Paragraph type="secondary" style={{ marginTop: -12, marginBottom: 0 }}>
+      开启后，此 OpenAI 账户的模型目录会追加 <Typography.Text code>dot</Typography.Text> 模型；在账户详情中通过 MCP 连接器连接 ChatGPT Dot 后，调用会记录在此账户下并参与调度。仅超管可配置。
+    </Typography.Paragraph>
+  </>;
+
   if (oauth) {
     return <Flex vertical gap={8}>
       <div>
@@ -62,6 +71,7 @@ export default function OpenAIOfficialFields({
       <Form.Item name="name" label="账户名称" rules={[{ required: true, whitespace: true, message: '请输入账户名称' }]}>
         <Input maxLength={60} autoComplete="off" placeholder="例如：ChatGPT 订阅号" disabled={!allowed && !canRename} />
       </Form.Item>
+      {dotField}
       {editing && <Alert type="info" showIcon
         message={`当前订阅账户：${accountLabel(account)}${account?.profile?.plan_type ? ` · ${account.profile.plan_type}` : ''}`}
         description={account?.profile?.has_refresh_token === false
@@ -121,6 +131,7 @@ export default function OpenAIOfficialFields({
     <Form.Item name="name" label="账户名称" rules={[{ required: true, whitespace: true, message: '请输入账户名称' }]}>
       <Input maxLength={60} autoComplete="off" placeholder="例如：生产项目" disabled={!allowed && !canRename} />
     </Form.Item>
+    {dotField}
     {allowed && editing && !rotating && <Flex align="center" gap={12}>
       <Typography.Text type="secondary">保留现有密钥</Typography.Text>
       <Button size="small" onClick={() => setRotating(true)}>更换密钥</Button>

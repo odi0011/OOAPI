@@ -114,6 +114,8 @@ def is_tier(model: str) -> bool:
 
 def vendor(model: str) -> str:
     key = _key(model)
+    if key == 'dot':
+        return 'OpenAI'
     return next((name for name, regex in _VENDORS if regex.match(key)), '')
 
 

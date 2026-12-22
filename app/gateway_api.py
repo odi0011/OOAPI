@@ -15,7 +15,7 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import usage as usage_meter, openai_provider
+from . import usage as usage_meter, openai_provider, dot_bridge
 from . import native_stream, trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
 
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
@@ -101,6 +101,17 @@ async def _stream_official(req, secret, timeout):
         async for ev in events:
             yield ev
     except openai_provider.OpenAIError as exc:
+        raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
+
+
+async def _stream_dot(account_id, req, timeout):
+    keepalive = max(2.0, min(10.0, float(timeout) / 2.0 if timeout else 5.0))
+    try:
+        async for ev in dot_bridge.stream(
+            account_id, req, dot_bridge.wait_timeout(timeout), keepalive_interval=keepalive
+        ):
+            yield ev
+    except dot_bridge.DotError as exc:
         raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
 
 
@@ -547,7 +558,7 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
     # after a restart. Explicit routes never depend on a directory refresh.
     tools = req.tools or any(turn.get('tool_calls') or turn.get('role') == 'tool' for turn in req.messages)
     advanced = {*db.RELAY_APPS,'workbuddy','workbuddy_ai','codebuddy_ai'}
-    if req.protocol in ('openai','openai_responses'):
+    if req.protocol in ('openai','openai_responses') or req.model.lower() == dot_bridge.MODEL:
         advanced.add('openai')
     allowed = advanced if tools or req.extra or req.tool_choice else None
     if _scope(req)[6]:
@@ -558,7 +569,8 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
             continue
         aid = m['account_id']
         if m["app"] == "openai":
-            if req.protocol in ("openai","openai_responses") and db.official_keys_enabled():
+            if (req.protocol in ("openai","openai_responses")
+                    and req.model.lower() != dot_bridge.MODEL and db.official_keys_enabled()):
                 official_ids.append(aid)
             continue
         if ((not m.get('model_routes') or m['app'] in db.NEWAPI_FAMILY_APPS) and chat.cached_model_ids(aid) is None) or (
@@ -731,10 +743,12 @@ async def _execute_nonstream(
                 dict(account=aid, reason="该账户已拒绝该类请求，切换其他账户"))
             continue
         secret = db.get_account_secret(aid)
-        if _official_route_changed(member, secret, key_info):
-            last_err = last_err or _official_route_unavailable()
-            continue
         if not secret:
+            continue
+        native = _upstream_request(req, member)
+        dot_route = member.get("_dot_model") is True
+        if not dot_route and _official_route_changed(member, secret, key_info):
+            last_err = last_err or _official_route_unavailable()
             continue
         if secret["app"] in blocked_apps:
             key_info.setdefault("_route", {"steps": []})["steps"].append(
@@ -742,8 +756,7 @@ async def _execute_nonstream(
             continue
         t0 = time.monotonic()
         pending = False
-        native = _upstream_request(req, member)
-        official = secret["app"] == db.OPENAI_APP
+        official = secret["app"] == db.OPENAI_APP and not dot_route
         official_budget = None
         key_info["_official_usage_snapshot"] = None
         key_info["_official_market"] = member.get("_official_market")
@@ -793,6 +806,13 @@ async def _execute_nonstream(
                         )
                 except openai_provider.OpenAIError as exc:
                     raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
+            elif dot_route:
+                try:
+                    text, tool_calls, finish, usage, reasoning = await dot_bridge.complete(
+                        aid, native, dot_bridge.wait_timeout(timeout_sec)
+                    )
+                except dot_bridge.DotError as exc:
+                    raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
             elif secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api":
                 text, tool_calls, finish, usage, reasoning = await _call_relay_nonstream(secret, native, settings, timeout_sec)
             else:
@@ -841,6 +861,11 @@ async def _execute_nonstream(
                 key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **_market_kw(key_info), **usage,
             )
             _note_usage_source(bill, usage)
+            if dot_route:
+                bill.setdefault("price_snapshot", {})["usage_source"] = {
+                    "prompt_tokens": "estimated", "completion_tokens": "estimated",
+                    "cache_read_tokens": "not_reported",
+                }
             reconciliation.attach(bill,secret)
             _record_output(bill, req, text, tool_calls, finish)
             bill.setdefault("price_snapshot", {})["route"] = key_info.get("_route")
@@ -972,10 +997,12 @@ async def _execute_stream(
                     dict(account=aid, reason="该账户已拒绝该类请求，切换其他账户"))
                 continue
             secret = db.get_account_secret(aid)
-            if _official_route_changed(member, secret, key_info):
-                last_err = last_err or _official_route_unavailable()
-                continue
             if not secret:
+                continue
+            native = _upstream_request(req, member)
+            dot_route = member.get("_dot_model") is True
+            if not dot_route and _official_route_changed(member, secret, key_info):
+                last_err = last_err or _official_route_unavailable()
                 continue
             if secret["app"] in blocked_apps:
                 key_info.setdefault("_route", {"steps": []})["steps"].append(
@@ -987,8 +1014,7 @@ async def _execute_stream(
             pending = False
             chars = 0
             calls = {}
-            native = _upstream_request(req, member)
-            official = secret["app"] == db.OPENAI_APP
+            official = secret["app"] == db.OPENAI_APP and not dot_route
             official_budget = None
             key_info["_official_usage_snapshot"] = None
             key_info["_official_market"] = member.get("_official_market")
@@ -1030,6 +1056,7 @@ async def _execute_stream(
                 activity.change(aid, key_info, 1)
                 tracking = True
                 stream_iter = (
+                    _stream_dot(aid, native, timeout_sec) if dot_route else
                     _stream_official(native, secret, timeout_sec) if secret["app"] == "openai" else
                     _stream_relay(secret, native, settings, timeout_sec)
                     if secret["app"] in db.RELAY_APPS and (secret["app"] != "sub2api" or native.use_native)
@@ -1101,6 +1128,11 @@ async def _execute_stream(
                     key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits, price_at=key_info.get("_price_time"), upstream_model=native.model, **_market_kw(key_info), **usage,
                 )
                 _note_usage_source(bill, usage)
+                if dot_route:
+                    bill.setdefault("price_snapshot", {})["usage_source"] = {
+                        "prompt_tokens": "estimated", "completion_tokens": "estimated",
+                        "cache_read_tokens": "not_reported",
+                    }
                 reconciliation.attach(bill,secret)
                 _record_output(bill, req, full_text, calls, finish)
                 bill.setdefault("price_snapshot", {})["route"] = key_info.get("_route")
@@ -1244,7 +1276,9 @@ async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
                 await asyncio.to_thread(chat.fetch_models_for_account, member['account_id'])
                 models = await asyncio.to_thread(pricing.member_catalog, member)
             except chat.ChatError:
-                continue
+                if not await asyncio.to_thread(dot_bridge.is_enabled, member['account_id']):
+                    continue
+                models = await asyncio.to_thread(pricing.member_catalog, member)
         elif member.get('model_routes'):
             models = pricing.member_catalog(member)
         else:
@@ -1337,7 +1371,16 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             canonical.native_input = native_stream.safe_fields(canonical.protocol,body)
             canonical.endpoint = norm_path
             canonical.reasoning_effort = _effort(body)
+            canonical.raw_tools = bool(
+                body.get("tools") or body.get("functions") or body.get("tool_choice") is not None
+            )
             canonical.model = registry.canonical(canonical.model)
+            if canonical.model == dot_bridge.MODEL and (
+                body.get("tools") or body.get("functions") or body.get("tool_choice") is not None
+            ):
+                raise router.GatewayError(
+                    "Dot 模型仅支持纯文本对话，不支持工具调用", status_code=400, code="unsupported_request"
+                )
             if canonical.max_tokens is not None and (type(canonical.max_tokens) is not int or canonical.max_tokens < 1):
                 raise ValueError('输出 Token 上限应为正整数')
             canonical.messages = proto.repair_tool_messages(canonical.messages)

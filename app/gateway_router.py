@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from . import db, gateway_db, model_registry as registry, relay_http
+from . import db, dot_bridge, gateway_db, model_registry as registry, relay_http
 
 
 class GatewayError(Exception):
@@ -312,9 +312,6 @@ def select_candidates(
             if trace is not None:
                 trace.append(dict(account=m['account_id'], reason="OpenAI 官方接入未启用"))
             continue
-        if m['app'] == 'openai' and scope and scope[0] not in ('openai', 'openai_responses'):
-            incompatible.append("OpenAI 官方接入仅支持 Chat Completions 和 Responses")
-            continue
         if not target_model:
             if m['app'] == 'openai':
                 incompatible.append("OpenAI 官方接入需要明确指定模型")
@@ -331,6 +328,15 @@ def select_candidates(
                     trace.append(dict(account=aid, reason="官方项目模型目录不可用"))
                 continue
             revision, cmap = snapshot
+            if not pricing.official_catalog_fresh(aid):
+                probe = cmap.get(raw_model) or next(
+                    (v for k, v in cmap.items() if k.lower() == target_model), None)
+                probe_variants = (probe.get('_variants') or [probe]) if isinstance(probe, dict) else []
+                if not probe_variants or any(not v.get('_dot') for v in probe_variants):
+                    missing_directory = True
+                    if trace is not None:
+                        trace.append(dict(account=aid, reason="官方项目模型目录不可用"))
+                    continue
         elif not m.get('model_routes') and chat.cached_model_ids(aid) is None:
             # Public aliases on IDE channels are not necessarily native IDs.
             if m["app"] not in db.RELAY_APPS:
@@ -350,6 +356,18 @@ def select_candidates(
             native_id = variant['_native']
             cand = dict(m)
             if m["app"] == "openai":
+                is_dot_variant = bool(variant.get("_dot"))
+                if is_dot_variant:
+                    if scope and (scope[3] or scope[6]):
+                        incompatible.append("Dot 模型仅支持纯文本对话，不支持图片或工具调用")
+                        if trace is not None:
+                            trace.append(dict(account=aid, reason="Dot 模型仅支持纯文本对话，不支持图片或工具调用"))
+                        continue
+                elif scope and scope[0] not in ('openai', 'openai_responses'):
+                    incompatible.append("OpenAI 官方接入仅支持 Chat Completions 和 Responses")
+                    if trace is not None:
+                        trace.append(dict(account=aid, reason="OpenAI 官方接入仅支持 Chat Completions 和 Responses"))
+                    continue
                 if official_billings is None:
                     official_billings = platform_db.list_account_billings()
                 market = pricing.official_market_price(native_id, raw_model, official_billings.get(aid) or {})
@@ -360,6 +378,7 @@ def select_candidates(
                     continue
                 cand["_official_market"] = market
                 cand["_official_revision"] = revision
+                cand["_dot_model"] = is_dot_variant
             if m["app"] in chat.WB_APPS and options is not None:
                 current = chat.wb_cached_meta(aid, native_id)
                 try:

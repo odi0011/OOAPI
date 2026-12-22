@@ -1043,6 +1043,8 @@ def init_db() -> None:
                         (result = 'COOLDOWN' OR status = 'info' OR
                          CASE WHEN json_valid(details) THEN json_extract(details, '$.attempts') = 0 ELSE 0 END)""")
     with db() as conn:
+        from . import dot_bridge
+        dot_bridge.ensure_schema(conn)
         history.migrate(conn)
     try:
         os.chmod(DB_PATH, 0o600)

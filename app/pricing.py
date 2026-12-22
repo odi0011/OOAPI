@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 
 import json
-from . import official_rates, db, gateway_db, model_registry as registry, platform_db
+from . import official_rates, db, dot_bridge, gateway_db, model_registry as registry, platform_db
 
 LITELLM_PRICING_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -419,12 +419,22 @@ def official_catalog_fresh(account_id: int) -> bool:
 def official_member_catalog(member: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]]] | None:
     """Return the revision and public mapping from the same verified project directory."""
     from . import chat
-    snapshot = chat.cached_official_catalog(member["account_id"])
+    aid = member["account_id"]
+    snapshot = chat.cached_official_catalog(aid)
+    dots_enabled = member.get("_dots_enabled") is True
     if snapshot is None:
-        return None
-    revision, rows = snapshot
+        if not dots_enabled:
+            return None
+        revision = db.official_credential_revision(aid)
+        if revision is None:
+            return None
+        rows = []
+    else:
+        revision, rows = snapshot
     native = {r["id"]: r for r in rows if isinstance(r, dict)
               and r.get("_official_openai") is True and isinstance(r.get("id"), str) and r["id"]}
+    if dots_enabled:
+        native.setdefault(dot_bridge.MODEL, dot_bridge.model_row())
     routes = member.get("model_routes")
     if routes:
         # Registry.catalog treats {} as "use all"; never broaden a disjoint explicit map.
@@ -443,11 +453,27 @@ def official_market_price(native: str, public: str, billing: dict[str, Any]) -> 
     override = next((v for k, v in overrides.items() if registry.canonical(k).lower() == mid.lower()), {})
     # Match the upstream ID exactly. ODAI aliases here can point to differently priced upstreams.
     market = gateway_db.get_model_price_row(native)
-    keys = ('input_per_m', 'output_per_m', 'cache_read_per_m')
-    if not market or market.get('source') in (None, '', 'unknown', 'fallback'):
+    is_dot = native == dot_bridge.MODEL
+    if is_dot and (not market or market.get('source') in (None, '', 'unknown', 'fallback')):
+        gw = db.load_settings().get('gateway') or {}
+        def _default_rate(field: str, fallback: float) -> float:
+            value = gw.get(field, fallback)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                return fallback
+            return float(value)
+        market = {
+            'model_id': dot_bridge.MODEL,
+            'source': 'dot_builtin',
+            'input_per_m': _default_rate('fallback_input_per_m', 1.0),
+            'output_per_m': _default_rate('fallback_output_per_m', 3.0),
+            'cache_read_per_m': 0.0,
+            'cache_write_per_m': 0.0,
+        }
+    elif not market or market.get('source') in (None, '', 'unknown', 'fallback'):
         market = {'model_id': native, 'source': 'account_override', 'cache_write_per_m': 0.0}
     else:
         market = dict(market)
+    keys = ('input_per_m', 'output_per_m', 'cache_read_per_m')
     for k in keys:
         v = override.get('cost_' + k, market.get(k))
         if type(v) not in (float, int) or not math.isfinite(v) or v < 0:

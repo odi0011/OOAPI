@@ -323,8 +323,20 @@ def get_key_spend(conn: sqlite3.Connection, key_id: int) -> dict[str, float]:
 
 def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     gid = row["id"]
-    members = [
-        {
+    members = []
+    for m in conn.execute(
+        """
+        SELECT m.account_id, a.name AS account_name, a.app, a.profile AS account_profile,
+               m.weight, m.priority, m.enabled, m.model_routes
+        FROM account_group_members m
+        JOIN accounts a ON a.id = m.account_id
+        WHERE m.group_id = ?
+        ORDER BY m.priority DESC, m.weight DESC, m.account_id ASC
+        """,
+        (gid,),
+    ).fetchall():
+        profile = db._json_loads(m["account_profile"], {})
+        members.append({
             "account_id": m["account_id"],
             "account_name": m["account_name"],
             "app": m["app"],
@@ -332,18 +344,8 @@ def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
             "priority": m["priority"],
             "enabled": bool(m["enabled"]),
             "model_routes": registry.public_routes(json.loads(m['model_routes'])),
-        }
-        for m in conn.execute(
-            """
-            SELECT m.account_id, a.name AS account_name, a.app, m.weight, m.priority, m.enabled, m.model_routes
-            FROM account_group_members m
-            JOIN accounts a ON a.id = m.account_id
-            WHERE m.group_id = ?
-            ORDER BY m.priority DESC, m.weight DESC, m.account_id ASC
-            """,
-            (gid,),
-        ).fetchall()
-    ]
+            "_dots_enabled": bool(isinstance(profile, dict) and profile.get("dots_enabled") is True),
+        })
     user_ids = [
         r["user_id"]
         for r in conn.execute(
