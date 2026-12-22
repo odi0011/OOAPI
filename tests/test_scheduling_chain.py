@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 from app import chat, db, gateway_api as api, gateway_db, gateway_router as router, platform_db, pricing
 
 
@@ -73,14 +75,16 @@ class CandidateDiversity(unittest.TestCase):
                            side_effect=lambda aid, *a, **k: {'composite_sale': aid})):
             self.assertEqual(self.select(members, affinity=2, key_prefs={'model': 'price'})[0]['account_id'], 2)
 
-    def test_unknown_relay_kept_after_confirmed(self):
+    def test_unknown_relay_kept_after_confirmed_even_with_higher_priority(self):
         members = [
             dict(account_id=1, app='workbuddy', weight=100, priority=1, enabled=True, model_routes={'model': 'original'}),
-            dict(account_id=2, app='newapi', weight=100, priority=1, enabled=True, model_routes={}),
+            dict(account_id=2, app='newapi', weight=100, priority=100, enabled=True, model_routes={}),
+            dict(account_id=3, app='trae', weight=100, priority=1, enabled=True, model_routes={'model': 'original'}),
         ]
         with patch.object(chat, 'cached_model_ids', return_value=None):
-            cands = self.select(members)
-        self.assertEqual([c['account_id'] for c in cands], [1, 2])
+            cands = self.select(members, strategy='priority')
+        self.assertEqual({c['account_id'] for c in cands[:2]}, {1, 3})
+        self.assertEqual(cands[-1]['account_id'], 2)
 
 
 class CrossAppFailover(unittest.IsolatedAsyncioTestCase):
@@ -104,6 +108,24 @@ class CrossAppFailover(unittest.IsolatedAsyncioTestCase):
         self.log = self.enterContext(patch.object(api.gateway_db, 'record_usage'))
         self.enterContext(patch.object(api.pricing, 'calculate_request_billing', return_value=dict(
             sale_cost_od=0, upstream_cost_od=0, profit_od=0, pricing_source='optimal', billing_mode='standard')))
+
+    async def test_stream_terminal_rejection_switches_account_before_app(self):
+        ids = []
+
+        async def source(aid, req):
+            ids.append(aid)
+            if aid == 1:
+                raise api.router.GatewayError('auth failed', status_code=401, code='upstream_auth')
+            yield {'type': 'delta', 'text': 'same-app-ok'}
+
+        req = api.proto.CanonicalRequest('claude', 'model', [], True)
+        key = dict(id=1, user_id=1, group_id=1)
+        with patch.object(api, '_stream_ide_bridge', source):
+            res = await api._execute_stream(req, key, '')
+            wire = ''.join([part async for part in res.body_iterator])
+        self.assertEqual(ids, [1, 2])
+        self.assertIn('same-app-ok', wire)
+        self.assertEqual(self.log.call_args.kwargs['status_code'], 200)
 
     async def test_stream_terminal_rejection_switches_app(self):
         ids = []
@@ -141,6 +163,126 @@ class CrossAppFailover(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ids, [1, 3])
 
 
+class RelayFailover(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.secret = {'id': 1, 'app': 'newapi', 'credential': {}, 'profile': {}}
+        self.candidates = [
+            {'id': 'k1', 'key': 'bad-key', 'base_url': 'https://relay.test', 'headers': {}},
+            {'id': 'k2', 'key': 'good-key', 'base_url': 'https://relay.test', 'headers': {}},
+        ]
+        self.req = api.proto.CanonicalRequest('openai', 'model', [{'role': 'user', 'content': 'hi'}])
+
+    async def test_nonstream_uses_next_key_and_propagates_retry_after(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request.headers['authorization'])
+            if len(calls) == 1:
+                return httpx.Response(429, headers={'Retry-After': '45'}, json={'error': {'message': 'limited'}})
+            return httpx.Response(200, json={
+                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 5, 'completion_tokens': 2},
+            })
+
+        with patch.object(chat, 'relay_route_candidates', return_value=self.candidates), patch.object(
+                api.router, 'get_async_client',
+                return_value=httpx.AsyncClient(transport=httpx.MockTransport(handler))):
+            text, _, finish, usage, _ = await api._call_relay_nonstream(self.secret, self.req, {}, 10)
+        self.assertEqual(calls, ['Bearer bad-key', 'Bearer good-key'])
+        self.assertEqual((text, finish, usage['prompt_tokens'], usage['completion_tokens']), ('ok', 'stop', 5, 2))
+
+        calls.clear()
+        def first_unauthorized(request):
+            calls.append(request.headers['authorization'])
+            if len(calls) == 1:
+                return httpx.Response(401, json={'error': {'message': 'bad key'}})
+            return httpx.Response(200, json={
+                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 5, 'completion_tokens': 2},
+            })
+
+        with patch.object(chat, 'relay_route_candidates', return_value=self.candidates), patch.object(
+                api.router, 'get_async_client',
+                return_value=httpx.AsyncClient(transport=httpx.MockTransport(first_unauthorized))):
+            text, _, _, _, _ = await api._call_relay_nonstream(self.secret, self.req, {}, 10)
+        self.assertEqual(calls, ['Bearer bad-key', 'Bearer good-key'])
+        self.assertEqual(text, 'ok')
+
+        calls.clear()
+        def all_limited(request):
+            calls.append(request.headers['authorization'])
+            return httpx.Response(429, headers={'Retry-After': '30'}, json={'error': {'message': 'limited'}})
+        with patch.object(chat, 'relay_route_candidates', return_value=self.candidates), patch.object(
+                api.router, 'get_async_client',
+                return_value=httpx.AsyncClient(transport=httpx.MockTransport(all_limited))):
+            with self.assertRaises(api.router.GatewayError) as error2:
+                await api._call_relay_nonstream(self.secret, self.req, {}, 10)
+        self.assertEqual(calls, ['Bearer bad-key', 'Bearer good-key'])
+        self.assertEqual(getattr(error2.exception, 'retry_after', None), 30)
+
+    async def test_stream_uses_next_key_and_propagates_retry_after(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request.headers['authorization'])
+            if len(calls) == 1:
+                return httpx.Response(429, headers={'Retry-After': '30'}, json={'error': {'message': 'limited'}})
+            body = (b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+                    b'data: [DONE]\n\n')
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
+
+        with patch.object(chat, 'relay_route_candidates', return_value=self.candidates), patch.object(
+                api.router, 'get_async_client',
+                return_value=httpx.AsyncClient(transport=httpx.MockTransport(handler))):
+            events = [event async for event in api._stream_relay(self.secret, self.req, {}, 10)]
+        self.assertEqual(calls, ['Bearer bad-key', 'Bearer good-key'])
+        self.assertTrue(any(e.get('type') == 'delta' and e.get('text') == 'ok' for e in events))
+
+        calls.clear()
+        def first_unauthorized(request):
+            calls.append(request.headers['authorization'])
+            if len(calls) == 1:
+                return httpx.Response(401, json={'error': {'message': 'bad key'}})
+            body = (b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+                    b'data: [DONE]\n\n')
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
+
+        with patch.object(chat, 'relay_route_candidates', return_value=self.candidates), patch.object(
+                api.router, 'get_async_client',
+                return_value=httpx.AsyncClient(transport=httpx.MockTransport(first_unauthorized))):
+            events = [event async for event in api._stream_relay(self.secret, self.req, {}, 10)]
+        self.assertEqual(calls, ['Bearer bad-key', 'Bearer good-key'])
+        self.assertTrue(any(e.get('type') == 'delta' and e.get('text') == 'ok' for e in events))
+
+        def all_limited(request):
+            return httpx.Response(429, headers={'Retry-After': '25'}, json={'error': {'message': 'limited'}})
+        with patch.object(chat, 'relay_route_candidates', return_value=self.candidates), patch.object(
+                api.router, 'get_async_client',
+                return_value=httpx.AsyncClient(transport=httpx.MockTransport(all_limited))):
+            with self.assertRaises(api.router.GatewayError) as error:
+                async for _ in api._stream_relay(self.secret, self.req, {}, 10):
+                    pass
+        self.assertEqual(getattr(error.exception, 'retry_after', None), 25)
+
+    async def test_relay_retry_after_persists_short_model_hold(self):
+        import os
+        from cryptography.fernet import Fernet
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name)
+        with patch.multiple(db, DATA_DIR=path, DB_PATH=path / 'panel.db'), patch.dict(
+                os.environ, {'ODAI_OPENAI_KEY_ENABLED': '1',
+                             'ODAI_OPENAI_CREDENTIAL_KEY': Fernet.generate_key().decode()}):
+            db.init_db()
+            gateway_db.ensure_tables()
+            aid = db.create_account('newapi', 'relay', {'base_url': 'https://relay.test'}, {'base_url': 'https://relay.test'})
+            err = api.router.GatewayError('limited', status_code=429, code='upstream_retryable')
+            err.retry_after = 45
+            before = time.time()
+            until = db.cool_on_error(aid, 'model', err)
+            self.assertTrue(before + 44 <= until <= time.time() + 46)
+
+
 class GroupHealthMetadata(unittest.TestCase):
     def test_latest_chat_test_health_and_disabled_monitor(self):
         tmp = tempfile.TemporaryDirectory()
@@ -174,6 +316,21 @@ class SessionSticky(unittest.TestCase):
         explicit = api._session_key({'session_id': 'abc'}, key, req)
         self.assertEqual(explicit[:5], (1, 2, 3, 'model', 'openai'))
         self.assertIsNotNone(explicit[5])
+
+    def test_weighted_rr_ignores_implicit_affinity_but_keeps_explicit_session(self):
+        import asyncio
+        req = api.proto.CanonicalRequest('openai', 'model', [], False)
+        members = [dict(account_id=2, app='workbuddy', enabled=True, model_routes={'model': 'm'})]
+        group = dict(enabled=True, members=members)
+        for headers, expected_affinity in (({}, None), ({'session_id': 'abc'}, 2)):
+            key = dict(user_id=1, id=2, group_id=3, group_strategy='weighted_rr')
+            sid = api._session_key(headers, key, req)
+            key['_session'] = sid
+            with patch.object(api, '_sessions', {sid: (time.monotonic() + 100, 2)}), patch.object(
+                    api.gateway_db, 'get_group', return_value=group), patch.object(
+                    api.router, 'select_candidates', return_value=[]) as select:
+                asyncio.run(api._candidates(req, key))
+            self.assertEqual(select.call_args.kwargs.get('affinity'), expected_affinity)
 
 
 class CooldownPolicy(unittest.TestCase):

@@ -338,6 +338,7 @@ def select_candidates(
                 if trace is not None:
                     trace.append(dict(account=aid, reason="目录未就绪，未确认上游模型 ID"))
                 continue
+            m["_directory_unknown"] = True
             unknown.append(m)
             continue
         else:
@@ -601,7 +602,12 @@ def select_candidates(
         return 1 if (item[0].get("_health") or {}).get("state") == "unhealthy" else 0
 
     ranked_pool = [item for _, item in sorted(
-        enumerate(acct_pool), key=lambda pair: (_health_tier(pair[1]), pair[0]))]
+        enumerate(acct_pool),
+        key=lambda pair: (
+            1 if pair[1][0].get("_directory_unknown") else 0,
+            _health_tier(pair[1]),
+            pair[0],
+        ))]
     by_app: dict[str, list[tuple[dict[str, Any], AccountHealth, Any]]] = {}
     for item in ranked_pool:
         by_app.setdefault(item[0].get("app") or "", []).append(item)
@@ -640,6 +646,11 @@ def select_candidates(
             if queue:
                 next_round.append(app)
         app_order = next_round
+
+    if selected_accounts:
+        anchor, rest = selected_accounts[0], selected_accounts[1:]
+        rest.sort(key=lambda item: 1 if item[0].get("_directory_unknown") else 0)
+        selected_accounts = [anchor] + rest
 
     result = [m for _, _, variants in selected_accounts for m, _ in variants]
     for i, member in enumerate(result):

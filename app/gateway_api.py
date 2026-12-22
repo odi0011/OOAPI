@@ -21,7 +21,7 @@ from . import native_stream, trace_store, chat, db, gateway_db, gateway_protocol
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
 
-from . import activity, reconciliation
+from . import activity, reconciliation, qoder_limits
 
 def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
     return usage_meter.extract(raw_usage)
@@ -44,6 +44,21 @@ def _reject_policy(message: str) -> None:
 def _terminal(exc: Exception) -> bool:
     return isinstance(exc, router.GatewayError) and (exc.code in ('policy_denied','invalid_tools','official_usage_unavailable','official_budget_mismatch') or
         (400 <= exc.status_code < 500 and exc.status_code not in (408,429)))
+
+
+def _app_wide_terminal(exc: Exception) -> bool:
+    """Terminal failures caused by the request/adapter contract, not one account's auth/quota."""
+    return isinstance(exc, router.GatewayError) and getattr(exc, "code", "") in (
+        "policy_denied", "invalid_tools", "incomplete_response",
+        "unsupported_request", "unsupported_options",
+    )
+
+
+def _attach_retry_after(error: router.GatewayError, response: httpx.Response) -> router.GatewayError:
+    wait = qoder_limits._seconds(response.headers.get("Retry-After"))
+    if wait:
+        error.retry_after = wait
+    return error
 
 
 def _check_tools(calls):
@@ -120,12 +135,12 @@ async def _call_relay_nonstream(
             _reject_policy(resp.text)
         if resp.status_code in (429, 500, 502, 503, 504):
             last_err = router.GatewayError(f"上游临时不可用（HTTP {resp.status_code}）", status_code=resp.status_code, code="upstream_retryable")
+            if resp.status_code == 429:
+                _attach_retry_after(last_err, resp)
             continue
         if resp.status_code >= 400:
             detail = chat._redact_upstream(resp.text[:240], headers)
             last_err = router.GatewayError(f"上游返回错误（HTTP {resp.status_code}）：{detail}", status_code=resp.status_code, code="upstream_error")
-            if _terminal(last_err):
-                raise last_err
             continue
         try:
             data = resp.json()
@@ -184,8 +199,11 @@ async def _stream_relay(
                 if resp.status_code in (429, 500, 502, 503, 504):
                     body = chat._redact_upstream((await resp.aread()).decode("utf-8", errors="ignore"), headers)
                     _reject_policy(body)
-                    raise router.GatewayError(f"上游临时不可用（HTTP {resp.status_code}）：{body[:200]}",
-                                              status_code=resp.status_code, code="upstream_retryable")
+                    error = router.GatewayError(f"上游临时不可用（HTTP {resp.status_code}）：{body[:200]}",
+                                                status_code=resp.status_code, code="upstream_retryable")
+                    if resp.status_code == 429:
+                        _attach_retry_after(error, resp)
+                    raise error
                 if resp.status_code >= 400:
                     body = chat._redact_upstream((await resp.aread()).decode("utf-8", errors="ignore"), headers)
                     _reject_policy(body)
@@ -247,7 +265,7 @@ async def _stream_relay(
             err = exc if isinstance(exc, router.GatewayError) else router.GatewayError(
                 f"上游连接失败（{type(exc).__name__}）", status_code=502, code="upstream_retryable")
             last_err = err
-            if emitted or _terminal(err):
+            if emitted or getattr(err, "code", "") in ("policy_denied", "invalid_tools"):
                 raise err
             continue
     if last_err is not None:
@@ -558,6 +576,10 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
         except TimeoutError:
             pass
     expires, preferred = _sessions.get(key.get("_session"), (0, None))
+    if preferred is not None and key.get("_session") and key["_session"][5] is None:
+        strategy = str(key.get("group_strategy") or (db.load_settings().get("gateway") or {}).get("default_strategy") or "smart").lower()
+        if strategy == "weighted_rr":
+            preferred = None
     key["_route"] = {"scope": _scope(req), "steps": []}
     try:
         return await asyncio.to_thread(router.select_candidates, key['group_id'], trace=key["_route"]["steps"],
@@ -699,10 +721,15 @@ async def _execute_nonstream(
     last_err: Exception | None = None
     req_id = proto.new_req_id()
     last_route = {"account_id": None, "latency_ms":0, "prompt_tokens":0, "completion_tokens":0}
+    blocked_accounts: set[int] = set()
     blocked_apps: set[str] = set()
 
     for member in candidates:
         aid = member["account_id"]
+        if aid in blocked_accounts:
+            key_info.setdefault("_route", {"steps": []})["steps"].append(
+                dict(account=aid, reason="该账户已拒绝该类请求，切换其他账户"))
+            continue
         secret = db.get_account_secret(aid)
         if _official_route_changed(member, secret, key_info):
             last_err = last_err or _official_route_unavailable()
@@ -875,10 +902,15 @@ async def _execute_nonstream(
             if official and pending:
                 _remember_official_failure(key_info, usage)
             key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
+            if getattr(exc, "code", "") in ("official_usage_unavailable", "official_budget_mismatch"):
+                break
             if _terminal(exc) and not held:
-                blocked_apps.add(secret["app"])
+                if _app_wide_terminal(exc):
+                    blocked_apps.add(secret["app"])
+                else:
+                    blocked_accounts.add(aid)
                 continue
-            if not held and not _terminal(exc):
+            if not held and not _terminal(exc) and getattr(exc, "code", "") != "local_busy":
                 router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool,native=native.model)
         finally:
             if tracking:
@@ -931,9 +963,14 @@ async def _execute_stream(
         nonlocal early_error
         last_err: Exception | None = None
         last_route = {"account_id": None, "latency_ms":0, "prompt_tokens":0, "completion_tokens":0}
+        blocked_accounts: set[int] = set()
         blocked_apps: set[str] = set()
         for member in candidates:
             aid = member["account_id"]
+            if aid in blocked_accounts:
+                key_info.setdefault("_route", {"steps": []})["steps"].append(
+                    dict(account=aid, reason="该账户已拒绝该类请求，切换其他账户"))
+                continue
             secret = db.get_account_secret(aid)
             if _official_route_changed(member, secret, key_info):
                 last_err = last_err or _official_route_unavailable()
@@ -1131,11 +1168,16 @@ async def _execute_stream(
                 if official and pending:
                     _remember_official_failure(key_info, usage)
                 key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
+                if getattr(exc, "code", "") in ("official_usage_unavailable", "official_budget_mismatch"):
+                    break
                 if _terminal(exc) and not held:
-                    blocked_apps.add(secret["app"])
+                    if _app_wide_terminal(exc):
+                        blocked_apps.add(secret["app"])
+                    else:
+                        blocked_accounts.add(aid)
                     if not started:
                         continue
-                if not held and not _terminal(exc):
+                if not held and not _terminal(exc) and getattr(exc, "code", "") != "local_busy":
                     router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool,native=native.model)
                 if started:
                     status = exc.status_code if isinstance(exc, router.GatewayError) else 502
