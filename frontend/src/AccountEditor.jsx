@@ -53,7 +53,7 @@ function emailError(value) {
 }
 
 function loginModeMeta(app) {
-  if (isOfficialOpenAI(app)) return { label: '官方 Key / ChatGPT 订阅', category: 'official', color: 'blue' };
+  if (isOfficialOpenAI(app)) return { label: '订阅 / API Key', category: 'official', color: 'blue' };
   const loginMode = app.login_mode;
   if (loginMode === 'qr') return { label: '一键扫码登录', category: 'oauth', color: 'blue' };
   if (loginMode === 'callback') return { label: '一键回调登录', category: 'oauth', color: 'cyan' };
