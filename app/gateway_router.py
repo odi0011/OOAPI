@@ -439,7 +439,7 @@ def select_candidates(
                 note(m, "适配器无法传递参数")
         confirmed = [m for m in confirmed if m['app'] in allowed_apps]
         unknown = [m for m in unknown if m['app'] in allowed_apps]
-    members = confirmed or unknown
+    members = confirmed + unknown
     if not members:
         required = []
         if scope and scope[3]:
@@ -599,7 +599,25 @@ def select_candidates(
         if affinity and not mode:
             acct_pool.sort(key=lambda item: (bool(item[1].consecutive_errors), item[0]["account_id"] != affinity))
 
-    selected_accounts = acct_pool[:max(1, max_attempts)]
+    def _diverse_accounts(pool: list[tuple[dict[str, Any], AccountHealth, Any]], limit: int):
+        # Round-robin by app so one app's cheaper accounts cannot occupy every
+        # failover slot while another app remains healthy.
+        picked = []
+        pending = list(pool)
+        while pending and len(picked) < limit:
+            seen_apps = set()
+            deferred = []
+            for item in pending:
+                app = item[0].get("app") or ""
+                if app not in seen_apps and len(picked) < limit:
+                    picked.append(item)
+                    seen_apps.add(app)
+                else:
+                    deferred.append(item)
+            pending = deferred
+        return picked
+
+    selected_accounts = _diverse_accounts(acct_pool, max(1, max_attempts))
     result = [m for _, _, variants in selected_accounts for m, _ in variants]
     for i, member in enumerate(result):
         member.pop('_variant_rank', None)

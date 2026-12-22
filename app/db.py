@@ -1476,6 +1476,18 @@ def active_model_holds(aid, conn=None):
             for row in rows}
 
 
+def _cooldown_retry_after(exc) -> int:
+    value = getattr(exc, "retry_after", 0)
+    details = getattr(exc, "details", None)
+    if not value and isinstance(details, dict):
+        value = details.get("retry_after_sec") or 0
+    try:
+        seconds = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(1, min(seconds, 86400)) if seconds > 0 else 0
+
+
 def cool_on_error(aid, model, exc):
     """Persist only upstream rate/quota failures, never local policy or budget errors."""
     result = getattr(exc, "result", "")
@@ -1496,8 +1508,15 @@ def cool_on_error(aid, model, exc):
         kind, reason = "RATE_LIMITED", "上游限流"
     else:
         return None
-    until = time.time() + 1800
+    now = time.time()
+    retry_after = _cooldown_retry_after(exc)
+    until = now + (retry_after or 1800)
     with db() as conn:
+        active = conn.execute(
+            "SELECT until_ts FROM model_variant_backoff WHERE account_id=? AND model=? AND until_ts>?",
+            (aid, model, now)).fetchone()
+        if active:
+            return active[0]
         row = conn.execute("""INSERT INTO model_variant_backoff(account_id,model,result,reason,until_ts,failures)
             SELECT id,?,?,?,?,1 FROM accounts WHERE id=?
             ON CONFLICT(account_id,model) DO UPDATE SET result=excluded.result, reason=excluded.reason,

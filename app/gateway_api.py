@@ -305,7 +305,9 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
                 if isinstance(item, chat.ChatError) and item.result in ("NO_ENTITLEMENT","INSUFFICIENT_QUOTA","QUOTA_EXCEEDED"):
                     raise router.GatewayError(item.message, status_code=402, code="upstream_quota")
                 if isinstance(item, chat.ChatError) and item.result in ('COOLDOWN', 'BUSY', 'QUEUED', 'RATE_LIMITED'):
-                    raise router.GatewayError(item.message, status_code=429, code='upstream_throttled' if item.result == 'RATE_LIMITED' else 'local_busy')
+                    error = router.GatewayError(item.message, status_code=429, code='upstream_throttled' if item.result == 'RATE_LIMITED' else 'local_busy')
+                    error.retry_after = item.details.get('retry_after_sec', 0)
+                    raise error
                 raise router.GatewayError(str(item), status_code=502, code="upstream_retryable")
             yield item
     finally:
@@ -554,7 +556,7 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
         try:
             await asyncio.wait_for(asyncio.gather(
                 *(asyncio.to_thread(chat.fetch_models_for_account, aid) for aid in missing),
-                return_exceptions=True), timeout=4)
+                return_exceptions=True), timeout=8)
         except TimeoutError:
             pass
     expires, preferred = _sessions.get(key.get("_session"), (0, None))
@@ -699,6 +701,7 @@ async def _execute_nonstream(
     last_err: Exception | None = None
     req_id = proto.new_req_id()
     last_route = {"account_id": None, "latency_ms":0, "prompt_tokens":0, "completion_tokens":0}
+    blocked_apps: set[str] = set()
 
     for member in candidates:
         aid = member["account_id"]
@@ -707,6 +710,10 @@ async def _execute_nonstream(
             last_err = last_err or _official_route_unavailable()
             continue
         if not secret:
+            continue
+        if secret["app"] in blocked_apps:
+            key_info.setdefault("_route", {"steps": []})["steps"].append(
+                dict(account=aid, app=secret["app"], reason="同一应用已拒绝该类请求，切换其他应用"))
             continue
         t0 = time.monotonic()
         pending = False
@@ -871,8 +878,9 @@ async def _execute_nonstream(
                 _remember_official_failure(key_info, usage)
             key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
             if _terminal(exc) and not held:
-                break
-            if not held:
+                blocked_apps.add(secret["app"])
+                continue
+            if not held and not _terminal(exc):
                 router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool,native=native.model)
         finally:
             if tracking:
@@ -925,6 +933,7 @@ async def _execute_stream(
         nonlocal early_error
         last_err: Exception | None = None
         last_route = {"account_id": None, "latency_ms":0, "prompt_tokens":0, "completion_tokens":0}
+        blocked_apps: set[str] = set()
         for member in candidates:
             aid = member["account_id"]
             secret = db.get_account_secret(aid)
@@ -932,6 +941,10 @@ async def _execute_stream(
                 last_err = last_err or _official_route_unavailable()
                 continue
             if not secret:
+                continue
+            if secret["app"] in blocked_apps:
+                key_info.setdefault("_route", {"steps": []})["steps"].append(
+                    dict(account=aid, app=secret["app"], reason="同一应用已拒绝该类请求，切换其他应用"))
                 continue
             t0 = time.monotonic()
             ttft_ms = 0
@@ -1120,8 +1133,10 @@ async def _execute_stream(
                 if official and pending:
                     _remember_official_failure(key_info, usage)
                 key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
-                if _terminal(exc) and not held and not started:
-                    break
+                if _terminal(exc) and not held:
+                    blocked_apps.add(secret["app"])
+                    if not started:
+                        continue
                 if not held and not _terminal(exc):
                     router.health_tracker.outcome(aid,_scope(req),ok=False,threshold=cb_thresh,cooldown=cb_cool,native=native.model)
                 if started:

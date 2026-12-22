@@ -728,7 +728,9 @@ def _stream_openai_sse(
                     if resp.status_code == 401:
                         raise ChatError("登录态已失效（HTTP 401），请重新登录")
                     if resp.status_code == 429:
-                        raise ChatError('请求被限流（HTTP 429）', result='RATE_LIMITED')
+                        wait = qoder_limits._seconds(resp.headers.get('Retry-After'))
+                        raise ChatError('请求被限流（HTTP 429）', result='RATE_LIMITED',
+                                        details={'retry_after_sec': wait} if wait else None)
                     if resp.status_code == 400 and ('11148' in raw or 'tool calls and tool results do not match' in raw):
                         raise ChatError('工具调用与返回结果不匹配（11148），请核对工具调用 ID', result='INVALID_TOOLS', details={'terminal': True})
                     raise ChatError(f"上游返回 HTTP {resp.status_code}：{raw[:240]}")
