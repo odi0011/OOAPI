@@ -402,7 +402,7 @@ def _account_cached_models_map(account_id: int) -> dict[str, dict[str, Any]]:
 
     with chat._models_lock:
         cached = chat._models_cache.get(account_id)
-    if not cached:
+    if not cached or time.time() - cached[0] >= chat.MODELS_TTL:
         return {}
     out: dict[str, dict[str, Any]] = {}
     for m in cached[1]:

@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 from cryptography.fernet import Fernet, InvalidToken
+import base64
 import hashlib
 import ipaddress
 import json
+import math
+import random
 import secrets
 import sqlite3
 import time
@@ -90,6 +94,29 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_charge_holds_expiry ON gateway_charge_holds(expires_at);
 
+        CREATE TABLE IF NOT EXISTS gateway_rpm_events (
+            bucket TEXT NOT NULL,
+            ts     REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_gateway_rpm_events_bucket ON gateway_rpm_events(bucket, ts);
+        CREATE INDEX IF NOT EXISTS idx_gateway_rpm_events_ts ON gateway_rpm_events(ts);
+
+        CREATE TABLE IF NOT EXISTS gateway_health_state (
+            account_id         INTEGER NOT NULL,
+            scope_key          TEXT    NOT NULL,
+            native_model       TEXT    NOT NULL DEFAULT '',
+            success_count      INTEGER NOT NULL DEFAULT 0,
+            error_count        INTEGER NOT NULL DEFAULT 0,
+            consecutive_errors INTEGER NOT NULL DEFAULT 0,
+            ewma_ms            REAL    NOT NULL DEFAULT 800,
+            ewma_ttft_ms       REAL    NOT NULL DEFAULT 400,
+            open_until         REAL    NOT NULL DEFAULT 0,
+            denied_until       REAL    NOT NULL DEFAULT 0,
+            updated_at         REAL    NOT NULL,
+            PRIMARY KEY(account_id, scope_key, native_model)
+        );
+        CREATE INDEX IF NOT EXISTS idx_gateway_health_updated ON gateway_health_state(updated_at);
+
         CREATE TABLE IF NOT EXISTS model_prices (
             model_id          TEXT    PRIMARY KEY,
             provider          TEXT    NOT NULL DEFAULT '',
@@ -156,9 +183,207 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE gateway_usage_logs ADD COLUMN billing_mode TEXT NOT NULL DEFAULT 'standard'")
 
 
+_tables_ready: set[str] = set()
+_tables_ready_lock = threading.Lock()
+
+
+def _ensure_gateway_tables(conn: sqlite3.Connection) -> None:
+    """Run one-time schema initialization per database path, not on every hot call."""
+    path = str(db.DB_PATH)
+    if path in _tables_ready:
+        return
+    with _tables_ready_lock:
+        if path in _tables_ready:
+            return
+        init_gateway_tables(conn)
+        _tables_ready.add(path)
+
+
 def ensure_tables() -> None:
     with db.db() as conn:
         init_gateway_tables(conn)
+        with _tables_ready_lock:
+            _tables_ready.add(str(db.DB_PATH))
+
+
+def _health_default() -> dict[str, Any]:
+    return {
+        "success_count": 0,
+        "error_count": 0,
+        "consecutive_errors": 0,
+        "ewma_ms": 800.0,
+        "ewma_ttft_ms": 400.0,
+        "open_until": 0.0,
+        "denied_until": 0.0,
+    }
+
+
+def _health_update(
+    conn: sqlite3.Connection,
+    account_id: int,
+    scope_key: str,
+    native_model: str,
+    *,
+    now: float,
+    ok: bool | None = None,
+    latency_ms: int = 0,
+    ttft_ms: int = 0,
+    threshold: int = 3,
+    cooldown_sec: int = 60,
+    deny: bool = False,
+) -> dict[str, Any]:
+    row = conn.execute(
+        """SELECT success_count, error_count, consecutive_errors, ewma_ms, ewma_ttft_ms,
+                  open_until, denied_until
+           FROM gateway_health_state
+           WHERE account_id=? AND scope_key=? AND native_model=?""",
+        (account_id, scope_key, native_model),
+    ).fetchone()
+    state = dict(row) if row else _health_default()
+    state["scope_key"] = scope_key
+    state["native_model"] = native_model
+    if deny:
+        state["denied_until"] = max(float(state["denied_until"] or 0), now + 900.0)
+    elif ok is True:
+        alpha = 0.3 if state["success_count"] else 1.0
+        state["ewma_ms"] = float(state["ewma_ms"]) + alpha * (
+            max(1.0, float(latency_ms)) - float(state["ewma_ms"])
+        )
+        state["ewma_ttft_ms"] = float(state["ewma_ttft_ms"]) + alpha * (
+            max(1.0, float(ttft_ms or latency_ms)) - float(state["ewma_ttft_ms"])
+        )
+        state["success_count"] = int(state["success_count"]) + 1
+        state["consecutive_errors"] = 0
+        state["open_until"] = 0.0
+    elif ok is False:
+        state["error_count"] = int(state["error_count"]) + 1
+        state["consecutive_errors"] = int(state["consecutive_errors"]) + 1
+        if state["consecutive_errors"] >= max(1, int(threshold)):
+            state["open_until"] = max(float(state["open_until"] or 0), now + max(5, int(cooldown_sec)))
+    else:
+        return state
+    conn.execute(
+        """INSERT INTO gateway_health_state(
+               account_id, scope_key, native_model, success_count, error_count,
+               consecutive_errors, ewma_ms, ewma_ttft_ms, open_until, denied_until, updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(account_id, scope_key, native_model) DO UPDATE SET
+               success_count=excluded.success_count,
+               error_count=excluded.error_count,
+               consecutive_errors=excluded.consecutive_errors,
+               ewma_ms=excluded.ewma_ms,
+               ewma_ttft_ms=excluded.ewma_ttft_ms,
+               open_until=excluded.open_until,
+               denied_until=excluded.denied_until,
+               updated_at=excluded.updated_at""",
+        (
+            account_id, scope_key, native_model,
+            int(state["success_count"]), int(state["error_count"]),
+            int(state["consecutive_errors"]), float(state["ewma_ms"]), float(state["ewma_ttft_ms"]),
+            float(state["open_until"] or 0), float(state["denied_until"] or 0), now,
+        ),
+    )
+    return state
+
+
+def apply_health_outcome(
+    account_id: int,
+    scope_key: str,
+    native_model: str,
+    *,
+    ok: bool,
+    latency_ms: int = 0,
+    ttft_ms: int = 0,
+    threshold: int = 3,
+    cooldown_sec: int = 60,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Atomically update route and aggregate health state shared by all workers."""
+    now = time.time()
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        route_state = _health_update(
+            conn, account_id, scope_key, native_model, now=now, ok=ok,
+            latency_ms=latency_ms, ttft_ms=ttft_ms, threshold=threshold, cooldown_sec=cooldown_sec,
+        )
+        aggregate = _health_update(
+            conn, account_id, "", "", now=now, ok=ok,
+            latency_ms=latency_ms, ttft_ms=ttft_ms, threshold=threshold, cooldown_sec=cooldown_sec,
+        )
+        return route_state, aggregate
+
+
+def deny_health_channel(account_id: int, scope_key: str, native_model: str) -> dict[str, Any]:
+    now = time.time()
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        return _health_update(
+            conn, account_id, scope_key, native_model, now=now, deny=True
+        )
+
+
+def load_health_states(limit: int = 20000) -> list[dict[str, Any]]:
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        rows = conn.execute(
+            """SELECT account_id, scope_key, native_model, success_count, error_count,
+                      consecutive_errors, ewma_ms, ewma_ttft_ms, open_until, denied_until
+               FROM gateway_health_state ORDER BY updated_at DESC LIMIT ?""",
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def consume_rpm(bucket: str, limit: int | None, now: float | None = None) -> bool:
+    """Shared sliding-window RPM check across workers, serialized by SQLite."""
+    if not limit or limit <= 0:
+        return True
+    now = time.time() if now is None else float(now)
+    cutoff = now - 60.0
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM gateway_rpm_events WHERE bucket=? AND ts<=?", (bucket, cutoff))
+        if random.random() < 0.02:
+            conn.execute("DELETE FROM gateway_rpm_events WHERE ts<=?", (cutoff,))
+        count = conn.execute(
+            "SELECT COUNT(*) FROM gateway_rpm_events WHERE bucket=?", (bucket,)
+        ).fetchone()[0]
+        if count >= int(limit):
+            conn.commit()
+            return False
+        conn.execute("INSERT INTO gateway_rpm_events(bucket, ts) VALUES(?,?)", (bucket, now))
+        conn.commit()
+        return True
+
+
+def _compaction_fernet(create: bool = False) -> Fernet:
+    """Authenticated encryption for Responses Compact context, keyed separately from API-key vault."""
+    path = db.DATA_DIR / ".gateway-vault"
+    if create and not path.exists():
+        _vault(create=True)
+    raw = path.read_bytes()
+    key = base64.urlsafe_b64encode(hashlib.sha256(raw + b"odai-compaction-v1").digest())
+    return Fernet(key)
+
+
+def seal_compaction(text: str) -> str:
+    payload = json.dumps({"v": 1, "text": str(text)}, ensure_ascii=False).encode("utf-8")
+    return "odai1_" + _compaction_fernet(create=True).encrypt(payload).decode("ascii")
+
+
+def unseal_compaction(token: str) -> str:
+    if not isinstance(token, str) or not token.startswith("odai1_"):
+        raise ValueError("压缩上下文格式无效，请重新生成")
+    try:
+        raw = _compaction_fernet().decrypt(token[6:].encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise ValueError("压缩上下文校验失败，请重新生成") from None
+    if not isinstance(data, dict) or data.get("v") != 1 or not isinstance(data.get("text"), str):
+        raise ValueError("压缩上下文校验失败，请重新生成")
+    return data["text"]
 
 
 def _vault(create=False):
@@ -375,7 +600,7 @@ def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
 
 def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> list[dict[str, Any]]:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         if is_superadmin:
             rows = conn.execute("SELECT * FROM account_groups ORDER BY id ASC").fetchall()
         else:
@@ -400,7 +625,7 @@ def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> li
 def get_group(group_id: int) -> dict[str, Any] | None:
     health_rows = []
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         row = conn.execute("SELECT * FROM account_groups WHERE id = ?", (group_id,)).fetchone()
         if not row:
             return None
@@ -464,7 +689,7 @@ def get_group(group_id: int) -> dict[str, Any] | None:
 
 def user_can_access_group(group_id: int, user_id: int, is_superadmin: bool) -> bool:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         row = conn.execute("SELECT visibility, enabled FROM account_groups WHERE id = ?", (group_id,)).fetchone()
         if not row or not row["enabled"]:
             return False
@@ -532,7 +757,7 @@ def create_group(payload: dict[str, Any]) -> dict[str, Any]:
     models = normalize_model_list(payload.get("allowed_models"))
     now = db.now_str()
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         try:
             cur = conn.execute(
                 """
@@ -565,7 +790,7 @@ def create_group(payload: dict[str, Any]) -> dict[str, Any]:
 
 def update_group(group_id: int, payload: dict[str, Any]) -> dict[str, Any] | None:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         existing = conn.execute("SELECT * FROM account_groups WHERE id = ?", (group_id,)).fetchone()
         if not existing:
             return None
@@ -607,7 +832,7 @@ def update_group(group_id: int, payload: dict[str, Any]) -> dict[str, Any] | Non
 
 def delete_group(group_id: int) -> bool:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         cur = conn.execute("DELETE FROM account_groups WHERE id = ?", (group_id,))
         return cur.rowcount > 0
 
@@ -689,7 +914,7 @@ def create_gateway_key(user_id: int, payload: dict[str, Any], *, is_superadmin: 
     prefix = raw_key[:12] + "..." + raw_key[-4:]
     now = db.now_str()
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         cur = conn.execute(
             """
             INSERT INTO gateway_keys(
@@ -735,7 +960,7 @@ def create_gateway_key(user_id: int, payload: dict[str, Any], *, is_superadmin: 
 
 def list_gateway_keys(*, user_id: int | None = None) -> list[dict[str, Any]]:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         if user_id is None:
             rows = conn.execute(
                 """
@@ -763,7 +988,7 @@ def list_gateway_keys(*, user_id: int | None = None) -> list[dict[str, Any]]:
 
 def update_gateway_key(key_id: int, payload: dict[str, Any], *, user_id: int | None = None) -> dict[str, Any] | None:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         row = conn.execute("SELECT * FROM gateway_keys WHERE id = ?", (key_id,)).fetchone()
         if not row:
             return None
@@ -823,7 +1048,7 @@ def update_gateway_key(key_id: int, payload: dict[str, Any], *, user_id: int | N
 
 def delete_gateway_key(key_id: int, *, user_id: int | None = None) -> bool:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         owner = conn.execute("SELECT user_id FROM gateway_keys WHERE id = ?", (key_id,)).fetchone()
         if user_id is None:
             cur = conn.execute("DELETE FROM gateway_keys WHERE id = ?", (key_id,))
@@ -841,7 +1066,7 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
         return None
     digest = hash_api_key(raw_key)
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         row = conn.execute(
             """
             SELECT k.*, g.name AS group_name, g.enabled AS group_enabled,
@@ -908,7 +1133,7 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
 
 def list_model_prices(*, search: str = "", overrides_only: bool = False, limit: int = 200, offset: int = 0) -> dict[str, Any]:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         clauses: list[str] = []
         params: list[Any] = []
         if search.strip():
@@ -946,7 +1171,7 @@ def list_model_prices(*, search: str = "", overrides_only: bool = False, limit: 
 
 def get_model_price_row(model_id: str) -> dict[str, Any] | None:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         r = conn.execute("SELECT * FROM model_prices WHERE model_id = ?", (model_id,)).fetchone()
         return dict(r) if r else None
 
@@ -964,7 +1189,7 @@ def upsert_model_price_override(model_id: str, payload: dict[str, Any]) -> dict[
     provider = str(registry.vendor(mid) or payload.get("provider") or "custom").strip()[:64]
     now = db.now_str()
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         conn.execute(
             """
             INSERT INTO model_prices(
@@ -991,7 +1216,7 @@ def upsert_model_price_override(model_id: str, payload: dict[str, Any]) -> dict[
 
 def delete_model_price(model_id: str) -> bool:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         cur = conn.execute("DELETE FROM model_prices WHERE model_id = ?", (model_id,))
         return cur.rowcount > 0
 
@@ -1002,7 +1227,7 @@ def bulk_upsert_official_prices(rows: list[dict[str, Any]]) -> dict[str, int]:
     inserted_or_updated = 0
     skipped_overrides = 0
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         override_ids = {
             r["model_id"]
             for r in conn.execute("SELECT model_id FROM model_prices WHERE is_override = 1").fetchall()
@@ -1064,6 +1289,48 @@ class SettlementError(Exception):
         self.status_code = status_code
 
 
+def _hold_sums(conn: sqlite3.Connection, key_id: int, user_id: int, group_id: int):
+    return conn.execute("""
+        SELECT COALESCE(SUM(amount_od) FILTER (WHERE user_id=?), 0) AS user_od,
+               COALESCE(SUM(amount_od) FILTER (WHERE key_id=?), 0) AS key_od,
+               COALESCE(SUM(amount_od) FILTER (WHERE group_id=?), 0) AS group_od
+        FROM gateway_charge_holds WHERE expires_at > ?
+    """, (user_id, key_id, group_id, int(time.time()))).fetchone()
+
+
+def _available_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group_id: int) -> float | None:
+    row = conn.execute("""
+        SELECT k.quota_limit_od, k.used_od, k.daily_limit_od, k.weekly_limit_od,
+               g.daily_limit_od AS group_daily, g.weekly_limit_od AS group_weekly,
+               u.role, u.balance_od
+        FROM gateway_keys k JOIN users u ON u.id=k.user_id JOIN account_groups g ON g.id=k.group_id
+        WHERE k.id=? AND k.user_id=? AND k.group_id=?
+    """, (key_id, user_id, group_id)).fetchone()
+    if not row:
+        return None
+    holds = _hold_sums(conn, key_id, user_id, group_id)
+    limits: list[float] = []
+    if row["role"] != "superadmin":
+        limits.append(float(row["balance_od"] or 0) - float(holds["user_od"] or 0))
+    if row["quota_limit_od"] is not None:
+        limits.append(float(row["quota_limit_od"]) - float(row["used_od"] or 0) - float(holds["key_od"] or 0))
+    if row["daily_limit_od"] is not None or row["weekly_limit_od"] is not None:
+        spend = get_key_spend(conn, key_id)
+        if row["daily_limit_od"] is not None:
+            limits.append(float(row["daily_limit_od"]) - spend["daily_od"] - float(holds["key_od"] or 0))
+        if row["weekly_limit_od"] is not None:
+            limits.append(float(row["weekly_limit_od"]) - spend["weekly_od"] - float(holds["key_od"] or 0))
+    if row["group_daily"] is not None or row["group_weekly"] is not None:
+        spend = get_group_spend(conn, group_id)
+        if row["group_daily"] is not None:
+            limits.append(float(row["group_daily"]) - spend["daily_od"] - float(holds["group_od"] or 0))
+        if row["group_weekly"] is not None:
+            limits.append(float(row["group_weekly"]) - spend["weekly_od"] - float(holds["group_od"] or 0))
+    if not limits:
+        return math.inf
+    return max(0.0, min(limits))
+
+
 def _check_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group_id: int, cost: float) -> None:
     """Run after acquiring the write lock, never hold the lock across network I/O."""
     row = conn.execute("""
@@ -1074,12 +1341,7 @@ def _check_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group_id:
     """, (key_id, user_id, group_id)).fetchone()
     if not row:
         raise SettlementError(403, "API Key 或分组已变更，请重试")
-    holds = conn.execute("""
-        SELECT COALESCE(SUM(amount_od) FILTER (WHERE user_id=?), 0) AS user_od,
-               COALESCE(SUM(amount_od) FILTER (WHERE key_id=?), 0) AS key_od,
-               COALESCE(SUM(amount_od) FILTER (WHERE group_id=?), 0) AS group_od
-        FROM gateway_charge_holds WHERE expires_at > ?
-    """, (user_id, key_id, group_id, int(time.time()))).fetchone()
+    holds = _hold_sums(conn, key_id, user_id, group_id)
     if row["role"] != "superadmin" and round(cost + holds["user_od"], 8) > round(row["balance_od"], 8):
         raise SettlementError(402, "账户 OD币余额不足，本次请求未扣费")
     if row["quota_limit_od"] is not None and round(row["used_od"] + holds["key_od"] + cost, 8) > row["quota_limit_od"]:
@@ -1143,6 +1405,7 @@ def record_usage(
     native_model: str = "", native_app: str = "", native_multiplier: float | None = None,
     price_snapshot: dict | None = None,
     captured: tuple | None = None,
+    allow_partial: bool = False,
 ) -> int:
     cost_val = round(max(0.0, float(cost_od)), 8)
     up_cost_val = round(max(0.0, float(upstream_cost_od)), 8)
@@ -1157,10 +1420,31 @@ def record_usage(
             try:
                 _check_charge(conn, key_id, user_id, group_id, cost_val)
             except SettlementError as exc:
-                # Preserve the actual upstream cost, without claiming an unpaid sale.
-                rejected = exc
-                cost_val, profit_val = 0.0, -up_cost_val
-                status_code, error = exc.status_code, str(exc)
+                if allow_partial:
+                    available = _available_charge(conn, key_id, user_id, group_id)
+                    if available is None:
+                        charged = 0.0
+                    elif math.isinf(available):
+                        charged = cost_val
+                    else:
+                        charged = min(cost_val, math.floor(max(0.0, available) * 1e8) / 1e8)
+                    charged = round(max(0.0, charged), 8)
+                    shortfall = round(cost_val - charged, 8)
+                    if shortfall > 0:
+                        snapshot = dict(price_snapshot) if isinstance(price_snapshot, dict) else {}
+                        snapshot["billing_shortfall"] = {
+                            "requested_od": cost_val,
+                            "charged_od": charged,
+                            "reason": str(exc),
+                        }
+                        price_snapshot = snapshot
+                    cost_val = charged
+                    profit_val = round(cost_val - up_cost_val, 8)
+                else:
+                    # Preserve the actual upstream cost, without claiming an unpaid sale.
+                    rejected = exc
+                    cost_val, profit_val = 0.0, -up_cost_val
+                    status_code, error = exc.status_code, str(exc)
         archive = history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured)
         if type(native_multiplier) in (int,float) and 0 <= native_multiplier < float("inf"):
             archive["native_multiplier"] = native_multiplier
@@ -1305,7 +1589,7 @@ def list_usage_logs(
     is_superadmin: bool = True,
 ) -> list[dict[str, Any]]:
     with db.db() as conn:
-        init_gateway_tables(conn)
+        _ensure_gateway_tables(conn)
         clauses: list[str] = []
         params: list[Any] = []
         if user_id is not None:

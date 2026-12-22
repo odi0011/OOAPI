@@ -61,9 +61,10 @@ class Observations(unittest.TestCase):
 
     def test_incomplete_and_unrequested_calls(self):
         req=api.proto.CanonicalRequest('openai','m',[])
-        for reason in ('length','content_filter'):
-            with self.assertRaises(api.router.GatewayError):
-                api._validate_result(req,[],reason)
+        api._validate_result(req, [], 'length')
+        api._validate_result(req, [], 'max_tokens')
+        with self.assertRaises(api.router.GatewayError):
+            api._validate_result(req,[],'content_filter')
         with self.assertRaises(api.router.GatewayError):
             api._validate_result(req,[dict(id='a',function=dict(name='unknown',arguments='{}'))],'tool_calls')
         req.tool_choice='required'

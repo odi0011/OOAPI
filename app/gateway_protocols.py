@@ -350,15 +350,41 @@ COMPACT_SYSTEM_PROMPT = (
 
 def _decode_compaction_item(item: dict[str, Any]) -> str:
     raw = str(item.get("encrypted_content") or "").strip()
-    if raw:
-        try:
-            decoded = base64.b64decode(raw.encode("ascii")).decode("utf-8", errors="ignore").strip()
-            if decoded:
-                return f"[Compacted Context]\n{decoded}"
-        except Exception:
-            pass
-    text = _extract_text(item.get("content") or item.get("summary"))
-    return f"[Compacted Context]\n{text}" if text else ""
+    if not raw:
+        return ""
+    from . import gateway_db
+    return f"[Compacted Context]\n{gateway_db.unseal_compaction(raw)}"
+
+
+def _responses_content(value: Any) -> Any:
+    """Preserve text plus image parts for Responses input; flatten text-only content."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list):
+        return _extract_text(value)
+    parts: list[dict[str, Any]] = []
+    only_text = True
+    for part in value:
+        if isinstance(part, str):
+            parts.append({"type": "text", "text": part})
+            continue
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind in ("input_text", "output_text", "text"):
+            parts.append({"type": "text", "text": str(part.get("text") or "")})
+        elif kind in ("input_image", "image_url"):
+            url = part.get("image_url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            if isinstance(url, str) and url.strip():
+                parts.append({"type": "image_url", "image_url": {"url": url.strip()}})
+                only_text = False
+        elif kind == "refusal":
+            parts.append({"type": "text", "text": str(part.get("refusal") or "")})
+    if only_text:
+        return "".join(p["text"] for p in parts)
+    return parts or ""
 
 
 def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
@@ -393,8 +419,13 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
                     if restored:
                         messages.append({"role": "system", "content": restored})
                     continue
+                if item.get("type") in ("input_text", "output_text", "input_image", "image_url"):
+                    content = _responses_content([item])
+                    if content:
+                        messages.append({"role": "user", "content": content})
+                    continue
                 role = str(item.get("role") or "user")
-                messages.append({"role": role, "content": _extract_text(item.get("content"))})
+                messages.append({"role": role, "content": _responses_content(item.get("content"))})
     if not messages:
         raise ValueError("input 不能为空")
     return CanonicalRequest(
@@ -700,7 +731,24 @@ def format_openai_chat(
     }
 
 
-def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str, int], *, tool_calls=None, finish_reason="stop") -> dict[str, Any]:
+def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str, int], *, tool_calls=None, finish_reason="stop",
+                            reasoning_content: str = "") -> dict[str, Any]:
+    output: list[dict[str, Any]] = []
+    if reasoning_content:
+        output.append({
+            "type": "reasoning",
+            "id": f"rs_{uuid.uuid4().hex[:16]}",
+            "summary": [{"type": "summary_text", "text": reasoning_content}],
+        })
+    if text:
+        output.append({
+            "type": "message",
+            "id": f"msg_{uuid.uuid4().hex[:16]}",
+            "status": "incomplete" if finish_reason=="length" else "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        })
+    output.extend(response_call(call) for call in tool_calls or [])
     return {
         "id": req_id.replace("chatcmpl", "resp"),
         "object": "response",
@@ -708,15 +756,7 @@ def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str,
         "created_at": int(time.time()),
         "status": "incomplete" if finish_reason=="length" else "completed",
         "model": model,
-        "output": ([
-            {
-                "type": "message",
-                "id": f"msg_{uuid.uuid4().hex[:16]}",
-                "status": "incomplete" if finish_reason=="length" else "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": text, "annotations": []}],
-            }
-        ] if text else []) + [response_call(call) for call in tool_calls or []],
+        "output": output,
         "output_text": text,
         "usage": {
             "input_tokens": usage.get("prompt_tokens", 0),
@@ -728,7 +768,8 @@ def format_openai_responses(req_id: str, model: str, text: str, usage: dict[str,
 
 
 def format_openai_responses_compact(req_id: str, model: str, text: str, usage: dict[str, int]) -> dict[str, Any]:
-    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    from . import gateway_db
+    encoded = gateway_db.seal_compaction(text)
     return {
         "id": req_id.replace("chatcmpl", "resp_cmp"),
         "object": "response.compaction",
@@ -779,8 +820,11 @@ def format_claude_message(
     *,
     tool_calls: list[dict[str, Any]] | None = None,
     finish_reason: str = "stop",
+    reasoning_content: str = "",
 ) -> dict[str, Any]:
     blocks: list[dict[str, Any]] = []
+    if reasoning_content:
+        blocks.append({"type": "thinking", "thinking": reasoning_content})
     if text:
         blocks.append({"type": "text", "text": text})
     for tc in tool_calls or []:
@@ -798,14 +842,15 @@ def format_claude_message(
         "role": "assistant",
         "model": model,
         "content": blocks,
-        "stop_reason": _claude_stop_reason(finish_reason),
+        "stop_reason": "tool_use" if tool_calls else _claude_stop_reason(finish_reason),
         "stop_sequence": None,
         "usage": _claude_usage(usage),
     }
 
 
-def format_gemini_response(model: str, text: str, usage: dict[str, int], *, finish_reason: str = "stop", tool_calls=None) -> dict[str, Any]:
-    parts = [{'text':text}] if text else []
+def format_gemini_response(model: str, text: str, usage: dict[str, int], *, finish_reason: str = "stop",
+                           tool_calls=None, reasoning_content: str = "") -> dict[str, Any]:
+    parts = ([{'text': reasoning_content, 'thought': True}] if reasoning_content else []) + ([{'text':text}] if text else [])
     for call in tool_calls or []:
         fn=call['function']
         parts.append({'functionCall':{'id':call['id'],'name':fn['name'],'args':json.loads(fn['arguments'] or '{}')}})
@@ -828,8 +873,9 @@ def format_gemini_response(model: str, text: str, usage: dict[str, int], *, fini
     }
 
 
-def format_plain_response(req_id: str, model: str, text: str, usage: dict[str, int], cost_od: float) -> dict[str, Any]:
-    return {
+def format_plain_response(req_id: str, model: str, text: str, usage: dict[str, int], cost_od: float,
+                          reasoning_content: str = "") -> dict[str, Any]:
+    body = {
         "id": req_id,
         "model": model,
         "content": text,
@@ -842,6 +888,9 @@ def format_plain_response(req_id: str, model: str, text: str, usage: dict[str, i
         "cost_od": cost_od,
         "currency": "OD币",
     }
+    if reasoning_content:
+        body["reasoning_content"] = reasoning_content
+    return body
 
 
 def format_protocol_error(protocol: str, message: str, *, status_code: int = 400, code: str = "gateway_error") -> dict[str, Any]:
@@ -872,10 +921,19 @@ class _ResponseStream:
     created: int = field(default_factory=lambda: int(time.time()))
     sequence: int = 0
     text_open: bool = False
+    reasoning_open: bool = False
+    next_index: int = 0
+    text_index: int = 0
+    reasoning_index: int = 0
+    reasoning_text: str = ""
 
     @property
     def msg_id(self):
         return 'msg_' + self.req_id
+
+    @property
+    def reasoning_id(self):
+        return 'rs_' + self.req_id
 
     def event(self, kind, **fields):
         name = 'response.' + kind
@@ -888,17 +946,74 @@ class _ResponseStream:
                     created_at=self.created, model=self.model, status=status, output=[],
                     usage=None, error=None, incomplete_details=None)
 
-    def text_delta(self, text):
-        pos = dict(item_id=self.msg_id, output_index=0, content_index=0)
+    def reasoning_delta(self, text):
         events = []
+        if not self.reasoning_open:
+            self.reasoning_open = True
+            self.reasoning_index = self.next_index
+            self.next_index += 1
+            item = dict(id=self.reasoning_id, type='reasoning', summary=[])
+            events.append(self.event('output_item.added', output_index=self.reasoning_index, item=item))
+            events.append(self.event('reasoning_summary_part.added', item_id=self.reasoning_id,
+                                     output_index=self.reasoning_index, summary_index=0,
+                                     part=dict(type='summary_text', text='')))
+        self.reasoning_text += text
+        events.append(self.event('reasoning_summary_text.delta', item_id=self.reasoning_id,
+                                 output_index=self.reasoning_index, summary_index=0, delta=text))
+        return ''.join(events)
+
+    def close_reasoning(self):
+        if not self.reasoning_open:
+            return ''
+        self.reasoning_open = False
+        item = dict(id=self.reasoning_id, type='reasoning',
+                    summary=[dict(type='summary_text', text=self.reasoning_text)])
+        return ''.join([
+            self.event('reasoning_summary_text.done', item_id=self.reasoning_id,
+                       output_index=self.reasoning_index, summary_index=0, text=self.reasoning_text),
+            self.event('reasoning_summary_part.done', item_id=self.reasoning_id,
+                       output_index=self.reasoning_index, summary_index=0,
+                       part=dict(type='summary_text', text=self.reasoning_text)),
+            self.event('output_item.done', output_index=self.reasoning_index, item=item),
+        ])
+
+    def text_delta(self, text):
+        events = []
+        if self.reasoning_open:
+            events.append(self.close_reasoning())
         if not self.text_open:
             self.text_open = True
+            self.text_index = self.next_index
+            self.next_index += 1
             msg = dict(type='message', id=self.msg_id, status='in_progress', role='assistant', content=[])
-            events.append(self.event('output_item.added', output_index=0, item=msg))
-            events.append(self.event('content_part.added', **pos,
+            events.append(self.event('output_item.added', output_index=self.text_index, item=msg))
+            events.append(self.event('content_part.added', item_id=self.msg_id,
+                                     output_index=self.text_index, content_index=0,
                                      part=dict(type='output_text', text='', annotations=[])))
+        pos = dict(item_id=self.msg_id, output_index=self.text_index, content_index=0)
         events.append(self.event('output_text.delta', **pos, delta=text, logprobs=[]))
         return ''.join(events)
+
+
+@dataclass
+class _ClaudeStream:
+    req_id: str
+    text_open: bool = False
+    thinking_open: bool = False
+    thinking_index: int = 0
+    text_index: int = 0
+    next_index: int = 0
+
+
+_claude_state: ContextVar[_ClaudeStream | None] = ContextVar("claude_stream_state", default=None)
+
+
+def _claude(req_id: str, model: str) -> _ClaudeStream:
+    state = _claude_state.get()
+    if state is None or state.req_id != req_id:
+        state = _ClaudeStream(req_id)
+        _claude_state.set(state)
+    return state
 
 
 # One ASGI task per response. No shared request map or retained text buffers.
@@ -922,6 +1037,7 @@ def response_failure(req_id, model, message, *, code="server_error"):
 
 def stream_start_chunks(protocol: str, req_id: str, model: str, prompt_tokens: int = 0) -> list[str]:
     if protocol == "claude":
+        _claude(req_id, model)
         msg_id = req_id.replace("chatcmpl", "msg")
         return [
             sse_event(
@@ -940,10 +1056,6 @@ def stream_start_chunks(protocol: str, req_id: str, model: str, prompt_tokens: i
                     },
                 },
             ),
-            sse_event(
-                "content_block_start",
-                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-            ),
         ]
     if protocol == "openai_responses":
         state = _ResponseStream(req_id, model)
@@ -957,11 +1069,30 @@ def stream_start_chunks(protocol: str, req_id: str, model: str, prompt_tokens: i
     return []
 
 
+def _claude_close_thinking(state: _ClaudeStream) -> str:
+    if not state.thinking_open:
+        return ""
+    state.thinking_open = False
+    return sse_event('content_block_stop', {'type': 'content_block_stop', 'index': state.thinking_index})
+
+
 def stream_delta_chunk(protocol: str, req_id: str, model: str, delta_text: str) -> str:
     if protocol == "claude":
-        return sse_event(
+        state = _claude(req_id, model)
+        prefix = _claude_close_thinking(state)
+        if not state.text_open:
+            state.text_index = state.next_index
+            state.next_index += 1
+            state.text_open = True
+            prefix += sse_event(
+                "content_block_start",
+                {"type": "content_block_start", "index": state.text_index,
+                 "content_block": {"type": "text", "text": ""}},
+            )
+        return prefix + sse_event(
             "content_block_delta",
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta_text}},
+            {"type": "content_block_delta", "index": state.text_index,
+             "delta": {"type": "text_delta", "text": delta_text}},
         )
     if protocol == "gemini":
         return sse_data({"candidates": [{"content": {"role": "model", "parts": [{"text": delta_text}]}, "index": 0}], "modelVersion": model})
@@ -980,7 +1111,33 @@ def stream_delta_chunk(protocol: str, req_id: str, model: str, delta_text: str) 
     )
 
 
-def stream_reasoning_chunk(req_id: str, model: str, text: str) -> str:
+def stream_reasoning_chunk(req_id: str, model: str, text: str, protocol: str = "openai") -> str:
+    if protocol == "claude":
+        state = _claude(req_id, model)
+        prefix = ""
+        if not state.thinking_open:
+            state.thinking_index = state.next_index
+            state.next_index += 1
+            state.thinking_open = True
+            prefix = sse_event(
+                "content_block_start",
+                {"type": "content_block_start", "index": state.thinking_index,
+                 "content_block": {"type": "thinking", "thinking": ""}},
+            )
+        return prefix + sse_event(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": state.thinking_index,
+             "delta": {"type": "thinking_delta", "thinking": text}},
+        )
+    if protocol == "gemini":
+        return sse_data({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": text, "thought": True}]}, "index": 0}],
+            "modelVersion": model,
+        })
+    if protocol == "plain":
+        return sse_data({"reasoning_delta": text})
+    if protocol == "openai_responses":
+        return _response(req_id, model).reasoning_delta(text)
     return sse_data(
         {
             "id": req_id,
@@ -997,16 +1154,29 @@ def response_call(call: dict) -> dict:
 
 
 def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, usage: dict[str, int], cost_od: float,
-                      *, tool_calls: list[dict] | None = None, finish_reason="stop") -> list[str]:
+                      *, tool_calls: list[dict] | None = None, finish_reason="stop",
+                      reasoning_content: str = "") -> list[str]:
     if protocol == "claude":
-        blocks = [sse_event('content_block_stop', {'type': 'content_block_stop', 'index': 0})]
-        for i, call in enumerate(tool_calls or [], start=1):
+        stream_state = _claude(req_id, model)
+        blocks: list[str] = []
+        if stream_state.thinking_open:
+            blocks.append(_claude_close_thinking(stream_state))
+        if stream_state.text_open:
+            blocks.append(sse_event('content_block_stop', {'type': 'content_block_stop', 'index': stream_state.text_index}))
+            stream_state.text_open = False
+        for i, call in enumerate(tool_calls or [], start=stream_state.next_index):
             fn = call['function']
             blocks += [sse_event('content_block_start', {'type': 'content_block_start', 'index': i,
                        'content_block': {'type': 'tool_use', 'id': call['id'], 'name': fn['name'], 'input': {}}}),
                        sse_event('content_block_delta', {'type': 'content_block_delta', 'index': i,
                        'delta': {'type': 'input_json_delta', 'partial_json': fn['arguments']}}),
                        sse_event('content_block_stop', {'type': 'content_block_stop', 'index': i})]
+        if not blocks:
+            blocks += [
+                sse_event('content_block_start', {'type': 'content_block_start', 'index': 0,
+                           'content_block': {'type': 'text', 'text': ''}}),
+                sse_event('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+            ]
         return blocks + [
             sse_event(
                 "message_delta",
@@ -1022,18 +1192,30 @@ def stream_end_chunks(protocol: str, req_id: str, model: str, full_text: str, us
         return [sse_data(format_gemini_response(model,'',usage,finish_reason=finish_reason,tool_calls=tool_calls))]
     if protocol == "openai_responses":
         state = _response(req_id, model)
-        result = format_openai_responses(req_id, model, full_text, usage, tool_calls=tool_calls,finish_reason=finish_reason)
+        result = format_openai_responses(req_id, model, full_text, usage, tool_calls=tool_calls,
+                                         finish_reason=finish_reason, reasoning_content=reasoning_content)
         result.update(created_at=state.created, error=None)
         events = []
+        if reasoning_content:
+            if not state.reasoning_text and not state.reasoning_open:
+                events.append(state.reasoning_delta(reasoning_content))
+            elif state.reasoning_text != reasoning_content:
+                state.reasoning_text = reasoning_content
+            if state.reasoning_open:
+                events.append(state.close_reasoning())
+        for item in result['output']:
+            if item['type'] == 'reasoning':
+                item['id'] = state.reasoning_id
+            elif item['type'] == 'message':
+                item['id'] = state.msg_id
         if full_text:
-            msg = result['output'][0]
-            msg['id'] = state.msg_id
+            msg = next(item for item in result['output'] if item['type'] == 'message')
             if not state.text_open:
                 events.append(state.text_delta(full_text))
-            pos = dict(item_id=state.msg_id, output_index=0, content_index=0)
+            pos = dict(item_id=state.msg_id, output_index=state.text_index, content_index=0)
             events += [state.event('output_text.done', **pos, text=full_text, logprobs=[]),
                        state.event('content_part.done', **pos, part=msg['content'][0]),
-                       state.event('output_item.done', output_index=0, item=msg)]
+                       state.event('output_item.done', output_index=state.text_index, item=msg)]
         for i, item in enumerate(result['output']):
             if item['type'] != 'function_call':
                 continue

@@ -53,15 +53,14 @@ async def lifespan(_app: FastAPI):
     from . import reconciliation
     reconciliation.init()
     dot_task = asyncio.create_task(dot_bridge.worker())
+    scheduler.start_scheduler()
     async def jobs():
         receipts = asyncio.create_task(reconciliation.worker())
-        scheduler.start_scheduler()
         try:
             await asyncio.Event().wait()
         finally:
             receipts.cancel()
             await asyncio.gather(receipts, return_exceptions=True)
-            scheduler.stop_scheduler()
 
     async def lead():
         if not os.getenv("ODAI_ROLLING"):
@@ -82,6 +81,7 @@ async def lifespan(_app: FastAPI):
     finally:
         leader.cancel()
         dot_task.cancel()
+        scheduler.stop_scheduler()
         await asyncio.gather(leader, dot_task, return_exceptions=True)
         await asyncio.to_thread(trace_store._jobs.join)
 
@@ -2376,10 +2376,15 @@ SPA_ROUTES = frozenset({
 })
 
 
-@app.api_route("/{full_path:path}", methods=["GET", "POST"])
+@app.api_route("/{full_path:path}", methods=["GET", "POST", "OPTIONS"])
 async def dynamic_gateway_catchall(request: Request, full_path: str) -> Response:
     res = await gateway_api.dispatch_gateway_request(request, full_path)
     if res is not None:
+        if request.headers.get("origin"):
+            res.headers.setdefault("Access-Control-Allow-Origin", "*")
+            res.headers.setdefault(
+                "Access-Control-Expose-Headers", "X-ODAI-Cost-OD, X-ODAI-Protocol"
+            )
         return res
     norm = "/" + full_path.strip("/")
     if request.method == "GET" and norm in SPA_ROUTES:

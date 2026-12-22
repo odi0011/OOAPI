@@ -230,8 +230,10 @@ class GatewayToolsRoundtripTest(unittest.TestCase):
         })
         status, body = self.run_request(responses_req)
         self.assertEqual(status, 200)
-        self.assertEqual(body['output'][0]['type'], 'function_call')
-        self.assertEqual(body['output'][0]['call_id'], 'call_1')
+        self.assertEqual(body['output'][0]['type'], 'reasoning')
+        self.assertEqual(body['output'][0]['summary'][0]['text'], 'thinking ')
+        call_item = next(item for item in body['output'] if item['type'] == 'function_call')
+        self.assertEqual(call_item['call_id'], 'call_1')
 
         claude_req = gateway_protocols.parse_claude_messages({
             'model': 'deepseek-flash', 'max_tokens': 64,
@@ -242,8 +244,9 @@ class GatewayToolsRoundtripTest(unittest.TestCase):
         status, body = self.run_request(claude_req)
         self.assertEqual(status, 200)
         self.assertEqual(body['stop_reason'], 'tool_use')
-        self.assertEqual(body['content'][0]['type'], 'tool_use')
-        self.assertEqual(body['content'][0]['name'], 'lookup')
+        self.assertEqual(body['content'][0], {'type': 'thinking', 'thinking': 'thinking '})
+        tool_block = next(block for block in body['content'] if block['type'] == 'tool_use')
+        self.assertEqual(tool_block['name'], 'lookup')
 
     def test_adapters_include_routes_without_cache(self):
         token = auth.create_session(self.admin['id'])

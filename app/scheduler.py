@@ -16,6 +16,7 @@ log = logging.getLogger("signin_panel.scheduler")
 _stop_event = threading.Event()
 _thread: threading.Thread | None = None
 _last_cleanup = 0.0
+_last_minute: datetime | None = None
 _loop_lock = threading.Lock()
 
 
@@ -74,10 +75,7 @@ def next_run_info(settings: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
-def tick() -> None:
-    global _last_cleanup
-    settings = db.load_settings()
-    now = db.now_cn()
+def _run_slots(settings: dict[str, Any], now: datetime) -> None:
     day = now.strftime("%Y-%m-%d")
     slot = now.strftime("%H:%M")
     accounts = db.scheduling_accounts()
@@ -101,6 +99,30 @@ def tick() -> None:
         if pending:
             log.info("定时触发 %s（%s），账户: %s", kind, slot, pending)
             service.run_accounts_async(pending, kind, trigger="schedule")
+
+
+def tick(now: datetime | None = None) -> None:
+    """Run due slots for the current minute plus recently missed minutes.
+
+    A short pause or SQLite lock can make the loop skip past the minute that
+    matched a rule. Replaying the bounded recent window uses the existing
+    atomic schedule_marks table, so a slot can still fire at most once.
+    """
+    global _last_cleanup, _last_minute
+    now = now or db.now_cn()
+    current = now.replace(second=0, microsecond=0)
+    minutes = [current]
+    if _last_minute is not None and current > _last_minute:
+        delta = int((current - _last_minute).total_seconds() // 60)
+        if delta > 1:
+            minutes = [
+                current - timedelta(minutes=back)
+                for back in range(min(delta - 1, 15), 0, -1)
+            ] + minutes
+    settings = db.load_settings()
+    for minute in minutes:
+        _run_slots(settings, minute)
+    _last_minute = current
 
     if time.time() - _last_cleanup > 6 * 3600:
         try:

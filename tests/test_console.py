@@ -441,7 +441,16 @@ class ConsoleTest(unittest.TestCase):
             response = await gateway_api._execute_nonstream(request, key, '')
             self.assertEqual(response.status_code, 200)
             self.assertEqual(calls, [self.aid, self.aid])
-            self.assertEqual(platform_db.user_totals(self.uid)['total_spent_od'], 0.000012)
+            # A cancelled stream that already delivered text is billed for the
+            # delivered portion instead of being free; the hold is released.
+            rows = gateway_db.list_usage_logs(user_id=self.uid)
+            cancelled = [row for row in rows if row['status_code'] == 499]
+            self.assertEqual(len(cancelled), 1)
+            self.assertGreater(cancelled[0]['cost_od'], 0)
+            self.assertAlmostEqual(
+                platform_db.user_totals(self.uid)['total_spent_od'],
+                round(0.000012 + cancelled[0]['cost_od'], 8), places=8,
+            )
             with db.db() as conn:
                 self.assertEqual(conn.execute('SELECT COUNT(*) FROM gateway_charge_holds').fetchone()[0], 0)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import random
 import threading
 import time
@@ -23,8 +24,8 @@ class GatewayError(Exception):
         self.code = code
 
 
-def extract_api_key(headers: Any, query_params: Any) -> str:
-    """四端统一提取 API Key：Bearer / x-api-key / x-goog-api-key / ?key=。"""
+def extract_api_key(headers: Any, query_params: Any, *, allow_query: bool = False) -> str:
+    """四端统一提取 API Key：Bearer / x-api-key / x-goog-api-key / api-key；仅 Gemini 兼容 ?key=。"""
     auth = str(headers.get("authorization") or "").strip()
     if auth.lower().startswith("bearer "):
         tok = auth[7:].strip()
@@ -34,9 +35,10 @@ def extract_api_key(headers: Any, query_params: Any) -> str:
         val = str(headers.get(name) or "").strip()
         if val:
             return val
-    q_key = str(query_params.get("key") or "").strip()
-    if q_key:
-        return q_key
+    if allow_query:
+        q_key = str(query_params.get("key") or "").strip()
+        if q_key:
+            return q_key
     return ""
 
 
@@ -106,13 +108,8 @@ class _SlidingRpmLimiter:
 _rpm_limiter = _SlidingRpmLimiter()
 
 
-def validate_gateway_request(
-    raw_key: str,
-    *,
-    client_ip: str,
-    model: str | None = None,
-) -> dict[str, Any]:
-    """完整校验 API Key：存在性、启停、过期、IP 白名单、模型白名单、OD币额度与 RPM。"""
+def _precheck_gateway_request(raw_key: str, *, client_ip: str) -> dict[str, Any]:
+    """Validate credentials, permissions and quotas before parsing request bodies."""
     settings = db.load_settings()
     gw = settings.get("gateway") or {}
     if not gw.get("enabled", True):
@@ -133,12 +130,6 @@ def validate_gateway_request(
     if not ip_matches_rules(client_ip, key_info["allowed_ips"]):
         raise GatewayError(f"当前 IP（{client_ip or 'unknown'}）不在该 Key 的白名单内", status_code=403, code="ip_not_allowed")
 
-    if model is not None:
-        if not model_matches_rules(model, key_info["group_allowed_models"]):
-            raise GatewayError(f"分组不允许调用模型 {model}", status_code=403, code="model_not_allowed")
-        if not model_matches_rules(model, key_info["allowed_models"]):
-            raise GatewayError(f"该 API Key 不允许调用模型 {model}", status_code=403, code="model_not_allowed")
-
     # 用户 OD币余额检查（普通用户余额不足直接拦截，防止零余额透支）
     if key_info.get("user_role") != "superadmin" and float(key_info.get("user_balance_od") or 0) <= 0:
         raise GatewayError("账户 OD币余额不足，请前往「兑换」页面充值兑换码", status_code=402, code="insufficient_balance")
@@ -154,12 +145,38 @@ def validate_gateway_request(
         raise GatewayError("所属分组今日 OD币日限额已用尽", status_code=429, code="group_daily_limit_exceeded")
     if key_info["group_weekly_limit_od"] is not None and key_info["group_weekly_used_od"] >= key_info["group_weekly_limit_od"]:
         raise GatewayError("所属分组本周 OD币周限额已用尽", status_code=429, code="group_weekly_limit_exceeded")
+    return key_info
 
-    if not _rpm_limiter.check_and_record(f"key:{key_info['id']}", key_info["rpm_limit"]):
-        raise GatewayError("已触发该 API Key 的 RPM 频率限制，请稍后重试", status_code=429, code="key_rpm_limited")
-    if not _rpm_limiter.check_and_record(f"group:{key_info['group_id']}", key_info["group_rpm_limit"]):
-        raise GatewayError("已触发所属分组的 RPM 频率限制，请稍后重试", status_code=429, code="group_rpm_limited")
 
+def _finalize_gateway_request(key_info: dict[str, Any], *, model: str | None = None) -> None:
+    if model is not None:
+        if not model_matches_rules(model, key_info["group_allowed_models"]):
+            raise GatewayError(f"分组不允许调用模型 {model}", status_code=403, code="model_not_allowed")
+        if not model_matches_rules(model, key_info["allowed_models"]):
+            raise GatewayError(f"该 API Key 不允许调用模型 {model}", status_code=403, code="model_not_allowed")
+    if not gateway_db.consume_rpm(f"key:{key_info['id']}", key_info["rpm_limit"]):
+        error = GatewayError("已触发该 API Key 的 RPM 频率限制，请稍后重试", status_code=429, code="key_rpm_limited")
+        error.retry_after = 60
+        raise error
+    if not gateway_db.consume_rpm(f"group:{key_info['group_id']}", key_info["group_rpm_limit"]):
+        error = GatewayError("已触发所属分组的 RPM 频率限制，请稍后重试", status_code=429, code="group_rpm_limited")
+        error.retry_after = 60
+        raise error
+
+
+precheck_gateway_request = _precheck_gateway_request
+finalize_gateway_request = _finalize_gateway_request
+
+
+def validate_gateway_request(
+    raw_key: str,
+    *,
+    client_ip: str,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """完整校验 API Key：存在性、启停、过期、IP 白名单、模型白名单、OD币额度与 RPM。"""
+    key_info = _precheck_gateway_request(raw_key, client_ip=client_ip)
+    _finalize_gateway_request(key_info, model=model)
     return key_info
 
 
@@ -188,11 +205,60 @@ class AccountHealth:
 
 
 class HealthTracker:
-    def __init__(self) -> None:
+    def __init__(self, *, persistent: bool = False) -> None:
         self._lock = threading.Lock()
         self._states: dict[int, AccountHealth] = {}
         self._routes = {}
         self._rr_cursor: dict[int, dict[int, int]] = {}
+        self.persistent = bool(persistent)
+
+    @staticmethod
+    def _scope_key(scope) -> str:
+        if scope is None:
+            return "null"
+        return json.dumps(list(scope), separators=(",", ":"), ensure_ascii=False, default=str)
+
+    @staticmethod
+    def _apply_row(state: AccountHealth, row: dict[str, Any]) -> None:
+        wall = time.time()
+        mono = time.monotonic()
+        state.ewma_ms = float(row.get("ewma_ms") or 800.0)
+        state.ewma_ttft_ms = float(row.get("ewma_ttft_ms") or 400.0)
+        state.success_count = int(row.get("success_count") or 0)
+        state.error_count = int(row.get("error_count") or 0)
+        state.consecutive_errors = int(row.get("consecutive_errors") or 0)
+        opened = float(row.get("open_until") or 0.0)
+        denied = float(row.get("denied_until") or 0.0)
+        state.open_until = mono + (opened - wall) if opened > wall else 0.0
+        state.denied_until = mono + (denied - wall) if denied > wall else 0.0
+
+    def _route_key(self, aid, scope, native: str | None = None):
+        return (aid, scope, native) if native else (aid, scope)
+
+    def refresh(self) -> None:
+        if not self.persistent:
+            return
+        rows = gateway_db.load_health_states()
+        states: dict[int, AccountHealth] = {}
+        routes = {}
+        for row in rows:
+            aid = int(row["account_id"])
+            scope_key = str(row.get("scope_key") or "")
+            native = str(row.get("native_model") or "")
+            state = AccountHealth()
+            self._apply_row(state, row)
+            if scope_key == "" and native == "":
+                states[aid] = state
+                continue
+            try:
+                scope = tuple(json.loads(scope_key))
+            except (TypeError, ValueError):
+                scope = (scope_key,)
+            key = (aid, scope, native) if native else (aid, scope)
+            routes[key] = state
+        with self._lock:
+            self._states = states
+            self._routes = routes
 
     def get(self, account_id: int) -> AccountHealth:
         with self._lock:
@@ -219,31 +285,60 @@ class HealthTracker:
 
     def route(self, aid, scope, native: str | None = None):
         # Bound memory even when callers use many public model IDs.
+        key = self._route_key(aid, scope, native)
         with self._lock:
-            key = (aid, scope, native) if native else (aid, scope)
             if key not in self._routes and len(self._routes) >= 4096:
                 self._routes.pop(next(iter(self._routes)))
             return self._routes.setdefault(key, AccountHealth())
 
     def deny_channel(self, aid, scope, native: str | None = None):
+        if self.persistent:
+            route_state = gateway_db.deny_health_channel(
+                int(aid), self._scope_key(scope), str(native or "")
+            )
+            with self._lock:
+                state = self._routes.setdefault(self._route_key(aid, scope, native), AccountHealth())
+                self._apply_row(state, route_state)
+            return
         state = self.route(aid, scope, native)
         with self._lock:
             state.denied_until = time.monotonic() + 900
 
     def outcome(self, aid, scope, *, ok, latency=0, first=0, threshold=3, cooldown=60, native: str | None = None):
+        if self.persistent:
+            route_state, aggregate = gateway_db.apply_health_outcome(
+                int(aid), self._scope_key(scope), str(native or ""), ok=bool(ok),
+                latency_ms=latency, ttft_ms=first, threshold=threshold, cooldown_sec=cooldown,
+            )
+            with self._lock:
+                h = self._routes.setdefault(self._route_key(aid, scope, native), AccountHealth())
+                self._apply_row(h, route_state)
+                agg = self._states.setdefault(aid, AccountHealth())
+                self._apply_row(agg, aggregate)
+            return
         h = self.route(aid, scope, native)
         with self._lock:
+            agg = self._states.setdefault(aid, AccountHealth())
             if ok:
                 alpha = 0.3 if h.success_count else 1.0
                 h.ewma_ms += alpha * (max(1,latency)-h.ewma_ms)
                 h.ewma_ttft_ms += alpha * (max(1,first or latency)-h.ewma_ttft_ms)
                 h.success_count += 1
                 h.open_until = h.consecutive_errors = 0
+                aalpha = 0.3 if agg.success_count else 1.0
+                agg.ewma_ms += aalpha * (max(1, latency) - agg.ewma_ms)
+                agg.ewma_ttft_ms += aalpha * (max(1, first or latency) - agg.ewma_ttft_ms)
+                agg.success_count += 1
+                agg.open_until = agg.consecutive_errors = 0
             else:
                 h.error_count += 1
                 h.consecutive_errors += 1
                 if h.consecutive_errors >= max(1,threshold):
                     h.open_until = time.monotonic()+max(5,cooldown)
+                agg.error_count += 1
+                agg.consecutive_errors += 1
+                if agg.consecutive_errors >= max(1, threshold):
+                    agg.open_until = time.monotonic() + max(5, cooldown)
 
     def weighted_first(self, group_id: int, members: list[dict[str, Any]]) -> int:
         """Smooth weighted round-robin without duplicating failover candidates."""
@@ -257,21 +352,38 @@ class HealthTracker:
             return winner
 
     def snapshot(self) -> dict[int, dict[str, Any]]:
+        if self.persistent:
+            self.refresh()
         now = time.monotonic()
         with self._lock:
-            return {
+            out = {
                 aid: {
                     "ewma_ms": round(h.ewma_ms, 1),
                     "ewma_ttft_ms": round(h.ewma_ttft_ms, 1),
                     "success_rate": round(h.success_rate, 3),
                     "consecutive_errors": h.consecutive_errors,
                     "circuit_open": h.open_until > now,
+                    "denied": h.denied_until > now,
                 }
                 for aid, h in self._states.items()
             }
+            for (aid, _scope_key, *_), h in self._routes.items():
+                if aid not in out:
+                    out[aid] = {
+                        "ewma_ms": round(h.ewma_ms, 1),
+                        "ewma_ttft_ms": round(h.ewma_ttft_ms, 1),
+                        "success_rate": round(h.success_rate, 3),
+                        "consecutive_errors": h.consecutive_errors,
+                        "circuit_open": h.open_until > now,
+                        "denied": h.denied_until > now,
+                    }
+                else:
+                    out[aid]["circuit_open"] = out[aid]["circuit_open"] or h.open_until > now
+                    out[aid]["denied"] = out[aid].get("denied", False) or h.denied_until > now
+            return out
 
 
-health_tracker = HealthTracker()
+health_tracker = HealthTracker(persistent=True)
 
 
 def select_candidates(
@@ -287,6 +399,8 @@ def select_candidates(
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
 
+    if health_tracker.persistent:
+        health_tracker.refresh()
     group = gateway_db.get_group(group_id)
     if not group or not group["enabled"]:
         raise GatewayError("账户分组不存在或已停用", status_code=503, code="group_unavailable")

@@ -145,7 +145,7 @@ class CrossAppFailover(unittest.IsolatedAsyncioTestCase):
         self.assertIn('cross-app-ok', wire)
         self.assertEqual(self.log.call_args.kwargs['status_code'], 200)
 
-    async def test_nonstream_terminal_rejection_switches_app(self):
+    async def test_nonstream_terminal_rejection_switches_account_not_app(self):
         ids = []
 
         async def source(aid, req):
@@ -160,7 +160,7 @@ class CrossAppFailover(unittest.IsolatedAsyncioTestCase):
         with patch.object(api, '_stream_ide_bridge', source):
             res = await api._execute_nonstream(req, key, '')
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(ids, [1, 3])
+        self.assertEqual(ids, [1, 2])
 
 
 class RelayFailover(unittest.IsolatedAsyncioTestCase):
@@ -348,7 +348,8 @@ class CooldownPolicy(unittest.TestCase):
         self.assertTrue(now + 44 <= until <= now + 46)
         again = db.cool_on_error(aid, 'm', chat.ChatError(
             '429', result='RATE_LIMITED', details={'retry_after_sec': 900}))
-        self.assertEqual(again, until)
+        self.assertGreaterEqual(again, time.time() + 898)
+        self.assertGreater(again, until)
         default = db.cool_on_error(aid, 'other', chat.ChatError('HTTP 429'))
         self.assertTrue(now + 1799 <= default <= time.time() + 1801)
 

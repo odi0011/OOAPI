@@ -43,6 +43,7 @@ TRAE_CATALOG_CN = APP_DIR / "trae_catalog_cn.json"
 TRAE_CATALOG_INTL = APP_DIR / "trae_catalog_intl.json"
 
 _models_lock = threading.Lock()
+_models_account_locks: dict[int, threading.RLock] = {}
 _qoder_busy: set[int] = set()
 _models_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
 # Official rows always go through revision-checked reads; never expose them to legacy cache readers.
@@ -1119,6 +1120,8 @@ def _qoder_chat_stream(
     account_id = profile.get('_account_id')
     with _models_lock:
         cached = _models_cache.get(account_id)
+    if cached and time.time() - cached[0] >= MODELS_TTL:
+        cached = None
     # A known model does not require an extra catalog request for each probe.
     meta = next((m for m in cached[1] if m.get('id') == model), {}) if cached else {}
     meta = {**meta, 'max_input_tokens': meta.get('context_length') or 180000}
@@ -2031,45 +2034,59 @@ def _with_dot_model(account_id: int, rows: list[dict[str, Any]]) -> list[dict[st
     return out
 
 
+def _account_models_lock(account_id: int) -> threading.RLock:
+    with _models_lock:
+        lock = _models_account_locks.get(account_id)
+        if lock is None:
+            lock = threading.RLock()
+            _models_account_locks[account_id] = lock
+        return lock
+
+
 def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[dict[str, Any]]:
-    now = time.time()
-    with _models_lock:
-        generation = _models_generation.get(account_id, 0)
-        starting_cache = _official_models_cache.get(account_id)
-        cached = _models_cache.get(account_id)
-        if cached and not force and now - cached[0] < MODELS_TTL:
-            return cached[1]
-    if starting_cache is not None and not force:
-        official = cached_official_catalog(account_id)
-        if official is not None:
-            return _with_dot_model(account_id, official[1])
-    secret = db.get_account_secret(account_id)
-    if secret is None:
-        raise ChatError("账户不存在")
-    app = secret["app"]
-    if app == db.OPENAI_APP:
-        secret = ensure_official_credential(account_id)
-        return _with_dot_model(account_id, _fetch_official_models(account_id, secret, generation, starting_cache))
-    credential = secret["credential"]
-    profile = {**(secret.get("profile") or {}), "_account_id": account_id}
-    settings = db.load_settings()
-    if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
-        models = _wb_models(app, credential, profile, settings)
-    elif app in ("qoder", "qoder_global"):
-        models = _qoder_models(app, credential, profile, settings)
-    elif app in ("trae", "trae_global"):
-        models = _trae_models(app, credential, profile, settings)
-    elif app in ("zcode", "zcode_global"):
-        models = _zcode_models(app, credential, profile, settings)
-    elif app in _EXTRA_CHAT_APPS:
-        models = _extra_models(app, credential, profile)
-    elif app in db.RELAY_APPS:
-        models = _relay_models_for_account(app, credential, profile, settings, account_id)
-    else:
-        raise ChatError("该应用暂不支持模型对话")
-    with _models_lock:
-        _models_cache[account_id] = (time.time(), models)
-    return models
+    # Serialize cold cache loads per account so concurrent requests share one
+    # upstream catalogue fetch instead of stampeding it.
+    with _account_models_lock(account_id):
+        now = time.time()
+        with _models_lock:
+            generation = _models_generation.get(account_id, 0)
+            starting_cache = _official_models_cache.get(account_id)
+            cached = _models_cache.get(account_id)
+            if cached and not force and now - cached[0] < MODELS_TTL:
+                return cached[1]
+        if starting_cache is not None and not force:
+            official = cached_official_catalog(account_id)
+            if official is not None:
+                return _with_dot_model(account_id, official[1])
+        secret = db.get_account_secret(account_id)
+        if secret is None:
+            raise ChatError("账户不存在")
+        app = secret["app"]
+        if app == db.OPENAI_APP:
+            secret = ensure_official_credential(account_id)
+            return _with_dot_model(account_id, _fetch_official_models(account_id, secret, generation, starting_cache))
+        credential = secret["credential"]
+        profile = {**(secret.get("profile") or {}), "_account_id": account_id}
+        settings = db.load_settings()
+        if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
+            models = _wb_models(app, credential, profile, settings)
+        elif app in ("qoder", "qoder_global"):
+            models = _qoder_models(app, credential, profile, settings)
+        elif app in ("trae", "trae_global"):
+            models = _trae_models(app, credential, profile, settings)
+        elif app in ("zcode", "zcode_global"):
+            models = _zcode_models(app, credential, profile, settings)
+        elif app in _EXTRA_CHAT_APPS:
+            models = _extra_models(app, credential, profile)
+        elif app in db.RELAY_APPS:
+            models = _relay_models_for_account(app, credential, profile, settings, account_id)
+        else:
+            raise ChatError("该应用暂不支持模型对话")
+        if not models:
+            raise ChatError("模型清单为空")
+        with _models_lock:
+            _models_cache[account_id] = (time.time(), models)
+        return models
 
 
 def _guarded_qoder(secret: dict[str, Any], profile: dict[str, Any], settings: dict[str, Any],
@@ -2169,6 +2186,6 @@ def cached_model_ids(account_id: int) -> set[str] | None:
     """Non-blocking O(1) lookup of an account's cached model IDs for model-affinity routing."""
     with _models_lock:
         cached = _models_cache.get(account_id)
-    if not cached:
+    if not cached or time.time() - cached[0] >= MODELS_TTL:
         return None
-    return {str(m.get("id") or "").strip().lower() for m in cached[1] if isinstance(m, dict) and m.get("id")}
+    return {str(m.get("id") or "").strip().lower() for m in cached[1] if isinstance(m, dict) and m.get("id")} or None

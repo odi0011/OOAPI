@@ -1517,7 +1517,7 @@ def cool_on_error(aid, model, exc):
         active = conn.execute(
             "SELECT until_ts FROM model_variant_backoff WHERE account_id=? AND model=? AND until_ts>?",
             (aid, model, now)).fetchone()
-        if active:
+        if active and active[0] >= until:
             return active[0]
         row = conn.execute("""INSERT INTO model_variant_backoff(account_id,model,result,reason,until_ts,failures)
             SELECT id,?,?,?,?,1 FROM accounts WHERE id=?

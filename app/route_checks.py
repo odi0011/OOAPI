@@ -127,6 +127,8 @@ async def run(aid, app, native, model, name):
         raise ValueError("仅限 API 中转账户")
     req = sample(name,model)
     scope = api._scope(req)
+    if router.health_tracker.persistent:
+        await asyncio.to_thread(router.health_tracker.refresh)
     if router.health_tracker.route(aid,scope).denied_until > time.monotonic():
         raise ValueError('该请求类型处于授权拒绝暂停期')
     _busy.add(aid)
