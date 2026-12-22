@@ -48,7 +48,7 @@ def worker():
             control.close()
 
     Candidate(uvicorn.Config("app.main:app", lifespan="on", access_log=False,
-                             proxy_headers=False, timeout_graceful_shutdown=None)).run()
+                             proxy_headers=os.getenv("ODAI_LOCAL_NGINX") == "1", forwarded_allow_ips="127.0.0.1", timeout_graceful_shutdown=None)).run()
 
 
 def supervise():
