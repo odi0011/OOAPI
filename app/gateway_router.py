@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import random
 import threading
 import time
 from collections import deque
@@ -291,7 +292,6 @@ def select_candidates(
         raise GatewayError("账户分组不存在或已停用", status_code=503, code="group_unavailable")
     gw = (db.load_settings().get("gateway") or {})
     strat = (strategy or group["strategy"] or gw.get("default_strategy") or "smart").lower()
-    max_attempts = int(gw.get("max_failover_attempts") or 3)
 
     raw_model = registry.canonical(model or '')
     target_model = raw_model.lower()
@@ -596,28 +596,51 @@ def select_candidates(
                     round(price_metric, 6), -m["priority"], -score)
 
         acct_pool.sort(key=_smart_key)
-        if affinity and not mode:
-            acct_pool.sort(key=lambda item: (bool(item[1].consecutive_errors), item[0]["account_id"] != affinity))
 
-    def _diverse_accounts(pool: list[tuple[dict[str, Any], AccountHealth, Any]], limit: int):
-        # Round-robin by app so one app's cheaper accounts cannot occupy every
-        # failover slot while another app remains healthy.
-        picked = []
-        pending = list(pool)
-        while pending and len(picked) < limit:
-            seen_apps = set()
-            deferred = []
-            for item in pending:
-                app = item[0].get("app") or ""
-                if app not in seen_apps and len(picked) < limit:
-                    picked.append(item)
-                    seen_apps.add(app)
-                else:
-                    deferred.append(item)
-            pending = deferred
-        return picked
+    def _health_tier(item: tuple[dict[str, Any], AccountHealth, Any]) -> int:
+        return 1 if (item[0].get("_health") or {}).get("state") == "unhealthy" else 0
 
-    selected_accounts = _diverse_accounts(acct_pool, max(1, max_attempts))
+    ranked_pool = [item for _, item in sorted(
+        enumerate(acct_pool), key=lambda pair: (_health_tier(pair[1]), pair[0]))]
+    by_app: dict[str, list[tuple[dict[str, Any], AccountHealth, Any]]] = {}
+    for item in ranked_pool:
+        by_app.setdefault(item[0].get("app") or "", []).append(item)
+
+    first_item = None
+    first_app = ""
+    if affinity:
+        for app, items in by_app.items():
+            match = next((item for item in items if item[0]["account_id"] == affinity), None)
+            if match is not None:
+                first_app = app
+                first_item = match
+                items.remove(match)
+                items.insert(0, match)
+                break
+    if first_item is None:
+        first_item = ranked_pool[0]
+        first_app = first_item[0].get("app") or ""
+    selected_accounts = [by_app[first_app].pop(0)]
+
+    rest_apps = [app for app, items in by_app.items() if items]
+    normal_apps = [app for app in rest_apps if any(_health_tier(item) == 0 for item in by_app[app])]
+    unhealthy_apps = [app for app in rest_apps if app not in normal_apps]
+    random.shuffle(normal_apps)
+    random.shuffle(unhealthy_apps)
+    app_order = normal_apps + unhealthy_apps
+    if first_app in app_order:
+        app_order.remove(first_app)
+        app_order.append(first_app)
+    while app_order:
+        next_round = []
+        for app in app_order:
+            queue = by_app[app]
+            if queue:
+                selected_accounts.append(queue.pop(0))
+            if queue:
+                next_round.append(app)
+        app_order = next_round
+
     result = [m for _, _, variants in selected_accounts for m, _ in variants]
     for i, member in enumerate(result):
         member.pop('_variant_rank', None)

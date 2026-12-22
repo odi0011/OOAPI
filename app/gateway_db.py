@@ -396,6 +396,7 @@ def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> li
 
 
 def get_group(group_id: int) -> dict[str, Any] | None:
+    health_rows = []
     with db.db() as conn:
         init_gateway_tables(conn)
         row = conn.execute("SELECT * FROM account_groups WHERE id = ?", (group_id,)).fetchone()
@@ -409,7 +410,54 @@ def get_group(group_id: int) -> dict[str, Any] | None:
             member = by_id[hold["account_id"]]
             member.setdefault("_holds", {})[hold["model"]] = dict(
                 until=hold["until_ts"], reason="模型冷却 " + hold["result"])
-        return group
+        try:
+            health_rows = conn.execute("""
+                SELECT m.account_id, a.enabled_test, a.rules,
+                       r.status AS health_status, r.created_at AS health_at
+                FROM account_group_members m
+                JOIN accounts a ON a.id = m.account_id
+                LEFT JOIN runs r ON r.id = (
+                    SELECT id FROM runs WHERE account_id = a.id AND kind = 'chat'
+                    ORDER BY id DESC LIMIT 1
+                )
+                WHERE m.group_id = ?
+            """, (group_id,)).fetchall()
+        except sqlite3.Error:
+            health_rows = []
+    if health_rows:
+        try:
+            settings = db.load_settings()
+        except Exception:
+            settings = {}
+        for r in health_rows:
+            member = by_id.get(r["account_id"])
+            if member is None:
+                continue
+            monitored = False
+            if settings:
+                try:
+                    rules = db._json_loads(r["rules"], {})
+                    rule = db.effective_rule(settings, {
+                        "rules": rules,
+                        "enabled_test": bool(r["enabled_test"]),
+                    }, "test")
+                    monitored = bool(rule.get("enabled")) and rule.get("test_type") == "model"
+                except (KeyError, TypeError, ValueError):
+                    monitored = False
+            status = r["health_status"]
+            state = "unknown"
+            if monitored and status:
+                if status in ("success", "already"):
+                    state = "healthy"
+                elif status == "failed":
+                    state = "unhealthy"
+            member["_health"] = {
+                "state": state,
+                "monitored": monitored,
+                "status": status,
+                "checked_at": r["health_at"],
+            }
+    return group
 
 
 def user_can_access_group(group_id: int, user_id: int, is_superadmin: bool) -> bool:

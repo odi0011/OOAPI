@@ -564,9 +564,6 @@ export function GatewaySettings() {
         <Form.Item name={['gateway', 'default_strategy']} label="默认调度策略" style={{ flex: 1 }}>
           <Select options={STRATEGY_OPTIONS} />
         </Form.Item>
-        <Form.Item name={['gateway', 'max_failover_attempts']} label="最大故障转移次数" style={{ flex: 1 }}>
-          <InputNumber min={1} max={10} precision={0} style={{ width: '100%' }} />
-        </Form.Item>
       </Flex>
       <Flex gap={12}>
         <Form.Item name={['gateway', 'circuit_breaker_threshold']} label="熔断连续失败阈值" style={{ flex: 1 }}>

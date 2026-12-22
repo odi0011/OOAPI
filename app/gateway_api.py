@@ -353,10 +353,8 @@ _sessions = {}
 
 def _session_key(headers, key, req):
     sid = headers.get("session_id") or headers.get("x-session-id") or headers.get("session-id")
-    if not sid or len(sid) > 256:
-        return None
-    return (key["user_id"], key["id"], key["group_id"], req.model, req.protocol,
-            hashlib.sha256(sid.encode()).digest())
+    tag = hashlib.sha256(sid.encode()).digest() if sid and len(sid) <= 256 else None
+    return (key["user_id"], key["id"], key["group_id"], req.model, req.protocol, tag)
 
 
 def _remember(key, aid):
