@@ -28,6 +28,7 @@
 }
 
 :root {
+  --font-sans: "Noto Sans JP Variable", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   --background: #f4f6fa;
   --foreground: #101828;
   --card: #ffffff;
@@ -49,13 +50,7 @@
   --radius: 0.75rem;
 }
 
-@font-face {
-  font-family: 'Oxanium';
-  src: url('./assets/oxanium-600.woff2') format('woff2');
-  font-weight: 600;
-  font-style: normal;
-  font-display: swap;
-}
+html, body, button, input, select, textarea { font-family: var(--font-sans); }
 :root {
   --primary: #315fde;
   --ink: #101828;
@@ -121,7 +116,7 @@ body {
 .wallet-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; height: 20px; color: #475467; transition: color .16s ease; }
 .wallet-icon svg { display: block; width: 20px; height: 20px; }
 .wallet-link.ant-btn:hover .wallet-icon, .wallet-link.ant-btn:focus-visible .wallet-icon { color: var(--primary); }
-.wallet-number { font-family: 'Oxanium', 'Segoe UI', sans-serif; font-size: 18px; font-weight: 600; letter-spacing: .015em; color: var(--ink); line-height: 1; transform: translateY(.065em); }
+.wallet-number { font-size: 18px; font-weight: 600; letter-spacing: .015em; color: var(--ink); line-height: 1; transform: translateY(.065em); }
 
 .console-nav {
   flex: 1; padding: 6px 10px 24px; background: transparent;
@@ -799,7 +794,7 @@ body {
   display: grid; place-items: center; flex: 0 0 36px; height: 36px;
   border: 2px solid #fff; border-radius: 50%; background: #fff;
   box-shadow: 0 1px 4px #14234020; cursor: pointer; padding: 0;
-  color: #53627c; font: 500 12px system-ui;
+  color: #53627c; font: 500 12px var(--font-sans);
   transition: margin-inline-start .18s ease, border-color .15s;
 }
 .account-apps button + button { margin-inline-start: -11px; }
@@ -1095,7 +1090,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .trace-note { margin-top:18px; }
 @media(max-width:540px) { .trace-grid { grid-template-columns:1fr 1fr; gap:12px; } }
 
-.live-faces{display:inline-flex;align-items:center;flex:none;margin-right:6px;border-radius:6px;background:#f2f4f7;padding:2px 4px;font:11px system-ui;color:#57657a}
+.live-faces{display:inline-flex;align-items:center;flex:none;margin-right:6px;border-radius:6px;background:#f2f4f7;padding:2px 4px;font:11px var(--font-sans);color:#57657a}
 .live-faces>*,.live-faces .loading-icon{border-radius:50%;overflow:hidden;box-shadow:0 0 0 1px white}
 .live-faces>*+*{margin-left:-4px}
 .live-faces:hover>*+*{margin-left:1px}
@@ -1318,7 +1313,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .group-rail,.rail-list { min-width:0; display:grid; gap:8px; grid-template-columns:minmax(0,1fr); }
 .rail-caption { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:0 3px 3px; }
 .rail-caption h2 { display:flex; align-items:center; gap:6px; margin:0; font-size:13px; font-weight:650; color:#27364e; }
-.rail-caption h2 span { padding:0 6px; border-radius:5px; background:#e8edf5; color:#52647d; font:600 11px/18px system-ui,sans-serif; }
+.rail-caption h2 span { padding:0 6px; border-radius:5px; background:#e8edf5; color:#52647d; font:600 11px/18px var(--font-sans); }
 .rail-caption>span,.rail-caption button { font-size:11px; color:#5b6b83; }
 .rail-caption button,.rail-head,.rail-models { appearance:none; border:0; background:none; padding:0; font:inherit; color:inherit; text-align:start; cursor:pointer; }
 .rail-caption button { color:#365fb4; font-size:12px; }
@@ -1342,7 +1337,7 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
   background:#f5f7fb; border:1px solid #e6eaf1; border-radius:5px; color:#40516b; font-size:11px; }
 .rail-models .model-tag .model-name { min-width:0; }
 .rail-models .model-icon { width:14px!important; height:14px!important; }
-.rail-more { flex:none; border-radius:5px; background:#eaf0f9; color:#486180; padding:0 5px; font:600 11px/22px system-ui,sans-serif; }
+.rail-more { flex:none; border-radius:5px; background:#eaf0f9; color:#486180; padding:0 5px; font:600 11px/22px var(--font-sans); }
 .rail-card .daily-usage{border-top:1px solid #edf1f8;padding-top:8px}
 .rail-card .daily-usage{display:flex;justify-content:space-between;gap:4px;font-size:11px;flex-wrap:nowrap}
 @container (max-width:250px){.rail-card .daily-usage{font-size:10px;gap:2px}.rail-card .daily-usage>span{gap:2px}}

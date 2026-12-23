@@ -1,6 +1,6 @@
 .od-bell{position:relative;touch-action:manipulation;border:1px solid #e2e7ef;color:#465369}
 .od-bell>span:first-child{display:flex}
-.od-bell .od-count{position:absolute;right:-5px;top:-5px;display:flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 4px;border-radius:20px;background:#fa2757;box-shadow:0 0 0 2px white;color:white;font:600 10px/1 system-ui}
+.od-bell .od-count{position:absolute;right:-5px;top:-5px;display:flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 4px;border-radius:20px;background:#fa2757;box-shadow:0 0 0 2px white;color:white;font:600 10px/1 var(--font-sans)}
 .od-count>span{display:inline-flex;overflow:hidden;font-variant-numeric:tabular-nums}
 .od-inbox{max-height:58dvh;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
 .od-inbox article{padding:16px 4px;border-bottom:1px solid #edf0f6}

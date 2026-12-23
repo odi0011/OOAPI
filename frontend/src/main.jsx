@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { App as AntApp, ConfigProvider } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import 'antd/dist/reset.css';
+import '@fontsource-variable/noto-sans-jp';
 import ODAIApp from './App.jsx';
 import ErrorBoundary from './ErrorBoundary.jsx';
 import './styles.css';
@@ -16,7 +17,7 @@ const theme = {
     colorBorder: '#d9e0eb', colorBorderSecondary: '#e5eaf2', colorSplit: '#e9edf4',
     colorBgLayout: '#f4f6fa', colorFillAlter: '#f6f8fc',
     borderRadius: 8, borderRadiusLG: 14, controlHeight: 36, controlHeightSM: 28,
-    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+    fontFamily: 'var(--font-sans)',
   },
   components: {
     Button: { defaultShadow: 'none', primaryShadow: '0 1px 3px rgba(33, 79, 192, 0.16)', fontWeight: 500 },
