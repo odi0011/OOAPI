@@ -128,28 +128,13 @@ def sync_official_prices(source: str | None = None) -> dict[str, Any]:
             for row in _fetch_litellm(proxy_url):
                 merged[row["model_id"]] = row
         except Exception as exc:
-            # Retry direct if local proxy is unavailable
-            if proxy_url:
-                try:
-                    for row in _fetch_litellm(None):
-                        merged[row["model_id"]] = row
-                except Exception as exc2:
-                    errors.append(f"LiteLLM: {type(exc2).__name__}")
-            else:
-                errors.append(f"LiteLLM: {type(exc).__name__}")
+            errors.append(f"LiteLLM: {type(exc).__name__}")
     if chosen in ("openrouter", "both"):
         try:
             for row in _fetch_openrouter(proxy_url):
                 merged.setdefault(row["model_id"], row)
         except Exception as exc:
-            if proxy_url:
-                try:
-                    for row in _fetch_openrouter(None):
-                        merged.setdefault(row["model_id"], row)
-                except Exception as exc2:
-                    errors.append(f"OpenRouter: {type(exc2).__name__}")
-            else:
-                errors.append(f"OpenRouter: {type(exc).__name__}")
+            errors.append(f"OpenRouter: {type(exc).__name__}")
 
     if not merged:
         raise RuntimeError(f"同步官方模型定价失败（{'; '.join(errors) or '无可用数据'}）")
