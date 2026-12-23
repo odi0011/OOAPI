@@ -3,18 +3,9 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @font-face {
-  font-family: "Ma Shan Zheng";
-  src: url("./assets/ma-shan-zheng-latin-400.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
-    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
-}
-@font-face {
-  font-family: "Ma Shan Zheng";
-  src: url("./assets/ma-shan-zheng-400.woff2") format("woff2");
-  font-weight: 400;
+  font-family: "Oxanium";
+  src: url("./assets/oxanium-600.woff2") format("woff2");
+  font-weight: 600;
   font-style: normal;
   font-display: swap;
 }
@@ -319,15 +310,24 @@ body {
   color: #ba2639; background: rgba(255, 255, 255, .94); font-size: 24px;
   box-shadow: 0 4px 16px rgba(16, 24, 40, .08), 0 0 0 1px rgba(255, 77, 79, .16);
 }
+.account-locked-title {
+  color: var(--ink-soft, #344054); font-size: 14px; font-weight: 600; line-height: 1.5; letter-spacing: .01em;
+}
 .account-locked-art {
   margin: 0; max-width: 100%; text-align: center; text-wrap: balance;
-  font-family: "Ma Shan Zheng", "KaiTi", "STKaiti", "Noto Serif CJK SC", serif;
-  font-size: clamp(15px, 4.4cqw, 19px); font-weight: 400; line-height: 1.5; letter-spacing: .02em;
+  font-family: var(--font-sans);
+  font-size: clamp(12px, 3.65cqw, 15px); font-weight: 650; line-height: 1.55; letter-spacing: .035em;
   color: #315fde;
-  background: linear-gradient(100deg, #2f5fdf 0%, #654bc4 48%, #bb3950 100%);
+  background: linear-gradient(100deg, #284cae 0%, #5a4dcc 50%, #a93c6b 100%);
   -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
-  filter: drop-shadow(0 1px 0 rgba(255, 255, 255, .82));
+  filter: drop-shadow(0 1px 0 rgba(255, 255, 255, .85));
 }
+.account-locked-phrase { display: inline-block; white-space: nowrap; }
+.account-locked-number,
+.account-locked-latin {
+  font-family: "Oxanium", var(--font-sans); font-weight: 600; letter-spacing: .015em;
+}
+.account-locked-number { font-size: 1.1em; }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .account-locked-mask { background: rgba(244, 246, 250, .96); }
 }

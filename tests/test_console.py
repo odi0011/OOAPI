@@ -332,6 +332,9 @@ class ConsoleTest(unittest.TestCase):
         accounts = main._overview(self.admin)["accounts"]
         account = next(item for item in accounts if item["id"] == self.aid)
         self.assertEqual(account["total_usage"], {"calls": 2, "tokens": 24})
+        viewer = {"role": "viewer", "id": self.uid, "permissions": ["accounts:read"]}
+        visible = next(item for item in main._overview(viewer)["accounts"] if item["id"] == self.aid)
+        self.assertEqual(visible["total_usage"], {"calls": 2, "tokens": 24})
 
     def test_card_visibility_is_not_gateway_access(self):
         viewer = {"role":"viewer","id":self.uid,"permissions":["accounts:read"]}
