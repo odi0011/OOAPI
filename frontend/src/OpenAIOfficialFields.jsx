@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { Alert, Button, Flex, Form, Input, Segmented, Spin, Switch, Typography } from 'antd';
 import { ExportOutlined } from '@ant-design/icons';
-import { OPENAI_API_BASE } from './openaiAccount.mjs';
 import { ProxySelect } from './proxyTags';
 
 const accountLabel = (account) => account?.profile?.email || account?.profile?.uid || '已保存 ChatGPT 订阅';
@@ -15,11 +14,11 @@ export default function OpenAIOfficialFields({
   const oauth = kind === 'oauth';
   const waiting = session?.status === 'pending';
   const failed = session?.status === 'error';
-  const proxyRequired = !editing && proxies.length > 0;
+  const proxyRequired = oauth && !editing && proxies.length > 0;
 
   const proxyField = <Form.Item label="代理节点" name="proxy_id"
     rules={proxyRequired ? [{ required: true, message: '请选择代理节点' }] : []}>
-    <ProxySelect proxies={proxies} aria-label="代理节点" placeholder={proxies.length ? '请选择代理节点' : '不选即直连'} />
+    <ProxySelect proxies={proxies} aria-label="代理节点" placeholder={proxyRequired ? '请选择代理节点' : '不选即直连'} />
   </Form.Item>;
 
   const authSession = waiting ? <Flex vertical gap={12} className="authorization">
@@ -45,19 +44,11 @@ export default function OpenAIOfficialFields({
     <Form.Item name="dots_enabled" valuePropName="checked" label="Dot 模型">
       <Switch checkedChildren="已启用" unCheckedChildren="未启用" aria-label="启用 Dot 模型" />
     </Form.Item>
-    <Typography.Paragraph type="secondary" style={{ marginTop: -12, marginBottom: 0 }}>
-      开启后，此 OpenAI 账户的模型目录会追加 <Typography.Text code>dot</Typography.Text> 模型；在账户详情中通过 MCP 连接器连接 ChatGPT Dot 后，调用会记录在此账户下并参与调度。仅超管可配置。
-    </Typography.Paragraph>
+
   </>;
 
   if (oauth) {
     return <Flex vertical gap={8}>
-      <div>
-        <div><Typography.Text type="secondary">固定 ChatGPT 上游：</Typography.Text><Typography.Text code>chatgpt.com/backend-api/codex</Typography.Text></div>
-        <Typography.Paragraph type="secondary" style={{ margin: '6px 0' }}>
-          ChatGPT 订阅使用官方 Codex OAuth 令牌访问，与项目 API Key 分开计费。令牌仅加密保存在服务端保险库，不回显、不写入日志。
-        </Typography.Paragraph>
-      </div>
       {!editing && <Form.Item label="接入方式">
         <Segmented block aria-label="OpenAI 接入方式" value={kind} onChange={onKindChange} options={[
           { value: 'oauth', label: 'ChatGPT 订阅' },
@@ -112,12 +103,6 @@ export default function OpenAIOfficialFields({
   }
 
   return <Flex vertical gap={8}>
-    <div>
-      <div><Typography.Text type="secondary">固定上游：</Typography.Text><Typography.Text code>{OPENAI_API_BASE}</Typography.Text></div>
-      <Typography.Paragraph type="secondary" style={{ margin: '6px 0' }}>
-        当前为项目 API Key 接入，费用由对应 OpenAI API 项目承担。如需使用 ChatGPT 订阅，请切换到上方「接入方式 → ChatGPT 订阅」；此模式不要填写密码、Cookie 或订阅令牌。
-      </Typography.Paragraph>
-    </div>
     {!editing && <Form.Item label="接入方式">
       <Segmented block aria-label="OpenAI 接入方式" value={kind} onChange={onKindChange} options={[
         { value: 'oauth', label: 'ChatGPT 订阅' },
@@ -131,7 +116,7 @@ export default function OpenAIOfficialFields({
     <Form.Item name="name" label="账户名称" rules={[{ required: true, whitespace: true, message: '请输入账户名称' }]}>
       <Input maxLength={60} autoComplete="off" placeholder="例如：生产项目" disabled={!allowed && !canRename} />
     </Form.Item>
-    {dotField}
+    {allowed && proxyField}
     {allowed && editing && !rotating && <Flex align="center" gap={12}>
       <Typography.Text type="secondary">保留现有密钥</Typography.Text>
       <Button size="small" onClick={() => setRotating(true)}>更换密钥</Button>

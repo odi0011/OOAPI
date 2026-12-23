@@ -162,7 +162,7 @@ export default function AccountDetail(props) {
 
   const overview = <Flex vertical gap={18}>
     <AccountFacts detailed {...{ account, app, catalog }} />
-    {account.app === 'openai' && canUpdate && <OpenAIDotPanel account={account} onRefresh={onRefresh} disabled={saving || !!stream} />}
+    {account.app === 'openai' && account.profile?.official_auth_mode === 'chatgpt_oauth' && canUpdate && <OpenAIDotPanel account={account} onRefresh={onRefresh} disabled={saving || !!stream} />}
     {canUpdate && app.login_mode === 'relay' && <RelayKeyManager {...{ account, app, onRefresh, onReload, stream }} />}
     {app.chat_supported === false ? (
       <Alert type="info" showIcon message="签到与积分账户"

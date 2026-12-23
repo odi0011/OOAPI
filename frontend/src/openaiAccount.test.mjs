@@ -18,9 +18,9 @@ test('official entry requires explicit server permission, HTTPS and a secure con
 });
 test('official payload has an allowlist and an omitted edit key is never replaced', () => {
   const values = { name: ' My project ', api_key: ' test-fixture-key ', base_url: 'https://invalid.example', proxy_id:'foreign', credential:'ignored', extra_headers:{ Ignore:'this' } };
-  assert.deepEqual(officialAccountPayload(values, false), { app:'openai', name:'My project', api_key:'test-fixture-key' });
-  assert.deepEqual(officialAccountPayload({ ...values, api_key:'  ' }, true), { name:'My project' });
-  assert.deepEqual(officialAccountPayload(values, true), { name:'My project', api_key:'test-fixture-key' });
+  assert.deepEqual(officialAccountPayload(values, false), { app:'openai', name:'My project', proxy_id:'foreign', api_key:'test-fixture-key' });
+  assert.deepEqual(officialAccountPayload({ ...values, api_key:'  ' }, true), { name:'My project', proxy_id:'foreign' });
+  assert.deepEqual(officialAccountPayload(values, true), { name:'My project', proxy_id:'foreign', api_key:'test-fixture-key' });
   assert.throws(() => officialAccountPayload({ name:'demo' }, false));
   assert.throws(() => officialAccountPayload({ name:'  ', api_key:'test' }, false));
 });
@@ -34,10 +34,10 @@ test('subscription payload supports import and only sends changed proxy on edit'
     { name: 'Sub', credential: 'at', proxy_id: '' });
   assert.throws(() => officialAccountPayload({ name: 'Sub' }, false, { kind: 'oauth' }));
 });
-test('official payload includes the Dot toggle only when it is a boolean', () => {
+test('official payload only includes Dot for subscriptions', () => {
   const base = { name: 'Dot account', api_key: 'sk-proj-fixture', dots_enabled: true };
   assert.deepEqual(officialAccountPayload(base, false), {
-    app: 'openai', name: 'Dot account', dots_enabled: true, api_key: 'sk-proj-fixture',
+    app: 'openai', name: 'Dot account', api_key: 'sk-proj-fixture',
   });
   const oauth = { name: 'Dot sub', credential: 'rt_fixture', dots_enabled: false };
   assert.deepEqual(officialAccountPayload(oauth, false, { kind: 'oauth' }), {

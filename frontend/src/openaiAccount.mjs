@@ -35,7 +35,10 @@ export function officialAccountPayload(values, editing, options = {}) {
   }
   const apiKey = trimmed(values.api_key);
   if (!editing && !apiKey) throw new Error('请输入 OpenAI 项目 API Key');
-  return { name, ...(editing ? {} : { app: 'openai' }), ...dots, ...(apiKey ? { api_key: apiKey } : {}) };
+  const proxyId = trimmed(values.proxy_id);
+  const changed = editing ? proxyId !== trimmed(options.account?.profile?.proxy_id) : Boolean(proxyId);
+  const proxy = values.proxy_id !== undefined && changed ? {proxy_id: proxyId} : {};
+  return { name, ...(editing ? {} : { app: 'openai' }), ...proxy, ...(apiKey ? { api_key: apiKey } : {}) };
 }
 
 export function pickerApps(apps, query, includeLegacy) {

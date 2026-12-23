@@ -81,7 +81,7 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
       ['账号', identity],
       ['凭据', credentialNode],
       ...(account.app === 'openai' && profile.plan_type ? [['订阅套餐', profile.plan_type]] : []),
-      ...(account.app === 'openai' ? [['Dot 模型', profile.dots_enabled ? '已启用（dot）' : '未启用']] : []),
+      ...(account.app === 'openai' && profile.official_auth_mode === 'chatgpt_oauth' ? [['Dot 模型', profile.dots_enabled ? '已启用（dot）' : '未启用']] : []),
       relay ? ['Key 倍率', keyValue] : ['到期时间', profile.expires_at || '—'],
       [balanceLabel, <Flex wrap gap={6}>{balanceValue}{catalog?.balanceWarning && <Text type="warning">{catalog.balanceWarning}</Text>}</Flex>],
       ...(relay ? [['站点', profile.site || profile.base_url || '—']] : []),

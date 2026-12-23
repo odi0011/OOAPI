@@ -404,8 +404,8 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
           }
         } else {
           const payloadValues = officialAllowed ? values : { ...values, dots_enabled: undefined };
-          const payload = officialAccountPayload(payloadValues, Boolean(account));
-          if (!officialAllowed && (!allowOfficialRename || payload.api_key)) throw new Error('当前管理入口不接收官方项目密钥');
+          const payload = officialAccountPayload(payloadValues, Boolean(account), {account});
+          if (!officialAllowed && (!allowOfficialRename || payload.api_key || Object.hasOwn(payload, 'proxy_id'))) throw new Error('当前管理入口不接收官方项目密钥');
           const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
             method: account ? 'PATCH' : 'POST', body: payload,
           });
