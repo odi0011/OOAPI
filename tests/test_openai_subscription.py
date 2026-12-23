@@ -941,8 +941,11 @@ class ImageProbeTest(unittest.TestCase):
                 data = json.loads(request.content)
                 if model == "gpt-image-1":
                     self.assertTrue(request.url.path.endswith("/responses"))
+                    self.assertEqual(request.headers["openai-beta"], "responses=experimental")
                     self.assertEqual(data["tools"][0]["model"], model)
                     return httpx.Response(200,content=b'data: {"type":"response.completed","response":{"output":[]}}')
+                self.assertNotIn("openai-beta", request.headers)
+                self.assertEqual(request.headers["accept"], "application/json")
                 self.assertTrue(request.url.path.endswith("/images/generations"))
                 self.assertEqual(data["model"],model)
                 return httpx.Response(403)

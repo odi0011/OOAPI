@@ -186,6 +186,9 @@ def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, di
     bridge = model == "gpt-image-1"
     path = "/responses" if bridge else "/images/generations"
     options = {"model": model, "size": "1024x1024", "quality": "low", "output_format": "png"}
+    headers = _headers(credential, bridge)
+    if not bridge:
+        headers.pop("OpenAI-Beta", None)
     body = {**options, "prompt": prompt}
     if bridge:
         body = {"model": "gpt-5.6-luna", "store": False, "stream": True,
@@ -197,7 +200,7 @@ def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, di
     try:
         with _sync_client(120, proxy) as client:
             with client.stream("POST", CHATGPT_ORIGIN + path,
-                               headers=_headers(credential, bridge), json=body) as response:
+                               headers=headers, json=body) as response:
                 trace["upstream_status"] = response.status_code
                 for header, key in (("x-request-id", "request_id"), ("openai-request-id", "request_id"),
                                     ("request-id", "request_id"), ("cf-ray", "cf_ray")):
