@@ -15,6 +15,7 @@ export function AccountBillingModal({ account, open, onClose }) {
   const [previewing, setPreviewing] = useState(false);
   const [preview, setPreview] = useState([]);
   const [overrides, setOverrides] = useState({});
+  const imageMode = Form.useWatch('image_mode', form);
   const mode = Form.useWatch('mode', form) || 'standard';
 
   const load = useCallback(async () => {
@@ -24,6 +25,8 @@ export function AccountBillingModal({ account, open, onClose }) {
       const data = await api(`/api/accounts/${account.id}/billing`);
       const cfg = data.billing || {};
       form.setFieldsValue({
+        image_mode: cfg.image_mode || 'official',
+        image_per_call: cfg.image_per_call ?? 0,
         mode: cfg.mode || 'standard',
         account_cost_od: cfg.account_cost_od ?? 0,
         initial_credits: cfg.initial_credits ?? 0,
@@ -178,6 +181,16 @@ export function AccountBillingModal({ account, open, onClose }) {
             </Form.Item>
           </Col>
         </Row>
+        {account?.app === 'openai' && <Row gutter={16}>
+          <Col xs={24} sm={12}><Form.Item label="生图计费" name="image_mode">
+            <Radio.Group optionType="button" buttonStyle="solid" options={[
+              {label:'按官价',value:'official'}, {label:'按成功次数',value:'per_call'}]} />
+          </Form.Item></Col>
+          {imageMode === 'per_call' && <Col xs={24} sm={12}>
+            <Form.Item name="image_per_call" label="单次价格（OD币）">
+              <InputNumber min={0.000001} precision={6} style={{width:'100%'}} />
+            </Form.Item></Col>}
+        </Row>}
       </Form>
 
       <Divider orientation="left" plain style={{ margin: '8px 0 12px' }}>

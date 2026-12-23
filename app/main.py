@@ -938,6 +938,8 @@ def test_image_preview(account_id: int, run_id: int,
 
 
 class ImageProbe(BaseModel):
+    size: Literal["1024x1024", "1536x1024", "1024x1536"] = "1024x1024"
+    quality: Literal["low", "medium", "high"] = "low"
     model: str
     prompt: str = Field(min_length=1, max_length=1000)
 
@@ -978,7 +980,7 @@ def api_image_probe(account_id: int, body: ImageProbe,
         ).strip().lower()
         encoded = provider.generate_test_image(
             fresh["credential"], body.prompt.strip(), chat._official_proxy(fresh),
-            model=body.model, diagnostics=details, plan_type=plan_type,
+            model=body.model, diagnostics=details, plan_type=plan_type, size=body.size, quality=body.quality,
         )
     except (provider.OpenAIError, chat.ChatError) as exc:
         db.cool_on_error(account_id, body.model, exc)
@@ -989,9 +991,12 @@ def api_image_probe(account_id: int, body: ImageProbe,
     with _balance_lock:
         _balance_cache.pop(account_id, None)
     import base64
+    from . import pricing, platform_db
+    details["image_quote"] = pricing.image_quote(platform_db.get_account_billing(account_id),
+                                                 details.get("image_model"), details.get("image_usage", {}))
     db.insert_run(account_id, "image", "manual", "success", "OK", "已生成图片",
                   details, int((time.monotonic()-start)*1000), image_png=base64.b64decode(encoded))
-    return JSONResponse({"b64_json": encoded}, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"b64_json": encoded, "quote": details["image_quote"]}, headers={"Cache-Control": "no-store"})
 
 
 def _chat_sse(account_id: int, body: ChatBody):

@@ -27,6 +27,7 @@ DEFAULT_ACCOUNT_BILLING: dict[str, Any] = {
     "cache_read_weight": 0.1,
     "cache_write_weight": 1.25,
     "sale_markup_pct": 20.0,
+    "image_mode": "official", "image_per_call": 0.0,
     "auto_optimal_cap_market": True,
     "model_overrides": {},
 }
@@ -631,7 +632,14 @@ def normalize_account_billing(raw: dict[str, Any] | None) -> dict[str, Any]:
         if ov:
             overrides[mkey] = ov
 
+    image_mode = data.get("image_mode", "official")
+    if image_mode not in ("official", "per_call"):
+        raise ValueError("无效的生图计价方式")
+    image_price = _num("image_per_call", 0)
+    if image_mode == "per_call" and image_price <= 0:
+        raise ValueError("请填写单次生图价格")
     return {
+        "image_mode": image_mode, "image_per_call": image_price,
         "mode": mode,
         "account_cost_od": _num("account_cost_od", 0.0, low=0.0, high=1e7),
         "initial_credits": _num("initial_credits", 0.0, low=0.0, high=1e9),

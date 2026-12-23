@@ -794,3 +794,21 @@ def calculate_request_billing(
         "sale_rates": sale_rates,
         "cost_rates": acct_q["cost"],
     }
+
+
+def image_quote(config, model, usage):
+    # Standard text-to-image only. https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst
+    if config.get("image_mode") == "per_call":
+        return {"mode": "per_call", "amount_od": config["image_per_call"]}
+    pending = {"mode": "official", "amount_od": None}
+    rates = {"gpt-image-1": (5, 1.25, 40),
+             **{f"gpt-image-{v}-{name}": (5, 1.25, 30)
+                for v in ("2.5", "2.6") for name in ("flare", "sunburst")}}
+    if model not in rates:
+        return pending
+    n, out, cached = (usage.get(k) for k in ("input_tokens", "output_tokens", "cached_tokens"))
+    if any(type(x) is not int or x < 0 for x in (n, out, cached)) or cached > n or not out:
+        return pending
+    text, cache, image = rates[model]
+    return {"mode": "official", "rates_per_m": rates[model],
+            "amount_od": round(((n-cached)*text + cached*cache + out*image)/1e6, 10)}

@@ -173,7 +173,7 @@ def _image_error(data, trace, status=502):
     raise OpenAIError(f"生图失败（HTTP {status}）{reason}" + (f" · {rid}" if rid else ""), status, kind)
 
 
-def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, diagnostics=None, plan_type=None):
+def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, diagnostics=None, plan_type=None, size="1024x1024", quality="low"):
     import re
     trace = diagnostics if diagnostics is not None else {}
     if model not in IMAGE_TEST_MODELS:
@@ -187,6 +187,7 @@ def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, di
         plan_type if plan_type is not None else credential.get("plan_type") or ""
     ).strip().lower()
     if effective_plan == "free":
+        trace["image_model"] = "auto"
         from . import openai_web_image
         try:
             return openai_web_image.generate_image(
@@ -196,7 +197,8 @@ def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, di
             raise OpenAIError(exc.message, exc.status_code, exc.code) from None
     bridge = model == "gpt-image-1"
     path = "/responses" if bridge else "/images/generations"
-    options = {"model": model, "size": "1024x1024", "quality": "low", "output_format": "png"}
+    trace.update(size=size, quality=quality)
+    options = {"model": model, "size": size, "quality": quality, "output_format": "png"}
     headers = _headers(credential, bridge)
     if not bridge:
         headers.pop("OpenAI-Beta", None)
@@ -262,6 +264,16 @@ def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, di
             if isinstance(payload, dict) and payload.get("error"):
                 _image_error(payload, trace)
             encoded = payload["data"][0]["b64_json"]
+            actual = payload.get("model", model)
+            if isinstance(actual, str) and actual in IMAGE_TEST_MODELS:
+                trace["image_model"] = actual
+            u = payload.get("usage")
+            if isinstance(u, dict):
+                inputs = u.get("input_tokens_details") or {}
+                if isinstance(inputs, dict) and not inputs.get("image_tokens"):
+                    trace["image_usage"] = {k: v for k, v in (
+                        ("input_tokens", u.get("input_tokens")), ("output_tokens", u.get("output_tokens")),
+                        ("cached_tokens", inputs.get("cached_tokens", 0))) if type(v) is int}
         png = base64.b64decode(encoded, validate=True)
         if not png.startswith(b"\x89PNG\r\n\x1a\n") or not png.endswith(b"IEND\xaeB\x60\x82"):
             raise ValueError

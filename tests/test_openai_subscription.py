@@ -71,6 +71,16 @@ class SyncChunks(httpx.SyncByteStream):
 
 
 class SubscriptionAPI(unittest.TestCase):
+    def test_image_billing(self):
+        from app.pricing import image_quote
+        cfg = platform_db.save_account_billing(db.create_account("workbuddy","test",{},{}), {"image_mode":"per_call","image_per_call":0.02})
+        self.assertEqual(image_quote(cfg,"auto",{})["amount_od"], 0.02)
+        with self.assertRaises(ValueError):
+            platform_db.normalize_account_billing({"image_mode":"per_call","image_per_call":-1})
+        self.assertIsNone(image_quote({}, "auto", {})["amount_od"])
+        usage = dict(input_tokens=100, cached_tokens=20, output_tokens=1000)
+        self.assertEqual(image_quote({}, "gpt-image-2.6-flare", usage)["amount_od"], 0.030425)
+
     def test_preview_window(self):
         aid = db.create_account("workbuddy", "sample", {}, {})
         def insert(kind):
@@ -859,7 +869,7 @@ class SubscriptionGateway(unittest.TestCase):
         aid = created.json()["account"]["id"]
         sample = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         seen = {}
-        def fake_generate(credential, prompt, proxy, *, model, diagnostics, plan_type):
+        def fake_generate(credential, prompt, proxy, *, model, diagnostics, plan_type, size, quality):
             seen.update(model=model, prompt=prompt, diagnostics=dict(diagnostics), plan_type=plan_type)
             diagnostics["endpoint"] = "/backend-api/f/conversation"
             return sample
