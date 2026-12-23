@@ -126,7 +126,7 @@ function RelayKeyFields({ app, account, proxies }) {
   </>;
 }
 
-function RelayFields({ app }) {
+function RelayFields({ app, proxies }) {
   const sub = app.id === 'sub2api';
   const label = sub ? '邮箱' : '用户名或邮箱';
   return <>
@@ -139,6 +139,7 @@ function RelayFields({ app }) {
     <Form.Item name="password" label="密码" rules={[...required('请输入密码'), { max: 500, message: '密码最多 500 个字符' }]}>
       <Input.Password autoComplete="current-password" />
     </Form.Item>
+    <ProxyField proxies={proxies} app={app} isNew />
   </>;
 }
 
@@ -430,7 +431,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
         finish(result);
       } else if (relay) {
         const result = await api('/api/login/relay', { method: 'POST', body: {
-          app: app.id, username: values.username.trim(), base_url: values.base_url.trim(), password: values.password,
+          app: app.id, username: values.username.trim(), base_url: values.base_url.trim(), password: values.password, proxy_id: values.proxy_id || undefined,
         } });
         finish(result.login);
       } else {
@@ -625,7 +626,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
                 <ProxyField proxies={proxies} app={app} isNew />
               </Flex>
             ) : manual ? <ManualFields app={app} account={account} proxies={proxies} /> :
-              relay ? (relayKey ? <RelayKeyFields app={app} account={account} proxies={proxies} /> : <RelayFields app={app} />) : null}
+              relay ? (relayKey ? <RelayKeyFields app={app} account={account} proxies={proxies} /> : <RelayFields app={app} proxies={proxies} />) : null}
           </>}
         </Form>
       )}

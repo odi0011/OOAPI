@@ -288,7 +288,8 @@ def _relay_model_rows(body: Any) -> list[dict[str, Any]]:
 
 
 def validate_relay_key(
-    app: str, base_url: str, api_key: str, extra_headers: dict[str, Any] | None = None
+    app: str, base_url: str, api_key: str, extra_headers: dict[str, Any] | None = None,
+    *, proxy_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if app not in db.RELAY_APPS:
         raise ChatError("仅中转站支持 API Key 添加")
@@ -306,7 +307,7 @@ def validate_relay_key(
         "headers": dict(extra_headers or {}),
     }
     profile: dict[str, Any] = {"base_url": base, "site": urlsplit(base).hostname or ""}
-    proxy = _proxy_for(app, profile)
+    proxy = _proxy_for(app, proxy_profile or profile)
     headers = _relay_headers(credential)
     headers["Authorization"] = "Bearer " + key
     try:
@@ -365,7 +366,8 @@ def probe_account_key(account_id: int) -> dict[str, Any]:
 def _client(timeout: float = 60.0, proxy: str | None = None, *, relay: bool = False, target: str = '') -> httpx.Client:
     transport = _job_transport.get()
     if transport is not None:
-        proxy, timeout = transport
+        job_proxy, timeout = transport
+        proxy = job_proxy or proxy
     kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(timeout, connect=min(10.0, timeout)),
         "follow_redirects": False,
@@ -1994,7 +1996,7 @@ def ensure_official_credential(account_id: int, *, force: bool = False) -> dict[
 
 def _official_proxy(secret: dict[str, Any]) -> str | None:
     profile = secret.get("profile") or {}
-    if not profile.get("proxy_id"):
+    if not db.proxy_required(db.OPENAI_APP, profile):
         return None
     proxies = db.resolve_proxies(db.load_settings(), db.OPENAI_APP, profile)
     if not proxies:

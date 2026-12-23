@@ -705,6 +705,7 @@ def _normalize_proxy_pool(raw: Any) -> list[dict[str, Any]]:
             "url": url,
             "port": port,
             "note": note,
+            "enabled": bool(item.get("enabled", True)),
         })
         if len(out) >= 100:
             break
@@ -822,6 +823,8 @@ def find_proxy(settings: dict[str, Any] | None, proxy_id: str | None) -> dict[st
 def proxy_label(settings: dict[str, Any] | None, profile: dict[str, Any] | None = None) -> str:
     prof = profile or {}
     item = find_proxy(settings, prof.get("proxy_id"))
+    if prof.get("proxy_id") and (not item or not item.get("enabled", True) or not item.get("url")):
+        return "代理不可用"
     if item:
         port = item.get("port")
         return f"{item['region']} :{port}" if port else str(item["region"])
@@ -831,7 +834,9 @@ def proxy_label(settings: dict[str, Any] | None, profile: dict[str, Any] | None 
 
 
 def proxy_required(app, profile):
-    return app in INTERNATIONAL_APPS or bool((profile or {}).get("proxy_id"))
+    prof = profile or {}
+    return (app in INTERNATIONAL_APPS or bool(prof.get("proxy_id"))
+            or str(prof.get("proxy_mode") or "").strip().lower() == "custom")
 
 
 def resolve_proxies(settings: dict[str, Any] | None, app: str, profile: dict[str, Any] | None = None) -> list[str]:

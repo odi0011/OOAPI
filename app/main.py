@@ -253,6 +253,7 @@ class TraeCallbackBody(BaseModel):
 
 
 class RelayLoginBody(BaseModel):
+    proxy_id: str | None = None
     app: str
     base_url: str = ""
     username: str = ""
@@ -1114,7 +1115,7 @@ def _official_subscription_secret(
     proxy_url = None
     if clean_proxy:
         item = db.find_proxy(db.load_settings(), clean_proxy)
-        if not item or not item.get("url"):
+        if not item or not item.get("enabled", True) or not item.get("url"):
             raise _input_error("所选代理不存在，请先在「设置 → 代理设置」中添加", "proxy_id")
         proxy_url = str(item["url"])
     try:
@@ -1168,7 +1169,9 @@ def api_create_account(
             raise _input_error("请输入项目 API Key，或粘贴 ChatGPT 订阅凭据", "api_key")
     elif key_only:
         try:
-            validated = chat.validate_relay_key(app_id, body.base_url or "", raw_key, body.extra_headers)
+            route = {}
+            _apply_account_proxy(route, body.proxy_mode, body.proxy_url, body.proxy_id)
+            validated = chat.validate_relay_key(app_id, body.base_url or "", raw_key, body.extra_headers, proxy_profile=route)
         except chat.ChatError as exc:
             raise _input_error(exc.message, exc.field) from None
         credential = validated["credential"]
@@ -1257,7 +1260,7 @@ def api_update_account(
             if not old_is_oauth:
                 raise _input_error("项目 API Key 账户不能直接切换为订阅凭据，请新建订阅账户", "credential")
             credential, new_profile, _clean_proxy = _official_subscription_secret(
-                request, _user, body.credential, body.proxy_id
+                request, _user, body.credential, body.proxy_id if body.proxy_id is not None else old_profile.get("proxy_id")
             )
             profile = {**old_profile, **new_profile}
     elif body.credential is not None and body.credential.strip():
@@ -1309,8 +1312,11 @@ def api_update_account(
             if not key:
                 raise _input_error("修改站点地址时请重新填写 API Key", "api_key")
             try:
+                route = dict(old_profile)
+                _apply_account_proxy(route, body.proxy_mode, body.proxy_url, body.proxy_id)
                 validated = chat.validate_relay_key(
-                    app_id, base, key, None if base_changed else old_credential.get("headers")
+                    app_id, base, key, None if base_changed else old_credential.get("headers"),
+                    proxy_profile=route,
                 )
             except chat.ChatError as exc:
                 raise _input_error(exc.message, exc.field) from None
@@ -1577,6 +1583,8 @@ def api_login_start(
             if (not existing or existing["app"] != db.OPENAI_APP
                     or existing.get("credential", {}).get("auth_mode") != "chatgpt_oauth"):
                 raise _input_error("要更新的 ChatGPT 订阅账户不存在", "account_id")
+            if not proxy_id:
+                proxy_id = (existing.get("profile") or {}).get("proxy_id")
         try:
             return {"login": login.start_login(
                 app_id, proxy_id=proxy_id or None, account_id=account_id, name=body.name,
@@ -1603,7 +1611,7 @@ def api_login_relay(
     _user: dict[str, Any] = Depends(_submission_user),
 ) -> dict[str, Any]:
     try:
-        result = login.relay_login(body.app.strip(), body.base_url, body.username, body.password)
+        result = login.relay_login(body.app.strip(), body.base_url, body.username, body.password, proxy_id=body.proxy_id)
         if not result["account"].get("pending"):
             _relay_updated(result["account"]["id"])
         return {"login": result}

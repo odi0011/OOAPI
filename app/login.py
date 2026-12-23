@@ -222,6 +222,9 @@ def _store_account(
             if _same_account(account, app, profile):
                 if applicant.get() or account.get("pending"):
                     raise LoginError("账户已存在或正在审核",status_code=409)
+                previous = account.get("profile") or {}
+                if db.proxy_required(app, previous) and not db.proxy_required(app, profile):
+                    raise LoginError("原账户绑定代理，请选择代理节点后重新登录", status_code=409)
                 db.update_account(account["id"], credential=credential, profile=profile)
                 return db.get_account(account["id"]), False
     names = {account["name"] for account in accounts if account["app"] == app}
@@ -1881,14 +1884,23 @@ def _relay_cookie(response: httpx.Response) -> str:
         return ""
 
 
-def relay_login(app: str, base_url: str, username: str, password: str) -> dict[str, Any]:
+def relay_login(app: str, base_url: str, username: str, password: str, *, proxy_id: str | None = None) -> dict[str, Any]:
     if app not in db.RELAY_APPS:
         raise LoginError("该应用不需要中转站登录")
     base = _normalize_relay_base(base_url)
     username = _relay_username(app, username)
     if not password.strip() or len(password) > 500:
         raise LoginError("请输入密码（最多 500 个字符）", field="password")
-    token = _LOGIN_PROXY.set(_login_proxy_for(app, {"base_url": base}))
+    route = {"proxy_id": proxy_id.strip()} if proxy_id and proxy_id.strip() else {}
+    # Before authentication the relay UID is unknown. Never send a possible
+    # re-login directly if a saved account on this site requires a proxy.
+    if not route:
+        for saved in db.list_accounts(reviewer=True):
+            previous = saved.get("profile") or {}
+            if (saved["app"] == app and previous.get("base_url") == base
+                    and db.proxy_required(app, previous)):
+                raise LoginError("该站点已绑定代理，请选择代理节点", field="proxy_id")
+    token = _with_login_proxy(app, route)
     try:
         if app in db.NEWAPI_FAMILY_APPS:
             credential, profile, fallback = _login_newapi(base, username.strip(), password)
@@ -1896,6 +1908,7 @@ def relay_login(app: str, base_url: str, username: str, password: str) -> dict[s
             raise LoginError("VoAPI v2 请通过 API Key 或 JSON 凭据（含会话 JWT token）添加")
         else:
             credential, profile, fallback = _login_sub2api(base, username.strip(), password)
+        profile.update(route)
         for existing in db.list_accounts():
             if _same_account(existing, app, profile):
                 if applicant.get():
