@@ -115,6 +115,12 @@ def _profile_lock(profile: Path) -> threading.Lock:
 
 @contextmanager
 def _exclusive_profile(profile: Path):
+    root = profile.parent
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.chmod(profile, 0o700)
@@ -600,13 +606,43 @@ def _visible(cdp: _CDP, selector: str) -> bool:
         return False
 
 
+def _session_email(cdp: _CDP) -> str:
+    js = """Promise.race([
+      fetch('/api/auth/session',{cache:'no-store'})
+        .then(r=>r.ok?r.json():null)
+        .then(d=>String((d&&d.user&&d.user.email)||''))
+        .catch(()=>''),
+      new Promise(resolve=>setTimeout(()=>resolve(''),5000))
+    ])"""
+    try:
+        return str(cdp.evaluate(js) or "").strip().lower()
+    except BrowserAuthError:
+        return ""
+
+
+def _verify_session_email(cdp: _CDP, expected_email: str) -> bool:
+    expected = str(expected_email or "").strip().lower()
+    if not expected:
+        return True
+    actual = _session_email(cdp)
+    return not actual or actual == expected
+
+
 def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str) -> None:
     if not email or not password:
         raise BrowserAuthError("账户缺少邮箱或密码，无法自动重新登录", status_code=400, code="browser_login_unavailable")
     cdp.navigate("https://chatgpt.com/")
     _wait_chatgpt_ready(cdp, 45)
     if _has_session_cookie(cdp) and not cdp.has_text_button(r"^Log in$"):
-        return
+        if _session_email(cdp) == str(email).strip().lower():
+            return
+        # Existing browser session is not the configured login identity.
+        try:
+            cdp.call("Network.clearBrowserCookies")
+        except BrowserAuthError:
+            pass
+        cdp.navigate("https://chatgpt.com/")
+        _wait_chatgpt_ready(cdp, 45)
     clicked = cdp.click_text(r"^Log in$")
     if not clicked:
         for _ in range(4):
@@ -714,6 +750,8 @@ def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str)
     cdp.press_enter()
     cdp.wait_for(lambda: cdp.host_path()[0] == "chatgpt.com" and _has_session_cookie(cdp), 45, "ChatGPT 登录完成")
     cdp.poll(1.2)
+    if not _verify_session_email(cdp, email):
+        raise BrowserAuthError("ChatGPT 登录得到非预期账号，已拒绝保存", status_code=409, code="account_mismatch")
 
 
 def _complete_oauth_via_browser(cdp: _CDP, proxy: str | None, *, timeout: float = 70.0) -> dict[str, Any]:
@@ -844,6 +882,7 @@ def reauthenticate_account(account_id: int, *, proxy: str | None = None) -> dict
         merged = {**bundle, "login_email": email, "login_password": password, "totp_secret": totp_secret}
         if not db.update_official_oauth_tokens(account_id, expected_id, merged):
             raise BrowserAuthError("ChatGPT 凭据已变更，请重试", status_code=503, code="credential_changed")
+        db.set_official_reauth_state(account_id, False)
         return db.get_account_secret(account_id) or {}
     finally:
         db.release_official_oauth_refresh(account_id, owner)

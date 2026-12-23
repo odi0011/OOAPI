@@ -537,6 +537,39 @@ class SubscriptionAPI(unittest.TestCase):
         self.assertEqual(updated.status_code, 200, updated.text)
         self.assertNotIn("official_reauth_required", db.get_account_secret(aid)["profile"])
 
+    def test_browser_reauth_success_clears_marker_and_keeps_login_fields(self):
+        credential = openai_subscription.credential_from_bundle({
+            "access_token": access_token(offset=7200),
+            "refresh_token": "rt_old_fixture",
+            "id_token": "",
+            "account_id": "acct_fixture",
+            "expires_at": int(time.time()) + 7200,
+        })
+        credential.update({
+            "login_email": "login@example.invalid",
+            "login_password": "pw-fixture-123",
+            "totp_secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        })
+        aid = db.create_account(db.OPENAI_APP, "Reauth success", credential,
+                                openai_subscription.profile_from_bundle(credential))
+        db.set_official_reauth_state(aid, True, reason="token_revoked", failed_at=time.time())
+        fresh = openai_subscription.credential_from_bundle({
+            "access_token": access_token(offset=7200),
+            "refresh_token": "rt_fresh_fixture",
+            "id_token": "",
+            "account_id": "acct_fixture",
+            "expires_at": int(time.time()) + 7200,
+        })
+        with patch.object(openai_browser, "browser_oauth_bundle", return_value=fresh):
+            updated = openai_browser.reauthenticate_account(aid, proxy="")
+        self.assertEqual(updated["credential"]["refresh_token"], "rt_fresh_fixture")
+        self.assertEqual(updated["credential"]["login_password"], "pw-fixture-123")
+        self.assertEqual(updated["credential"]["totp_secret"], "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+        self.assertNotIn("official_reauth_required", updated["profile"])
+        with db.db() as conn:
+            locks = conn.execute("select count(*) from official_oauth_refresh_locks").fetchone()[0]
+        self.assertEqual(locks, 0)
+
     def test_browser_reauth_rejects_account_mismatch(self):
         credential = openai_subscription.credential_from_bundle({
             "access_token": access_token(offset=7200),
