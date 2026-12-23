@@ -156,6 +156,10 @@ class WalletSocketTest(unittest.TestCase):
                         self.assertEqual(initial['type'], 'wallet')
                         platform_db.adjust_user_balance(res.json()['user']['id'], 12.5, operator_name='socket-owner')
                         pushed = ws.receive_json()
+                        # Caller activity shares this socket and may arrive before a balance change.
+                        if pushed["type"] == "activity":
+                            self.assertIsInstance(pushed["rows"], dict)
+                            pushed = ws.receive_json()
                         self.assertEqual(pushed['type'], 'wallet')
                         self.assertEqual(pushed['balance_od'], 12.5)
                     client.cookies.clear()
