@@ -773,3 +773,14 @@ class SubscriptionGateway(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SubscriptionMimeTest(unittest.TestCase):
+    def test_missing_type_only_allowed_for_successful_subscription(self):
+        accepts = openai_provider._accept_event_stream
+        self.assertTrue(accepts(httpx.Response(200), True))
+        self.assertFalse(accepts(httpx.Response(200), False))
+        self.assertFalse(accepts(httpx.Response(204), True))
+        self.assertFalse(accepts(httpx.Response(200, headers={'content-type': 'text/html'}), True))
+        with self.assertRaises(openai_provider.OpenAIError):
+            list(openai_provider._Decoder(True).finish_events())

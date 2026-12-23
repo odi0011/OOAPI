@@ -584,6 +584,13 @@ async def _complete_from_sse(resp):
     return "".join(parts), calls or None, finish, usage, ""
 
 
+def _accept_event_stream(resp, oauth):
+    # Codex subscriptions sometimes omit Content-Type on successful SSE.
+    # Keep the decoder's event, completion and usage validation mandatory.
+    mime = resp.headers.get("content-type", "").partition(";")[0].strip().lower()
+    return mime == "text/event-stream" or (oauth and not mime and resp.status_code == 200)
+
+
 async def complete(req, credential, timeout, proxy=None):
     oauth = _auth_mode(credential) == "chatgpt_oauth"
     if oauth:
@@ -598,7 +605,7 @@ async def complete(req, credential, timeout, proxy=None):
                             if resp.status_code == 429:
                                 await resp.aread()
                             _status(resp)
-                        if "text/event-stream" not in resp.headers.get("content-type", "").lower():
+                        if not _accept_event_stream(resp, oauth):
                             raise OpenAIError("OpenAI 未返回事件流")
                         return await _complete_from_sse(resp)
             return await asyncio.wait_for(run(), timeout=request_timeout(timeout))
@@ -720,7 +727,7 @@ async def stream(req, credential, timeout, proxy=None):
                     if resp.status_code == 429:
                         await resp.aread()
                     _status(resp)
-                if "text/event-stream" not in resp.headers.get("content-type","").lower():
+                if not _accept_event_stream(resp, oauth):
                     raise OpenAIError("OpenAI 未返回事件流")
                 async for line in resp.aiter_lines():
                     if line.startswith("data:") and line[5:].strip():
@@ -743,7 +750,7 @@ def panel_stream(req, credential, timeout=60.0, proxy=None):
         with (_sync_client(timeout, client_proxy) if client_proxy else _sync_client(timeout)) as client:
             with client.stream("POST",_origin(credential)+path,headers=_headers(credential,True),json=data) as resp:
                 _status(resp)
-                if "text/event-stream" not in resp.headers.get("content-type","").lower():
+                if not _accept_event_stream(resp, oauth):
                     raise OpenAIError("OpenAI 未返回事件流")
                 yield {"type":"connected"}
                 for line in resp.iter_lines():
