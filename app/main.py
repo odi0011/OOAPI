@@ -189,6 +189,17 @@ def _require_new_proxy(app_id, proxy_id):
         raise _input_error("国际版应用请选择有效代理节点", "proxy_id")
 
 
+def _relay_input_proxy(app_id, body, previous=None):
+    if app_id not in db.RELAY_APPS:
+        return None
+    route = dict(previous or {})
+    _apply_account_proxy(route, body.proxy_mode, body.proxy_url, body.proxy_id)
+    try:
+        return chat._proxy_for(app_id, route)
+    except chat.ChatError as exc:
+        raise _input_error(exc.message, "proxy_id") from None
+
+
 def _apply_account_proxy(
     profile: dict[str, Any],
     proxy_mode: str | None,
@@ -1183,6 +1194,7 @@ def api_create_account(
             credential, profile = providers.parse_credential(
                 app_id,
                 body.credential,
+                relay_proxy=_relay_input_proxy(app_id, body),
                 device_id=body.device_id,
                 extra_headers=body.extra_headers,
             )
@@ -1268,6 +1280,7 @@ def api_update_account(
             credential, profile = providers.parse_credential(
                 app_id,
                 body.credential,
+                relay_proxy=_relay_input_proxy(app_id, body, old_profile),
                 device_id=body.device_id,
                 extra_headers=body.extra_headers,
             )
@@ -1299,7 +1312,9 @@ def api_update_account(
         candidate_base: str | None = None
         if body.base_url is not None:
             try:
-                candidate_base = providers._parse_relay_base({"base_url": body.base_url.strip()})
+                candidate_base = providers._parse_relay_base(
+                    {"base_url": body.base_url.strip()}, _relay_input_proxy(app_id, body, old_profile)
+                )
             except ValueError as exc:
                 raise _input_error(str(exc), "base_url") from None
         old_base = str(old_credential.get("base_url") or old_profile.get("base_url") or "").rstrip("/")

@@ -5,17 +5,61 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import threading
+import time
 from urllib.parse import urlsplit
 
 import httpx
 
 
-def public_address(host: str) -> str:
+_cache = {}
+_lock = threading.Lock()
+
+
+def _proxy_addresses(host, proxy):
+    # Only the domain leaves this process. Never attach upstream credentials.
+    key = (proxy, host)
+    with _lock:
+        cached = _cache.get(key)
+        if cached and time.monotonic() < cached[0]:
+            return cached[1]
+    addresses = []
+    ttl = 60
     try:
-        records = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except (OSError, UnicodeError):
-        raise ValueError("无法解析中转站地址，请检查域名") from None
-    addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+        with httpx.Client(proxy=proxy, trust_env=False, timeout=5) as client:
+            for kind in ("A", "AAAA"):
+                response = client.get("https://cloudflare-dns.com/dns-query",
+                                      params={"name": host, "type": kind},
+                                      headers={"Accept": "application/dns-json"})
+                data = response.raise_for_status().json()
+                if data.get("Status") != 0 or data.get("TC"):
+                    raise ValueError
+                for record in data.get("Answer", []):
+                    ttl = min(ttl, int(record.get("TTL", 0)))
+                    if record["type"] in (1, 28):
+                        addresses.append(ipaddress.ip_address(record["data"]))
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+        raise ValueError("代理 DNS 校验失败，请检查中转站域名和代理节点") from None
+    if addresses and ttl > 0:
+        with _lock:
+            if len(_cache) >= 512:
+                _cache.pop(next(iter(_cache)))
+            _cache[key] = (time.monotonic() + ttl, addresses)
+    return addresses
+
+
+def public_address(host: str, proxy=None) -> str:
+    try:
+        addresses = [ipaddress.ip_address(host)]
+    except ValueError:
+        if proxy:
+            addresses = _proxy_addresses(host, proxy)
+        else:
+            try:
+                records = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            except (OSError, UnicodeError):
+                raise ValueError("无法解析中转站地址，请检查域名") from None
+            addresses = [ipaddress.ip_address(record[4][0]) for record in records]
     for ip in addresses:
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
             ip = ip.ipv4_mapped
@@ -33,7 +77,7 @@ def request_hooks(proxy: str | None, *, asynchronous: bool = False) -> dict:
             raise httpx.ConnectError("中转站地址无效", request=request)
         host = url.raw_host.decode('ascii')
         try:
-            address = public_address(host)
+            address = public_address(host, proxy)
         except ValueError as exc:
             raise httpx.ConnectError(str(exc), request=request) from None
         request.headers['Host'] = url.netloc.decode('ascii')

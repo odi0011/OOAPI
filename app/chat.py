@@ -293,8 +293,9 @@ def validate_relay_key(
 ) -> dict[str, Any]:
     if app not in db.RELAY_APPS:
         raise ChatError("仅中转站支持 API Key 添加")
+    proxy = _proxy_for(app, proxy_profile)
     try:
-        base = providers._parse_relay_base({"base_url": base_url})
+        base = providers._parse_relay_base({"base_url": base_url}, proxy)
     except ValueError as exc:
         raise ChatError(str(exc), field="base_url") from None
     try:
@@ -307,7 +308,6 @@ def validate_relay_key(
         "headers": dict(extra_headers or {}),
     }
     profile: dict[str, Any] = {"base_url": base, "site": urlsplit(base).hostname or ""}
-    proxy = _proxy_for(app, proxy_profile or profile)
     headers = _relay_headers(credential)
     headers["Authorization"] = "Bearer " + key
     try:

@@ -721,6 +721,7 @@ def parse_credential(
     app: str,
     raw: str,
     *,
+    relay_proxy: str | None = None,
     device_id: str | None = None,
     extra_headers: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -776,11 +777,11 @@ def parse_credential(
     if app == "modelscope":
         return _parse_modelscope(text, advanced)
     if app in NEWAPI_FAMILY_APPS:
-        return _parse_newapi(text, advanced)
+        return _parse_newapi(text, advanced, relay_proxy)
     if app == "voapi":
-        return _parse_voapi(text, advanced)
+        return _parse_voapi(text, advanced, relay_proxy)
     if app == "sub2api":
-        return _parse_sub2api(text, advanced)
+        return _parse_sub2api(text, advanced, relay_proxy)
     raise ValueError("不支持的应用")
 
 
@@ -1248,7 +1249,7 @@ def _parse_trae(
     return credential, profile
 
 
-def _parse_relay_base(data: dict[str, Any]) -> str:
+def _parse_relay_base(data: dict[str, Any], proxy=None) -> str:
     raw = _clean_str(data.get("base_url")) or _clean_str(data.get("baseUrl")) or _clean_str(
         data.get("url")
     ) or _clean_str(data.get("site"))
@@ -1271,7 +1272,7 @@ def _parse_relay_base(data: dict[str, Any]) -> str:
             raise ValueError
     except (UnicodeError, ValueError):
         raise ValueError("请输入有效的站点地址，例如 https://example.com") from None
-    relay_http.public_address(host)
+    relay_http.public_address(host, proxy)
     return re.sub(r"/v1$", "", raw.rstrip("/"), flags=re.I)
 
 
@@ -1282,7 +1283,7 @@ def normalize_api_key(value: str) -> str:
     return key
 
 
-def _parse_newapi(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
+def _parse_newapi(text: str, advanced: dict[str, str], proxy=None) -> tuple[dict[str, Any], dict[str, Any]]:
     if not text.startswith("{"):
         raise ValueError(
             "New API 手动凭据需要 JSON：{\"base_url\":\"https://站点\",\"cookie\":\"...\",\"token\":\"...\",\"user_id\":\"1\"}"
@@ -1293,7 +1294,7 @@ def _parse_newapi(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], 
         raise ValueError(f"凭据 JSON 解析失败：{exc}") from None
     if not isinstance(data, dict):
         raise ValueError("凭据 JSON 必须是对象")
-    base_url = _parse_relay_base(data)
+    base_url = _parse_relay_base(data, proxy)
     cookie = _clean_str(data.get("cookie")) or _clean_str(data.get("cookies")) or ""
     token = (
         _clean_str(data.get("token"))
@@ -1327,7 +1328,7 @@ def _parse_newapi(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], 
     return credential, profile
 
 
-def _parse_sub2api(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
+def _parse_sub2api(text: str, advanced: dict[str, str], proxy=None) -> tuple[dict[str, Any], dict[str, Any]]:
     if not text.startswith("{"):
         raise ValueError(
             "Sub2API 手动凭据需要 JSON：{\"base_url\":\"https://站点\",\"access_token\":\"...\",\"user_id\":\"1\"}"
@@ -1338,7 +1339,7 @@ def _parse_sub2api(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any],
         raise ValueError(f"凭据 JSON 解析失败：{exc}") from None
     if not isinstance(data, dict):
         raise ValueError("凭据 JSON 必须是对象")
-    base_url = _parse_relay_base(data)
+    base_url = _parse_relay_base(data, proxy)
     token = (
         _clean_str(data.get("access_token"))
         or _clean_str(data.get("accessToken"))
@@ -4639,14 +4640,14 @@ def _modelscope_checkin(credential: dict[str, Any], profile: dict[str, Any]) -> 
 # ---------------------------------------------------------------------------
 
 
-def _parse_voapi(text: str, advanced: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
+def _parse_voapi(text: str, advanced: dict[str, str], proxy=None) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
         data = json.loads(text)
     except ValueError:
         raise ValueError("VoAPI v2 凭据需为 JSON（含 base_url 与 token/api_key）") from None
     if not isinstance(data, dict):
         raise ValueError("VoAPI v2 凭据应为 JSON 对象")
-    base = _parse_relay_base(data)
+    base = _parse_relay_base(data, proxy)
     token = _clean_str(data.get("token") or data.get("access_token") or data.get("jwt")) or ""
     api_key = _clean_str(data.get("api_key") or data.get("apiKey")) or ""
     if not token and not api_key:

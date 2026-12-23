@@ -1404,9 +1404,9 @@ RELAY_UA = (
 )
 
 
-def _normalize_relay_base(value: str) -> str:
+def _normalize_relay_base(value: str, proxy=None) -> str:
     try:
-        return providers._parse_relay_base({"base_url": value})
+        return providers._parse_relay_base({"base_url": value}, proxy)
     except ValueError as exc:
         raise LoginError(str(exc), field="base_url") from None
 
@@ -1887,11 +1887,11 @@ def _relay_cookie(response: httpx.Response) -> str:
 def relay_login(app: str, base_url: str, username: str, password: str, *, proxy_id: str | None = None) -> dict[str, Any]:
     if app not in db.RELAY_APPS:
         raise LoginError("该应用不需要中转站登录")
-    base = _normalize_relay_base(base_url)
     username = _relay_username(app, username)
     if not password.strip() or len(password) > 500:
         raise LoginError("请输入密码（最多 500 个字符）", field="password")
     route = {"proxy_id": proxy_id.strip()} if proxy_id and proxy_id.strip() else {}
+    base = _normalize_relay_base(base_url, _login_proxy_for(app, route))
     # Before authentication the relay UID is unknown. Never send a possible
     # re-login directly if a saved account on this site requires a proxy.
     if not route:
