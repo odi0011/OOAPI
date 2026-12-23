@@ -420,7 +420,7 @@ export default function ODAIApp() {
   });
   const defaultOrder = '综合推荐:desc';
   const [order, setOrder] = useState(defaultOrder);
-  const fields = ['可用率','缓存命中率','今日调用','今日词元','今日缓存', '点数', '积分', '余额', '余额（额度）'];
+  const fields = ['可用率','缓存命中率','今日调用','今日词元','今日缓存', '点数', '额度剩余', '积分', '余额', '余额（额度）'];
   const sortItems = [{key:defaultOrder,label:'综合推荐'},...fields
     .filter(field => field !== '余额（额度）' || rows.some(r => r.amount[0] === field) || order.startsWith(field))
     .flatMap(field => ['desc', 'asc'].map(dir => ({

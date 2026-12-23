@@ -9,7 +9,15 @@ const numeric = (value) => typeof value === 'number' && Number.isFinite(value);
 
 export function accountBalance(account, relay, snapshot, format = amount) {
   if (account.app === 'openai') {
-    return [account.profile?.official_auth_mode === 'chatgpt_oauth' ? '点数' : 'API 余额', '—'];
+    if (account.profile?.official_auth_mode !== 'chatgpt_oauth') return ['API 余额', '—'];
+    const v = snapshot?.values || {};
+    if (v.unlimited) return ['点数', '不限'];
+    if (numeric(v.credit_balance)) return ['点数', format(v.credit_balance)];
+    if (numeric(v.remaining_percent)) {
+      const label = ({ 86400: '日剩余', 604800: '周剩余', 2592000: '30天剩余' })[v.window_seconds] || '额度剩余';
+      return [format === Number ? '额度剩余' : label, format === Number ? v.remaining_percent : format(v.remaining_percent, 1) + '%'];
+    }
+    return ['额度', '—'];
   }
   const p = account.profile || {};
   const current = snapshot && { kind: 'test', details: snapshot.values, created_at: snapshot.updated_at };

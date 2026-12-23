@@ -157,6 +157,36 @@ def _subscription_models(data):
     return out
 
 
+def subscription_usage(credential, proxy=None):
+    import math
+    if _auth_mode(credential) != "chatgpt_oauth":
+        return {}
+    with _sync_client(10, proxy) as client:
+        response = client.get("https://chatgpt.com/backend-api/wham/usage",
+                              headers=_headers(credential))
+        _status(response)
+        data = _json_obj(response)
+    credits = data.get("credits") or {}
+    result = {}
+    if credits.get("unlimited") is True:
+        result["unlimited"] = True
+    raw = credits.get("balance")
+    if type(raw) in (int, float, str):
+        try:
+            amount = float(raw)
+            if math.isfinite(amount):
+                result["credit_balance"] = amount
+        except ValueError:
+            pass
+    window = (data.get("rate_limit") or {}).get("primary_window") or {}
+    used = window.get("used_percent")
+    if type(used) in (int, float) and 0 <= used <= 100:
+        result["remaining_percent"] = 100 - used
+        if type(window.get("limit_window_seconds")) is int:
+            result["window_seconds"] = window["limit_window_seconds"]
+    return result
+
+
 def list_models(credential, proxy=None):
     oauth = _auth_mode(credential) == "chatgpt_oauth"
     try:

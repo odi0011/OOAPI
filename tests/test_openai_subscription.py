@@ -815,3 +815,19 @@ class SubscriptionMimeTest(unittest.TestCase):
         self.assertFalse(accepts(httpx.Response(200, headers={'content-type': 'text/html'}), True))
         with self.assertRaises(openai_provider.OpenAIError):
             list(openai_provider._Decoder(True).finish_events())
+
+
+class SubscriptionUsageTest(unittest.TestCase):
+    def test_points_and_window_are_separate(self):
+        cred = {"auth_mode":"chatgpt_oauth","access_token":"at-fixture","account_id":"acct_fixture"}
+        with patch.object(openai_provider, "_sync_client") as factory:
+            get = factory.return_value.__enter__.return_value.get
+            for amount in (None, "0", "12.5"):
+                get.return_value = httpx.Response(200, json={
+                    "credits":{"balance":amount}, "email":"private",
+                    "rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":86400}}})
+                expected = {"remaining_percent":75, "window_seconds":86400}
+                if amount is not None:
+                    expected["credit_balance"] = float(amount)
+                self.assertEqual(openai_provider.subscription_usage(cred, "http://localhost:1234"), expected)
+                factory.assert_called_with(10, "http://localhost:1234")

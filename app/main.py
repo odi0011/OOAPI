@@ -703,7 +703,12 @@ def api_balance(
             warning = "余额暂时无法获取，请稍后重试"
     if not values:
         try:
-            values = providers.read_balance(account, proxies[0] if proxies else None)
+            if account["app"] == db.OPENAI_APP and account["credential"].get("auth_mode") == "chatgpt_oauth":
+                from . import openai_provider
+                fresh = chat.ensure_official_credential(account_id)
+                values = openai_provider.subscription_usage(fresh["credential"], chat._official_proxy(fresh))
+            else:
+                values = providers.read_balance(account, proxies[0] if proxies else None)
         except providers.ProviderError as exc:
             warning = ("登录已失效，请重新授权" if exc.result in ("AUTH_EXPIRED", "AUTH_REJECTED")
                        else "余额暂时无法获取，请稍后重试")
