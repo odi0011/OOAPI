@@ -218,7 +218,7 @@ export const CLIENT_CATALOG = [
 
 export const clients = Object.fromEntries(CLIENT_CATALOG.map((item) => [item.id, item.name]));
 
-export const clientImage = (id) => `/static/icons/clients/${id}.svg`;
+export const clientImage = (id) => `/static/icons/clients/${id}.svg?v=2`;
 
 export function clientIcon(clientId, overrides = {}) {
   const key = clientId && Object.hasOwn(clients, clientId) ? clientId : 'default';

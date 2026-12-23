@@ -1,1 +1,5 @@
-<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><rect width="24" height="24" rx="5.5" fill="#7C3AED"/><path d="M18.6 4.4 17.5 7h1.4l-.8 2.2 2.2-2.7h-1.3l.7-2.1Z" fill="#fff" fill-opacity=".6"/><text x="12" y="15.4" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-weight="750" font-size="10.2" fill="#fff" letter-spacing="-0.3">TP</text></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 25.1282 25">
+  <rect width="25.1282" height="25" fill="#0a0a0a"/>
+  <rect x="4" y="4" width="17.2" height="17.6" fill="#ffffff"/>
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M5.02564 0C2.25005 0 0 2.23857 0 5V20C0 22.7614 2.25005 25 5.02564 25H20.1026C22.8781 25 25.1282 22.7614 25.1282 20V5C25.1282 2.23857 22.8781 0 20.1026 0H5.02564ZM18.9538 7.4405L20.1026 5.83335H5.02564L6.1745 7.4405H11.6931L11.681 20.3411L12.5014 21.4125L13.3219 20.3411L13.3339 7.4405H18.9538ZM9.76733 17.619L11.1347 19.2262V7.9762H6.55761L7.51504 9.3155H9.77316L9.76733 17.619ZM13.8693 19.2262L15.2313 17.619V9.3155H17.6135L18.5708 7.9762H13.8693V19.2262Z" fill="#0a0a0a"/>
+</svg>
