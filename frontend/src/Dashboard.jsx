@@ -131,29 +131,6 @@ function AccountGroups({ groups, onGroup }) {
   </Flex>;
 }
 
-const periodColors = { '5h': '#ea870f', '1d': '#1684e8', '7d': '#8754db', '30d': '#009d81' };
-
-function QuotaRing({ period }) {
-  const { seconds, remaining, reset_at } = period;
-  const label = seconds % 86400 === 0 ? seconds / 86400 + 'd'
-    : seconds % 3600 === 0 ? seconds / 3600 + 'h'
-    : seconds % 60 === 0 ? seconds / 60 + 'm' : seconds + 's';
-  const color = periodColors[label] || '#537195';
-  const reset = reset_at ? '，重置于 ' + new Date(reset_at * 1000).toLocaleString('zh-CN') : '';
-  const title = label + ' 剩余 ' + Number(remaining.toFixed(2)) + '%' + reset;
-  return <Tooltip title={title}>
-    <svg width="20" height="20" viewBox="0 0 20 20" role="img" aria-label={title}
-      tabIndex={0} style={{ flex: '0 0 20px', verticalAlign: 'middle' }}>
-      <circle cx="10" cy="10" r="9" fill="none" stroke="#dce3ee" strokeWidth="2" />
-      <circle cx="10" cy="10" r="9" fill="none" stroke={color} strokeWidth="2"
-        pathLength="100" strokeDasharray={remaining + ' 100'} transform="rotate(-90 10 10)" />
-      <text x="10" y="10.4" textAnchor="middle" dominantBaseline="central" fill="currentColor"
-        fontWeight="600" fontSize={label.length > 2 ? 7 : 8} letterSpacing="-.3"
-        textLength={label.length > 2 ? 12 : 10} lengthAdjust="spacingAndGlyphs">{label}</text>
-    </svg>
-  </Tooltip>;
-}
-
 export function AccountCard({ onResume, onReview, onGroup, groups = [], account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
   const latestRun = row?.runs?.length ? row.runs[row.runs.length - 1] : null;
   const failedPulse = !stream && latestRun?.status === 'failed';
@@ -182,7 +159,6 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
           {(!windows.length || label === '点数') && (
             <Tag bordered={false} color="cyan" title={catalog?.balanceWarning || `${label} ${value}`}>{label} {value}</Tag>
           )}
-          {windows.map((period, index) => <QuotaRing key={period.seconds + '-' + index} period={period} />)}
         </Flex>
       </Flex>
     </Flex>

@@ -99,6 +99,28 @@ export function DailyUsage({ usage = {}, showDetails = true }) {
   return showDetails ? <Tooltip title={detail} trigger={['hover','focus','click']}>{metrics}</Tooltip> : metrics;
 }
 
+const periodColors = { '5h': '#ea870f', '1d': '#1684e8', '7d': '#8754db', '30d': '#009d81' };
+
+function QuotaRing({ period }) {
+  const { seconds, remaining, reset_at } = period;
+  const label = seconds % 86400 === 0 ? seconds / 86400 + 'd'
+    : seconds % 3600 === 0 ? seconds / 3600 + 'h'
+    : seconds % 60 === 0 ? seconds / 60 + 'm' : seconds + 's';
+  const color = periodColors[label] || '#537195';
+  const reset = reset_at ? '，重置于 ' + new Date(reset_at * 1000).toLocaleString('zh-CN') : '';
+  const title = label + ' 剩余 ' + Number(remaining.toFixed(2)) + '%' + reset;
+  return <Tooltip title={title} trigger={['hover', 'focus', 'click']}>
+    <span className="quota-period" tabIndex={0} aria-label={title}>
+      <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+        <circle cx="8" cy="8" r="6.5" fill="none" stroke="#dce3ee" strokeWidth="2.5" />
+        <circle cx="8" cy="8" r="6.5" fill="none" stroke={color} strokeWidth="2.5"
+          pathLength="100" strokeDasharray={remaining + ' 100'} transform="rotate(-90 8 8)" />
+      </svg>
+      {label}
+    </span>
+  </Tooltip>;
+}
+
 function StatusBars({ usage, name, row, app, catalog, icons }) {
   const [hover, setHover] = useState(null);
   const [detail, setDetail] = useState(null);
@@ -184,12 +206,17 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
     <Flex vertical gap={9} className="account-status-bars">
       <Flex justify="space-between" align="center" className="status-label">
         <DailyUsage usage={usage}/>
-        <Tooltip trigger={['hover', 'focus', 'click']}
+        {app?.id === 'openai' ? (
+          <Flex align="center" gap={8} className="quota-periods">
+            {catalog?.balance?.values?.windows?.map((period, index) =>
+              <QuotaRing key={period.seconds + '-' + index} period={period} />)}
+          </Flex>
+        ) : <Tooltip trigger={['hover', 'focus', 'click']}
           title={`仅统计对话测试：成功 ${ok} 次（其中超过 10 秒 ${runs.filter(slowSuccess).length} 次），失败 ${failed} 次，其他 ${runs.length - total} 次。`}>
           <Button type="text" size="small" className="uptime-help">
             <Typography.Text type="secondary">可用率</Typography.Text><Typography.Text strong>{uptime}</Typography.Text>
           </Button>
-        </Tooltip>
+        </Tooltip>}
       </Flex>
       <div className="status-bars" ref={strip} data-account={row.id} data-uptime={uptime}
         style={{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }}

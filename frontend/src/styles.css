@@ -1354,3 +1354,9 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
   .rail-card { flex:0 0 min(288px,88%); scroll-snap-align:start; }
   .rail-card:only-child { flex-basis:min(100%,360px); }
 }
+
+.status-label .quota-periods { flex: none; min-height: 20px; }
+.status-label .quota-period {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
