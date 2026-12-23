@@ -863,6 +863,52 @@ class SubscriptionUsageTest(unittest.TestCase):
                 factory.assert_called_with(10, "http://localhost:1234")
 
 
+    def test_image_generation_quota_is_read_from_conversation_init(self):
+        cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
+        reset = "2026-12-24T06:02:04.387619+00:00"
+        client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+            "credits": {"balance": None},
+            "rate_limit": {"primary_window": {"used_percent": 0, "limit_window_seconds": 2592000}},
+            "limits_progress": [
+                {"feature_name": "file_upload", "remaining": 15},
+                {"feature_name": "image_gen", "remaining": 25, "reset_after": reset},
+            ],
+        })))
+        with patch.object(openai_provider, "_sync_client", return_value=client) as factory:
+            values = openai_provider.subscription_usage(cred, "http://localhost:1234")
+        self.assertEqual(values["image_gen_remaining"], 25)
+        self.assertEqual(values["image_gen_reset_after"], reset)
+        self.assertEqual(values["windows"], [{"seconds": 2592000, "remaining": 100}])
+        factory.assert_called_once_with(10, "http://localhost:1234")
+
+    def test_conversation_init_quota_is_best_effort(self):
+        cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
+        def handler(request):
+            if request.url.path == "/backend-api/conversation/init":
+                return httpx.Response(403, json={"detail": "Forbidden"})
+            return httpx.Response(200, json={"credits": {"balance": None}, "rate_limit": {}})
+        with patch.object(openai_provider, "_sync_client", return_value=httpx.Client(
+                transport=httpx.MockTransport(handler))):
+            values = openai_provider.subscription_usage(cred, "http://localhost:1234")
+        self.assertNotIn("image_gen_remaining", values)
+        self.assertNotIn("image_gen_reset_after", values)
+
+    def test_conversation_init_rejects_invalid_image_quota_values(self):
+        cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
+        for progress in ({"feature_name": "image_gen", "remaining": True},
+                         {"feature_name": "image_gen", "remaining": -1},
+                         {"feature_name": "image_gen", "remaining": "25"},
+                         "invalid"):
+            def handler(request, progress=progress):
+                if request.url.path == "/backend-api/conversation/init":
+                    return httpx.Response(200, json={"limits_progress": [progress]})
+                return httpx.Response(200, json={"credits": {"balance": None}, "rate_limit": {}})
+            with patch.object(openai_provider, "_sync_client", return_value=httpx.Client(
+                    transport=httpx.MockTransport(handler))):
+                values = openai_provider.subscription_usage(cred, "http://localhost:1234")
+            self.assertNotIn("image_gen_remaining", values)
+
+
 class HiddenCatalogTest(unittest.TestCase):
     def test_hidden_rows_are_display_only(self):
         import time

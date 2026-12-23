@@ -20,7 +20,8 @@ class FeedTest(unittest.IsolatedAsyncioTestCase):
             gate.wait(2)
             yield {'type':'delta', 'text':' two'}
         def run(aid, kind, trigger, progress):
-            return dict(service._model_test({'id':aid}, {'chat_prompt':'demo'}, {'model':'example'}, {}, progress), id=11)
+            secret = {'id': aid, 'app': 'workbuddy', 'profile': {}, 'credential': {}}
+            return dict(service._model_test(secret, {'chat_prompt':'demo'}, {'model':'example'}, {}, progress), id=11)
         async def read(source):
             return json.loads((await asyncio.wait_for(anext(source), 1)).removeprefix('data: '))
         with (patch.object(service, 'run_account_job', run),

@@ -300,6 +300,37 @@ def _subscription_models(data):
     return out
 
 
+def _subscription_image_quota(client, credential):
+    """Read the web-side image generation allowance without consuming it."""
+    try:
+        response = client.post(
+            "https://chatgpt.com/backend-api/conversation/init",
+            headers=_headers(credential),
+            json={"gizmo_id": None, "requested_default_model": None,
+                  "conversation_id": None, "timezone_offset_min": -480,
+                  "system_hints": ["picture_v2"]},
+        )
+        if response.status_code != 200:
+            return None
+        data = response.json()
+    except (httpx.HTTPError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("limits_progress"), list):
+        return None
+    for item in data["limits_progress"]:
+        if not isinstance(item, dict) or item.get("feature_name") != "image_gen":
+            continue
+        remaining = item.get("remaining")
+        if type(remaining) is not int or remaining < 0 or remaining > 1_000_000:
+            return None
+        result = {"image_gen_remaining": remaining}
+        reset = item.get("reset_after")
+        if isinstance(reset, str) and 0 < len(reset) <= 64:
+            result["image_gen_reset_after"] = reset
+        return result
+    return None
+
+
 def subscription_usage(credential, proxy=None):
     import math
     if _auth_mode(credential) != "chatgpt_oauth":
@@ -309,8 +340,11 @@ def subscription_usage(credential, proxy=None):
                               headers=_headers(credential))
         _status(response)
         data = _json_obj(response)
+        image_quota = _subscription_image_quota(client, credential)
     credits = data.get("credits") or {}
     result = {}
+    if image_quota is not None:
+        result.update(image_quota)
     if credits.get("unlimited") is True:
         result["unlimited"] = True
     raw = credits.get("balance")

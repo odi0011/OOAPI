@@ -1,7 +1,7 @@
 import React, { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Badge, Button, Descriptions, Flex, Modal, Popover, Tooltip, Typography } from 'antd';
 import { fmtCredits, fmtDuration } from './shared';
-import { Activity, Database, Layers } from 'lucide-react';
+import { Activity, Database, Image as ImageIcon, Layers } from 'lucide-react';
 import CacheRing from './CacheRing';
 import { formatTokens } from './logAnalytics';
 import { ModelIcon } from './Models';
@@ -164,6 +164,18 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
   const uptime = total ? `${Number((ok * 100 / total).toFixed(2))}%` : '—';
   const activeIndex = hover ?? count - 1;
   const activeRun = slots[activeIndex];
+  const quotaValues = catalog?.balance?.values || {};
+  const imageRemaining = quotaValues.image_gen_remaining;
+  const imageResetAt = quotaValues.image_gen_reset_after;
+  const hasImageQuota = Number.isInteger(imageRemaining) && imageRemaining >= 0;
+  let imageResetText = '';
+  if (typeof imageResetAt === 'string' && imageResetAt) {
+    const resetTime = Date.parse(imageResetAt);
+    if (Number.isFinite(resetTime)) imageResetText = new Date(resetTime).toLocaleString('zh-CN');
+  }
+  const imageQuotaTitle = hasImageQuota
+    ? `生图剩余 ${imageRemaining} 次${imageResetText ? ` · 重置于 ${imageResetText}` : ''}`
+    : '';
 
   function indexAt(event) {
     const bounds = event.currentTarget.getBoundingClientRect();
@@ -208,6 +220,14 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
         <DailyUsage usage={usage}/>
         {app?.id === 'openai' ? (
           <Flex align="center" gap={8} className="quota-periods">
+            {hasImageQuota && (
+              <Tooltip title={imageQuotaTitle} trigger={['hover', 'focus', 'click']}>
+                <span className={`quota-period image-quota${imageRemaining === 0 ? ' is-empty' : ''}`}
+                  tabIndex={0} aria-label={imageQuotaTitle}>
+                  <ImageIcon size={14} aria-hidden="true" />{imageRemaining}次
+                </span>
+              </Tooltip>
+            )}
             {catalog?.balance?.values?.windows?.map((period, index) =>
               <QuotaRing key={period.seconds + '-' + index} period={period} />)}
           </Flex>

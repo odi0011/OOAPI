@@ -1360,3 +1360,5 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
   display: inline-flex; align-items: center; gap: 4px;
   font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
 }
+.status-label .quota-period.image-quota { color: #4f6b8a; }
+.status-label .quota-period.image-quota.is-empty { color: #d4380d; }
