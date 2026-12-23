@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canEnterOpenAIKey, canEnterOpenAISubscription, isLegacyRelay, officialAccountPayload, pickerApps } from './openaiAccount.mjs';
 import { batchCredentialName, credentialButtonLabel, parseCredentialEntries } from './credentialBatch.mjs';
+import { consecutiveFailureCount } from './accountFilterUtils.js';
 
 const official = { id: 'openai', name: 'OpenAI 官方', credential_entry_enabled: true, login_mode: 'api_key' };
 const https = { location: { protocol: 'https:' }, isSecureContext: true };
@@ -63,6 +64,20 @@ test('picker promotes two relay presets without modifying the registry; legacy i
   assert.deepEqual(pickerApps(registry,'',true).slice(-2).map(a=>a.id),['voapi','oneapi']);
   assert.deepEqual(registry.map(a=>a.id),before);
   assert.equal(isLegacyRelay({ ...official, login_mode:'relay' }),false);
+});
+
+test('account lock streak counts consecutive non-image failures', () => {
+  const failed = { kind: 'chat', status: 'failed' };
+  const ok = { kind: 'chat', status: 'success' };
+  const image = { kind: 'image', status: 'success' };
+  assert.equal(consecutiveFailureCount(), 0);
+  assert.equal(consecutiveFailureCount([failed, failed]), 2);
+  assert.equal(consecutiveFailureCount([failed, failed, failed]), 3);
+  assert.equal(consecutiveFailureCount([ok, failed, failed, failed]), 3);
+  assert.equal(consecutiveFailureCount([failed, ok, failed, failed, failed]), 3);
+  assert.equal(consecutiveFailureCount([failed, failed, ok]), 0);
+  assert.equal(consecutiveFailureCount([failed, failed, image, failed, image]), 3);
+  assert.equal(consecutiveFailureCount([failed, failed, { kind: 'chat', status: 'info' }]), 0);
 });
 
 test('credential batch parser splits one entry per line but keeps pretty JSON as one', () => {

@@ -5,6 +5,17 @@ export function availability(runs = []) {
   return total ? Number((100 * ok / total).toFixed(2)) : null;
 }
 
+export function consecutiveFailureCount(runs = []) {
+  let failures = 0;
+  for (let index = runs.length - 1; index >= 0; index -= 1) {
+    const run = runs[index];
+    if (run?.kind === 'image') continue;
+    if (run?.status !== 'failed') break;
+    failures += 1;
+  }
+  return failures;
+}
+
 export function accountStats(account) {
   const {calls=0,input=0,output=0,read=0,write=0}=account.daily_usage || {};
   return {calls, tokens:input+output, cached:read+write, hit:input>0 ? Math.min(100,100*read/input) : null};

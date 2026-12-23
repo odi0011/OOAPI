@@ -10,6 +10,7 @@ import { GroupIcon } from './GroupIcon';
 import StatusBars from './StatusBars';
 import { accountBalance } from './AccountFacts';
 import { ModelRow } from './Models';
+import { consecutiveFailureCount } from './accountFilterUtils';
 
 const { Text } = Typography;
 
@@ -134,6 +135,7 @@ function AccountGroups({ groups, onGroup }) {
 export function AccountCard({ onResume, onReview, onGroup, groups = [], account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
   const latestRun = row?.runs?.findLast(r => r.kind !== 'image');
   const failedPulse = !stream && latestRun?.status === 'failed';
+  const suspectedLocked = !stream && consecutiveFailureCount(row?.runs || []) >= 3;
   const windows = account.app === 'openai' ? catalog?.balance?.values?.windows || [] : [];
   const [label, value] = accountBalance(account, app.login_mode === 'relay', catalog?.balance);
   const region = [app.region, account.proxy?.region, account.proxy?.port].filter(Boolean).join(':');
@@ -163,7 +165,7 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
     </Flex>
   );
   return <Card role="region" aria-label={`${account.name} · ${app.short}`}
-    className={`account-card${account.pending ? " is-pending" : ""}${stream ? ' streaming' : ''}${failedPulse ? ' is-failed-pulse' : ''}`}>
+    className={`account-card${account.pending ? " is-pending" : ""}${stream ? ' streaming' : ''}${failedPulse && !suspectedLocked ? ' is-failed-pulse' : ''}${suspectedLocked ? ' is-locked' : ''}`}>
     <Flex vertical className="card-stack">
       <Flex align="center" className="card-title">
         {canManageAccount ? (
@@ -189,5 +191,11 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
       <StatusBars usage={account.daily_usage} name={account.name} row={row} app={app} catalog={catalog} icons={icons} />
       <TestLine {...{account, app, catalog, icons, stream, latestRun}} />
     </Flex>
+    {suspectedLocked && <div className="account-locked-mask" role="status">
+      <div className="account-locked-center">
+        <span className="account-locked-icon" aria-hidden="true"><LockFilled /></span>
+        <span className="account-locked-text">账户疑似封禁，已暂停调度</span>
+      </div>
+    </div>}
   </Card>;
 }
