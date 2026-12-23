@@ -1,3 +1,4 @@
+import { Image as ImageGlyph } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { Button, Select, Space } from 'antd';
 import { api } from './api';
@@ -40,7 +41,7 @@ export default function GroupModels({ ids, members, catalogs, apps, icons, value
     const app = apps.find(a => a.id === alias.app) || { id: alias.app };
     const model = { id: alias.native_id, name: alias.display_name };
     return { value:id, keywords:[id,model.id,model.name].join(' ').toLowerCase(),
-      label:<Space size={6}><ModelIcon app={app} model={model} icons={icons} />{id}</Space> };
+      label:<Space size={6}><ModelIcon app={app} model={model} icons={icons} />{id}{id.startsWith('gpt-image-') && <ImageGlyph size={13} color="#8055d9" aria-label="生图"/>}</Space> };
   });
   const unavailable = (value || []).filter(v => !v.includes('*') && !options.some(o => o.value === v));
   return <>

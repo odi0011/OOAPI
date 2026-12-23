@@ -30,7 +30,7 @@ const CATEGORY_LABELS = {
 
 const number = n => Number(n || 0).toLocaleString('zh-CN');
 const duration = ms => !ms ? '—' : ms < 1000 ? ms + ' ms' : (Math.round(ms / 10) / 100).toFixed(2) + ' s';
-const protocols = {openai:'Chat Completions',openai_responses:'Responses',openai_responses_compact:'Responses Compact',
+const protocols = {openai_images:'图片生成',openai:'Chat Completions',openai_responses:'Responses',openai_responses_compact:'Responses Compact',
   claude:'Claude',gemini:'Gemini',plain:'Plain'};
 
 function Tokens({row:r}) {
@@ -76,8 +76,9 @@ const legacyPaths = {openai:'/chat/completions',openai_responses:'/responses',
   openai_responses_compact:'/responses/compact',claude:'/messages',plain:'/chat'};
 const effortNames = {none:'关闭',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',
   max:'最高',ultra:'超高',adaptive:'自适应',auto:'自动'};
-const typeColors = { WS:'purple', Live:'magenta', 流式:'blue', 同步:'default' };
+const typeColors = {生图:'purple', WS:'purple', Live:'magenta', 流式:'blue', 同步:'default' };
 function requestType(r) {
+  if (r.protocol === 'openai_images') return '生图';
   const transport = String(r.request_type || r.protocol || '').toLowerCase();
   if (['ws','websocket'].includes(transport)) return 'WS';
   if (transport === 'live') return 'Live';

@@ -1,3 +1,4 @@
+import { Image as ImageGlyph } from 'lucide-react';
 import { GroupRail } from './GroupRail';
 import { KeyCopy } from './KeyCopy';
 import { GroupIcon, GroupAccessBadge } from './GroupIcon';
@@ -58,7 +59,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
     const app = apps.find(a => a.id === m.icon_app) || apps[0] || {id:''};
     const model = {id:m.model_id, name:m.name};
     return {value:m.model_id, keywords:[m.name,m.model_id].join(' '),
-      label:<Space size={6}><ModelIcon app={app} model={model} icons={icons} />{m.model_id}</Space>};
+      label:<Space size={6}><ModelIcon app={app} model={model} icons={icons} />{m.model_id}{m.model_id.startsWith('gpt-image-') && <ImageGlyph size={13} color="#8055d9" aria-label="生图"/>}</Space>};
   });
   const groupLabel = g => <span className="key-group"><GroupIcon size={26} apps={groupApps[g.id] || []} /><span className="key-group-name" title={g.name}>{g.name}</span><GroupAccessBadge visibility={g.visibility}/></span>;
 
