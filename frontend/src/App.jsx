@@ -420,7 +420,7 @@ export default function ODAIApp() {
   });
   const defaultOrder = '综合推荐:desc';
   const [order, setOrder] = useState(defaultOrder);
-  const fields = ['可用率','缓存命中率','今日调用','今日词元','今日缓存', '积分', '余额', '余额（额度）'];
+  const fields = ['可用率','缓存命中率','今日调用','今日词元','今日缓存', '点数', '积分', '余额', '余额（额度）'];
   const sortItems = [{key:defaultOrder,label:'综合推荐'},...fields
     .filter(field => field !== '余额（额度）' || rows.some(r => r.amount[0] === field) || order.startsWith(field))
     .flatMap(field => ['desc', 'asc'].map(dir => ({
@@ -445,7 +445,7 @@ export default function ODAIApp() {
   const clearFilters = () => { setFine({}); setGroup('all'); setFilter('all'); setQuery(''); };
   const openAccount = (account, tab, model) => {
     if (tab === 'test') {
-      if (canExecute && account.app !== 'openai') setPanel({ type: 'test', id: account.id, model });
+      if (canExecute && (account.app !== 'openai' || isSuperadmin)) setPanel({ type: 'test', id: account.id, model });
     } else if (canManageAccount) {
       setPanel({ type: 'detail', tab, id: account.id });
     }
@@ -469,7 +469,7 @@ export default function ODAIApp() {
 
   async function run(account, kind, options = {}) {
     const { id } = account;
-    if (account.app === 'openai' || active.current.has(id)) return;
+    if (active.current.has(id) || (account.app === 'openai' && (kind !== 'test' || !isSuperadmin))) return;
     active.current.add(id);
     const test = kind === 'test';
     const model = options.model || account.profile?.selected_model || undefined;
@@ -688,7 +688,7 @@ export default function ODAIApp() {
               groups={groupsByAccount.get(account.id)} key={account.id} account={account} app={appById.get(account.app)} today={data.today}
               row={runsById.get(account.id)} stream={streams[account.id]} catalog={catalogs[account.id]}
               icons={data.settings.model_icons} onReload={() => load(account.id, true)}
-              canManageAccount={canManageAccount && (!account.pending || isSuperadmin)} canExecute={canExecute && account.app !== 'openai' && (!account.pending || isSuperadmin)}
+              canManageAccount={canManageAccount && (!account.pending || isSuperadmin)} canExecute={canExecute && (account.app !== 'openai' || isSuperadmin) && (!account.pending || isSuperadmin)}
               onOpen={(tab, model) => openAccount(account, tab, model)} />
           ))}
           {canCreate && (
@@ -819,9 +819,9 @@ export default function ODAIApp() {
           {panel?.type === 'detail' && detail && appById.get(detail.app) && data?.settings && canManageAccount && <AccountDetail key={detail.id} account={detail}
             app={appById.get(detail.app)} initialTab={panel.tab} stream={streams[detail.id]} settings={data.settings}
             catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
-            canUpdate={canUpdate && (detail.app !== 'openai' || isSuperadmin)} canDelete={canDelete && (detail.app !== 'openai' || isSuperadmin)} canExecute={canExecute && detail.app !== 'openai'} canBill={isSuperadmin}
+            canUpdate={canUpdate && (detail.app !== 'openai' || isSuperadmin)} canDelete={canDelete && (detail.app !== 'openai' || isSuperadmin)} canExecute={canExecute && (detail.app !== 'openai' || isSuperadmin)} canBill={isSuperadmin}
             onClose={close} onEdit={() => setPanel({ type: 'editor', id: detail.id, fromDetail: true })} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
-          {panel?.type === 'test' && detail && detail.app !== 'openai' && appById.get(detail.app) && data?.settings && canExecute && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
+          {panel?.type === 'test' && detail && appById.get(detail.app) && data?.settings && canExecute && (detail.app !== 'openai' || isSuperadmin) && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
             prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
             icons={data.settings.model_icons} initialModel={panel.model || detail.rules?.test?.model}
             catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}

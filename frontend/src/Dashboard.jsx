@@ -150,6 +150,11 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
         <Flex component="span" align="center" gap={4} className="service-name">
           {region && <Tag bordered={false} color={({ 国际:'blue', 中转:'purple' })[app.region]}
             title={region}>{region}</Tag>}
+          {account.app === 'openai' && profile.official_auth_mode === 'chatgpt_oauth' && (
+            <Tag bordered={false} color="blue" title="ChatGPT 订阅类型">
+              {profile.plan_type ? String(profile.plan_type).toLowerCase() : '订阅'}
+            </Tag>
+          )}
           <Tag bordered={false} color="cyan" title={catalog?.balanceWarning || `${label} ${value}`}>{label} {value}</Tag>
         </Flex>
       </Flex>

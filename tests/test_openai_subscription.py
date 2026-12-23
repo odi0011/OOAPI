@@ -693,6 +693,37 @@ class SubscriptionGateway(unittest.TestCase):
             logs = [dict(r) for r in conn.execute("select * from gateway_usage_logs order by id")]
         return wallet, holds, logs
 
+    def test_subscription_account_chat_test_stream(self):
+        created = self.client.post("/api/accounts", json={
+            "app": "openai", "name": "Panel test sub", "credential": access_token(offset=7200),
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        aid = created.json()["account"]["id"]
+
+        def fake_panel(req, credential, timeout=60.0, proxy=None):
+            self.assertEqual(req.model, "gpt-5.4")
+            yield {"type": "connected"}
+            yield {"type": "delta", "text": "pong"}
+            yield {"type": "usage", "usage": {
+                "prompt_tokens": 4, "completion_tokens": 1,
+                "cache_read_tokens": 0, "cache_write_tokens": 0,
+            }}
+            yield {"type": "finish", "reason": "stop"}
+
+        with patch.object(openai_provider, "panel_stream", side_effect=fake_panel) as mocked:
+            response = self.client.post(f"/api/accounts/{aid}/chat/stream", json={
+                "model": "gpt-5.4", "prompt": "ping", "mode": "regular",
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(mocked.call_count, 1)
+        events = [json.loads(line[len("data: "):]) for line in response.text.splitlines()
+                  if line.startswith("data: ")]
+        self.assertIn("pong", "".join(str(e.get("text") or "") for e in events))
+        done = events[-1]
+        self.assertEqual(done["type"], "done")
+        self.assertEqual(done["run"]["status"], "success")
+        self.assertEqual(done["chat"]["response"], "pong")
+
     def test_oauth_gateway_chat_bills_and_refreshes_before_request(self):
         at = access_token(offset=7200)
         created = self.client.post("/api/accounts", json={

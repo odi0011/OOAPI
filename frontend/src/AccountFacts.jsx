@@ -9,7 +9,7 @@ const numeric = (value) => typeof value === 'number' && Number.isFinite(value);
 
 export function accountBalance(account, relay, snapshot, format = amount) {
   if (account.app === 'openai') {
-    return [account.profile?.official_auth_mode === 'chatgpt_oauth' ? '订阅额度' : 'API 余额', '—'];
+    return [account.profile?.official_auth_mode === 'chatgpt_oauth' ? '点数' : 'API 余额', '—'];
   }
   const p = account.profile || {};
   const current = snapshot && { kind: 'test', details: snapshot.values, created_at: snapshot.updated_at };
@@ -80,7 +80,7 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
     const entries = [
       ['账号', identity],
       ['凭据', credentialNode],
-      ...(account.app === 'openai' && profile.plan_type ? [['订阅套餐', profile.plan_type]] : []),
+      ...(account.app === 'openai' && profile.plan_type ? [['订阅套餐', String(profile.plan_type).toLowerCase()]] : []),
       ...(account.app === 'openai' && profile.official_auth_mode === 'chatgpt_oauth' ? [['Dot 模型', profile.dots_enabled ? '已启用（dot）' : '未启用']] : []),
       relay ? ['Key 倍率', keyValue] : ['到期时间', profile.expires_at || '—'],
       [balanceLabel, <Flex wrap gap={6}>{balanceValue}{catalog?.balanceWarning && <Text type="warning">{catalog.balanceWarning}</Text>}</Flex>],

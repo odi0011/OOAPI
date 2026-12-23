@@ -21,8 +21,14 @@ class QoderRoutesTest(unittest.TestCase):
         db.init_db()
         gateway_db.ensure_tables()
         platform_db.ensure_tables()
-        self.aid = db.create_account('qoder_global', 'test', {}, {'region': 'global', 'selected_model': 'dfmodel'})
-        db.save_settings({'test_rule': {'test_type': 'model'}})
+        db.save_settings({
+            'test_rule': {'test_type': 'model'},
+            'proxies': [{'id': 'px_test', 'region': '美国', 'url': 'http://127.0.0.1:10809',
+                         'port': 10809, 'enabled': True}],
+        })
+        self.aid = db.create_account('qoder_global', 'test', {}, {
+            'region': 'global', 'selected_model': 'dfmodel', 'proxy_id': 'px_test',
+        })
 
     def test_no_replay_or_double_cooldown(self):
         nested = {'code': '10605', 'message': json.dumps({'isQueued': True, 'queueType': 'p4', 'retryAfterSeconds': 2100})}

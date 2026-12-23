@@ -69,8 +69,7 @@ export default function OpenAIDotPanel({ account, onRefresh, disabled = false })
           description={`模型 ID 为 dot，调用会记录在账户「${account.name}」下并参与网关调度。事件订阅到期后需要让 Dot 重新订阅。`} />
       : <Alert type="warning" showIcon message="Dot 尚未连接或未订阅任务事件"
           description="请先在 ChatGPT Plugins → Add → Create custom MCP server 中添加下方接入地址（选择无 OAuth 鉴权），再让 Dot 订阅 task.available 事件并粘贴指令。" />)
-    : <Alert type="info" showIcon message="Dot 模型未启用"
-        description="启用后会在该 OpenAI 账户的模型目录中增加 dot 模型，并生成仅用于 ChatGPT MCP 连接器的接入地址。" />;
+    : null;
 
   return <Flex vertical gap={10} className="openai-dot-panel">
     <Flex align="center" justify="space-between" gap={12} wrap>
