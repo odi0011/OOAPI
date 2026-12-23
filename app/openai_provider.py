@@ -173,7 +173,7 @@ def _image_error(data, trace, status=502):
     raise OpenAIError(f"生图失败（HTTP {status}）{reason}" + (f" · {rid}" if rid else ""), status, kind)
 
 
-def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, diagnostics=None):
+def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, diagnostics=None, plan_type=None):
     import re
     trace = diagnostics if diagnostics is not None else {}
     if model not in IMAGE_TEST_MODELS:
@@ -183,6 +183,17 @@ def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, di
         raise OpenAIError("生图测试需要绑定有效代理", 503, "proxy_unavailable")
     if _auth_mode(credential) != "chatgpt_oauth":
         raise OpenAIError("请选择 ChatGPT 订阅账户", 400)
+    effective_plan = str(
+        plan_type if plan_type is not None else credential.get("plan_type") or ""
+    ).strip().lower()
+    if effective_plan == "free":
+        from . import openai_web_image
+        try:
+            return openai_web_image.generate_image(
+                credential, prompt, proxy, diagnostics=trace
+            )
+        except openai_web_image.WebImageError as exc:
+            raise OpenAIError(exc.message, exc.status_code, exc.code) from None
     bridge = model == "gpt-image-1"
     path = "/responses" if bridge else "/images/generations"
     options = {"model": model, "size": "1024x1024", "quality": "low", "output_format": "png"}

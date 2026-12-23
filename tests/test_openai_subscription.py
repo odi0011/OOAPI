@@ -14,7 +14,7 @@ import httpx
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
-from app import auth, chat, db, gateway_db, gateway_protocols as proto, main, openai_provider, openai_subscription, platform_db
+from app import auth, chat, db, gateway_db, gateway_protocols as proto, main, openai_provider, openai_subscription, openai_web_image, platform_db
 
 
 def b64(value):
@@ -831,6 +831,33 @@ class SubscriptionGateway(unittest.TestCase):
         self.assertEqual(logs[-1]["status_code"], 200)
 
 
+    def test_free_image_probe_uses_web_route(self):
+        created = self.client.post("/api/accounts", json={
+            "app": "openai", "name": "Free image sub",
+            "credential": access_token(plan="free", offset=7200),
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        aid = created.json()["account"]["id"]
+        sample = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        seen = {}
+        def fake_generate(credential, prompt, proxy, *, model, diagnostics, plan_type):
+            seen.update(model=model, prompt=prompt, diagnostics=dict(diagnostics), plan_type=plan_type)
+            diagnostics["endpoint"] = "/backend-api/f/conversation"
+            return sample
+        with patch.object(chat, "_official_proxy", return_value="http://localhost:1234"), \
+             patch.object(openai_provider, "generate_test_image", side_effect=fake_generate):
+            response = self.client.post(f"/api/accounts/{aid}/images/generations", json={
+                "model": "gpt-image-2", "prompt": "draw a blue circle",
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["b64_json"], sample)
+        self.assertEqual(seen["plan_type"], "free")
+        self.assertEqual(seen["model"], "gpt-image-2")
+        runs = db.list_runs(aid, 10)
+        self.assertEqual(runs[0]["kind"], "image")
+        self.assertEqual(runs[0]["details"]["endpoint"], "/backend-api/f/conversation")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -992,6 +1019,91 @@ class ImageProbeTest(unittest.TestCase):
             with self.assertRaises(openai_provider.OpenAIError):
                 openai_provider.generate_test_image(self.credential,"test",None)
             client.assert_not_called()
+
+    def test_free_plan_web_image_flow(self):
+        import base64
+        sample = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        file_id = "file_00000000abcdef0123456789abcdef01"
+        calls = []
+        def stream_body():
+            lines = [
+                b'data: "v1"\n\n',
+                ('data: ' + json.dumps({"type": "resume_conversation_token", "conversation_id": "conv_fixture"}) + '\n\n').encode(),
+                ('data: ' + json.dumps({"type": "message", "conversation_id": "conv_fixture",
+                    "message": {"author": {"role": "tool"}, "content": {"content_type": "multimodal_text",
+                    "parts": [{"asset_pointer": "file-service://" + file_id}]}}}) + '\n\n').encode(),
+                b'data: [DONE]\n\n',
+            ]
+            return b"".join(lines)
+        def handler(request):
+            calls.append((request.method, request.url.path))
+            path = request.url.path
+            if path == "/backend-api/sentinel/chat-requirements/prepare":
+                self.assertEqual(request.method, "POST")
+                body = json.loads(request.content)
+                self.assertTrue(body["p"].startswith("gAAAAAC"))
+                return httpx.Response(200, json={
+                    "prepare_token": "prepare_fixture",
+                    "proofofwork": {"required": True, "seed": "seed_fixture", "difficulty": "0f"},
+                    "turnstile": {"required": True, "dx": "unused"},
+                })
+            if path == "/backend-api/sentinel/chat-requirements/finalize":
+                body = json.loads(request.content)
+                self.assertEqual(body["prepare_token"], "prepare_fixture")
+                self.assertTrue(body["proof_token"].startswith("gAAAAAB"))
+                self.assertEqual(body["turnstile_token"], "")
+                return httpx.Response(200, json={"token": "requirements_fixture"})
+            if path == "/backend-api/f/conversation/prepare":
+                self.assertEqual(request.headers["openai-sentinel-chat-requirements-token"], "requirements_fixture")
+                self.assertTrue(request.headers["openai-sentinel-proof-token"].startswith("gAAAAAB"))
+                self.assertEqual(request.headers["chatgpt-account-id"], "acct_fixture")
+                body = json.loads(request.content)
+                self.assertEqual(body["system_hints"], ["picture_v2"])
+                self.assertEqual(body["partial_query"]["content"]["parts"], ["draw a blue circle"])
+                return httpx.Response(200, json={"conduit_token": "conduit_fixture"})
+            if path == "/backend-api/f/conversation":
+                self.assertEqual(request.headers["x-conduit-token"], "conduit_fixture")
+                self.assertEqual(request.headers["accept"], "text/event-stream")
+                body = json.loads(request.content)
+                self.assertEqual(body["messages"][0]["content"]["parts"], ["draw a blue circle"])
+                return httpx.Response(200, headers={"content-type": "text/event-stream", "x-request-id": "web_req_1"},
+                                      content=stream_body())
+            if path == f"/backend-api/files/{file_id}/download":
+                return httpx.Response(200, json={"download_url": "https://files.example.test/out.png"})
+            if request.url.host == "files.example.test" and path == "/out.png":
+                return httpx.Response(200, content=base64.b64decode(sample))
+            raise AssertionError((request.method, str(request.url)))
+
+        def web_client(proxy, timeout):
+            self.assertEqual(proxy, "http://localhost:1234")
+            return httpx.Client(transport=httpx.MockTransport(handler), timeout=timeout)
+
+        trace = {}
+        with patch.object(openai_web_image, "_web_client", side_effect=web_client), \
+             patch.object(openai_provider, "_sync_client", side_effect=AssertionError("must not use codex image api")):
+            encoded = openai_provider.generate_test_image(
+                self.credential, "draw a blue circle", "http://localhost:1234",
+                model="gpt-image-2", diagnostics=trace, plan_type="free",
+            )
+        self.assertEqual(encoded, sample)
+        self.assertEqual(trace["endpoint"], "/backend-api/f/conversation")
+        self.assertEqual(trace["upstream_status"], 200)
+        self.assertEqual(trace["request_id"], "web_req_1")
+        self.assertIn(("POST", "/backend-api/f/conversation"), calls)
+        self.assertNotIn(("/", "/backend-api/codex/images/generations"), calls)
+
+    def test_free_plan_web_image_errors_are_sanitized(self):
+        def handler(request):
+            return httpx.Response(403, json={"detail": "Forbidden", "message": "sk-secret prompt"})
+        with patch.object(openai_web_image, "_web_client",
+                          side_effect=lambda proxy, timeout: httpx.Client(transport=httpx.MockTransport(handler))):
+            with self.assertRaises(openai_provider.OpenAIError) as error:
+                openai_provider.generate_test_image(
+                    self.credential, "secret prompt", "http://localhost:1234", plan_type="free",
+                )
+        self.assertEqual((error.exception.status_code, error.exception.code), (403, "upstream_permission"))
+        self.assertNotIn("sk-secret", str(error.exception))
+        self.assertNotIn("secret prompt", str(error.exception))
 
     def test_seven_image_routes(self):
         self.assertEqual(len(openai_provider.IMAGE_TEST_MODELS), 7)

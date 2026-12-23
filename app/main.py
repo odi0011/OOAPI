@@ -939,18 +939,37 @@ def api_image_probe(account_id: int, body: ImageProbe,
     if (db.get_cooldown(account_id) or {}).get("until_ts", 0) > time.time() or body.model in db.active_model_holds(account_id):
         raise HTTPException(429, "账户或模型冷却中")
     start = time.monotonic()
-    details = {"model": body.model, "mode": "image", "endpoint": "/backend-api/codex/responses" if body.model == "gpt-image-1" else "/backend-api/codex/images/generations"}
+    profile = account.get("profile") or {}
+    plan_type = str(
+        profile.get("plan_type") or (account.get("credential") or {}).get("plan_type") or ""
+    ).strip().lower()
+    free_web = plan_type == "free"
+    details = {
+        "model": body.model, "mode": "image",
+        "endpoint": ("/backend-api/f/conversation" if free_web else
+                     "/backend-api/codex/responses" if body.model == "gpt-image-1" else
+                     "/backend-api/codex/images/generations"),
+    }
     try:
         if not chat._official_proxy(account):
             raise provider.OpenAIError("请先绑定代理节点", 503)
         fresh = chat.ensure_official_credential(account_id)
-        encoded = provider.generate_test_image(fresh["credential"], body.prompt.strip(), chat._official_proxy(fresh), model=body.model, diagnostics=details)
+        plan_type = str(
+            (fresh.get("profile") or {}).get("plan_type")
+            or (fresh.get("credential") or {}).get("plan_type") or plan_type
+        ).strip().lower()
+        encoded = provider.generate_test_image(
+            fresh["credential"], body.prompt.strip(), chat._official_proxy(fresh),
+            model=body.model, diagnostics=details, plan_type=plan_type,
+        )
     except (provider.OpenAIError, chat.ChatError) as exc:
         db.cool_on_error(account_id, body.model, exc)
         code = getattr(exc, "status_code", None) or getattr(exc, "details", {}).get("status_code", 502)
         db.insert_run(account_id, "image", "manual", "failed", "IMAGE_ERROR", str(exc),
                       dict(details, status_code=code), int((time.monotonic()-start)*1000))
         raise HTTPException(code, str(exc)) from None
+    with _balance_lock:
+        _balance_cache.pop(account_id, None)
     db.insert_run(account_id, "image", "manual", "success", "OK", "已生成图片",
                   details, int((time.monotonic()-start)*1000))
     return JSONResponse({"b64_json": encoded}, headers={"Cache-Control": "no-store"})

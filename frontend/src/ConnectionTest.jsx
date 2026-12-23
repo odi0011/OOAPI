@@ -78,6 +78,7 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
         method: 'POST', signal: controller.current.signal, body: { model, prompt: imagePrompt.trim() },
       });
       setImageResult(result);
+      onReload?.();
     } catch (e) {
       if (e.name !== 'AbortError') setImageResult({ error: e.message });
     } finally { setGenerating(false); }
