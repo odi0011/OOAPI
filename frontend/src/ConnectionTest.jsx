@@ -51,7 +51,12 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
   const [quality,setQuality] = useState('low');
   const free = account.profile?.plan_type?.toLowerCase() === 'free';
   const [aspect,setAspect] = useState(null);
-  const [imagePrompt, setImagePrompt] = useState('白色背景上的蓝色圆形');
+  const [imagePrompt, setImagePrompt] = useState('Cinematic shot of [百年孤独], deep midnight blue matte, glowing vibrant orange rim lighting, warm orange gradient background, minimalist composition, surreal atmosphere, high contrast duotone, soft shadows, smooth texture, subsurface scattering effect');
+  const [composition, setComposition] = useState('自动');
+  const [style, setStyle] = useState('自动');
+  const [attempt, setAttempt] = useState(0);
+  const submittedPrompt = [imagePrompt.trim(), free && composition !== '自动' && '画幅偏好：' + composition,
+    free && style !== '自动' && '风格偏好：' + style].filter(Boolean).join('\n');
   const [imageResult, setImageResult] = useState(null);
   const [generating, setGenerating] = useState(false);
   const controller = React.useRef(null);
@@ -75,14 +80,15 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
   const model = models.some((m) => m.id === choice) ? choice : models.find(m=>m.id===selected)?.id || models[0]?.id;
   const busy = !!stream || generating;
   const generate = async () => {
-    if (busy || !imagePrompt.trim()) return;
+    if (busy || submittedPrompt.length > 1000 || !imagePrompt.trim()) return;
     controller.current = new AbortController();
+    setAttempt(n => n + 1);
     setAspect(null);
     setGenerating(true);
     setImageResult(null);
     try {
       const result = await api(`/api/accounts/${account.id}/images/generations`, {
-        method: 'POST', signal: controller.current.signal, body: { model, prompt: imagePrompt.trim(), ...(!free && {size,quality}) },
+        method: 'POST', signal: controller.current.signal, body: { model, prompt: submittedPrompt, ...(!free && {size,quality}) },
       });
       const img = new window.Image();
       img.src = 'data:image/png;base64,' + result.b64_json;
@@ -106,7 +112,7 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
       <Button type="text" icon={<ReloadOutlined aria-hidden />} disabled={busy || loading || unsupported} onClick={refreshModels}>刷新模型</Button>
       {unsupported ? <Button onClick={() => setMode('regular')}>返回对话测试</Button> :
         <Button type="primary" loading={running || generating} icon={outcome ? <ReloadOutlined aria-hidden /> : <ThunderboltOutlined aria-hidden />}
-          disabled={!running && (busy || loading || (!error && (!model || !(isImage ? imagePrompt : input).trim())))}
+          disabled={!running && (busy || loading || (isImage && submittedPrompt.length > 1000) || (!error && (!model || !(isImage ? imagePrompt : input).trim())))}
           onClick={error ? refreshModels : isImage ? generate : () => onStart({ model, mode, prompt: input.trim(), protocol: compact ? protocol : undefined })}>
           {generating ? '生成中' : isImage && !error ? '生成图片' : running ? '测试中' : label}
         </Button>}
@@ -144,7 +150,16 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
           </Flex>}
         </div>
         {isImage ? <Flex vertical className="probe-field" gap={10}>
-          {free ? <Text type="secondary">网页自动选型 · 尺寸与画质由上游决定</Text> : <>
+          {free ? <>
+            <label>画幅偏好</label>
+            <Segmented block aria-label="画幅偏好" disabled={busy} value={composition}
+              options={['自动','方形 1:1','横向 3:2','竖向 2:3']}
+              onChange={v=>{setComposition(v);setImageResult(null)}} />
+            <label htmlFor="image-style">风格偏好</label>
+            <Select id="image-style" disabled={busy} value={style}
+              options={['自动','摄影','电影感','插画','水彩','油画','三维渲染'].map(value=>({value,label:value}))}
+              onChange={v=>{setStyle(v);setImageResult(null)}} />
+          </> : <>
             <label>图片尺寸</label>
             <Select aria-label="图片尺寸" disabled={busy} value={size} onChange={v=>{setSize(v);setImageResult(null)}}
               options={['1024x1024','1536x1024','1024x1536'].map(value=>({value,label:value.replace('x',' × ')}))}/>
@@ -154,7 +169,8 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
           </>}
           <label htmlFor="image-prompt">图片描述</label>
           <Input.TextArea id="image-prompt" value={imagePrompt} disabled={busy} maxLength={1000}
-            autoSize={{ minRows: 5, maxRows: 8 }} onChange={e => { setImagePrompt(e.target.value); setImageResult(null); }} />
+            rows={7} onChange={e => { setImagePrompt(e.target.value); setImageResult(null); }} />
+          {submittedPrompt.length > 1000 && <Text type="danger">含偏好共 {submittedPrompt.length} 字，最多 1000 字</Text>}
           {imageResult?.error && <Alert type="error" showIcon message={imageResult.error} />}
           {imageResult?.quote && <Text type="secondary">试算 · {imageResult.quote.amount_od == null ? '待核价' : imageResult.quote.amount_od + ' OD币'}</Text>}
         </Flex> : <>
@@ -172,10 +188,10 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
         </>}
         </div>
         {isImage && <div className="image-stage" aria-live="polite">
-          {generating || imageResult?.b64_json ? <GridReveal className="probe-grid" alt="生图测试结果"
-            estimatedDuration={30000} aspect={aspect || 1} style={{maxWidth:460*(aspect || 1)}}
+          <GridReveal key={attempt} className="probe-grid" alt="生图测试结果"
+            aspect={aspect || 1} style={{width:'min(100%, ' + (100*(aspect || 1)) + 'cqh)'}}
             src={imageResult?.b64_json ? 'data:image/png;base64,'+imageResult.b64_json : null} />
-            : <Flex vertical align="center" gap={10}><PictureOutlined style={{fontSize:32}}/>图片预览</Flex>}
+
           {imageResult?.b64_json && <a download="preview.png" href={'data:image/png;base64,'+imageResult.b64_json}>下载原图</a>}
         </div>}
         </div>

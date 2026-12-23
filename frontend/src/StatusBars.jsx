@@ -39,9 +39,9 @@ function RunTip({ run, app, catalog, icons }) {
   if (!run) return <Typography.Text type="secondary">无记录</Typography.Text>;
   return <Flex vertical gap={8} className="run-tip" role="region" aria-label="测试摘要">
     {run.preview && <img className="run-preview" key={run.id} src={run.preview} alt="生图测试结果" onError={e=>{e.currentTarget.hidden=true}} />}
-    <Flex align="center" className={`run-tip-result is-${tone(run)}`}>
+    {!(run.kind === 'image' && run.status === 'success') && <Flex align="center" className={`run-tip-result is-${tone(run)}`}>
       <span className="run-tip-result-text">{resultText(run)}</span>
-    </Flex>
+    </Flex>}
     <Flex vertical gap={4} className="run-tip-meta">
       {[
         ['模型', <ModelValue key="m" {...{ app, catalog, icons }} modelKey={run.model} />],
