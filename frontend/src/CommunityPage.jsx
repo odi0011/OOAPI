@@ -3,6 +3,7 @@ import useCommunityClock from './useCommunityClock';
 import { finalFrameKey, afterFinalFrame, personalResult } from './communitySettlement.mjs';
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {Modal} from 'antd';
+import {Lock} from 'lucide-react';
 import {communityRequest as api} from './communityRequest';
 import {measureDealtHand,animateDealtHand} from './communityDealMotion';
 import {card,cardSpeech,publicCardGroup} from './communityCards.mjs';
@@ -113,7 +114,15 @@ export default function CommunityPage({user,visible=true,onWindowOwner}){
    }catch(e){if(mounted.current){if(e.uncertain)feed.markStale(e.message);say(e.status===409?'座位发生变化，请重新确认。':e.message)}}
    finally{lock.current=false;if(mounted.current){setPending('');feed.refresh()}}
  }
- return <SiteUser.Provider value={user}>{visible&&<CommunityLobby data={feed.value} err={feed.error} user={user} retry={feed.refresh} busy={pending} act={action} view={view} notice={notice} rules={()=>showInfo(true)}/>}
- <Modal title="斗地主玩法" open={visible&&info} onCancel={()=>showInfo(false)} footer={null} className="odc-community-rules"><p><b>入座与等待</b>　先到先入座，满桌可排队。每局结束后休息 20 秒，再按队列开放下一局。系统补位会明确标记，不算作真人。</p><p><b>对局</b>　一位地主对两位农民，先出完牌的一方获胜。关闭窗口不等于离座；暂离可在牌桌开启托管。</p><p><b>计分</b>　按本局倍率记分，不使用账户 OD 币。</p></Modal>
- {game&&<Table key={game} id={game} onMini={setMini} wake={wake} visible={visible} close={()=>{onWindowOwner?.(null);open(null);setMini(false);feed.refresh();requestAnimationFrame(()=>(opener.current?.isConnected?opener.current:document.querySelector('main h1[tabindex="-1"]'))?.focus())}} onUpdate={feed.refresh}/>}</SiteUser.Provider>
+ return <SiteUser.Provider value={user}>{visible&&<div className="community-locked-shell">
+ <div className="community-locked-underlay" aria-hidden="true" ref={(el) => { if (el) el.inert = true; }}>
+   <CommunityLobby data={feed.value} err={feed.error} user={user} retry={()=>{}} busy="" act={()=>{}} view={()=>{}} notice="" rules={()=>{}}/>
+ </div>
+ <div className="community-locked-mask" role="status" aria-live="polite">
+   <div className="community-locked-center">
+     <span className="community-locked-icon" aria-hidden="true"><Lock size={28} strokeWidth={1.75} /></span>
+     <p className="community-locked-text">正在开发中...</p>
+   </div>
+ </div>
+ </div>}</SiteUser.Provider>
 }
