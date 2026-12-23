@@ -133,7 +133,37 @@ IMAGE_TEST_MODELS = {
 }
 
 
-def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL):
+def _image_error(data, trace, status=502):
+    import re
+    if not isinstance(data, dict):
+        data = {}
+    error = data.get("error") or data.get("detail") or data
+    if isinstance(error, str):
+        error = {"message": error}
+    if not isinstance(error, dict):
+        error = {}
+    for key in ("code", "type", "param"):
+        value = error.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_.]{0,60}", value):
+            trace["upstream_" + key] = value
+    message = error.get("message")
+    # Only retain known diagnostic templates. Other errors may echo the prompt or secrets.
+    if isinstance(message, str) and re.fullmatch(
+            r"Forbidden|Unauthorized|Not Found|Access denied|Too Many Requests|"
+            r"Tool choice \x27image_generation\x27 not found in \x27tools\x27 parameter[.]?|"
+            r"Country, region, or territory not supported", message, re.I):
+        trace["upstream_message"] = message
+    kind = {401: "upstream_auth", 403: "upstream_permission", 429: "upstream_throttled"}.get(status, "upstream_error")
+    if status == 429 and trace.get("upstream_code") == "insufficient_quota":
+        kind = "upstream_quota"
+    reason = trace.get("upstream_message") or trace.get("upstream_code") or "未提供可安全展示的原因"
+    rid = trace.get("request_id") or trace.get("cf_ray")
+    raise OpenAIError(f"生图失败（HTTP {status}）{reason}" + (f" · {rid}" if rid else ""), status, kind)
+
+
+def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, diagnostics=None):
+    import re
+    trace = diagnostics if diagnostics is not None else {}
     if model not in IMAGE_TEST_MODELS:
         raise OpenAIError("未知的生图测试型号", 400)
     import base64
@@ -156,8 +186,19 @@ def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL):
         with _sync_client(120, proxy) as client:
             with client.stream("POST", CHATGPT_ORIGIN + path,
                                headers=_headers(credential, bridge), json=body) as response:
-                if response.status_code == 403:
-                    raise OpenAIError("上游拒绝此账户的生图请求（HTTP 403）", 403, "upstream_permission")
+                trace["upstream_status"] = response.status_code
+                for header, key in (("x-request-id", "request_id"), ("openai-request-id", "request_id"),
+                                    ("request-id", "request_id"), ("cf-ray", "cf_ray")):
+                    value = response.headers.get(header, "")
+                    if re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+                        trace.setdefault(key, value)
+                if response.status_code >= 400:
+                    raw = next(response.iter_bytes(chunk_size=8192), b"")
+                    try:
+                        data = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        data = {}
+                    _image_error(data, trace, response.status_code)
                 _status(response)
                 raw = bytearray()
                 for chunk in response.iter_bytes():
@@ -175,7 +216,7 @@ def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL):
                     continue
                 event = json.loads(line[5:])
                 if event.get("type") in ("error", "response.failed", "response.incomplete"):
-                    raise OpenAIError("上游生图未完成")
+                    _image_error(event.get("response") or event, trace)
                 if event.get("type") == "response.completed":
                     completed = True
                     items = event["response"].get("output", [])
@@ -189,7 +230,10 @@ def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL):
             if not completed or not encoded:
                 raise OpenAIError("上游未返回完整的生图结果")
         else:
-            encoded = json.loads(raw)["data"][0]["b64_json"]
+            payload = json.loads(raw)
+            if isinstance(payload, dict) and payload.get("error"):
+                _image_error(payload, trace)
+            encoded = payload["data"][0]["b64_json"]
         png = base64.b64decode(encoded, validate=True)
         if not png.startswith(b"\x89PNG\r\n\x1a\n") or not png.endswith(b"IEND\xaeB\x60\x82"):
             raise ValueError

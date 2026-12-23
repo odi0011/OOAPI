@@ -944,7 +944,7 @@ def api_image_probe(account_id: int, body: ImageProbe,
         if not chat._official_proxy(account):
             raise provider.OpenAIError("请先绑定代理节点", 503)
         fresh = chat.ensure_official_credential(account_id)
-        encoded = provider.generate_test_image(fresh["credential"], body.prompt.strip(), chat._official_proxy(fresh), model=body.model)
+        encoded = provider.generate_test_image(fresh["credential"], body.prompt.strip(), chat._official_proxy(fresh), model=body.model, diagnostics=details)
     except (provider.OpenAIError, chat.ChatError) as exc:
         db.cool_on_error(account_id, body.model, exc)
         code = getattr(exc, "status_code", None) or getattr(exc, "details", {}).get("status_code", 502)

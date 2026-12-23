@@ -914,6 +914,19 @@ class ImageProbeTest(unittest.TestCase):
                     openai_provider.generate_test_image(self.credential,"test","http://localhost:1234")
                 self.assertEqual(error.exception.status_code,expected)
 
+    def test_image_trace(self):
+        for detail in ("Forbidden", "echo sk-secret test prompt"):
+            trace = {}
+            def handler(request):
+                return httpx.Response(403, json={"detail": detail}, headers={"x-request-id":"req_123","cf-ray":"abc-DFW"})
+            with patch.object(openai_provider, "_sync_client", return_value=httpx.Client(transport=httpx.MockTransport(handler))):
+                with self.assertRaises(openai_provider.OpenAIError) as exc:
+                    openai_provider.generate_test_image(self.credential, "test prompt", "http://localhost:1234", diagnostics=trace)
+                self.assertEqual(trace["request_id"], "req_123")
+                self.assertEqual(trace["cf_ray"], "abc-DFW")
+                self.assertEqual(trace.get("upstream_message"), "Forbidden" if detail=="Forbidden" else None)
+                self.assertNotIn("secret", str(trace)+str(exc.exception))
+
     def test_no_direct_image(self):
         with patch.object(openai_provider,"_sync_client") as client:
             with self.assertRaises(openai_provider.OpenAIError):
