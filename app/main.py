@@ -752,7 +752,12 @@ def api_account_models(
         snapshot = chat.cached_official_catalog(account_id, include_hidden=True)
         if snapshot:
             hidden = [row for row in snapshot[1] if row.get("upstream_hidden")]
-    return {"models": models, "hidden_models": hidden, "selected": selected, "key_multiplier": account.get("key_multiplier"),
+    images = []
+    if account["app"] == db.OPENAI_APP and profile.get("official_auth_mode") == "chatgpt_oauth":
+        from .openai_provider import IMAGE_TEST_MODEL
+        images = [{"id": IMAGE_TEST_MODEL, "name": "GPT-Image-2", "kind": "image"}]
+        hidden = [row for row in hidden if row["id"] != IMAGE_TEST_MODEL]
+    return {"models": models, "hidden_models": hidden, "image_models": images, "selected": selected, "key_multiplier": account.get("key_multiplier"),
             "key_bound": account.get("key_bound")}
 
 
@@ -914,6 +919,43 @@ def api_account_select_model(
     return {"account": db.get_account(account_id)}
 
 
+class ImageProbe(BaseModel):
+    model: str
+    prompt: str = Field(min_length=1, max_length=1000)
+
+
+@app.post("/api/accounts/{account_id}/images/generations", dependencies=[Depends(_account_access)])
+def api_image_probe(account_id: int, body: ImageProbe,
+                    _user=Depends(auth.require_permission("accounts:execute"))):
+    from . import openai_provider as provider
+    if _user.get("role") != "superadmin":
+        raise HTTPException(403, "仅超管可测试官方生图")
+    account = db.get_account_secret(account_id)
+    if not account:
+        raise HTTPException(404, "账户不存在")
+    if (account["app"] != db.OPENAI_APP or account["credential"].get("auth_mode") != "chatgpt_oauth"
+            or body.model != provider.IMAGE_TEST_MODEL or not body.prompt.strip()):
+        raise HTTPException(400, "生图账户、模型或提示词无效")
+    if (db.get_cooldown(account_id) or {}).get("until_ts", 0) > time.time() or body.model in db.active_model_holds(account_id):
+        raise HTTPException(429, "账户或模型冷却中")
+    start = time.monotonic()
+    details = {"model": body.model, "mode": "image", "endpoint": "/backend-api/codex/images/generations"}
+    try:
+        if not chat._official_proxy(account):
+            raise provider.OpenAIError("请先绑定代理节点", 503)
+        fresh = chat.ensure_official_credential(account_id)
+        encoded = provider.generate_test_image(fresh["credential"], body.prompt.strip(), chat._official_proxy(fresh))
+    except (provider.OpenAIError, chat.ChatError) as exc:
+        db.cool_on_error(account_id, body.model, exc)
+        code = getattr(exc, "status_code", None) or getattr(exc, "details", {}).get("status_code", 502)
+        db.insert_run(account_id, "image", "manual", "failed", "IMAGE_ERROR", str(exc),
+                      dict(details, status_code=code), int((time.monotonic()-start)*1000))
+        raise HTTPException(code, str(exc)) from None
+    db.insert_run(account_id, "image", "manual", "success", "OK", "已生成图片",
+                  details, int((time.monotonic()-start)*1000))
+    return JSONResponse({"b64_json": encoded}, headers={"Cache-Control": "no-store"})
+
+
 def _chat_sse(account_id: int, body: ChatBody):
     secret = db.get_account_secret(account_id)
     if secret is None:
@@ -949,6 +991,8 @@ def _chat_sse(account_id: int, body: ChatBody):
             model = next((m["id"] for m in models if m["id"] not in holds), None)
             if not model:
                 raise chat.ChatError("该账户没有可用模型")
+        if app_id == db.OPENAI_APP and model.lower().startswith("gpt-image-"):
+            raise chat.ChatError("请使用独立的生图测试入口")
         if model in holds:
             raise chat.ChatError("该模型正在冷却", result="COOLDOWN")
         if relay_compact:

@@ -862,3 +862,32 @@ class HiddenCatalogTest(unittest.TestCase):
             self.assertNotIn("credit_balance", values)
             self.assertEqual(values["windows"], [{"seconds":18000,"remaining":0},
                               {"seconds":604800,"remaining":97.5,"reset_at":1800000000}])
+
+
+class ImageProbeTest(unittest.TestCase):
+    credential = {"auth_mode":"chatgpt_oauth","access_token":"at-fixture","account_id":"acct_fixture"}
+
+    def test_image_transport(self):
+        import base64
+        sample = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        def handler(req):
+            self.assertEqual(req.url.path, "/backend-api/codex/images/generations")
+            self.assertEqual(json.loads(req.content)["model"],"gpt-image-2")
+            return httpx.Response(200,json={"data":[{"b64_json":sample}]})
+        with patch.object(openai_provider,"_sync_client",return_value=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+            self.assertEqual(openai_provider.generate_test_image(self.credential,"test","http://localhost:1234"),sample)
+            client.assert_called_once_with(120,"http://localhost:1234")
+
+    def test_reject_text_and_forbidden(self):
+        for status, expected in [(200,502),(403,403)]:
+            with patch.object(openai_provider,"_sync_client",return_value=httpx.Client(
+                    transport=httpx.MockTransport(lambda req:httpx.Response(status,text="not a picture")))):
+                with self.assertRaises(openai_provider.OpenAIError) as error:
+                    openai_provider.generate_test_image(self.credential,"test","http://localhost:1234")
+                self.assertEqual(error.exception.status_code,expected)
+
+    def test_no_direct_image(self):
+        with patch.object(openai_provider,"_sync_client") as client:
+            with self.assertRaises(openai_provider.OpenAIError):
+                openai_provider.generate_test_image(self.credential,"test",None)
+            client.assert_not_called()

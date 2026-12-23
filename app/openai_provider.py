@@ -119,6 +119,41 @@ def _json_obj(resp):
     return data
 
 
+IMAGE_TEST_MODEL = "gpt-image-2"
+
+
+def generate_test_image(credential, prompt, proxy):
+    import base64
+    if not proxy:
+        raise OpenAIError("生图测试需要绑定有效代理", 503, "proxy_unavailable")
+    if _auth_mode(credential) != "chatgpt_oauth":
+        raise OpenAIError("请选择 ChatGPT 订阅账户", 400)
+    try:
+        with _sync_client(120, proxy) as client:
+            with client.stream("POST", CHATGPT_ORIGIN + "/images/generations",
+                               headers=_headers(credential),
+                               json={"model": IMAGE_TEST_MODEL, "prompt": prompt, "size": "1024x1024",
+                                     "quality": "low", "output_format": "png"}) as response:
+                if response.status_code == 403:
+                    raise OpenAIError("上游拒绝此账户的生图请求（HTTP 403）", 403, "upstream_permission")
+                _status(response)
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(raw) + len(chunk) > 28 * 1024 * 1024:
+                        raise OpenAIError("图片响应过大")
+                    raw.extend(chunk)
+    except httpx.HTTPError:
+        raise OpenAIError("生图代理链路请求失败", 502) from None
+    try:
+        encoded = json.loads(raw)["data"][0]["b64_json"]
+        png = base64.b64decode(encoded, validate=True)
+        if not png.startswith(b"\x89PNG\r\n\x1a\n") or not png.endswith(b"IEND\xaeB\x60\x82"):
+            raise ValueError
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise OpenAIError("上游未返回有效的 PNG 图片") from None
+    return encoded
+
+
 def _excluded_subscription_model(model_id):
     lowered = model_id.strip().lower()
     if lowered.startswith("codex-auto-"):
