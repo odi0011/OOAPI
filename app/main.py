@@ -754,9 +754,9 @@ def api_account_models(
             hidden = [row for row in snapshot[1] if row.get("upstream_hidden")]
     images = []
     if account["app"] == db.OPENAI_APP and profile.get("official_auth_mode") == "chatgpt_oauth":
-        from .openai_provider import IMAGE_TEST_MODEL
-        images = [{"id": IMAGE_TEST_MODEL, "name": "GPT-Image-2", "kind": "image"}]
-        hidden = [row for row in hidden if row["id"] != IMAGE_TEST_MODEL]
+        from .openai_provider import IMAGE_TEST_MODELS
+        images = [{"id": mid, "name": name, "kind": "image"} for mid, name in IMAGE_TEST_MODELS.items()]
+        hidden = [row for row in hidden if row["id"] not in IMAGE_TEST_MODELS]
     return {"models": models, "hidden_models": hidden, "image_models": images, "selected": selected, "key_multiplier": account.get("key_multiplier"),
             "key_bound": account.get("key_bound")}
 
@@ -934,17 +934,17 @@ def api_image_probe(account_id: int, body: ImageProbe,
     if not account:
         raise HTTPException(404, "账户不存在")
     if (account["app"] != db.OPENAI_APP or account["credential"].get("auth_mode") != "chatgpt_oauth"
-            or body.model != provider.IMAGE_TEST_MODEL or not body.prompt.strip()):
+            or body.model not in provider.IMAGE_TEST_MODELS or not body.prompt.strip()):
         raise HTTPException(400, "生图账户、模型或提示词无效")
     if (db.get_cooldown(account_id) or {}).get("until_ts", 0) > time.time() or body.model in db.active_model_holds(account_id):
         raise HTTPException(429, "账户或模型冷却中")
     start = time.monotonic()
-    details = {"model": body.model, "mode": "image", "endpoint": "/backend-api/codex/images/generations"}
+    details = {"model": body.model, "mode": "image", "endpoint": "/backend-api/codex/responses" if body.model == "gpt-image-1" else "/backend-api/codex/images/generations"}
     try:
         if not chat._official_proxy(account):
             raise provider.OpenAIError("请先绑定代理节点", 503)
         fresh = chat.ensure_official_credential(account_id)
-        encoded = provider.generate_test_image(fresh["credential"], body.prompt.strip(), chat._official_proxy(fresh))
+        encoded = provider.generate_test_image(fresh["credential"], body.prompt.strip(), chat._official_proxy(fresh), model=body.model)
     except (provider.OpenAIError, chat.ChatError) as exc:
         db.cool_on_error(account_id, body.model, exc)
         code = getattr(exc, "status_code", None) or getattr(exc, "details", {}).get("status_code", 502)

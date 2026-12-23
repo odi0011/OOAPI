@@ -891,3 +891,20 @@ class ImageProbeTest(unittest.TestCase):
             with self.assertRaises(openai_provider.OpenAIError):
                 openai_provider.generate_test_image(self.credential,"test",None)
             client.assert_not_called()
+
+    def test_seven_image_routes(self):
+        self.assertEqual(len(openai_provider.IMAGE_TEST_MODELS), 7)
+        for model in openai_provider.IMAGE_TEST_MODELS:
+            def handler(request):
+                data = json.loads(request.content)
+                if model == "gpt-image-1":
+                    self.assertTrue(request.url.path.endswith("/responses"))
+                    self.assertEqual(data["tools"][0]["model"], model)
+                    return httpx.Response(200,content=b'data: {"type":"response.completed","response":{"output":[]}}')
+                self.assertTrue(request.url.path.endswith("/images/generations"))
+                self.assertEqual(data["model"],model)
+                return httpx.Response(403)
+            with patch.object(openai_provider,"_sync_client",return_value=httpx.Client(transport=httpx.MockTransport(handler))):
+                with self.assertRaises(openai_provider.OpenAIError) as error:
+                    openai_provider.generate_test_image(self.credential,"test","http://localhost:1234",model)
+                self.assertEqual(error.exception.status_code,502 if model=="gpt-image-1" else 403)

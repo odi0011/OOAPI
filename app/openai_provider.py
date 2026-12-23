@@ -122,34 +122,78 @@ def _json_obj(resp):
 IMAGE_TEST_MODEL = "gpt-image-2"
 
 
-def generate_test_image(credential, prompt, proxy):
+IMAGE_TEST_MODELS = {
+    "gpt-image-1": "GPT Image 1",
+    "gpt-image-1.5": "GPT Image 1.5",
+    "gpt-image-2": "GPT Image 2",
+    "gpt-image-2.5-flare": "GPT Image 2.5 Flare",
+    "gpt-image-2.5-sunburst": "GPT Image 2.5 Sunburst",
+    "gpt-image-2.6-flare": "GPT Image 2.6 Flare",
+    "gpt-image-2.6-sunburst": "GPT Image 2.6 Sunburst",
+}
+
+
+def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL):
+    if model not in IMAGE_TEST_MODELS:
+        raise OpenAIError("未知的生图测试型号", 400)
     import base64
     if not proxy:
         raise OpenAIError("生图测试需要绑定有效代理", 503, "proxy_unavailable")
     if _auth_mode(credential) != "chatgpt_oauth":
         raise OpenAIError("请选择 ChatGPT 订阅账户", 400)
+    bridge = model == "gpt-image-1"
+    path = "/responses" if bridge else "/images/generations"
+    options = {"model": model, "size": "1024x1024", "quality": "low", "output_format": "png"}
+    body = {**options, "prompt": prompt}
+    if bridge:
+        body = {"model": "gpt-5.6-luna", "store": False, "stream": True,
+                "instructions": "Use the image generation tool with the exact user prompt.",
+                "input": [{"type": "message", "role": "user",
+                           "content": [{"type": "input_text", "text": prompt}]}],
+                "tools": [{"type": "image_generation", "action": "generate", **options}],
+                "tool_choice": {"type": "image_generation"}}
     try:
         with _sync_client(120, proxy) as client:
-            with client.stream("POST", CHATGPT_ORIGIN + "/images/generations",
-                               headers=_headers(credential),
-                               json={"model": IMAGE_TEST_MODEL, "prompt": prompt, "size": "1024x1024",
-                                     "quality": "low", "output_format": "png"}) as response:
+            with client.stream("POST", CHATGPT_ORIGIN + path,
+                               headers=_headers(credential, bridge), json=body) as response:
                 if response.status_code == 403:
                     raise OpenAIError("上游拒绝此账户的生图请求（HTTP 403）", 403, "upstream_permission")
                 _status(response)
                 raw = bytearray()
                 for chunk in response.iter_bytes():
-                    if len(raw) + len(chunk) > 28 * 1024 * 1024:
+                    if len(raw) + len(chunk) > (64 if bridge else 28) * 1024 * 1024:
                         raise OpenAIError("图片响应过大")
                     raw.extend(chunk)
     except httpx.HTTPError:
         raise OpenAIError("生图代理链路请求失败", 502) from None
     try:
-        encoded = json.loads(raw)["data"][0]["b64_json"]
+        if bridge:
+            encoded = None
+            completed = False
+            for line in raw.splitlines():
+                if not line.startswith(b"data:") or line[5:].strip() in (b"", b"[DONE]"):
+                    continue
+                event = json.loads(line[5:])
+                if event.get("type") in ("error", "response.failed", "response.incomplete"):
+                    raise OpenAIError("上游生图未完成")
+                if event.get("type") == "response.completed":
+                    completed = True
+                    items = event["response"].get("output", [])
+                elif event.get("type") == "response.output_item.done":
+                    items = [event["item"]]
+                else:
+                    continue
+                for item in items:
+                    if item.get("type") == "image_generation_call" and item.get("result"):
+                        encoded = item["result"]
+            if not completed or not encoded:
+                raise OpenAIError("上游未返回完整的生图结果")
+        else:
+            encoded = json.loads(raw)["data"][0]["b64_json"]
         png = base64.b64decode(encoded, validate=True)
         if not png.startswith(b"\x89PNG\r\n\x1a\n") or not png.endswith(b"IEND\xaeB\x60\x82"):
             raise ValueError
-    except (KeyError, IndexError, TypeError, ValueError):
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         raise OpenAIError("上游未返回有效的 PNG 图片") from None
     return encoded
 
