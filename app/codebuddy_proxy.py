@@ -4,6 +4,26 @@ from urllib.parse import urlsplit
 import socket
 import ssl
 import httpx
+import certifi
+
+HOST = "www.codebuddy.ai"
+# Published CNAME. Resolve only at the configured proxy, never pin an edge IP.
+EDGE = "www.codebuddy.ai.eo.dnse2.com"
+
+
+class _OriginTLS(ssl.SSLContext):
+    # httpcore normally derives TLS identity from the CONNECT authority.
+    # Only this dedicated pool dials the DNS alias, always verify the origin.
+    def wrap_socket(self, sock, *, server_hostname=None, **kwargs):
+        if server_hostname != EDGE:
+            raise ssl.SSLError("unexpected CodeBuddy tunnel destination")
+        return super().wrap_socket(sock, server_hostname=HOST, **kwargs)
+
+    def wrap_bio(self, incoming, outgoing, *, server_hostname=None, **kwargs):
+        if server_hostname != EDGE:
+            raise ssl.SSLError("unexpected CodeBuddy tunnel destination")
+        return super().wrap_bio(incoming, outgoing, server_hostname=HOST, **kwargs)
+
 
 
 def failure(exc, proxy):
@@ -26,7 +46,11 @@ def failure(exc, proxy):
 
 @lru_cache(maxsize=8)
 def _pool(proxy):
-    return httpx.HTTPTransport(proxy=proxy, trust_env=False,
+    if not proxy:
+        raise ValueError("CodeBuddy requires a proxy")
+    context = _OriginTLS(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cafile=certifi.where())
+    return httpx.HTTPTransport(proxy=proxy, trust_env=False, verify=context,
         limits=httpx.Limits(max_connections=48, max_keepalive_connections=8, keepalive_expiry=45))
 
 
@@ -36,6 +60,12 @@ class _Shared(httpx.BaseTransport):
         self.pool = _pool(proxy)
 
     def handle_request(self, request):
+        if request.url.host != HOST or request.url.scheme != "https" or request.url.port not in (None, 443):
+            raise httpx.ConnectError("unexpected CodeBuddy origin", request=request)
+        # Leave the original URL, HTTP Host, body and authentication unchanged.
+        request = httpx.Request(request.method, request.url, headers=request.headers,
+                                stream=request.stream, extensions=request.extensions)
+        request.url = request.url.copy_with(host=EDGE)
         try:
             return self.pool.handle_request(request)
         except (httpx.ConnectTimeout, httpx.ConnectError) as exc:

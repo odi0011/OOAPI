@@ -21,7 +21,7 @@ def check(account_id):
                 connected = True
 
         try:
-            with httpx.Client(proxy=proxy, trust_env=False, timeout=8) as client:
+            with httpx.Client(proxy=proxy, trust_env=False, timeout=8, mounts=codebuddy_proxy.mounts(url, proxy)) as client:
                 with client.stream("GET", url, extensions={"trace":trace}) as response:
                     print(url, "HTTP", response.status_code)
         except httpx.HTTPError as exc:
