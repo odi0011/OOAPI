@@ -1379,7 +1379,30 @@ def update_account(
 def delete_account(account_id: int) -> bool:
     with db() as conn:
         cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-        return cur.rowcount > 0
+        deleted = cur.rowcount > 0
+    if deleted:
+        prune_test_images(account_id)
+    return deleted
+
+
+def test_image_path(account_id, run_id):
+    return DATA_DIR / "test-images" / str(int(account_id)) / f"{int(run_id)}.png"
+
+
+def prune_test_images(account_id):
+    directory = test_image_path(account_id, 0).parent
+    if not directory.is_dir():
+        return
+    # List first so concurrent, later inserts cannot be mistaken for expired images.
+    files = list(directory.glob("*.png"))
+    with db() as conn:
+        keep = {str(row[0]) for row in conn.execute(
+            "SELECT id FROM runs WHERE account_id=? AND kind IN ('chat','image') "
+            "AND EXISTS(SELECT 1 FROM accounts WHERE id=?) ORDER BY id DESC LIMIT 60",
+            (account_id, account_id))}
+    for file in files:
+        if file.stem.isdigit() and file.stem not in keep:
+            file.unlink(missing_ok=True)
 
 
 def insert_run(
@@ -1391,6 +1414,7 @@ def insert_run(
     message: str,
     details: dict[str, Any],
     duration_ms: int,
+    *, image_png: bytes | None = None,
 ) -> dict[str, Any]:
     created_at = now_str()
     with db() as conn:
@@ -1410,7 +1434,23 @@ def insert_run(
             ),
         )
         row = conn.execute("SELECT * FROM runs WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return row_to_run(row)
+        result_row = row_to_run(row)
+    if kind in ("chat", "image"):
+        try:
+            if image_png and kind == "image" and status == "success":
+                path = test_image_path(account_id, result_row["id"])
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                tmp = path.with_suffix(".part")
+                try:
+                    tmp.write_bytes(image_png)
+                    tmp.replace(path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            prune_test_images(account_id)
+        except (OSError, sqlite3.Error):
+            import logging
+            logging.getLogger(__name__).exception("Preview storage failed for run %s", result_row["id"])
+    return result_row
 
 
 def list_runs(account_id: int | None = None, limit: int = 30) -> list[dict[str, Any]]:
@@ -1452,10 +1492,10 @@ def scheduling_accounts() -> list[dict[str, Any]]:
 
 
 def recent_runs(account_ids: list[int], limit: int = 60) -> dict[int, list[dict[str, Any]]]:
-    """Recent dialogue-test results only; check-in and status checks are excluded."""
+    """Recent dialogue and image tests; check-in and status checks are excluded."""
     with db() as conn:
         return {aid: [row_to_run(row) for row in conn.execute(
-            "SELECT * FROM runs WHERE account_id = ? AND kind = 'chat' ORDER BY id DESC LIMIT ?",
+            "SELECT * FROM runs WHERE account_id = ? AND kind IN ('chat','image') ORDER BY id DESC LIMIT ?",
             (aid, limit),
         )][::-1] for aid in account_ids}
 

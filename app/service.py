@@ -152,6 +152,8 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
     account_id = secret["id"]
     prompt = rule.get("prompt") or settings["chat_prompt"]
     model = rule.get("model") or secret["profile"].get("selected_model")
+    if model and model.lower().split("/")[-1].startswith("gpt-image-"):
+        model = None
     details = {"prompt": prompt, "model": model, "mode": "regular"}
     try:
         holds = db.active_model_holds(account_id)
@@ -161,6 +163,8 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
         if not model:
             rows = chat.fetch_models_for_account(account_id)
             model = next((row["id"] for row in rows if row["id"] not in holds
+                          and row.get("kind") != "image"
+                          and not row["id"].lower().split("/")[-1].startswith("gpt-image-")
                           and (secret["app"] != db.OPENAI_APP or
                                not row["id"].lower().startswith(("gpt-image-", "dot")))), None)
             if not model:

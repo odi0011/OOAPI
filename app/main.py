@@ -919,6 +919,24 @@ def api_account_select_model(
     return {"account": db.get_account(account_id)}
 
 
+@app.get("/api/test-images/{account_id}/{run_id}")
+def test_image_preview(account_id: int, run_id: int,
+                       _user=Depends(auth.require_permission("accounts:read"))):
+    path = db.test_image_path(account_id, run_id)
+    with db.db() as conn:
+        visible = conn.execute(
+            "SELECT 1 FROM accounts WHERE id=? AND pending_by IS NULL AND ? IN "
+            "(SELECT id FROM runs WHERE account_id=? AND kind IN ('chat','image') ORDER BY id DESC LIMIT 60)",
+            (account_id, run_id, account_id)).fetchone()
+    if not visible:
+        raise HTTPException(404)
+    try:
+        return Response(path.read_bytes(), media_type="image/png",
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+    except FileNotFoundError:
+        raise HTTPException(404) from None
+
+
 class ImageProbe(BaseModel):
     model: str
     prompt: str = Field(min_length=1, max_length=1000)
@@ -970,8 +988,9 @@ def api_image_probe(account_id: int, body: ImageProbe,
         raise HTTPException(code, str(exc)) from None
     with _balance_lock:
         _balance_cache.pop(account_id, None)
+    import base64
     db.insert_run(account_id, "image", "manual", "success", "OK", "已生成图片",
-                  details, int((time.monotonic()-start)*1000))
+                  details, int((time.monotonic()-start)*1000), image_png=base64.b64decode(encoded))
     return JSONResponse({"b64_json": encoded}, headers={"Cache-Control": "no-store"})
 
 
@@ -1958,6 +1977,9 @@ def _status_entry(run: dict[str, Any]) -> dict[str, Any]:
     details = run["details"]
     metrics = details.get("metrics") or {}
     return {
+        "preview": (f"/api/test-images/{run['account_id']}/{run['id']}"
+                    if run["kind"] == "image" and run["status"] == "success"
+                    and db.test_image_path(run["account_id"], run["id"]).is_file() else None),
         "id": run["id"], "kind": run["kind"], "trigger": run["trigger"], "status": run["status"],
         "time": run["created_at"], "message": run["message"][:300],
         "response": str(details.get("response") or "")[:400], "duration_ms": run["duration_ms"],

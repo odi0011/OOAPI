@@ -71,6 +71,25 @@ class SyncChunks(httpx.SyncByteStream):
 
 
 class SubscriptionAPI(unittest.TestCase):
+    def test_preview_window(self):
+        aid = db.create_account("workbuddy", "sample", {}, {})
+        def insert(kind):
+            return db.insert_run(aid, kind, "manual", "success", "OK", "ok", {}, 1,
+                                 image_png=b"sample" if kind=="image" else None)
+        first = insert("image")
+        insert("checkin")
+        for _ in range(59):
+            insert("chat")
+        self.assertEqual(db.recent_runs([aid])[aid][0]["id"], first["id"])
+        self.assertTrue(main._status_entry(first)["preview"])
+        self.assertEqual(main.test_image_preview(aid, first["id"], self.user).body, b"sample")
+        insert("chat")
+        self.assertFalse(db.test_image_path(aid, first["id"]).exists())
+        self.assertEqual(len(db.recent_runs([aid])[aid]), 60)
+        last = insert("image")
+        db.delete_account(aid)
+        self.assertFalse(db.test_image_path(aid, last["id"]).exists())
+
     def setUp(self):
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.multiple(db, DATA_DIR=scratch, DB_PATH=scratch / "panel.db"))
