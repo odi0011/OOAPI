@@ -569,7 +569,7 @@ def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
             "priority": m["priority"],
             "enabled": bool(m["enabled"]),
             "model_routes": registry.public_routes(json.loads(m['model_routes'])),
-            "_dots_enabled": bool(isinstance(profile, dict) and profile.get("dots_enabled") is True),
+            "_dots_enabled": bool(isinstance(profile, dict) and profile.get("official_auth_mode") == "chatgpt_oauth" and profile.get("dots_enabled") is True),
         })
     user_ids = [
         r["user_id"]

@@ -5,8 +5,8 @@
 ## 接入范围
 
 - 应用类型 `openai`（「OpenAI 官方 API」）与 New API、Sub2API 和兼容中转类型分开。支持两种互不混用的凭据：**OpenAI Platform 项目 API Key**，以及 **ChatGPT / Codex 订阅 OAuth**（官方授权码 + PKCE 一键登录，或导入 refresh token、access token、Codex `auth.json` / Sub2API / CLIProxyAPI 凭据 JSON）。ODAI 网关 Key 仍只用于客户调用 ODAI，不是 OpenAI 凭据。保存或更换凭据不会自动做生成测试。没有签到、余额接口或订阅额度换算。
-- 项目 API Key 仅向 `https://api.openai.com/v1` 发送模型目录和生成请求：`GET /models`、`POST /chat/completions`、`POST /responses`。启用 TLS 校验，不跟随重定向，不继承环境代理，不收自定义地址、头或代理。管理用途的组织 Key、ChatGPT 密码和 Cookie 不得录入。
-- ChatGPT 订阅 OAuth 仅使用固定客户端 `app_EMoamEEZ73f0CkXaXp7hrann` 与 OpenAI 授权端点 `https://auth.openai.com/oauth/authorize`、`/oauth/token`，模型目录与生成固定发往 `https://chatgpt.com/backend-api/codex/models` 和 `/responses`。启用 TLS 校验，不跟随重定向，不继承环境代理；仅超管可为订阅账户选择已配置的代理节点（项目 API Key 仍不允许代理），不接受自定义上游地址、请求头或任意代理地址。授权链接与回调由后端生成、校验 state/PKCE；回调链接由用户复制粘贴。令牌只经现有官方保险库加密保存，API、日志、审计与错误消息均不返回 access/refresh/id token；刷新失败要求重新授权。订阅账户可与项目 Key 账户并存，但不可在管理接口中互相替换凭据。
+- 项目 API Key 仅向 `https://api.openai.com/v1` 发送模型目录和生成请求：`GET /models`、`POST /chat/completions`、`POST /responses`。启用 TLS 校验，不跟随重定向，不继承环境代理，仅超管可选择已配置的代理节点，不接受自定义地址、请求头或任意代理地址。管理用途的组织 Key、ChatGPT 密码和 Cookie 不得录入。
+- ChatGPT 订阅 OAuth 仅使用固定客户端 `app_EMoamEEZ73f0CkXaXp7hrann` 与 OpenAI 授权端点 `https://auth.openai.com/oauth/authorize`、`/oauth/token`，模型目录与生成固定发往 `https://chatgpt.com/backend-api/codex/models` 和 `/responses`。启用 TLS 校验，不跟随重定向，不继承环境代理；仅超管可为订阅账户选择已配置的代理节点，不接受自定义上游地址、请求头或任意代理地址。授权链接与回调由后端生成、校验 state/PKCE；回调链接由用户复制粘贴。令牌只经现有官方保险库加密保存，API、日志、审计与错误消息均不返回 access/refresh/id token；刷新失败要求重新授权。订阅账户可与项目 Key 账户并存，但不可在管理接口中互相替换凭据。
 - 两种凭据都支持无状态文本和调用方定义的函数工具，支持 JSON 与 SSE。订阅上游始终按流式 Responses 调用并在网关侧重组为客户端请求的 JSON/SSE；ODAI 会重新组装下游事件，Responses 函数参数等到终态确认后才下发，不承诺逐帧或资源 ID 与官方一致。达到输出预算可返回明确的 `length` / `response.incomplete`；未完成工具参数不会作为可执行调用交付。不是完整 OpenAI API：不提供上游会话续接、存储、后台生成、托管工具、文件/图像、原生压缩、其他协议或多候选 Chat。请求显式 `store: false` 不等于 OpenAI 零数据保留承诺。订阅模式拒绝 sampling 等 Codex 后端不支持参数，避免静默丢弃语义。
 - 官方路由以凭据对应项目或订阅实际可见且新鲜的目录为准；显式别名须命中真实模型。订阅目录不会列出媒体/自动分流项，只保留文本响应模型。仅列出可见模型不等于已验证该模型的端点、能力、权限或峰值。使用原生模型已确认的标准费率（含输入、输出和缓存读取）或批准的显式覆盖；不套用通用未知费率或订阅换算。单组灰度优先使用独立官方组，不默认把现有中转流量、模型别名或用户 Key 改绑。
 - 订阅访问令牌在每次模型目录/生成调用前检查有效期并提前刷新；多个 worker 通过 SQLite 短租约串行刷新，刷新会保留账户的稳定凭据版本，不使已验证的目录或正在排空的请求失效。仅保存 access token 的导入在到期后必须重新授权。
@@ -15,7 +15,7 @@
 
 ## Dot 模型（ChatGPT Dots 桥接）
 
-- 同一 OpenAI 账户可由超管单独打开/关闭 **Dot 模型**（`profile.dots_enabled`）。开启后，该账户的模型目录追加公共模型 ID `dot`；关闭后目录立即移除并撤销连接器。开关与连接器信息接口沿用可信 HTTPS 超管入口门控，需要 `ODAI_OPENAI_KEY_ENABLED=1` 与有效的官方保险库密钥。
+- 仅 ChatGPT 订阅账户可由超管单独打开/关闭 **Dot 模型**（`profile.dots_enabled`）。开启后，该账户的模型目录追加公共模型 ID `dot`；关闭后目录立即移除并撤销连接器。开关与连接器信息接口沿用可信 HTTPS 超管入口门控，需要 `ODAI_OPENAI_KEY_ENABLED=1` 与有效的官方保险库密钥。
 - 开启时为账户生成独立 MCP 连接器令牌（URL：`<站点>/dot/mcp/<token>`，也可用 `Authorization: Bearer` 访问 `/dot/mcp`）。令牌、订阅签名密钥和队列消息/结果均使用官方保险库加密存储；令牌只在超管 HTTPS 的账户详情接口中按需返回，列表与日志不返回。停用或重置地址会立即失效旧令牌、停用订阅并取消排队/运行任务。
 - 本地桥接实现 MCP 2.0 无状态 JSON-RPC（`server/discover`、`initialize`、`ping`、`tools/list`、`tools/call`、`events/list`、`events/subscribe`、`events/unsubscribe`）与 MCP Events 签名 webhook 投递。ChatGPT 侧在 Plugins → Add → Create custom MCP server 填入接入地址，选择无 OAuth 鉴权，然后让 Dot 订阅 `task.available`（queue=`dot`）并使用账户详情里提供的指令调用 `list_tasks` / `claim_task` / `heartbeat_task` / `complete_task` / `release_task`。回调验证和事件投递仅允许公网 HTTPS 443、不跟随重定向、不继承环境代理；部署需保证服务器可直连 ChatGPT 回调域名。
 - `dot` 模型仅支持纯文本 system/user/assistant 对话，拒绝工具、工具结果、图片和音频。流式请求在等待期间发送 keep-alive，Dot 完成后一次性返回文本增量，不是逐 token 输出。它不调用 OpenAI 官方接口，也不依赖账户的 OpenAI 项目/订阅令牌完成生成。

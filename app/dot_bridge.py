@@ -255,7 +255,7 @@ def _new_token(vault) -> tuple[str, str, str]:
 
 def _profile_enabled(profile: Any) -> bool:
     data = db._json_loads(profile, {}) if isinstance(profile, str) else profile
-    return isinstance(data, dict) and data.get("dots_enabled") is True
+    return isinstance(data, dict) and data.get("official_auth_mode") == "chatgpt_oauth" and data.get("dots_enabled") is True
 
 
 def is_enabled(account_id: int) -> bool:
@@ -346,6 +346,8 @@ def set_enabled(account_id: int, enabled: bool) -> None:
         if not isinstance(profile, dict):
             profile = {}
         if enabled:
+            if profile.get("official_auth_mode") != "chatgpt_oauth":
+                raise DotError("Dot 仅支持 ChatGPT 订阅", 400, "invalid_request")
             profile["dots_enabled"] = True
             conn.execute(
                 "UPDATE accounts SET profile=?, updated_at=? WHERE id=?",

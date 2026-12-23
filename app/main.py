@@ -1083,7 +1083,6 @@ def _official_account_input(
     user: dict[str, Any],
     *,
     allow_credential: bool = False,
-    allow_proxy: bool = False,
 ) -> None:
     if user.get("role") != "superadmin":
         raise HTTPException(403, "仅超管可管理官方 OpenAI 账户")
@@ -1092,8 +1091,6 @@ def _official_account_input(
             raise _input_error("官方 OpenAI 接入地址固定且不可覆盖请求参数", field)
     if not allow_credential and getattr(body, "credential", None) is not None:
         raise _input_error("官方 OpenAI 接入请使用对应的凭据表单", "credential")
-    if not allow_proxy and getattr(body, "proxy_id", None) is not None:
-        raise _input_error("官方项目 API Key 不支持配置代理", "proxy_id")
 
 
 def _official_secret(request: Request, user: dict[str, Any], raw: str | None) -> dict[str, str]:
@@ -1151,12 +1148,12 @@ def api_create_account(
     if app_id == db.OPENAI_APP:
         if not _official_entry_enabled(request, _user):
             raise HTTPException(403, "请先配置可信 HTTPS 管理入口并启用官方 Key 保险库")
-        _official_account_input(body, _user, allow_credential=True, allow_proxy=True)
+        _official_account_input(body, _user, allow_credential=True)
         if raw_key and body.credential and body.credential.strip():
             raise _input_error("请选择一种 OpenAI 凭据，不要同时提交项目 Key 和订阅凭据", "credential")
         if raw_key:
-            if body.proxy_id is not None:
-                raise _input_error("官方项目 API Key 不支持配置代理", "proxy_id")
+            if body.dots_enabled:
+                raise _input_error("Dot 仅支持 ChatGPT 订阅", "dots_enabled")
             credential = _official_secret(request, _user, raw_key)
             profile = {"base_url": db.OPENAI_API_BASE}
         elif body.credential and body.credential.strip():
@@ -1239,7 +1236,9 @@ def api_update_account(
     if app_id == db.OPENAI_APP:
         old_is_oauth = (old_credential.get("auth_mode") == "chatgpt_oauth"
                         or old_profile.get("official_auth_mode") == "chatgpt_oauth")
-        _official_account_input(body, _user, allow_credential=old_is_oauth, allow_proxy=old_is_oauth)
+        if body.dots_enabled and not old_is_oauth:
+            raise _input_error("Dot 仅支持 ChatGPT 订阅", "dots_enabled")
+        _official_account_input(body, _user, allow_credential=old_is_oauth)
         if (body.api_key and body.api_key.strip()) or (body.credential and body.credential.strip()) or body.proxy_id is not None:
             if not _official_entry_enabled(request, _user):
                 raise HTTPException(403, "请先配置可信 HTTPS 管理入口并启用官方 Key 保险库")
@@ -1250,12 +1249,8 @@ def api_update_account(
                 raise _input_error("该账户为 ChatGPT 订阅账户，请重新授权或导入订阅凭据", "api_key")
             if body.credential and body.credential.strip():
                 raise _input_error("请选择一种 OpenAI 凭据，不要同时提交项目 Key 和订阅凭据", "credential")
-            if body.proxy_id is not None:
-                raise _input_error("官方项目 API Key 不支持配置代理", "proxy_id")
             credential = _official_secret(request, _user, body.api_key)
             profile = {"base_url": db.OPENAI_API_BASE}
-            if old_profile.get("dots_enabled"):
-                profile["dots_enabled"] = True
         elif body.credential and body.credential.strip():
             if not old_is_oauth:
                 raise _input_error("项目 API Key 账户不能直接切换为订阅凭据，请新建订阅账户", "credential")

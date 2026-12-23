@@ -1990,10 +1990,13 @@ def ensure_official_credential(account_id: int, *, force: bool = False) -> dict[
 
 
 def _official_proxy(secret: dict[str, Any]) -> str | None:
-    credential = secret.get("credential") or {}
-    if credential.get("auth_mode") != "chatgpt_oauth":
+    profile = secret.get("profile") or {}
+    if not profile.get("proxy_id"):
         return None
-    return _proxy_for(secret["app"], secret.get("profile"))
+    proxies = db.resolve_proxies(db.load_settings(), db.OPENAI_APP, profile)
+    if not proxies:
+        raise ChatError("代理节点不可用，请重新选择", details={"status_code":503,"code":"proxy_unavailable"})
+    return proxies[0]
 
 
 def _fetch_official_models(account_id: int, secret: dict[str, Any], generation: int,

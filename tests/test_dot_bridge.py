@@ -75,6 +75,14 @@ class DotBase(unittest.TestCase):
         self.addCleanup(self.plain.close)
 
     def create_account(self, *, dots=False, client=None, name="Dot fixture", api_key=KEY_A):
+        if dots:
+            uid = "acct_" + str(time.time_ns())
+            account, _ = login._store_openai_subscription(
+                {"auth_mode":"chatgpt_oauth","access_token":"at_fixture_only","refresh_token":"rt_fixture_only",
+                 "account_id":uid,"expires_at":int(time.time())+3600},
+                {"base_url":db.OPENAI_API_BASE,"official_auth_mode":"chatgpt_oauth","uid":uid},
+                session={"name":name,"dots_enabled":True})
+            return account
         payload = {"app": "openai", "name": name, "api_key": api_key, "dots_enabled": dots}
         response = (client or self.secure).post("/api/accounts", json=payload)
         self.assertEqual(response.status_code, 200, response.text)

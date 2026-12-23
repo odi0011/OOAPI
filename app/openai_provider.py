@@ -36,7 +36,7 @@ def _auth_mode(credential):
 
 
 def _client_proxy(credential, proxy):
-    return proxy if _auth_mode(credential) == "chatgpt_oauth" and proxy else None
+    return proxy or None
 
 
 def _sync_client(timeout, proxy=None):
@@ -608,7 +608,7 @@ async def complete(req, credential, timeout, proxy=None):
             raise OpenAIError("OpenAI 官方接口连接失败", 502, "upstream_retryable") from None
     path, data = _request(req, False)
     try:
-        async with _async_client(timeout) as client:
+        async with (_async_client(timeout, proxy) if proxy else _async_client(timeout)) as client:
             resp = await asyncio.wait_for(client.post(ORIGIN + path, headers=_headers(credential), json=data),
                                           timeout=request_timeout(timeout))
             _status(resp)

@@ -30,6 +30,8 @@ def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
 
 def _account_proxy(secret: dict[str, Any], settings: dict[str, Any]) -> str | None:
     proxies = db.resolve_proxies(settings, secret["app"], secret.get("profile"))
+    if secret["app"] == "openai" and (secret.get("profile") or {}).get("proxy_id") and not proxies:
+        raise router.GatewayError("代理节点不可用，请重新选择", status_code=503, code="proxy_unavailable")
     return proxies[0] if proxies else None
 
 
@@ -106,8 +108,7 @@ def _check_frame(frame):
 
 async def _stream_official(req, secret, timeout):
     credential = secret["credential"]
-    proxy = (_account_proxy(secret, await asyncio.to_thread(db.load_settings))
-             if credential.get("auth_mode") == "chatgpt_oauth" else None)
+    proxy = _account_proxy(secret, await asyncio.to_thread(db.load_settings))
     try:
         events = (openai_provider.stream(req, credential, timeout, proxy=proxy) if proxy
                   else openai_provider.stream(req, credential, timeout))
@@ -903,7 +904,7 @@ async def _execute_nonstream(
             activity.change(aid, key_info, 1)
             tracking = True
             if official:
-                proxy = _account_proxy(secret, settings) if secret["credential"].get("auth_mode") == "chatgpt_oauth" else None
+                proxy = _account_proxy(secret, settings)
                 try:
                     if proxy:
                         text, tool_calls, finish, usage, reasoning = await openai_provider.complete(

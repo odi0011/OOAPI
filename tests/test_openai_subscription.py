@@ -315,12 +315,18 @@ class SubscriptionAPI(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(seen["proxy"], "http://127.0.0.1:10809")
         self.assertEqual(response.json()["account"]["profile"]["proxy_id"], "px_fixture")
-        # Project keys keep the stricter no-proxy rule.
-        rejected = self.secure.post("/api/accounts", json={
-            "app": "openai", "name": "Key no proxy", "api_key": "sk-proj-fixture-key",
+        # Both account types support configured nodes.
+        proxied = self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "Proxied project", "api_key": "sk-proj-fixture-key",
             "proxy_id": "px_fixture",
         })
-        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(proxied.status_code, 200, proxied.text)
+        account = proxied.json()["account"]
+        self.assertEqual(account["profile"]["proxy_id"],"px_fixture")
+        url = "/api/accounts/" + str(account["id"])
+        self.assertEqual(self.secure.patch(url,json={"dots_enabled":True}).status_code,400)
+        self.assertEqual(self.secure.patch(url,json={"proxy_id":"unknown"}).status_code,400)
+        self.assertNotIn("proxy_id",self.secure.patch(url,json={"proxy_id":""}).json()["account"]["profile"])
 
     def test_update_oauth_account_import_and_rename(self):
         created = self.secure.post("/api/accounts", json={
