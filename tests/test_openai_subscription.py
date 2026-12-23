@@ -599,7 +599,7 @@ class SubscriptionTransport(unittest.TestCase):
         cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
         with patch.object(openai_provider, "_sync_client", side_effect=fake_sync_client):
             events = list(openai_provider.panel_stream(req, cred))
-        self.assertEqual(events[0], {"type": "connected"})
+        self.assertEqual(events[:2], [{"type": "request"}, {"type": "connected"}])
         self.assertTrue(any(e.get("type") == "delta" and e.get("text") == "panel" for e in events))
         self.assertTrue(any(e.get("type") == "finish" and e.get("reason") == "stop" for e in events))
 

@@ -748,6 +748,7 @@ def panel_stream(req, credential, timeout=60.0, proxy=None):
     client_proxy = _client_proxy(credential, proxy)
     try:
         with (_sync_client(timeout, client_proxy) if client_proxy else _sync_client(timeout)) as client:
+            yield {"type":"request"}
             with client.stream("POST",_origin(credential)+path,headers=_headers(credential,True),json=data) as resp:
                 _status(resp)
                 if not _accept_event_stream(resp, oauth):

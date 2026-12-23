@@ -945,6 +945,8 @@ def _chat_sse(account_id: int, body: ChatBody):
             endpoint = chat.compact_endpoint(app_id, body.protocol)
         elif gateway_compact:
             endpoint = "/v1/responses/compact (网关智能压缩)"
+        elif app_id == db.OPENAI_APP and secret["credential"].get("auth_mode") == "chatgpt_oauth":
+            endpoint = "/backend-api/codex/responses"
         elif app_id in db.RELAY_APPS or app_id == db.OPENAI_APP:
             endpoint = "/v1/chat/completions"
         elif app_id in ("qoder", "qoder_global"):

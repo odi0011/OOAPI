@@ -1052,6 +1052,15 @@ def init_db() -> None:
                         (result = 'COOLDOWN' OR status = 'info' OR
                          CASE WHEN json_valid(details) THEN json_extract(details, '$.attempts') = 0 ELSE 0 END)""")
     with db() as conn:
+        # Older OpenAI panel streams omitted the request event. Only repair
+        # successful manual dialogues with an actual reply, never status probes.
+        conn.execute('''UPDATE runs SET kind='chat' WHERE kind='test' AND status='success'
+                     AND "trigger"='manual' AND account_id IN (SELECT id FROM accounts WHERE app='openai')
+                     AND CASE WHEN json_valid(details) THEN
+                         json_extract(details,'$.mode')='regular'
+                         AND length(trim(json_extract(details,'$.response'))) > 0
+                         AND json_extract(details,'$.model') IS NOT NULL
+                         AND json_extract(details,'$.metrics.requests')=0 ELSE 0 END''')
         from . import dot_bridge
         dot_bridge.ensure_schema(conn)
         history.migrate(conn)
