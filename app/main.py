@@ -1315,8 +1315,8 @@ def api_update_account(
         if (body.api_key and body.api_key.strip()) or (body.credential and body.credential.strip()) or body.proxy_id is not None:
             if not _official_entry_enabled(request, _user):
                 raise HTTPException(403, "请先配置可信 HTTPS 管理入口并启用官方 Key 保险库")
-        if body.enabled_test or body.enabled_checkin or body.rules is not None:
-            raise _input_error("官方 API 不支持自动签到或此类自动测试", "rules")
+        if body.enabled_checkin or (body.rules or {}).get("checkin"):
+            raise _input_error("OpenAI 不支持签到", "rules")
         if body.api_key and body.api_key.strip():
             if old_is_oauth:
                 raise _input_error("该账户为 ChatGPT 订阅账户，请重新授权或导入订阅凭据", "api_key")
@@ -1454,6 +1454,10 @@ def api_update_account(
                 enabled_checkin = bool(rules["checkin"].get("enabled", True))
             if "test" in rules:
                 enabled_test = bool(rules["test"].get("enabled", True))
+                if app_id == db.OPENAI_APP and rules["test"]["model"].lower().startswith("gpt-image-"):
+                    raise _input_error("生图模型请使用独立的手动测试", "rules")
+            elif enabled_test is None:
+                enabled_test = True  # Removed override: inherit the global switch.
         if not checkin_supported:
             enabled_checkin = False
         db.update_account(
@@ -1620,8 +1624,9 @@ def api_run_all(
 ) -> dict[str, Any]:
     if body.kind not in ("test", "checkin"):
         raise HTTPException(status_code=400, detail="任务类型只能是 test 或 checkin")
-    # A "run all" status/check-in operation must not accidentally spend project funds.
-    ids = db.all_account_ids(exclude_managed_official=True)
+    ids = db.all_account_ids(exclude_managed_official=(
+        body.kind != "test" or _user.get("role") != "superadmin"
+    ))
     if body.kind == "checkin":
         checkable: list[int] = []
         for aid in ids:

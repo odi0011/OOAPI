@@ -538,14 +538,18 @@ export default function ODAIApp() {
     await refresh(true);
   }
 
-  async function saved(account, updated) {
+  async function saved(account, updated, created = [account]) {
     close();
     if (!panel.id) clearFilters();
     message.success(account?.pending ? (updated ? '申请已更新' : '已提交账户申请') : updated ? '账户已更新' : '账户已添加');
     if (updated && account?.id) load(account.id, true, true);
     await refresh();
-    if (!account?.pending && account?.app !== 'openai' && canExecute && account?.id && !panel.id && data.settings.auto_test_after_add &&
-        (appById.get(account.app)?.login_mode !== 'relay' || account.key_bound)) run(account, 'test', { auto: true });
+    if (!updated && canExecute && !panel.id && data.settings.auto_test_after_add) {
+      for (const item of created) {
+        if (!item?.id || item.pending || (appById.get(item.app)?.login_mode === 'relay' && !item.key_bound)) continue;
+        await run(item, 'test', { auto: true });
+      }
+    }
   }
 
   const canVisitPage = useCallback((key) => {

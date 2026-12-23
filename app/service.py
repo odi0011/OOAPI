@@ -160,10 +160,14 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
                                  details={"terminal": True, "cooldown_until": holds[model]["until"]})
         if not model:
             rows = chat.fetch_models_for_account(account_id)
-            model = next((row["id"] for row in rows if row["id"] not in holds), None)
+            model = next((row["id"] for row in rows if row["id"] not in holds
+                          and (secret["app"] != db.OPENAI_APP or
+                               not row["id"].lower().startswith(("gpt-image-", "dot")))), None)
             if not model:
                 raise chat.ChatError("暂无可用测试模型", result="COOLDOWN", details={"terminal": True})
             details["model"] = model
+        if secret["app"] == db.OPENAI_APP and model.lower().startswith("gpt-image-"):
+            raise chat.ChatError("生图模型仅支持手动测试")
         if progress:
             progress({"type":"model", "model":model})
         pieces = []
@@ -241,6 +245,15 @@ def _run_with_risk(
             if kind == "test" and rule.get("test_type") == "model":
                 with chat.job_transport(proxy, timeout):
                     outcome = _model_test(secret, settings, rule, metrics, progress)
+                break
+            if app == db.OPENAI_APP and kind == "test":
+                try:
+                    rows = chat.fetch_models_for_account(account_id, force=True)
+                except chat.ChatError as exc:
+                    raise providers.ProviderError(exc.message, result=exc.result, details=exc.details) from None
+                metrics["requests"] = 1
+                outcome = {"status": "success", "result": "OK", "message": "账户连接正常",
+                           "details": {"model_count": len(rows)}}
                 break
             outcome = providers.run_provider(
                 kind,

@@ -450,7 +450,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
       throw error;
     }
     finished.current = true;
-    savedRef.current(created[created.length - 1], false);
+    savedRef.current(created[created.length - 1], false, created);
     if (failed.length) {
       showBatchFailures(`已依次导入 ${created.length} 个，失败 ${failed.length} 个`, failed);
     } else {

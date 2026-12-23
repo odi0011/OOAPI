@@ -94,7 +94,7 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
       [balanceLabel, <Flex wrap gap={6}>{balanceValue}{catalog?.balanceWarning && <Text type="warning">{catalog.balanceWarning}</Text>}</Flex>],
       ...(relay ? [['站点', profile.site || profile.base_url || '—']] : []),
       ['网络', account.proxy ? <ProxyTag proxy={account.proxy} /> : (account.proxy_route || '直连')],
-      ...(account.app === 'openai' ? [] : [['下次测试', account.next_tasks?.test?.display || '—']]),
+      ['下次测试', account.next_tasks?.test?.display || '—'],
       ...(account.checkin_supported !== false ? [['下次签到', account.next_tasks?.checkin?.display || '—']] : []),
     ];
     return <Descriptions size="small" column={1} items={entries.map(([label, children]) => ({ key: label, label, children }))} />;

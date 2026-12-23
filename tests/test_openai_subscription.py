@@ -694,6 +694,34 @@ class SubscriptionGateway(unittest.TestCase):
             logs = [dict(r) for r in conn.execute("select * from gateway_usage_logs order by id")]
         return wallet, holds, logs
 
+    def test_scheduled_and_batch_tests(self):
+        from app import service
+        account = self.client.post("/api/accounts", json={
+            "app":"openai", "name":"schedule", "credential":access_token(offset=7200)
+        }).json()["account"]
+        aid = account["id"]
+        self.assertTrue(account["enabled_test"])
+        self.assertFalse(account["enabled_checkin"])
+        path = f"/api/accounts/{aid}"
+        rule = {"test_type":"status","mode":"interval","times":[],"interval":35,"enabled":True}
+        self.assertEqual(self.client.patch(path,json={"rules":{"test":rule}}).status_code,200)
+        status = service.run_account_job(aid,"test","schedule")
+        self.assertEqual(status["status"],"success",status)
+        rule.update(test_type="model",model="gpt-5.4",prompt="test")
+        self.assertEqual(self.client.patch(path,json={"rules":{"test":rule}}).status_code,200)
+        with patch.object(openai_provider,"panel_stream",return_value=iter([
+                {"type":"request"},{"type":"delta","text":"OK"}])):
+            result = service.run_account_job(aid,"test","schedule")
+            self.assertEqual((result["kind"],result["status"]),("chat","success"))
+        with patch.object(service,"run_accounts_async",return_value=1) as run:
+            self.client.post("/api/actions/run-all",json={"kind":"test"})
+            self.assertIn(aid,run.call_args.args[0])
+        rule.update(enabled=False)
+        self.client.patch(path,json={"rules":{"test":rule}})
+        self.assertFalse(db.get_account(aid)["enabled_test"])
+        self.client.patch(path,json={"rules":{}})
+        self.assertTrue(db.get_account(aid)["enabled_test"])
+
     def test_subscription_account_chat_test_stream(self):
         created = self.client.post("/api/accounts", json={
             "app": "openai", "name": "Panel test sub", "credential": access_token(offset=7200),

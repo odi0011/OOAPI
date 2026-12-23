@@ -67,7 +67,7 @@ APPS: dict[str, dict[str, Any]] = {
         "region": "官方", "badge": "OA", "icon": "/static/icons/models/openai.svg",
         "credential_placeholder": "官方项目 API Key",
         "device_id": False, "login_mode": "api_key", "base_url": OPENAI_API_BASE,
-        "checkin_supported": False, "test_supported": False,
+        "checkin_supported": False, "test_supported": True,
     },
     "workbuddy": {
         "id": "workbuddy",
@@ -4855,7 +4855,7 @@ def run_provider(
     metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if app == OPENAI_APP:
-        return _outcome("info", "UNSUPPORTED", "官方项目 Key 不支持签到或此类自动测试", {})
+        return _outcome("info", "UNSUPPORTED", "OpenAI 不支持签到", {})
     tokens = set_http_context(proxy, timeout, progress, metrics if metrics is not None else {})
     try:
         if app in RELAY_APPS and not relay_has_session(app, credential):

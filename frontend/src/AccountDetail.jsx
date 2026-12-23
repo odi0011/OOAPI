@@ -70,7 +70,7 @@ function RelayKeyManager({ account, app, onRefresh, onReload, stream }) {
 function AccountRule({ kind, account, settings, catalog }) {
   const follow = Form.useWatch(['follow', kind]);
   const defaults = { ...settings.risk, ...settings.app_risk[account.app] };
-  const model = catalog?.models?.find((m) => m.id === (account.profile?.selected_model || catalog?.selected));
+  const model = [...(catalog?.models || []), ...(catalog?.hiddenModels || [])].find((m) => m.id === (account.profile?.selected_model || catalog?.selected));
   const rule = systemRule(settings, kind);
   return <Flex vertical gap={18}>
     <Form.Item name={['follow', kind]} noStyle>
@@ -115,7 +115,7 @@ export default function AccountDetail(props) {
   } = props;
   const { message } = AntApp.useApp();
   const [form] = Form.useForm();
-  const availableKinds = canUpdate && account.app !== 'openai' ? (account.checkin_supported === false ? ['test'] : kinds) : [];
+  const availableKinds = canUpdate ? (account.checkin_supported === false ? ['test'] : kinds) : [];
   const [initial] = useState(() => canUpdate ? initialRules(account, settings) : {});
   const [tab, setTab] = useState(() => (account.checkin_supported === false && initialTab === 'checkin'
     ? 'overview' : initialTab || 'overview'));

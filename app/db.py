@@ -1324,7 +1324,7 @@ def create_account(
                 ts,
                 ts,
                 applicant["id"] if applicant else None,
-                int(app != OPENAI_APP), int(app != OPENAI_APP),
+                int(app != OPENAI_APP), 1,
             ),
         )
         if applicant:
@@ -1437,13 +1437,14 @@ def account_ids_for_kind(kind: str) -> list[int]:
 
 def scheduling_accounts() -> list[dict[str, Any]]:
     with db() as conn:
-        rows = conn.execute("SELECT id, app, credential, enabled_test, enabled_checkin, rules FROM accounts WHERE pending_by IS NULL ORDER BY id")
+        rows = conn.execute("SELECT id, app, credential, profile, enabled_test, enabled_checkin, rules FROM accounts WHERE pending_by IS NULL ORDER BY id")
         out = []
         for row in rows:
             item = dict(row)
             credential = _json_loads(item.pop("credential"), {})
             out.append({
                 **item,
+                "profile": {"selected_model": _json_loads(item["profile"], {}).get("selected_model")},
                 "rules": _json_loads(item["rules"], {}),
                 "checkin_supported": relay_has_session(item["app"], credential),
             })
