@@ -48,9 +48,11 @@ def context(c, kid, uid, gid):
     return data,members
 
 
-def usage(c, kid, uid, gid, aid, native_app, model, captured=None):
+def usage(c, kid, uid, gid, aid, native_app, model, captured=None, client=None):
     base,members = captured if captured is not None else context(c,kid,uid,gid)
     data = dict(base)
+    if isinstance(client, dict) and client:
+        data["client"] = dict(client)
     if aid in members:
         app,name = members[aid]
     else:

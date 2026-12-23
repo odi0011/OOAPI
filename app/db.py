@@ -294,6 +294,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "test_rule": {**RULE_DEFAULTS, "test_type": "status"},
     "checkin_rule": {**RULE_DEFAULTS, "skip_checked": False},
     "model_icons": {},
+    "client_icons": {},
     "test_description": "",
     "test_descriptions": {},
     "chat_prompt": DEFAULT_PROMPT,
@@ -475,6 +476,29 @@ def normalize_icons(icons: Any) -> dict[str, str]:
     return out
 
 
+def normalize_client_icons(icons: Any) -> dict[str, str]:
+    if not isinstance(icons, dict) or len(icons) > 500:
+        raise ValueError("客户端图标设置无效")
+    out = {}
+    for key, value in icons.items():
+        if not value:
+            continue
+        if not isinstance(key, str) or not isinstance(value, str) or not re.fullmatch(r"[a-z0-9-]{1,64}", key):
+            raise ValueError("客户端图标设置无效")
+        if value.startswith("data:image/png;base64,"):
+            if len(value) > 90000 or not base64.b64decode(value[22:], validate=True).startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("请使用小于 64 KB 的 PNG 图标")
+        elif (
+            not re.fullmatch(r"[a-z0-9-]{1,64}", value)
+            or not (BASE_DIR / "static" / "icons" / "clients" / f"{value}.svg").is_file()
+        ):
+            raise ValueError("未知的客户端图标")
+        out[key] = value
+    if sum(map(len, out.values())) > 2_000_000:
+        raise ValueError("自定义客户端图标总大小过大")
+    return out
+
+
 def normalize_settings(
     raw: dict[str, Any] | None = None, *, base: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -496,6 +520,7 @@ def normalize_settings(
         if out[f"{kind}_enabled"] and out[f"{kind}_rule"]["mode"] == "daily" and not out[f"{kind}_times"]:
             raise ValueError("请添加执行时间")
     out["model_icons"] = normalize_icons(merged["model_icons"])
+    out["client_icons"] = normalize_client_icons(merged.get("client_icons") or {})
     out["test_description"] = str(merged.get("test_description") or "").strip()[:200]
     out["chat_prompt"] = str(merged.get("chat_prompt") or "").strip()[:1000] or DEFAULT_PROMPT
     out["auto_test_after_add"] = bool(merged.get("auto_test_after_add", True))

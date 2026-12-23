@@ -7,7 +7,7 @@ import threading
 import time
 import zlib
 from fastapi.responses import StreamingResponse
-from . import db, gateway_db
+from . import client_detect, db, gateway_db
 
 _jobs = queue.Queue(maxsize=12)
 _limit = 4 * 1024 * 1024
@@ -86,9 +86,7 @@ def attach(response, key, body, request):
         return response
     if len(getattr(request, '_body', b'')) > _limit:
         return response
-    client = {h:request.headers[h][:512] for h in ('user-agent','accept','content-type','accept-language',
-              'x-stainless-lang','x-stainless-os','x-stainless-arch','x-stainless-package-version') if h in request.headers}
-    client.update(method=request.method,http=request.scope.get('http_version'))
+    client = dict(key.get("_client") or client_detect.extract_client(request))
     def submit(output):
         if not key.get('_log_id'):
             return

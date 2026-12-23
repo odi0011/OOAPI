@@ -401,7 +401,7 @@ export default function ODAIApp() {
     if (activeGroup !== 'all' && appGroup(account.app) !== activeGroup) return false;
     if (selected !== 'all' && account.app !== selected) return false;
     const app = appById.get(account.app);
-    const fields = [account.name, app?.name, app?.short, account.profile?.nickname, account.profile?.email, account.profile?.uid];
+    const fields = [account.name, account.id != null ? `#${account.id}` : '', app?.name, app?.short, account.profile?.nickname, account.profile?.email, account.profile?.uid];
     return fields.some((s) => String(s ?? '').toLowerCase().includes(query.trim().toLowerCase()));
   });
   const rows = scoped.map(account => {

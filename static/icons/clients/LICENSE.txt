@@ -1,0 +1,4 @@
+Third-party brand icons bundled in this directory:
+- @lobehub/icons-static-svg: MIT License (Copyright (c) 2023 LobeHub)
+- simple-icons: CC0-1.0 Public Domain Dedication
+All product trademarks and logos belong to their respective owners.

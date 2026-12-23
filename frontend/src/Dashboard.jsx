@@ -138,15 +138,14 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
   const [label, value] = accountBalance(account, app.login_mode === 'relay', catalog?.balance);
   const region = [app.region, account.proxy?.region, account.proxy?.port].filter(Boolean).join(':');
   const profile = account.profile || {};
-  const identifier = [profile.uid, profile.email, profile.username]
-    .find(v => v != null && String(v).trim());
+  const accountCode = account.id != null ? `#${account.id}` : null;
   const identityContent = (
     <Flex component="span" align="center" gap={10} className="identity-inner">
       <AppIcon app={app} size={40} />
       <Flex component="span" vertical align="start" className="identity-text">
         <span className="account-heading">
           <Text className="account-name" strong ellipsis={{ tooltip: app.short }}>{app.short}</Text>
-          {identifier != null && <span className="account-identifier" title={String(identifier)}>{String(identifier)}</span>}
+          {accountCode && <span className="account-identifier" title={`系统账户 ID ${accountCode}`}>{accountCode}</span>}
         </span>
         <Flex component="span" align="center" gap={4} className="service-name">
           {region && <Tag bordered={false} color={({ 国际:'blue', 中转:'purple' })[app.region]}

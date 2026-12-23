@@ -5,6 +5,7 @@ import { Database } from 'lucide-react';
 import CacheRing from './CacheRing';
 import { ModelIcon } from './Models';
 import { GroupIcon } from './GroupIcon';
+import { clientIcon, clients as clientCatalogMap } from './clientIcons';
 import { GitHubActivity } from '@/components/ui/github-activity';
 import { SubscriptionCalendar } from '@/components/ui/subscription-calendar';
 import UsageTrend from './UsageTrend';
@@ -93,6 +94,27 @@ function RequestTags({row}) {
 }
 const pathFor = r => r.endpoint || legacyPaths[r.protocol] || '—';
 
+function ClientTag({ row, icons }) {
+  const cid = row.client_id || '';
+  const cname = row.client_name || (cid ? clientCatalogMap[cid] : '');
+  if (!cid && !cname) return null;
+  const label = cname || cid;
+  const src = clientIcon(cid, icons);
+  const tip = [
+    label,
+    row.client_version && `v${row.client_version}`,
+    row.client_ua && row.client_ua !== label && row.client_ua,
+  ].filter(Boolean).join(' · ');
+  return (
+    <Tooltip title={tip}>
+      <span className="log-client-tag">
+        <LoadingIcon className="log-client-icon" src={src} fallback={label} size={14} />
+        <span className="log-client-name">{label}</span>
+      </span>
+    </Tooltip>
+  );
+}
+
 function GroupDetail({ group }) {
   const keys = (group.keys || []).join('、') || '—';
   const models = (group.models || []).join('、') || '—';
@@ -165,6 +187,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     return () => observer.disconnect();
   }, []);
   const [usageLogs, setUsageLogs] = useState([]);
+  const [clientIcons, setClientIcons] = useState({});
   const [overviewLogs, setOverviewLogs] = useState([]);
   const [overviewLoading, setOverviewLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('usage');
@@ -185,6 +208,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       if(seq!==revision.current) return;
       setAuditLogs(data.audit_logs || []);
       setUsageLogs(data.usage_logs || []);
+      if (data.client_icons) setClientIcons(data.client_icons);
     } catch (err) {
       message.error(err.message);
     } finally {
@@ -232,7 +256,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   },[overviewLogs]);
   const refresh = () => { load(); loadOverview(); loadFacets(); };
 
-  const visibleLogs = usageLogs.filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.status_label,r.key_name,r.key_prefix,r.group_name,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
+  const visibleLogs = usageLogs.filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.status_label,r.key_name,r.key_prefix,r.group_name,r.account_name,r.account_id != null ? `#${r.account_id}` : '',r.client_name,r.client_id,r.client_ua,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
   const mobile = width < 790;
   const user = r => <div className="log-identity log-user">
     <LoadingIcon src={r.avatar} fallback={r.username || '—'} size={28} />
@@ -246,10 +270,21 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       <div className="log-pair"><b title={r.model}>{r.model || '—'}</b>
         {r.native_model ? <NativeModel row={r} showRate={showSensitive}/> : <small title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}>{pathFor(r)}</small>}</div></div>;
   };
-  const group = r => <div className="log-identity">
-    {!!r.group_apps?.length && <GroupIcon size={25} apps={r.group_apps}/>}
-    <div className="log-pair"><b title={r.group_name}>{r.group_name || '历史未留存'}</b>
-      {showSensitive && <small title={r.account_name}>{r.account_name || '—'}</small>}</div></div>;
+  const group = r => {
+    const sub = showSensitive
+      ? (r.account_name || (r.account_id != null ? `#${r.account_id}` : '—'))
+      : (r.account_id != null ? `#${r.account_id}` : null);
+    const subTitle = showSensitive
+      ? [r.account_name, r.account_id != null && `#${r.account_id}`].filter(Boolean).join(' · ')
+      : (r.account_id != null ? `账户 #${r.account_id}` : undefined);
+    return <div className="log-identity">
+      {!!r.group_apps?.length && <GroupIcon size={25} apps={r.group_apps}/>}
+      <div className="log-pair">
+        <b title={r.group_name}>{r.group_name || '历史未留存'}</b>
+        {sub && <small className={!showSensitive ? 'log-account-id' : undefined} title={subTitle}>{sub}</small>}
+      </div>
+    </div>;
+  };
   const key = r => <div className="log-pair"><b title={r.backfilled ? '旧记录，按迁移时可查信息补录' : r.key_name}>{r.key_name || '历史未留存'}</b>
     <small title={r.key_prefix} className="log-prefix">{r.key_prefix || '—'}</small></div>;
   const fee = r => showSensitive
@@ -272,7 +307,11 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     col('Token',r=><Tokens row={r}/>,188),
     col(showSensitive ? '毛利 (OD币)' : '扣费 (OD币)',fee,115),
     col('耗时',r=><Timing row={r}/>,155),
-    col('端点',r=><div className="log-pair"><small title={r.endpoint || '按协议推断'}>{pathFor(r)}</small><small>{protocols[r.protocol] || r.protocol}</small></div>,168),
+    col('端点',r=><div className="log-pair log-endpoint-cell">
+      <ClientTag row={r} icons={clientIcons} />
+      <small title={r.endpoint || '按协议推断'}>{pathFor(r)}</small>
+      <small>{protocols[r.protocol] || r.protocol}</small>
+    </div>,186),
     col('类型',r=><RequestTags row={r}/>,122),
     col('推理强度',r=><span title={r.reasoning_effort || undefined}>{effort(r)}</span>,96),
     ...(!isAdminView ? [col('IP',r=><div className="log-pair"><small title={r.client_ip}>{r.client_ip || '—'}</small></div>,136)] : []),
@@ -323,7 +362,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
             size="small"
             allowClear
             prefix={<SearchOutlined />}
-            placeholder={activeTab === 'usage' ? '模型、KEY、分组、IP' : '搜索动作或摘要'}
+            placeholder={activeTab === 'usage' ? '模型、KEY、分组、客户端、IP' : '搜索动作或摘要'}
             aria-label="搜索日志"
             value={q}
             onChange={(e) => setQ(e.target.value)}
@@ -356,7 +395,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
 
       {activeTab==='usage' && <Flex wrap gap={7} align="center" className="log-facets">
         {Object.entries({group:'分组',app:'应用',key:'Key',model:'模型',native:'上游模型',
-          type:'请求类型',endpoint:'端点',effort:'推理强度',status:'状态',...(isAdminView ? {user:'用户'}:{})})
+          client:'客户端',type:'请求类型',endpoint:'端点',effort:'推理强度',status:'状态',...(isAdminView ? {user:'用户'}:{})})
           .map(([field,label])=><Select key={field} size="small" showSearch allowClear
             aria-label={'筛选'+label} placeholder={label} optionFilterProp="search"
             value={filters[field]} popupMatchSelectWidth={field==='key'?300:224}
@@ -413,7 +452,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
           },
         ]}
       />}
-      {detail && showSensitive && <LogDetail key={detail.id} row={detail} onClose={()=>setDetail(null)}/>}
+      {detail && showSensitive && <LogDetail key={detail.id} row={detail} clientIcons={clientIcons} onClose={()=>setDetail(null)}/>}
       </Card>
     </div>
   );

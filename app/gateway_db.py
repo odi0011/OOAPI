@@ -18,7 +18,7 @@ import time
 from datetime import timedelta
 from typing import Any
 
-from . import history
+from . import client_detect, history
 from . import db, model_registry as registry
 
 VALID_VISIBILITY = ("public", "exclusive")
@@ -1405,6 +1405,7 @@ def record_usage(
     native_model: str = "", native_app: str = "", native_multiplier: float | None = None,
     price_snapshot: dict | None = None,
     captured: tuple | None = None,
+    client: dict[str, Any] | None = None,
     allow_partial: bool = False,
 ) -> int:
     cost_val = round(max(0.0, float(cost_od)), 8)
@@ -1445,7 +1446,7 @@ def record_usage(
                     rejected = exc
                     cost_val, profit_val = 0.0, -up_cost_val
                     status_code, error = exc.status_code, str(exc)
-        archive = history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured)
+        archive = history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured,client=client)
         if type(native_multiplier) in (int,float) and 0 <= native_multiplier < float("inf"):
             archive["native_multiplier"] = native_multiplier
         cur = conn.execute(
@@ -1557,6 +1558,7 @@ USAGE_FIELDS = {
     "key": "trim(coalesce(json_extract(l.archive_json,'$.key_name'),'') || ' ' || coalesce(json_extract(l.archive_json,'$.key_prefix'),''))",
     "app": "coalesce(nullif(json_extract(l.archive_json,'$.native_label'),''),l.native_app)",
     "model": "l.model", "native": "l.native_model", "endpoint": "l.endpoint",
+    "client": "coalesce(nullif(json_extract(l.archive_json,'$.client.name'),''), json_extract(l.archive_json,'$.client.id'))",
     "effort": "l.reasoning_effort", "status": "cast(l.status_code as text)",
     "type": """CASE WHEN l.protocol IN ('ws','websocket') THEN 'WS'
                   WHEN l.protocol='live' THEN 'Live' WHEN l.is_stream=1 THEN '流式'
@@ -1629,11 +1631,24 @@ def list_usage_logs(
         if item["status_code"] >= 400:
             item["status_label"], item["status_hint"] = _status_summary(item, parsed)
         item.update(json.loads(item.pop("archive_json") or "{}"))
+        raw_client = client_detect.enrich_client_view(item.pop("client", None))
+        if raw_client:
+            item["client_id"] = raw_client.get("id") or ""
+            item["client_name"] = raw_client.get("name") or ""
+            item["client_version"] = raw_client.get("version") or ""
+            item["client_ua"] = raw_client.get("user-agent") or ""
+            if is_superadmin:
+                item["client"] = raw_client
+        else:
+            item["client_id"] = ""
+            item["client_name"] = ""
+            item["client_version"] = ""
+            item["client_ua"] = ""
         for field in ("key_name","key_prefix","group_name","account_name","username","icon_app"):
             item.setdefault(field,None)
         if not is_superadmin:
-            for secret_k in ("avatar","icon_app", "account_id", "account_name", "native_multiplier", "upstream_cost_od", "profit_od", "billing_mode", "client_ip"):
-                if secret_k != "client_ip" or user_id is None:
+            for secret_k in ("avatar","icon_app", "account_name", "native_multiplier", "upstream_cost_od", "profit_od", "billing_mode", "client_ip", "client_ua"):
+                if secret_k not in ("client_ip", "client_ua") or user_id is None:
                     item.pop(secret_k, None)
         out.append(item)
     return out

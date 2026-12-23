@@ -7,7 +7,7 @@ import { brandFor, brandImage, brands, modelIcon, modelKey } from './modelIcons'
 const options = Object.entries(brands).map(([value, label]) => ({ value, label }));
 const preview = (src) => <LoadingIcon className="model-icon" src={src} size={23} />;
 
-async function readIcon(file) {
+export async function readIcon(file) {
   if (!['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'].includes(file.type) || file.size > 2_000_000) {
     throw new Error('请使用小于 2 MB 的 PNG、JPG、WebP 或 SVG 文件');
   }

@@ -17,7 +17,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import usage as usage_meter, openai_provider, dot_bridge
-from . import native_stream, trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
+from . import client_detect, native_stream, trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
 
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
@@ -1748,6 +1748,11 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         key_info = await asyncio.to_thread(
             router.precheck_gateway_request, raw_key, client_ip=client_ip
         )
+        client_meta = client_detect.extract_client(request)
+        key_info["_client"] = client_meta
+        if isinstance(key_info.get("_history"), tuple) and len(key_info["_history"]) == 2 and client_meta:
+            hist_base, hist_members = key_info["_history"]
+            key_info["_history"] = ({**hist_base, "client": client_meta}, hist_members)
 
         max_body = 64 * 1024 * 1024
         try:

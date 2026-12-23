@@ -1,5 +1,6 @@
 import React, {useState} from 'react';
 import LoadingIcon from './LoadingIcon';
+import { clientIcon, clients as clientCatalogMap } from './clientIcons';
 import './trace-panels.css';
 
 const list = x => Array.isArray(x) ? x : x == null ? [] : [x];
@@ -48,14 +49,38 @@ export function Billing({r}) {
   </>;
 }
 
-export function Client({r,client:c}) {
+export function Client({r,client:c,icons={}}) {
   const ua=str(c['user-agent']);
-  const name=ua.match(/claude[- ](?:code|cli)|codex(?:[_-]cli)?|opencode|openai[-\w]*|anthropic[-\w]*|curl|Mozilla/i)?.[0];
+  const cid=str(c.id || r.client_id);
+  const detected=str(c.name || r.client_name) || (cid && clientCatalogMap[cid]) ||
+    ua.match(/claude[- ](?:code|cli)|codex(?:[_-]cli)?|opencode|openai[-\w]*|anthropic[-\w]*|curl|Mozilla/i)?.[0];
+  const version=str(c.version || r.client_version);
+  const src=cid || detected ? clientIcon(cid, icons) : null;
   return <>
-    <div className="od-person"><LoadingIcon size={30} src={r.avatar} fallback={r.username}/>{r.username} · {name || '客户端未识别'}</div>
+    <div className="od-person">
+      <LoadingIcon size={30} src={r.avatar} fallback={r.username}/>
+      <span>{r.username}</span>
+      <span aria-hidden="true">·</span>
+      {src ? (
+        <span className="od-client-badge">
+          <LoadingIcon className="log-client-icon" size={16} src={src} fallback={detected || cid}/>
+          <span>{detected || cid}</span>
+          {version && <small>v{version}</small>}
+        </span>
+      ) : (
+        <span>客户端未识别</span>
+      )}
+    </div>
     <div className="trace-grid">{[
-      ['IP',c.ip],['请求',[c.method,c.http && 'HTTP/'+c.http].filter(Boolean).join(' ')],['系统',[c['x-stainless-os'],c['x-stainless-arch']].filter(Boolean).join(' ')],
-      ['SDK',[c['x-stainless-lang'],c['x-stainless-package-version']].filter(Boolean).join(' ')],['语言',c['accept-language']],['内容类型',c['content-type']],['User-Agent',ua]
+      ['IP',c.ip],
+      ['请求',[c.method,c.http && 'HTTP/'+c.http].filter(Boolean).join(' ')],
+      ['客户端标题',c['x-title'] || c['x-client-name'] || c['x-app-name']],
+      ['来源',c.referer || c['http-referer'] || c.origin],
+      ['系统',[c['x-stainless-os'],c['x-stainless-arch']].filter(Boolean).join(' ')],
+      ['SDK',[c['x-stainless-lang'],c['x-stainless-package-version']].filter(Boolean).join(' ')],
+      ['语言',c['accept-language']],
+      ['内容类型',c['content-type']],
+      ['User-Agent',ua]
     ].filter(([,v])=>v).map(([k,v])=><div key={k} style={k==='User-Agent'?{gridColumn:'1/-1'}:{}}><small>{k}</small><div>{v}</div></div>)}</div>
     <Raw data={c}/>
   </>;

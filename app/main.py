@@ -580,6 +580,7 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
         exposed_settings = {
             "timezone": settings.get("timezone"),
             "model_icons": settings.get("model_icons") or {},
+            "client_icons": settings.get("client_icons") or {},
             "chat_prompt": settings.get("chat_prompt") or "",
             "test_description": settings.get("test_description") or "",
             "test_descriptions": settings.get("test_descriptions") or {},

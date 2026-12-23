@@ -21,7 +21,7 @@ export function NativeModel({row, showRate = true}) {
   </span>;
 }
 
-export default function LogDetail({row:r, onClose}) {
+export default function LogDetail({row:r, clientIcons = {}, onClose}) {
   const [trace,setTrace] = useState();
   const [error,setError] = useState('');
   useEffect(()=>{
@@ -33,7 +33,9 @@ export default function LogDetail({row:r, onClose}) {
   const body = trace?.request || {};
   const messages = body.messages || body.input || body.contents || body.prompt || body.message;
   const latest = Array.isArray(messages) ? [...messages].reverse().find(m=>m?.role==='user' || typeof m==='string') : messages;
-  const client = {ip:r.client_ip, ...trace?.client};
+  const storedClient = r.client && typeof r.client === 'object' ? r.client : null;
+  const client = { ip: r.client_ip, ...(storedClient || {}), ...(trace?.client || {}) };
+  const clientReady = Boolean(storedClient && Object.keys(storedClient).length) || trace !== undefined || Boolean(error);
   const fields = [
     ['用户',<><LoadingIcon className="trace-user" size={22} src={r.avatar} fallback={r.username}/>{r.username}</>],
     ['分组',<>{!!r.group_apps?.length && <GroupIcon apps={r.group_apps} size={23}/>}{r.group_name || '—'}</>],
@@ -52,7 +54,7 @@ export default function LogDetail({row:r, onClose}) {
     ...(r.price_snapshot?.route?.steps ? [['route','调度过程',<ol>{r.price_snapshot.route.steps.map((step,i)=>
       <li key={i} style={{paddingBlock:6}}>账户 #{step.account} · {step.reason} {step.app || step.model || ''}</li>)}</ol>]] : []),
     ['price','计费快照',<Billing r={r}/>],
-    ['client','客户端',trace===undefined && !error ? <Skeleton active avatar title={{width:120}} paragraph={{rows:3,width:['85%','58%','70%']}}/> : <Client r={r} client={client}/>],
+    ['client','客户端',!clientReady ? <Skeleton active avatar title={{width:120}} paragraph={{rows:3,width:['85%','58%','70%']}}/> : <Client r={r} client={client} icons={clientIcons}/>],
     ...(trace ? [
       ['context','上下文',<Conversation r={r} body={body} messages={messages}/>],
       ['sent','用户发送',<Conversation r={r} messages={latest} mode="sent"/>],

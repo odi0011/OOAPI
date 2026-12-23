@@ -90,7 +90,11 @@ def api_my_logs(
         if cat in (None, "usage")
         else []
     )
-    return {"audit_logs": audit_items, "usage_logs": usage_items}
+    return {
+        "audit_logs": audit_items,
+        "usage_logs": usage_items,
+        "client_icons": db.load_settings().get("client_icons") or {},
+    }
 
 
 @router.get("/api/admin/logs/{log_id}/trace")
@@ -122,7 +126,11 @@ def api_admin_logs(
         if cat in (None, "usage")
         else []
     )
-    return {"audit_logs": audit_items, "usage_logs": usage_items}
+    return {
+        "audit_logs": audit_items,
+        "usage_logs": usage_items,
+        "client_icons": db.load_settings().get("client_icons") or {},
+    }
 
 
 # ---------------------------------------------------------------------------

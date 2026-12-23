@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
 import { App as AntApp, AutoComplete, Button, Card, Empty, Flex, Form, Grid, Input, Modal, Select, Tabs, Typography } from 'antd';
-import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, MailOutlined, PictureOutlined, PlusOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
+import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, LaptopOutlined, MailOutlined, PictureOutlined, PlusOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { appOptions, DEFAULT_PROMPT } from './shared';
 import TaskRule, { RiskFields, ruleError, systemRule, Toggle } from './TaskRule';
 import CommunitySettings from './CommunitySettings';
 import IconSettings from './IconSettings';
+import ClientIconSettings from './ClientIconSettings';
 import UserPermissions from './UserPermissions';
 import { RegistrationSettings, SmtpSettings } from './AuthSettings';
 import { GatewaySettings, GroupSettings, PricingSettings } from './GatewayAdmin';
@@ -191,6 +192,9 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
     { key: 'general', label: '测试设置', icon: <ThunderboltOutlined aria-hidden />, children: <Testing apps={apps} /> },
     { key: 'icons', label: '模型图标', icon: <PictureOutlined aria-hidden />, children: <Form.Item name="model_icons" noStyle>
       <IconSettings {...{ accounts, apps, catalogs }} />
+    </Form.Item> },
+    { key: 'client-icons', label: '客户端图标', icon: <LaptopOutlined aria-hidden />, children: <Form.Item name="client_icons" noStyle>
+      <ClientIconSettings />
     </Form.Item> },
     { key: 'proxy', label: '代理设置', icon: <GlobalOutlined aria-hidden />, children: <Form.Item name="proxies" noStyle>
       <ProxyPool />
