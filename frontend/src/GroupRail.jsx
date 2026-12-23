@@ -53,14 +53,16 @@ function RailCard({g,card,cardsReady,apps,icons,selected,onSelect}) {
   </article>;
 }
 
-export function GroupRail({groups,groupApps,icons,loading,selected,setSelected}) {
-  const [cards,setCards]=useState(null);
+export function GroupRail({groups,groupApps,icons,loading,selected,setSelected,cards:externalCards}) {
+  const [innerCards,setInnerCards]=useState(null);
+  const managed = externalCards !== undefined;
+  const cards = managed ? externalCards : innerCards;
   useEffect(()=>{
     watchGroups(true);
     return ()=>watchGroups(false);
   },[]);
   useEffect(()=>{
-    if(!groups.length) return;
+    if(managed || !groups.length) return;
     let disposed=false,busy=false,timer,attempt=0;
     async function refresh(){
       if(document.hidden || busy || disposed) return;
@@ -69,18 +71,18 @@ export function GroupRail({groups,groupApps,icons,loading,selected,setSelected})
       busy=true;
       try {
         const res=await api('/api/my/group-cards');
-        if(!disposed) setCards(res.cards || {});
+        if(!disposed) setInnerCards(res.cards || {});
         if(Object.values(res.cards || {}).some(c=>c.loading)) {
           delay=Math.min(8000,1000*2**attempt++);
         } else attempt=0;
-      } catch { if(!disposed) setCards(prev=>prev || {}); }
+      } catch { if(!disposed) setInnerCards(prev=>prev || {}); }
       finally {busy=false;if(!disposed) timer=setTimeout(refresh,delay);}
     }
     refresh();
 
     document.addEventListener('visibilitychange',refresh);
     return ()=>{disposed=true;clearTimeout(timer);document.removeEventListener('visibilitychange',refresh);};
-  },[groups]);
+  },[groups,managed]);
   if(!groups.length && !loading) return null;
   return <aside className="group-rail" aria-label="可用分组">
     <header className="rail-caption">

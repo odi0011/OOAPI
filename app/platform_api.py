@@ -515,3 +515,8 @@ def api_update_key_price_prefs(
         ip=_req_ip(request),
     )
     return {"key": updated}
+
+
+from . import key_test as _key_test  # noqa: E402
+
+router.include_router(_key_test.router)

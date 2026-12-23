@@ -1061,6 +1061,61 @@ def delete_gateway_key(key_id: int, *, user_id: int | None = None) -> bool:
     return deleted
 
 
+_KEY_LOOKUP_SQL = """
+    SELECT k.*, g.name AS group_name, g.enabled AS group_enabled,
+           g.daily_limit_od AS group_daily_limit_od,
+           g.weekly_limit_od AS group_weekly_limit_od,
+           g.rpm_limit AS group_rpm_limit,
+           g.allowed_models AS group_allowed_models,
+           g.strategy AS group_strategy,
+           u.username AS username, u.enabled AS user_enabled,
+           u.content_audit AS audit_state, u.role AS user_role, u.balance_od AS user_balance_od
+    FROM gateway_keys k
+    JOIN account_groups g ON g.id = k.group_id
+    JOIN users u ON u.id = k.user_id
+"""
+
+
+def _serialize_key_lookup(conn, row) -> dict[str, Any]:
+    key_spend = get_key_spend(conn, row["id"])
+    group_spend = get_group_spend(conn, row["group_id"])
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "user_id": row["user_id"],
+        "username": row["username"],
+        "_history": history.context(conn, row["id"], row["user_id"], row["group_id"]),
+        "trace_enabled": row["audit_state"] == "active",
+        "user_role": row["user_role"] if "user_role" in keys else "viewer",
+        "user_balance_od": round(float(row["user_balance_od"] or 0), 8),
+        "user_disabled": not bool(row["user_enabled"]),
+        "group_id": row["group_id"],
+        "group_name": row["group_name"],
+        "group_enabled": bool(row["group_enabled"]),
+        "group_daily_limit_od": row["group_daily_limit_od"],
+        "group_weekly_limit_od": row["group_weekly_limit_od"],
+        "group_rpm_limit": row["group_rpm_limit"],
+        "group_allowed_models": normalize_model_list(_parse_json_list(row["group_allowed_models"])),
+        "group_strategy": row["group_strategy"],
+        "name": row["name"],
+        "allowed_ips": _parse_json_list(row["allowed_ips"]),
+        "allowed_models": normalize_model_list(_parse_json_list(row["allowed_models"])),
+        "smart_adapt": bool(row["smart_adapt"]),
+        "model_price_prefs": _parse_price_prefs(row["model_price_prefs"] if "model_price_prefs" in keys else "{}"),
+        "quota_limit_od": row["quota_limit_od"],
+        "daily_limit_od": row["daily_limit_od"],
+        "weekly_limit_od": row["weekly_limit_od"],
+        "used_od": round(float(row["used_od"] or 0), 8),
+        "daily_used_od": key_spend["daily_od"],
+        "weekly_used_od": key_spend["weekly_od"],
+        "group_daily_used_od": group_spend["daily_od"],
+        "group_weekly_used_od": group_spend["weekly_od"],
+        "rpm_limit": row["rpm_limit"],
+        "expires_at": row["expires_at"],
+        "enabled": bool(row["enabled"]),
+    }
+
+
 def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
     if not raw_key or not raw_key.startswith("sk-od-"):
         return None
@@ -1068,18 +1123,7 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
     with db.db() as conn:
         _ensure_gateway_tables(conn)
         row = conn.execute(
-            """
-            SELECT k.*, g.name AS group_name, g.enabled AS group_enabled,
-                   g.daily_limit_od AS group_daily_limit_od,
-                   g.weekly_limit_od AS group_weekly_limit_od,
-                   g.rpm_limit AS group_rpm_limit,
-                   g.allowed_models AS group_allowed_models,
-                   g.strategy AS group_strategy,
-                   u.username AS username, u.enabled AS user_enabled,
-                   u.content_audit AS audit_state, u.role AS user_role, u.balance_od AS user_balance_od
-            FROM gateway_keys k
-            JOIN account_groups g ON g.id = k.group_id
-            JOIN users u ON u.id = k.user_id
+            _KEY_LOOKUP_SQL + """
             WHERE k.key_hash = ? AND (g.visibility = 'public' OR u.role = 'superadmin'
                 OR EXISTS (SELECT 1 FROM group_user_access a WHERE a.group_id=g.id AND a.user_id=u.id))
             """,
@@ -1087,43 +1131,39 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
         ).fetchone()
         if not row:
             return None
-        key_spend = get_key_spend(conn, row["id"])
-        group_spend = get_group_spend(conn, row["group_id"])
-        keys = row.keys()
-        return {
-            "id": row["id"],
-            "user_id": row["user_id"],
-            "username": row["username"],
-            "_history": history.context(conn,row["id"],row["user_id"],row["group_id"]),
-            "trace_enabled": row["audit_state"] == "active",
-            "user_role": row["user_role"] if "user_role" in keys else "viewer",
-            "user_balance_od": round(float(row["user_balance_od"] or 0), 8),
-            "user_disabled": not bool(row["user_enabled"]),
-            "group_id": row["group_id"],
-            "group_name": row["group_name"],
-            "group_enabled": bool(row["group_enabled"]),
-            "group_daily_limit_od": row["group_daily_limit_od"],
-            "group_weekly_limit_od": row["group_weekly_limit_od"],
-            "group_rpm_limit": row["group_rpm_limit"],
-            "group_allowed_models": normalize_model_list(_parse_json_list(row["group_allowed_models"])),
-            "group_strategy": row["group_strategy"],
-            "name": row["name"],
-            "allowed_ips": _parse_json_list(row["allowed_ips"]),
-            "allowed_models": normalize_model_list(_parse_json_list(row["allowed_models"])),
-            "smart_adapt": bool(row["smart_adapt"]),
-            "model_price_prefs": _parse_price_prefs(row["model_price_prefs"] if "model_price_prefs" in keys else "{}"),
-            "quota_limit_od": row["quota_limit_od"],
-            "daily_limit_od": row["daily_limit_od"],
-            "weekly_limit_od": row["weekly_limit_od"],
-            "used_od": round(float(row["used_od"] or 0), 8),
-            "daily_used_od": key_spend["daily_od"],
-            "weekly_used_od": key_spend["weekly_od"],
-            "group_daily_used_od": group_spend["daily_od"],
-            "group_weekly_used_od": group_spend["weekly_od"],
-            "rpm_limit": row["rpm_limit"],
-            "expires_at": row["expires_at"],
-            "enabled": bool(row["enabled"]),
-        }
+        return _serialize_key_lookup(conn, row)
+
+
+def lookup_gateway_key_by_id(key_id: int, *, user_id: int) -> dict[str, Any] | None:
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        row = conn.execute(
+            _KEY_LOOKUP_SQL + """
+            WHERE k.id = ? AND k.user_id = ? AND (g.visibility = 'public' OR u.role = 'superadmin'
+                OR EXISTS (SELECT 1 FROM group_user_access a WHERE a.group_id=g.id AND a.user_id=u.id))
+            """,
+            (int(key_id), int(user_id)),
+        ).fetchone()
+        if not row:
+            return None
+        return _serialize_key_lookup(conn, row)
+
+
+def get_usage_log_summary(log_id: int, *, user_id: int) -> dict[str, Any] | None:
+    """Return non-sensitive user-facing usage metrics for a single recorded gateway log."""
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        row = conn.execute(
+            """
+            SELECT id, status_code, cost_od, prompt_tokens, completion_tokens,
+                   cache_read_tokens, cache_write_tokens, latency_ms, ttft_ms,
+                   endpoint, reasoning_effort, error
+            FROM gateway_usage_logs
+            WHERE id = ? AND user_id = ?
+            """,
+            (int(log_id), int(user_id)),
+        ).fetchone()
+        return dict(row) if row else None
 
 
 # ---------------------------------------------------------------------------

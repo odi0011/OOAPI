@@ -1,8 +1,9 @@
 import { Image as ImageGlyph } from 'lucide-react';
 import { GroupRail } from './GroupRail';
 import { KeyCopy } from './KeyCopy';
+import KeyTestModal from './KeyTestModal';
 import { GroupIcon, GroupAccessBadge } from './GroupIcon';
-import { ModelIcon } from './Models';
+import { ModelIcon, ModelTag } from './Models';
 import { EditOutlined } from '@ant-design/icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -22,6 +23,31 @@ const routes = [['balanced','综合推荐'],['cache','缓存优先'],['price','�
 const percent = n => n == null ? '—' : (n*100).toFixed(1)+'%';
 const routeSummary = x => x ? `入 ${x.sale.input_per_m} · 出 ${x.sale.output_per_m}` : '暂无可用报价';
 
+function modelMatchesRules(mid, rules) {
+  if (!Array.isArray(rules) || !rules.length) return true;
+  const target = String(mid || '').toLowerCase();
+  return rules.some(rule => {
+    const r = String(rule || '').trim().toLowerCase();
+    if (!r || r === '*') return true;
+    if (!r.includes('*')) return target === r;
+    const escaped = r.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    return new RegExp(`^${escaped}$`).test(target);
+  });
+}
+
+function keySupportedModels(key, cards, groupApps) {
+  const card = cards?.[key.group_id];
+  const raw = card?.models || {};
+  const apps = groupApps[key.group_id] || [];
+  return Object.entries(raw)
+    .filter(([id]) => modelMatchesRules(id, key.allowed_models))
+    .map(([id, appId]) => ({
+      id,
+      name: id,
+      iconApp: apps.find(a => a.id === appId) || { id: appId },
+    }));
+}
+
 export function KeysPage({ icons, isSuperadmin = false }) {
   const { message } = App.useApp();
   const [keys, setKeys] = useState([]);
@@ -38,6 +64,9 @@ export function KeysPage({ icons, isSuperadmin = false }) {
 
   const [editing, setEditing] = useState(null);
   const [groupApps, setGroupApps] = useState({});
+  const [groupCards, setGroupCards] = useState(null);
+  const [testingKey, setTestingKey] = useState(null);
+  const [testingModel, setTestingModel] = useState('');
   const groupId = Form.useWatch('group_id', form);
   const [allConfirmed, setAllConfirmed] = useState(false);
   const chosen = Form.useWatch('allowed_models', form);
@@ -86,6 +115,36 @@ export function KeysPage({ icons, isSuperadmin = false }) {
   }, [message]);
 
   useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    if (!groups.length) return;
+    let disposed = false, busy = false, timer, attempt = 0;
+    async function refreshCards() {
+      if (document.hidden || busy || disposed) return;
+      clearTimeout(timer);
+      let delay = 60000;
+      busy = true;
+      try {
+        const res = await api('/api/my/group-cards');
+        if (!disposed) setGroupCards(res.cards || {});
+        if (Object.values(res.cards || {}).some(c => c.loading)) {
+          delay = Math.min(8000, 1000 * 2 ** attempt++);
+        } else attempt = 0;
+      } catch {
+        if (!disposed) setGroupCards(prev => prev || {});
+      } finally {
+        busy = false;
+        if (!disposed) timer = setTimeout(refreshCards, delay);
+      }
+    }
+    refreshCards();
+    document.addEventListener('visibilitychange', refreshCards);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', refreshCards);
+    };
+  }, [groups]);
 
   const handleCreate = async (values) => {
     setCreating(true);
@@ -177,6 +236,54 @@ export function KeysPage({ icons, isSuperadmin = false }) {
   const railGroup = groups.find(g=>g.id===selected);
   const groupMap = Object.fromEntries(groups.map((g) => [g.id, groupLabel(g)]));
   const compact = !Grid.useBreakpoint().md;
+  const openKeyTest = (keyRow, modelId = '') => {
+    setTestingModel(modelId);
+    setTestingKey(keyRow);
+  };
+  const renderSupportedModels = (r) => {
+    const card = groupCards?.[r.group_id];
+    const list = keySupportedModels(r, groupCards, groupApps);
+    const app = { id: 'group', short: '分组' };
+    if (!groupCards || (card?.loading && !list.length)) {
+      return (
+        <button type="button" className="key-models-trigger" onClick={() => openKeyTest(r)}>
+          <span className="model-placeholders rail-foot-sk" aria-label="加载模型"><i /><i /></span>
+        </button>
+      );
+    }
+    if (!list.length) {
+      return (
+        <button type="button" className="key-models-trigger is-empty" onClick={() => openKeyTest(r)}>
+          <span>点击测试 / 查看模型</span>
+        </button>
+      );
+    }
+    const shown = list.slice(0, 2);
+    const rest = list.length - shown.length;
+    return (
+      <Tooltip title="点击查看模型参数并测试连接" mouseEnterDelay={0.35}>
+        <button
+          type="button"
+          className="key-models-trigger"
+          aria-label={`${r.name} 支持 ${list.length} 个模型，点击打开连接测试`}
+          onClick={() => openKeyTest(r)}
+        >
+          <span className="key-models-strip">
+            {shown.map(model => (
+              <span
+                key={model.id}
+                className="key-model-slot"
+                onClick={e => { e.stopPropagation(); openKeyTest(r, model.id); }}
+              >
+                <ModelTag app={app} icons={icons} model={model} />
+              </span>
+            ))}
+          </span>
+          {rest > 0 && <span className="rail-more" aria-hidden="true">+{rest}</span>}
+        </button>
+      </Tooltip>
+    );
+  };
   const actions = r => (
                 <Space size={4}>
                   <Button type="text" size="small" icon={<EditOutlined />} aria-label={`编辑 ${r.name}`}
@@ -196,7 +303,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
       {!loading && !groups.length && <Alert type="info" showIcon
         message={isSuperadmin ? '请先在「分组管理」创建并启用分组，再创建 API Key。' : '暂无可用分组，请联系管理员分配分组。'} />}
       <div className="key-layout">
-      <GroupRail {...{groups,groupApps,icons,loading,selected,setSelected}}/>
+      <GroupRail {...{groups,groupApps,icons,loading,selected,setSelected,cards:groupCards}}/>
       <Card
         size="small"
         className="key-panel"
@@ -230,20 +337,27 @@ export function KeysPage({ icons, isSuperadmin = false }) {
               <Switch aria-label={`启用 ${r.name}`} checked={Boolean(r.enabled)} onChange={v=>toggleKey(r,v)} /></div>
             <KeyCopy item={r} />
             <div>{groupMap[r.group_id] || r.group_name}{actions(r)}</div>
+            <div className="key-compact-models">{renderSupportedModels(r)}</div>
             <div><span>{fmtOD(r.used_od)} / {r.quota_limit_od == null ? '不限' : fmtOD(r.quota_limit_od)} OD币</span>
               <span>{r.last_used_at || '未使用'}</span></div>
           </div> }] : [
-            { title: '名称', dataIndex: 'name', width: 150 },
-            { title: 'API Key', width: 242, render: (_, r) => <KeyCopy item={r} /> },
+            { title: '名称', dataIndex: 'name', width: 112, ellipsis: true },
+            { title: 'API Key', width: 222, render: (_, r) => <KeyCopy item={r} /> },
             {
               title: '所属分组',
               dataIndex: 'group_id',
-              width: 184,
+              width: 156,
               render: (v,r) => groupMap[v] || r.group_name || `#${v}`,
             },
             {
+              title: '支持模型',
+              key: 'supported_models',
+              width: 220,
+              render: (_, r) => renderSupportedModels(r),
+            },
+            {
               title: '已用 / 限额 (OD币)',
-              width: 205,
+              width: 168,
               render: (_, r) => (
                 <Text>
                   {fmtOD(r.used_od)} / {r.quota_limit_od == null ? '不限' : fmtOD(r.quota_limit_od)}
@@ -252,7 +366,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
             },
             {
               title: '路线偏好',
-              width: 110,
+              width: 96,
               render: (_, r) => {
                 const cnt = Object.keys(r.model_price_prefs || {}).length;
                 return cnt > 0 ? <Tag color="blue">已选 {cnt} 项</Tag> : <Tag>跟随分组</Tag>;
@@ -261,13 +375,13 @@ export function KeysPage({ icons, isSuperadmin = false }) {
             {
               title: '启用',
               dataIndex: 'enabled',
-              width: 70,
+              width: 60,
               render: (v, r) => <Switch aria-label={`启用 ${r.name}`} size="small" checked={Boolean(v)} onChange={(c) => toggleKey(r, c)} />,
             },
-            { title: '最近使用', dataIndex: 'last_used_at', width: 155, render: (v) => v || '未使用' },
+            { title: '最近使用', dataIndex: 'last_used_at', width: 144, render: (v) => v || '未使用' },
             {
               title: '操作',
-              width: 128,
+              width: 106,
               render: (_, r) => (
                 actions(r)
               ),
@@ -380,6 +494,14 @@ export function KeysPage({ icons, isSuperadmin = false }) {
           ]}/>
         <Text type="secondary" style={{fontSize:12}}>跟随分组时展示最低参考价。实际按可用路线结算，分组统一价不变。</Text>
       </Modal>
+      {testingKey && <KeyTestModal
+        apiKey={testingKey}
+        groupApps={groupApps[testingKey.group_id] || []}
+        icons={icons}
+        initialModel={testingModel}
+        onClose={() => { setTestingKey(null); setTestingModel(''); }}
+        onBilled={load}
+      />}
     </Space>
   );
 }

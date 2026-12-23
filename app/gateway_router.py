@@ -108,17 +108,14 @@ class _SlidingRpmLimiter:
 _rpm_limiter = _SlidingRpmLimiter()
 
 
-def _precheck_gateway_request(raw_key: str, *, client_ip: str) -> dict[str, Any]:
-    """Validate credentials, permissions and quotas before parsing request bodies."""
+def _precheck_key_info(key_info: dict[str, Any] | None, *, client_ip: str, missing_msg: str = "API Key 无效") -> dict[str, Any]:
+    """Validate an already looked-up gateway key against enabled state, quotas, IP, and balance."""
     settings = db.load_settings()
     gw = settings.get("gateway") or {}
     if not gw.get("enabled", True):
         raise GatewayError("统一 API 网关已被管理员暂停", status_code=503, code="gateway_disabled")
-    if not raw_key:
-        raise GatewayError("缺少 API Key", status_code=401, code="missing_api_key")
-    key_info = gateway_db.lookup_gateway_key(raw_key)
     if not key_info:
-        raise GatewayError("API Key 无效", status_code=401, code="invalid_api_key")
+        raise GatewayError(missing_msg, status_code=401, code="invalid_api_key")
     if not key_info["enabled"]:
         raise GatewayError("该 API Key 已停用", status_code=403, code="key_disabled")
     if key_info["user_disabled"]:
@@ -146,6 +143,26 @@ def _precheck_gateway_request(raw_key: str, *, client_ip: str) -> dict[str, Any]
     if key_info["group_weekly_limit_od"] is not None and key_info["group_weekly_used_od"] >= key_info["group_weekly_limit_od"]:
         raise GatewayError("所属分组本周 OD币周限额已用尽", status_code=429, code="group_weekly_limit_exceeded")
     return key_info
+
+
+def _precheck_gateway_request(raw_key: str, *, client_ip: str) -> dict[str, Any]:
+    """Validate credentials, permissions and quotas before parsing request bodies."""
+    settings = db.load_settings()
+    gw = settings.get("gateway") or {}
+    if not gw.get("enabled", True):
+        raise GatewayError("统一 API 网关已被管理员暂停", status_code=503, code="gateway_disabled")
+    if not raw_key:
+        raise GatewayError("缺少 API Key", status_code=401, code="missing_api_key")
+    key_info = gateway_db.lookup_gateway_key(raw_key)
+    return _precheck_key_info(key_info, client_ip=client_ip)
+
+
+def precheck_gateway_key_id(key_id: int, *, user_id: int, client_ip: str) -> dict[str, Any]:
+    """Validate a user-owned API Key by ID for authenticated console key testing."""
+    key_info = gateway_db.lookup_gateway_key_by_id(key_id, user_id=user_id)
+    if not key_info:
+        raise GatewayError("API Key 不存在或无权访问", status_code=404, code="key_not_found")
+    return _precheck_key_info(key_info, client_ip=client_ip)
 
 
 def _finalize_gateway_request(key_info: dict[str, Any], *, model: str | None = None) -> None:
