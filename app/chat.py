@@ -1989,6 +1989,149 @@ def official_gateway_catalog(account_id):
     return revision, rows
 
 
+_OFFICIAL_REAUTH_COOLDOWN = 300.0
+_OFFICIAL_REVOKED_CODES = frozenset({
+    "token_revoked", "refresh_token_invalidated", "refresh_token_reused", "refresh_token_expired",
+})
+
+
+def _safe_upstream_code(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if re.fullmatch(r"[a-z][a-z0-9_.-]{0,62}", text) else ""
+
+
+def adopt_official_secret(secret: dict[str, Any], fresh: dict[str, Any]) -> None:
+    """Update an in-flight account secret after token rotation or browser relogin."""
+    if not isinstance(secret, dict) or not isinstance(fresh, dict):
+        return
+    for key in ("credential", "profile", "_official_revision", "_official_credential_id"):
+        if key in fresh:
+            secret[key] = fresh[key]
+
+
+def _browser_reauth_official(account_id: int, *, proxy: str | None, reason: str) -> dict[str, Any]:
+    from . import openai_browser
+
+    safe_reason = _safe_upstream_code(reason) or "token_revoked"
+    secret = db.get_account_secret(account_id)
+    if not secret or secret["app"] != db.OPENAI_APP:
+        raise ChatError("账户不存在", details={"status_code": 404, "code": "account_not_found"})
+    credential = secret.get("credential") or {}
+    if credential.get("auth_mode") != "chatgpt_oauth":
+        raise ChatError("仅 ChatGPT 订阅账户支持自动重新登录",
+                        details={"status_code": 400, "code": "browser_login_unavailable"})
+    profile = secret.get("profile") or {}
+    failed_at = profile.get("official_reauth_failed_at")
+    if profile.get("official_reauth_required") and isinstance(failed_at, (int, float)) and not isinstance(failed_at, bool):
+        if 0 <= time.time() - failed_at < _OFFICIAL_REAUTH_COOLDOWN:
+            raise ChatError(
+                "ChatGPT 订阅授权已失效，需要重新登录；自动重登冷却中，请稍后重试或补充登录凭据",
+                details={"status_code": 401, "code": "subscription_reauth_required",
+                         "upstream_code": safe_reason},
+            )
+    # Mark before launching the browser so a crash cannot repeatedly consume refresh tokens.
+    db.set_official_reauth_state(account_id, True, reason=safe_reason)
+    if not (str(credential.get("login_email") or credential.get("email") or "").strip()
+            and credential.get("login_password") and credential.get("totp_secret")):
+        raise ChatError(
+            f"ChatGPT 订阅授权已失效，且账户未配置完整的自动登录凭据，请补充登录邮箱、密码与 TOTP 或重新授权（{safe_reason}）",
+            details={"status_code": 401, "code": "subscription_reauth_required",
+                     "upstream_code": safe_reason, "browser_code": "browser_login_unavailable"},
+        )
+    if not openai_browser.browser_available():
+        raise ChatError(
+            f"ChatGPT 订阅授权已失效，需要重新登录；当前环境未启用持久登录浏览器（{safe_reason}）",
+            details={"status_code": 401, "code": "subscription_reauth_required",
+                     "upstream_code": safe_reason, "browser_code": "browser_unavailable"},
+        )
+    try:
+        fresh = openai_browser.reauthenticate_account(account_id, proxy=proxy)
+    except openai_browser.BrowserAuthError as exc:
+        if exc.code == "credential_refresh_pending":
+            deadline = time.monotonic() + 45.0
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                current = db.get_account_secret(account_id)
+                if not current:
+                    break
+                current_profile = current.get("profile") or {}
+                if not current_profile.get("official_reauth_required"):
+                    return current
+                failed = current_profile.get("official_reauth_failed_at")
+                if isinstance(failed, (int, float)) and not isinstance(failed, bool):
+                    if 0 <= time.time() - failed < _OFFICIAL_REAUTH_COOLDOWN:
+                        break
+        retryable_setup = exc.code in (
+            "browser_login_unavailable", "browser_unavailable", "proxy_unavailable",
+            "credential_refresh_pending", "browser_auth_busy", "browser_busy",
+        )
+        db.set_official_reauth_state(
+            account_id, True, reason=safe_reason,
+            failed_at=None if retryable_setup else time.time(),
+        )
+        message = "ChatGPT 订阅授权已失效，自动重新登录失败"
+        if exc.code == "browser_login_unavailable":
+            message = "ChatGPT 订阅授权已失效，且账户未配置完整的自动登录凭据，请补充登录邮箱、密码与 TOTP 或重新授权"
+        elif exc.code == "browser_unavailable":
+            message = "ChatGPT 订阅授权已失效，需要重新登录；服务器未安装 Chrome/Xvfb"
+        elif exc.code in ("browser_auth_busy", "browser_busy", "credential_refresh_pending"):
+            message = "ChatGPT 订阅授权正在由其他任务重新登录，请稍后重试"
+        raise ChatError(
+            f"{message}（{safe_reason}）" if safe_reason else message,
+            details={"status_code": 401, "code": "subscription_reauth_required",
+                     "upstream_code": safe_reason, "browser_code": exc.code},
+        ) from None
+    except Exception:
+        db.set_official_reauth_state(account_id, True, reason=safe_reason, failed_at=time.time())
+        raise ChatError(
+            "ChatGPT 订阅授权已失效，自动重新登录异常，请稍后重试或重新授权",
+            details={"status_code": 401, "code": "subscription_reauth_required",
+                     "upstream_code": safe_reason, "browser_code": "browser_auth_failed"},
+        ) from None
+    db.set_official_reauth_state(account_id, False)
+    fresh = db.get_account_secret(account_id) or fresh
+    return fresh
+
+
+def recover_official_credential(account_id: int, upstream_code: str = "", *, proxy: str | None = None) -> dict[str, Any]:
+    """Handle one upstream 401 safely: refresh only on token_expired, relogin on revoked."""
+    from . import openai_subscription
+
+    secret = db.get_account_secret(account_id)
+    if not secret:
+        raise ChatError("账户不存在", details={"status_code": 404, "code": "account_not_found"})
+    credential = secret.get("credential") or {}
+    if secret["app"] != db.OPENAI_APP or credential.get("auth_mode") != "chatgpt_oauth":
+        return secret
+    code = _safe_upstream_code(upstream_code)
+    profile = secret.get("profile") or {}
+    if code in _OFFICIAL_REVOKED_CODES or profile.get("official_reauth_required"):
+        # Never call refresh_token for a revoked family: rotating an invalidated RT
+        # cannot succeed and risks tripping reuse detection on sibling tokens.
+        return _browser_reauth_official(account_id, proxy=proxy, reason=code or str(
+            profile.get("official_reauth_reason") or "token_revoked"
+        ))
+    resolved_proxy = proxy
+    if resolved_proxy is None:
+        try:
+            resolved_proxy = _official_proxy(secret)
+        except ChatError:
+            resolved_proxy = None
+    try:
+        fresh = openai_subscription.ensure_fresh_credential(
+            account_id, force=True, proxy=resolved_proxy, reason="unauthorized_recovery"
+        )
+    except openai_subscription.SubscriptionError as exc:
+        if exc.code == "subscription_reauth_required":
+            return _browser_reauth_official(account_id, proxy=resolved_proxy,
+                                            reason=exc.upstream_code or code or "refresh_invalidated")
+        raise ChatError(
+            exc.message,
+            details={"status_code": exc.status_code, "code": exc.code, "upstream_code": exc.upstream_code},
+        ) from None
+    return fresh or secret
+
+
 def ensure_official_credential(account_id: int, *, force: bool = False) -> dict[str, Any] | None:
     secret = db.get_account_secret(account_id)
     if secret is None:
@@ -1997,12 +2140,35 @@ def ensure_official_credential(account_id: int, *, force: bool = False) -> dict[
     if secret["app"] != db.OPENAI_APP or credential.get("auth_mode") != "chatgpt_oauth":
         return secret
     from . import openai_subscription
+    profile = secret.get("profile") or {}
+    reauth_reason = _safe_upstream_code(profile.get("official_reauth_reason")) or "token_revoked"
+    if profile.get("official_reauth_required"):
+        failed_at = profile.get("official_reauth_failed_at")
+        proxy = _official_proxy(secret)
+        if isinstance(failed_at, (int, float)) and not isinstance(failed_at, bool):
+            if 0 <= time.time() - failed_at < _OFFICIAL_REAUTH_COOLDOWN:
+                raise ChatError(
+                    "ChatGPT 订阅授权已失效，需要重新登录；自动重登冷却中，请稍后重试或补充登录凭据",
+                    details={"status_code": 401, "code": "subscription_reauth_required",
+                             "upstream_code": reauth_reason},
+                )
+        return _browser_reauth_official(account_id, proxy=proxy, reason=reauth_reason)
     try:
         fresh = openai_subscription.ensure_fresh_credential(
             account_id, force=force, proxy=_proxy_for(db.OPENAI_APP, secret.get("profile"))
         )
     except openai_subscription.SubscriptionError as exc:
-        raise ChatError(exc.message, details={"status_code": exc.status_code, "code": exc.code}) from None
+        if exc.code == "subscription_reauth_required":
+            try:
+                proxy = _official_proxy(secret)
+            except ChatError:
+                proxy = None
+            return _browser_reauth_official(account_id, proxy=proxy,
+                                            reason=exc.upstream_code or "refresh_invalidated")
+        raise ChatError(
+            exc.message,
+            details={"status_code": exc.status_code, "code": exc.code, "upstream_code": exc.upstream_code},
+        ) from None
     return fresh or secret
 
 
@@ -2021,20 +2187,39 @@ def _fetch_official_models(account_id: int, secret: dict[str, Any], generation: 
     revision = secret.get("_official_revision")
     if not revision:
         raise ChatError("OpenAI 官方凭据不可用", details={"status_code": 503, "code": "credential_unavailable"})
+    proxy = _official_proxy(secret)
     try:
-        proxy = _official_proxy(secret)
-        rows = (openai_provider.list_models(secret["credential"], proxy=proxy) if proxy
-                else openai_provider.list_models(secret["credential"]))
+        rows = []
+        for attempt in range(2):
+            try:
+                rows = (openai_provider.list_models(secret["credential"], proxy=proxy) if proxy
+                        else openai_provider.list_models(secret["credential"]))
+                break
+            except openai_provider.OpenAIError as exc:
+                if attempt == 0 and exc.status_code == 401:
+                    fresh = recover_official_credential(account_id, exc.upstream_code, proxy=proxy)
+                    adopt_official_secret(secret, fresh)
+                    proxy = _official_proxy(secret)
+                    continue
+                raise
         models = [dict(row, _official_openai=True) for row in rows]
         if proxy and secret["credential"].get("auth_mode") == "chatgpt_oauth":
             models = [dict(row, _subscription_images=True) for row in models]
+    except ChatError as exc:
+        with _models_lock:
+            if generation == _models_generation.get(account_id, 0):
+                latest = _official_models_cache.get(account_id)
+                if latest is starting_cache and latest and latest[2] == revision:
+                    _official_models_cache.pop(account_id, None)
+        raise
     except openai_provider.OpenAIError as exc:
         with _models_lock:
             if generation == _models_generation.get(account_id, 0):
                 latest = _official_models_cache.get(account_id)
                 if latest is starting_cache and latest and latest[2] == revision:
                     _official_models_cache.pop(account_id, None)
-        raise ChatError(str(exc), details={"status_code": exc.status_code, "code": exc.code}) from None
+        raise ChatError(str(exc), details={"status_code": exc.status_code, "code": exc.code,
+                                           "upstream_code": exc.upstream_code}) from None
     current = db.official_credential_revision(account_id)
     with _models_lock:
         latest = _official_models_cache.get(account_id)
@@ -2176,12 +2361,36 @@ def chat_stream_for_account_messages(
         args = {k: options[k] for k in ("max_tokens","temperature","top_p","tools","tool_choice","stop") if k in options}
         req = proto.CanonicalRequest("openai", model, messages, stream=True, **args)
         proxy = _official_proxy(secret)
-        try:
-            events = (openai_provider.panel_stream(req, credential, proxy=proxy) if proxy
-                      else openai_provider.panel_stream(req, credential))
-            yield from events
-        except openai_provider.OpenAIError as exc:
-            raise ChatError(str(exc), details={'status_code': exc.status_code, 'code': exc.code}) from None
+        for attempt in range(2):
+            started = False
+            pending_request: dict[str, Any] | None = None
+            try:
+                events = (openai_provider.panel_stream(req, credential, proxy=proxy) if proxy
+                          else openai_provider.panel_stream(req, credential))
+                for ev in events:
+                    if not started:
+                        if ev.get("type") == "request":
+                            pending_request = ev
+                            continue
+                        if pending_request is not None:
+                            yield pending_request
+                            pending_request = None
+                        if ev.get("type") == "connected":
+                            started = True
+                    yield ev
+                if pending_request is not None:
+                    yield pending_request
+                break
+            except openai_provider.OpenAIError as exc:
+                if attempt == 0 and not started and exc.status_code == 401:
+                    fresh = recover_official_credential(account_id, exc.upstream_code, proxy=proxy)
+                    adopt_official_secret(secret, fresh)
+                    credential = secret["credential"]
+                    proxy = _official_proxy(secret)
+                    continue
+                raise ChatError(str(exc), details={
+                    'status_code': exc.status_code, 'code': exc.code, 'upstream_code': exc.upstream_code,
+                }) from None
     elif app in db.RELAY_APPS:
         yield from _relay_chat_stream(app, credential, profile, settings, model, messages, options)
     else:

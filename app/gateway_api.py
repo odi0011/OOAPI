@@ -106,16 +106,35 @@ def _check_frame(frame):
         raise router.GatewayError('上游候选格式错误', status_code=502)
 
 
-async def _stream_official(req, secret, timeout):
-    credential = secret["credential"]
-    proxy = _account_proxy(secret, await asyncio.to_thread(db.load_settings))
+async def _recover_official_async(secret, upstream_code, proxy):
     try:
-        events = (openai_provider.stream(req, credential, timeout, proxy=proxy) if proxy
-                  else openai_provider.stream(req, credential, timeout))
-        async for ev in events:
-            yield ev
-    except openai_provider.OpenAIError as exc:
-        raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
+        fresh = await asyncio.to_thread(
+            chat.recover_official_credential, secret["id"], upstream_code, proxy=proxy
+        )
+    except chat.ChatError as exc:
+        raise router.GatewayError(
+            str(exc), status_code=exc.details.get("status_code", 401),
+            code=exc.details.get("code", "subscription_reauth_required"),
+        ) from None
+    chat.adopt_official_secret(secret, fresh)
+
+
+async def _stream_official(req, secret, timeout):
+    proxy = _account_proxy(secret, await asyncio.to_thread(db.load_settings))
+    for attempt in range(2):
+        credential = secret["credential"]
+        try:
+            events = (openai_provider.stream(req, credential, timeout, proxy=proxy) if proxy
+                      else openai_provider.stream(req, credential, timeout))
+            async for ev in events:
+                yield ev
+            return
+        except openai_provider.OpenAIError as exc:
+            if attempt == 0 and exc.status_code == 401:
+                await _recover_official_async(secret, exc.upstream_code, proxy)
+                proxy = _account_proxy(secret, await asyncio.to_thread(db.load_settings))
+                continue
+            raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
 
 
 async def _stream_dot(account_id, req, timeout):
@@ -906,14 +925,24 @@ async def _execute_nonstream(
             if official:
                 proxy = _account_proxy(secret, settings)
                 try:
-                    if proxy:
-                        text, tool_calls, finish, usage, reasoning = await openai_provider.complete(
-                            native, secret["credential"], attempt_timeout, proxy=proxy
-                        )
-                    else:
-                        text, tool_calls, finish, usage, reasoning = await openai_provider.complete(
-                            native, secret["credential"], attempt_timeout
-                        )
+                    for attempt in range(2):
+                        try:
+                            if proxy:
+                                result = await openai_provider.complete(
+                                    native, secret["credential"], attempt_timeout, proxy=proxy
+                                )
+                            else:
+                                result = await openai_provider.complete(
+                                    native, secret["credential"], attempt_timeout
+                                )
+                            break
+                        except openai_provider.OpenAIError as exc:
+                            if attempt == 0 and exc.status_code == 401:
+                                await _recover_official_async(secret, exc.upstream_code, proxy)
+                                proxy = _account_proxy(secret, settings)
+                                continue
+                            raise
+                    text, tool_calls, finish, usage, reasoning = result
                 except openai_provider.OpenAIError as exc:
                     raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
             elif dot_route:

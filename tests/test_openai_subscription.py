@@ -14,7 +14,7 @@ import httpx
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
-from app import auth, chat, db, gateway_db, gateway_protocols as proto, main, openai_provider, openai_subscription, openai_web_image, platform_db
+from app import auth, chat, db, gateway_db, gateway_protocols as proto, main, openai_browser, openai_provider, openai_subscription, openai_web_image, platform_db
 
 
 def b64(value):
@@ -357,6 +357,218 @@ class SubscriptionAPI(unittest.TestCase):
         self.assertEqual(self.secure.patch(url,json={"proxy_id":"unknown"}).status_code,400)
         self.assertNotIn("proxy_id",self.secure.patch(url,json={"proxy_id":""}).json()["account"]["profile"])
 
+    def test_login_fields_are_encrypted_and_patch_preserves_tokens(self):
+        payload = {
+            "access_token": access_token(offset=7200),
+            "refresh_token": "rt_login_fixture",
+            "account_id": "acct_fixture",
+            "login_email": "login@example.invalid",
+            "login_password": "pw-fixture-123",
+            "totp_secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        }
+        created = self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "Login fields", "credential": json.dumps(payload),
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        for value in ("pw-fixture-123", "JBSWY3DPEHPK3PXP"):
+            self.assertNotIn(value, created.text)
+        aid = created.json()["account"]["id"]
+        secret = db.get_account_secret(aid)
+        credential = secret["credential"]
+        self.assertEqual(credential["login_email"], "login@example.invalid")
+        self.assertEqual(credential["login_password"], "pw-fixture-123")
+        self.assertEqual(credential["totp_secret"], "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+        for value in ("pw-fixture-123", "JBSWY3DPEHPK3PXP"):
+            self.assertNotIn(value, secret["profile"])
+        with db.db() as conn:
+            stored = conn.execute("select credential from accounts where id=?", (aid,)).fetchone()[0]
+        for value in ("pw-fixture-123", "JBSWY3DPEHPK3PXP", "login@example.invalid"):
+            self.assertNotIn(value, stored)
+        old_at = credential["access_token"]
+        old_rt = credential["refresh_token"]
+        revision = secret["_official_revision"]
+
+        renamed = self.secure.patch(f"/api/accounts/{aid}", json={"name": "Login renamed"})
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        refused = self.plain.patch(f"/api/accounts/{aid}", json={"login_password": "plain-password"})
+        self.assertEqual(refused.status_code, 403)
+        updated = self.secure.patch(f"/api/accounts/{aid}", json={
+            "login_email": "other@example.invalid",
+            "login_password": "pw-new-123",
+            "totp_secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        })
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertNotIn("pw-new-123", updated.text)
+        changed = db.get_account_secret(aid)
+        self.assertEqual(changed["credential"]["access_token"], old_at)
+        self.assertEqual(changed["credential"]["refresh_token"], old_rt)
+        self.assertEqual(changed["_official_revision"], revision)
+        self.assertEqual(changed["credential"]["login_password"], "pw-new-123")
+        self.assertEqual(changed["credential"]["totp_secret"], "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        bad = self.secure.patch(f"/api/accounts/{aid}", json={"totp_secret": "not-base32!!"})
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(db.get_account_secret(aid)["credential"]["login_password"], "pw-new-123")
+
+    def test_refresh_and_vault_update_preserve_login_fields(self):
+        credential = openai_subscription.credential_from_bundle({
+            "access_token": access_token(offset=10),
+            "refresh_token": "rt_old_fixture",
+            "id_token": "",
+            "account_id": "acct_fixture",
+            "expires_at": int(time.time()) + 10,
+        })
+        credential.update({
+            "login_email": "login@example.invalid",
+            "login_password": "pw-fixture-123",
+            "totp_secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        })
+        profile = openai_subscription.profile_from_bundle(credential)
+        aid = db.create_account(db.OPENAI_APP, "Login refresh", credential, profile)
+        refreshed = token_payload(offset=7200, refresh="rt_new_fixture")
+        with patch.object(openai_subscription, "_token_request", return_value=refreshed) as token_mock:
+            bundle = openai_subscription.refresh_bundle(
+                db.get_account_secret(aid)["credential"], reason="proactive_expiry"
+            )
+        self.assertEqual(token_mock.call_count, 1)
+        self.assertEqual(bundle["login_email"], "login@example.invalid")
+        self.assertEqual(bundle["login_password"], "pw-fixture-123")
+        self.assertEqual(bundle["totp_secret"], "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+        secret = db.get_account_secret(aid)
+        # A token-only bundle must not erase login material from the encrypted vault.
+        token_only = openai_subscription.credential_from_bundle({
+            **refreshed, "account_id": "acct_fixture", "expires_at": int(time.time()) + 7200,
+        })
+        self.assertTrue(db.update_official_oauth_tokens(aid, secret["_official_credential_id"], token_only))
+        stored = db.get_account_secret(aid)
+        self.assertEqual(stored["credential"]["access_token"], refreshed["access_token"])
+        self.assertEqual(stored["credential"]["login_email"], "login@example.invalid")
+        self.assertEqual(stored["credential"]["login_password"], "pw-fixture-123")
+        self.assertEqual(stored["credential"]["totp_secret"], "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+
+    def test_upstream_401_auth_codes_are_sanitized(self):
+        resp = httpx.Response(401, json={"error": {"code": "token_revoked", "message": "secret-body-leak"}})
+        with self.assertRaises(openai_provider.OpenAIError) as caught:
+            openai_provider._status(resp, resp.content)
+        self.assertEqual((caught.exception.status_code, caught.exception.upstream_code),
+                         (401, "token_revoked"))
+        self.assertIn("token_revoked", caught.exception.message)
+        self.assertNotIn("secret-body-leak", caught.exception.message)
+        expired = httpx.Response(401, json={"error": {"code": "token_expired", "message": "secret-body-leak"}})
+        with self.assertRaises(openai_provider.OpenAIError) as caught:
+            openai_provider._status(expired, expired.content)
+        self.assertEqual(caught.exception.upstream_code, "token_expired")
+        unknown = httpx.Response(401, json={"error": {"code": "weird_code", "message": "secret-body-leak"}})
+        with self.assertRaises(openai_provider.OpenAIError) as caught:
+            openai_provider._status(unknown, unknown.content)
+        self.assertEqual(caught.exception.upstream_code, "")
+        self.assertNotIn("weird_code", caught.exception.message)
+
+    def test_revoked_token_triggers_browser_relogin_without_refresh(self):
+        payload = {
+            "access_token": access_token(offset=7200),
+            "refresh_token": "rt_revoked_fixture",
+            "account_id": "acct_fixture",
+            "login_email": "login@example.invalid",
+            "login_password": "pw-fixture-123",
+            "totp_secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        }
+        created = self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "Revoked sub", "credential": json.dumps(payload),
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        aid = created.json()["account"]["id"]
+        fresh_bundle = openai_subscription.credential_from_bundle({
+            "access_token": access_token(offset=7200, email="fresh@example.invalid"),
+            "refresh_token": "rt_browser_new",
+            "id_token": "",
+            "account_id": "acct_fixture",
+            "expires_at": int(time.time()) + 7200,
+        })
+        fresh_bundle.update({key: payload[key] for key in ("login_email", "login_password", "totp_secret")})
+
+        def fake_reauth(account_id, *, proxy=None):
+            secret = db.get_account_secret(account_id)
+            self.assertTrue(db.update_official_oauth_tokens(
+                account_id, secret["_official_credential_id"], fresh_bundle
+            ))
+            return db.get_account_secret(account_id) or {}
+
+        with patch.object(openai_browser, "browser_available", return_value=True), \
+             patch.object(openai_browser, "reauthenticate_account", side_effect=fake_reauth) as reauth, \
+             patch.object(openai_subscription, "_token_request",
+                          side_effect=AssertionError("must not refresh revoked token")):
+            recovered = chat.recover_official_credential(aid, "token_revoked", proxy="")
+        self.assertEqual(reauth.call_count, 1)
+        self.assertEqual(recovered["credential"]["access_token"], fresh_bundle["access_token"])
+        self.assertEqual(recovered["credential"]["refresh_token"], "rt_browser_new")
+        self.assertNotIn("official_reauth_required", recovered["profile"])
+
+    def test_browser_relogin_failure_marks_account_and_cools_down(self):
+        payload = {
+            "access_token": access_token(offset=7200),
+            "refresh_token": "rt_revoked_fixture",
+            "account_id": "acct_fixture",
+            "login_email": "login@example.invalid",
+            "login_password": "pw-fixture-123",
+            "totp_secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        }
+        created = self.secure.post("/api/accounts", json={
+            "app": "openai", "name": "Revoked cool", "credential": json.dumps(payload),
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        aid = created.json()["account"]["id"]
+        error = openai_browser.BrowserAuthError("login failed", status_code=502, code="browser_login_failed")
+        with patch.object(openai_browser, "browser_available", return_value=True), \
+             patch.object(openai_browser, "reauthenticate_account", side_effect=error) as reauth, \
+             patch.object(openai_subscription, "_token_request",
+                          side_effect=AssertionError("must not refresh revoked token")):
+            for _ in range(2):
+                with self.assertRaises(chat.ChatError) as caught:
+                    chat.recover_official_credential(aid, "token_revoked", proxy="")
+                self.assertEqual(caught.exception.details["code"], "subscription_reauth_required")
+                self.assertEqual(caught.exception.details["status_code"], 401)
+        self.assertEqual(reauth.call_count, 1)
+        profile = db.get_account_secret(aid)["profile"]
+        self.assertTrue(profile["official_reauth_required"])
+        self.assertEqual(profile["official_reauth_reason"], "token_revoked")
+        self.assertIsInstance(profile["official_reauth_failed_at"], int)
+        # Updating login credentials clears the relogin marker/cooldown.
+        updated = self.secure.patch(f"/api/accounts/{aid}", json={"login_password": "pw-updated-123"})
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertNotIn("official_reauth_required", db.get_account_secret(aid)["profile"])
+
+    def test_browser_reauth_rejects_account_mismatch(self):
+        credential = openai_subscription.credential_from_bundle({
+            "access_token": access_token(offset=7200),
+            "refresh_token": "rt_old_fixture",
+            "id_token": "",
+            "account_id": "acct_fixture",
+            "expires_at": int(time.time()) + 7200,
+        })
+        credential.update({
+            "login_email": "login@example.invalid",
+            "login_password": "pw-fixture-123",
+            "totp_secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        })
+        aid = db.create_account(db.OPENAI_APP, "Mismatch sub", credential,
+                                openai_subscription.profile_from_bundle(credential))
+        wrong = openai_subscription.credential_from_bundle({
+            "access_token": access_token(account="acct_other", offset=7200),
+            "refresh_token": "rt_other",
+            "id_token": "",
+            "account_id": "acct_other",
+            "expires_at": int(time.time()) + 7200,
+        })
+        with patch.object(openai_browser, "browser_oauth_bundle", return_value=wrong):
+            with self.assertRaises(openai_browser.BrowserAuthError) as caught:
+                openai_browser.reauthenticate_account(aid, proxy="")
+        self.assertEqual(caught.exception.code, "account_mismatch")
+        stored = db.get_account_secret(aid)
+        self.assertEqual(stored["credential"]["refresh_token"], "rt_old_fixture")
+        with db.db() as conn:
+            locks = conn.execute("select count(*) from official_oauth_refresh_locks").fetchone()[0]
+        self.assertEqual(locks, 0)
+
     def test_update_oauth_account_import_and_rename(self):
         created = self.secure.post("/api/accounts", json={
             "app": "openai", "name": "Sub edit", "credential": access_token(email="old@example.invalid"),
@@ -410,6 +622,7 @@ class SubscriptionAPI(unittest.TestCase):
             fresh = chat.ensure_official_credential(aid)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["refresh_token"], "rt_old")
+        self.assertEqual(calls[0]["refresh_reason"], "proactive_expiry")
         self.assertEqual(fresh["credential"]["access_token"], new_payload["access_token"])
         self.assertEqual(fresh["credential"]["refresh_token"], "rt_new")
         self.assertEqual(db.official_credential_revision(aid), revision)
@@ -576,10 +789,23 @@ class SubscriptionTransport(unittest.TestCase):
         self.assertEqual(headers["chatgpt-account-id"], "acct_fixture")
         self.assertEqual(headers["accept"], "text/event-stream")
         self.assertEqual(headers["openai-beta"], "responses=experimental")
+        self.assertEqual(headers["originator"], openai_subscription.ORIGINATOR)
+        self.assertEqual(headers["version"], openai_subscription.CLIENT_VERSION)
+        self.assertTrue(headers["session-id"])
+        self.assertEqual(headers["thread-id"], headers["x-client-request-id"])
+        self.assertTrue(headers["x-codex-installation-id"])
         self.assertEqual(body["model"], "gpt-5.4")
         self.assertIs(body["stream"], True)
         self.assertIs(body["store"], False)
         self.assertEqual(body["max_output_tokens"], 64)
+        self.assertEqual(body["prompt_cache_key"], headers["session-id"])
+        self.assertEqual(body["client_metadata"], {
+            "x-codex-installation-id": headers["x-codex-installation-id"],
+            "originator": openai_subscription.ORIGINATOR,
+            "session_id": headers["session-id"],
+            "thread_id": headers["thread-id"],
+            "x-codex-window-id": headers["x-codex-window-id"],
+        })
         self.assertEqual(body["instructions"], "be brief")
         self.assertEqual(body["reasoning"], {"effort": "high"})
         self.assertEqual(body["input"], [{"type": "message", "role": "user",
@@ -647,7 +873,7 @@ class SubscriptionTransport(unittest.TestCase):
         self.assertTrue(any(e.get("type") == "delta" and e.get("text") == "panel" for e in events))
         self.assertTrue(any(e.get("type") == "finish" and e.get("reason") == "stop" for e in events))
 
-    def test_token_request_sends_expected_form_and_never_exposes_upstream_body(self):
+    def test_token_request_sends_expected_json_and_never_exposes_upstream_body(self):
         seen = []
 
         class FakeClient:
@@ -660,21 +886,39 @@ class SubscriptionTransport(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-            def post(self, url, data=None):
-                seen.append({"url": url, "data": dict(data or {})})
-                return httpx.Response(400, json={"error": {"code": "invalid_grant", "message": "secret-token-leak"}})
+            def post(self, url, data=None, json=None):
+                seen.append({"url": url, "data": dict(data or {}), "json": dict(json or {})})
+                return httpx.Response(400, json={"error": {"code": "refresh_token_invalidated", "message": "secret-token-leak"}})
 
         with patch.object(openai_subscription.httpx, "Client", FakeClient):
             with self.assertRaises(openai_subscription.SubscriptionError) as caught:
-                openai_subscription.refresh_bundle({"refresh_token": "rt_fixture", "account_id": "acct_fixture"})
+                openai_subscription.refresh_bundle({"refresh_token": "rt_fixture", "account_id": "acct_fixture"},
+                                                   reason="proactive_expiry")
         self.assertEqual(caught.exception.code, "subscription_reauth_required")
+        self.assertEqual(caught.exception.upstream_code, "refresh_token_invalidated")
+        self.assertIn("refresh_token_invalidated", caught.exception.message)
         self.assertNotIn("secret-token-leak", caught.exception.message)
         self.assertNotIn("rt_fixture", caught.exception.message)
         request_call = seen[1]
         self.assertEqual(request_call["url"], openai_subscription.TOKEN_URL)
-        self.assertEqual(request_call["data"]["grant_type"], "refresh_token")
-        self.assertEqual(request_call["data"]["client_id"], openai_subscription.CLIENT_ID)
+        self.assertEqual(request_call["json"]["grant_type"], "refresh_token")
+        self.assertEqual(request_call["json"]["client_id"], openai_subscription.CLIENT_ID)
+        self.assertEqual(request_call["json"]["refresh_reason"], "proactive_expiry")
+        self.assertNotIn("scope", request_call["json"])
         self.assertEqual(seen[0]["headers"]["originator"], openai_subscription.ORIGINATOR)
+        self.assertEqual(seen[0]["headers"]["Content-Type"], "application/json")
+
+    def test_refresh_bundle_respects_earliest_refresh_window_and_records_it(self):
+        data = token_payload(offset=7200, refresh="rt_rotated")
+        data["earliest_refresh_at"] = int(time.time()) + 777600
+        with patch.object(openai_subscription, "_token_request", return_value=data) as token_mock:
+            bundle = openai_subscription.refresh_bundle({"refresh_token": "rt_old", "account_id": "acct_fixture"},
+                                                        reason="proactive_expiry")
+        self.assertEqual(token_mock.call_count, 1)
+        self.assertEqual(bundle["refresh_token"], "rt_rotated")
+        self.assertEqual(bundle["earliest_refresh_at"], data["earliest_refresh_at"])
+        credential = openai_subscription.credential_from_bundle(bundle)
+        self.assertEqual(credential["earliest_refresh_at"], data["earliest_refresh_at"])
 
 
 class SubscriptionGateway(unittest.TestCase):
@@ -898,6 +1142,114 @@ class SubscriptionGateway(unittest.TestCase):
         self.assertEqual((holds, len(logs)), (0, 2))
         self.assertEqual(logs[-1]["status_code"], 200)
 
+
+    def _sub_group_key(self, aid, public="public-sub-gpt"):
+        platform_db.save_account_billing(aid, {"mode": "standard", "sale_markup_pct": 0.0})
+        gateway_db.upsert_model_price_override("gpt-5.4", {
+            "input_per_m": 10.0, "output_per_m": 20.0, "cache_read_per_m": 2.0,
+        })
+        listed = self.client.get(f"/api/accounts/{aid}/models?refresh=true")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        gid = gateway_db.create_group({
+            "name": "Recovery group",
+            "members": [{"account_id": aid, "model_routes": {public: "gpt-5.4"}}],
+            "allowed_models": [public],
+        })["id"]
+        _key, raw = gateway_db.create_gateway_key(self.user["id"], {"group_id": gid, "name": "recovery-client"})
+        platform_db.adjust_user_balance(self.user["id"], 10.0)
+        return raw
+
+    def test_gateway_retries_token_expired_with_one_refresh(self):
+        payload = {
+            "access_token": access_token(offset=7200),
+            "refresh_token": "rt_expired_old",
+            "account_id": "acct_fixture",
+        }
+        created = self.client.post("/api/accounts", json={
+            "app": "openai", "name": "Expired retry", "credential": json.dumps(payload),
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        aid = created.json()["account"]["id"]
+        raw = self._sub_group_key(aid)
+        refreshed = token_payload(offset=7200, refresh="rt_expired_new")
+        calls = []
+
+        def handler(request):
+            calls.append(request.headers.get("authorization"))
+            if len(calls) == 1:
+                return httpx.Response(401, json={"error": {"code": "token_expired", "message": "secret-body"}})
+            return self._reply()
+
+        with patch.object(openai_provider, "_async_client", side_effect=lambda *a, **k:
+                          httpx.AsyncClient(transport=httpx.MockTransport(handler))), \
+             patch.object(openai_subscription, "_token_request", return_value=refreshed) as token_mock:
+            response = self.client.post("/v1/chat/completions", headers={"Authorization": "Bearer " + raw},
+                json={"model": "public-sub-gpt", "messages": [{"role": "user", "content": "hi"}],
+                      "max_completion_tokens": 32})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["choices"][0]["message"]["content"], "sub reply")
+        self.assertEqual(token_mock.call_count, 1)
+        self.assertEqual(token_mock.call_args[0][0]["refresh_token"], "rt_expired_old")
+        self.assertEqual(token_mock.call_args[0][0]["refresh_reason"], "unauthorized_recovery")
+        self.assertEqual(calls, ["Bearer " + payload["access_token"], "Bearer " + refreshed["access_token"]])
+        stored = db.get_account_secret(aid)
+        self.assertEqual(stored["credential"]["refresh_token"], "rt_expired_new")
+        self.assertNotIn("official_reauth_required", stored["profile"])
+
+    def test_gateway_retries_token_revoked_via_browser_relogin_without_refresh(self):
+        payload = {
+            "access_token": access_token(offset=7200),
+            "refresh_token": "rt_revoked_old",
+            "account_id": "acct_fixture",
+            "login_email": "login@example.invalid",
+            "login_password": "pw-fixture-123",
+            "totp_secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        }
+        created = self.client.post("/api/accounts", json={
+            "app": "openai", "name": "Revoked gateway", "credential": json.dumps(payload),
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        aid = created.json()["account"]["id"]
+        raw = self._sub_group_key(aid)
+        fresh = openai_subscription.credential_from_bundle({
+            "access_token": access_token(offset=7200, email="fresh@example.invalid"),
+            "refresh_token": "rt_browser_new",
+            "id_token": "",
+            "account_id": "acct_fixture",
+            "expires_at": int(time.time()) + 7200,
+        })
+        calls = []
+
+        def fake_reauth(account_id, *, proxy=None):
+            secret = db.get_account_secret(account_id)
+            self.assertTrue(db.update_official_oauth_tokens(
+                account_id, secret["_official_credential_id"], fresh
+            ))
+            return db.get_account_secret(account_id) or {}
+
+        def handler(request):
+            calls.append(request.headers.get("authorization"))
+            if len(calls) == 1:
+                return httpx.Response(401, json={"error": {"code": "token_revoked", "message": "secret-body"}})
+            return self._reply()
+
+        with patch.object(openai_browser, "browser_available", return_value=True), \
+             patch.object(openai_browser, "reauthenticate_account", side_effect=fake_reauth) as reauth, \
+             patch.object(openai_subscription, "_token_request",
+                          side_effect=AssertionError("must not refresh revoked token")), \
+             patch.object(openai_provider, "_async_client", side_effect=lambda *a, **k:
+                          httpx.AsyncClient(transport=httpx.MockTransport(handler))):
+            response = self.client.post("/v1/chat/completions", headers={"Authorization": "Bearer " + raw},
+                json={"model": "public-sub-gpt", "messages": [{"role": "user", "content": "hi"}],
+                      "max_completion_tokens": 32})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(reauth.call_count, 1)
+        self.assertEqual(calls, ["Bearer " + payload["access_token"], "Bearer " + fresh["access_token"]])
+        stored = db.get_account_secret(aid)
+        self.assertEqual(stored["credential"]["refresh_token"], "rt_browser_new")
+        self.assertEqual(stored["credential"]["login_password"], "pw-fixture-123")
+        self.assertEqual(stored["credential"]["totp_secret"], "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+        self.assertNotIn("official_reauth_required", stored["profile"])
 
     def test_free_image_probe_uses_web_route(self):
         created = self.client.post("/api/accounts", json={

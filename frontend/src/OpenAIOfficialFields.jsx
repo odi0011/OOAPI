@@ -94,6 +94,21 @@ export default function OpenAIOfficialFields({
         </Typography.Paragraph>
       </>}
       {!waiting && proxyField}
+      {allowed && !waiting && (editing || oauthMode === 'import') && <Flex vertical gap={8} className="openai-login-fields">
+        <Typography.Text strong>自动重登凭据（可选）</Typography.Text>
+        <Typography.Text type="secondary">
+          保存 ChatGPT 登录邮箱、密码与 TOTP 密钥到官方保险库；OAuth 授权被撤销时自动用独立持久浏览器重新登录。留空保留现有设置。
+        </Typography.Text>
+        <Form.Item name="login_email" label="ChatGPT 登录邮箱">
+          <Input autoComplete="off" spellCheck={false} placeholder={editing ? '留空保留已保存的登录邮箱' : 'name@example.com'} />
+        </Form.Item>
+        <Form.Item name="login_password" label="ChatGPT 登录密码">
+          <Input.Password autoComplete="new-password" visibilityToggle={false} spellCheck={false} placeholder={editing ? '留空保留已保存的登录密码' : 'ChatGPT 网页登录密码'} />
+        </Form.Item>
+        <Form.Item name="totp_secret" label="TOTP 密钥">
+          <Input.Password autoComplete="new-password" visibilityToggle={false} spellCheck={false} placeholder={editing ? '留空保留已保存的 TOTP 密钥' : 'Base32 TOTP 密钥（32 位）'} />
+        </Form.Item>
+      </Flex>}
       {waiting && authSession}
       {failed && sessionError}
       {allowed && editing && !waiting && (

@@ -43,6 +43,20 @@ test('subscription payload supports import and only sends changed proxy on edit'
   assert.deepEqual(officialAccountPayload({ name: '  ', credential: 'rt_fixture' }, false, { kind: 'oauth' }),
     { name: 'ChatGPT', app: 'openai', credential: 'rt_fixture' });
 });
+test('subscription payload only includes filled browser relogin credentials', () => {
+  assert.deepEqual(officialAccountPayload({
+    name: 'Sub', credential: 'rt_fixture',
+    login_email: ' login@example.invalid ', login_password: 'pw-fixture',
+    totp_secret: ' JBSWY3DPEHPK3PXP ',
+  }, false, { kind: 'oauth' }), {
+    name: 'Sub', app: 'openai', credential: 'rt_fixture',
+    login_email: 'login@example.invalid', login_password: 'pw-fixture',
+    totp_secret: 'JBSWY3DPEHPK3PXP',
+  });
+  assert.deepEqual(officialAccountPayload({
+    name: 'Sub', login_email: ' ', login_password: '', totp_secret: '',
+  }, true, { kind: 'oauth', account: { profile: {} } }), { name: 'Sub' });
+});
 test('official payload only includes Dot for subscriptions', () => {
   const base = { name: 'Dot account', api_key: 'sk-proj-fixture', dots_enabled: true };
   assert.deepEqual(officialAccountPayload(base, false), {

@@ -116,6 +116,9 @@ class AccountCreate(BaseModel):
     proxy_mode: str | None = None
     proxy_url: str | None = None
     dots_enabled: bool | None = None
+    login_email: str | None = None
+    login_password: str | None = None
+    totp_secret: str | None = None
 
 
 class AccountPatch(BaseModel):
@@ -132,6 +135,9 @@ class AccountPatch(BaseModel):
     proxy_mode: str | None = None
     proxy_url: str | None = None
     dots_enabled: bool | None = None
+    login_email: str | None = None
+    login_password: str | None = None
+    totp_secret: str | None = None
 
 
 
@@ -702,7 +708,16 @@ def api_balance(
             if account["app"] == db.OPENAI_APP and account["credential"].get("auth_mode") == "chatgpt_oauth":
                 from . import openai_provider
                 fresh = chat.ensure_official_credential(account_id)
-                values = openai_provider.subscription_usage(fresh["credential"], chat._official_proxy(fresh))
+                proxy = chat._official_proxy(fresh)
+                try:
+                    values = openai_provider.subscription_usage(fresh["credential"], proxy)
+                except openai_provider.OpenAIError as exc:
+                    if exc.status_code != 401:
+                        raise
+                    fresh = chat.recover_official_credential(account_id, exc.upstream_code, proxy=proxy)
+                    values = openai_provider.subscription_usage(
+                        fresh["credential"], chat._official_proxy(fresh)
+                    )
             else:
                 values = providers.read_balance(account, proxies[0] if proxies else None)
         except providers.ProviderError as exc:
@@ -964,14 +979,26 @@ def api_image_probe(account_id: int, body: ImageProbe,
         if not chat._official_proxy(account):
             raise provider.OpenAIError("请先绑定代理节点", 503)
         fresh = chat.ensure_official_credential(account_id)
-        plan_type = str(
-            (fresh.get("profile") or {}).get("plan_type")
-            or (fresh.get("credential") or {}).get("plan_type") or plan_type
-        ).strip().lower()
-        encoded = provider.generate_test_image(
-            fresh["credential"], body.prompt.strip(), chat._official_proxy(fresh),
-            model=body.model, diagnostics=details, plan_type=plan_type, size=body.size, quality=body.quality,
-        )
+        proxy = chat._official_proxy(fresh)
+        for attempt in range(2):
+            plan_type = str(
+                (fresh.get("profile") or {}).get("plan_type")
+                or (fresh.get("credential") or {}).get("plan_type") or plan_type
+            ).strip().lower()
+            try:
+                encoded = provider.generate_test_image(
+                    fresh["credential"], body.prompt.strip(), proxy,
+                    model=body.model, diagnostics=details, plan_type=plan_type, size=body.size, quality=body.quality,
+                )
+                break
+            except provider.OpenAIError as exc:
+                if attempt == 0 and exc.status_code == 401:
+                    fresh = chat.recover_official_credential(
+                        account_id, getattr(exc, "upstream_code", ""), proxy=proxy
+                    )
+                    proxy = chat._official_proxy(fresh)
+                    continue
+                raise
     except (provider.OpenAIError, chat.ChatError) as exc:
         db.cool_on_error(account_id, body.model, exc)
         code = getattr(exc, "status_code", None) or getattr(exc, "details", {}).get("status_code", 502)
@@ -1204,6 +1231,21 @@ def _official_secret(request: Request, user: dict[str, Any], raw: str | None) ->
     return {"api_key": key, "base_url": db.OPENAI_API_BASE}
 
 
+def _explicit_login_fields(body: AccountCreate | AccountPatch) -> dict[str, str | None]:
+    return {
+        key: getattr(body, key)
+        for key in ("login_email", "login_password", "totp_secret")
+        if getattr(body, key, None) is not None
+    }
+
+
+def _validated_login_fields(fields: dict[str, Any]) -> dict[str, str]:
+    try:
+        return openai_subscription.validate_login_fields(fields)
+    except openai_subscription.SubscriptionError as exc:
+        raise _input_error(exc.message, "credential") from None
+
+
 def _official_subscription_secret(
     request: Request, user: dict[str, Any], raw: str, proxy_id: str | None
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
@@ -1255,16 +1297,23 @@ def api_create_account(
         if raw_key:
             if body.dots_enabled:
                 raise _input_error("Dot 仅支持 ChatGPT 订阅", "dots_enabled")
+            if _explicit_login_fields(body):
+                raise _input_error("项目 API Key 账户不支持配置 ChatGPT 自动登录凭据", "login_email")
             credential = _official_secret(request, _user, raw_key)
             profile = {"base_url": db.OPENAI_API_BASE}
         elif body.credential and body.credential.strip():
             credential, profile, clean_proxy = _official_subscription_secret(
                 request, _user, body.credential, body.proxy_id
             )
+            login_fields = _explicit_login_fields(body)
+            if login_fields:
+                credential = {**credential, **_validated_login_fields(login_fields)}
             if clean_proxy:
                 profile["proxy_id"] = clean_proxy
         else:
             raise _input_error("请输入项目 API Key，或粘贴 ChatGPT 订阅凭据", "api_key")
+    elif _explicit_login_fields(body):
+        raise _input_error("仅 OpenAI 订阅账户支持配置自动登录凭据", "login_email")
     elif key_only:
         try:
             route = {}
@@ -1329,6 +1378,9 @@ def api_update_account(
     old_profile = existing.get("profile") or {}
     app_id = existing["app"]
     dots_change: bool | None = None
+    login_update: dict[str, str] | None = None
+    if app_id != db.OPENAI_APP and _explicit_login_fields(body):
+        raise _input_error("仅 OpenAI 订阅账户支持配置自动登录凭据", "login_email")
     if body.dots_enabled is not None:
         if app_id != db.OPENAI_APP:
             raise _input_error("仅 OpenAI 账户支持 Dot 模型", "dots_enabled")
@@ -1343,7 +1395,9 @@ def api_update_account(
         if body.dots_enabled and not old_is_oauth:
             raise _input_error("Dot 仅支持 ChatGPT 订阅", "dots_enabled")
         _official_account_input(body, _user, allow_credential=old_is_oauth)
-        if (body.api_key and body.api_key.strip()) or (body.credential and body.credential.strip()) or body.proxy_id is not None:
+        explicit_login = _explicit_login_fields(body)
+        if ((body.api_key and body.api_key.strip()) or (body.credential and body.credential.strip())
+                or body.proxy_id is not None or explicit_login):
             if not _official_entry_enabled(request, _user):
                 raise HTTPException(403, "请先配置可信 HTTPS 管理入口并启用官方 Key 保险库")
         if body.enabled_checkin or (body.rules or {}).get("checkin"):
@@ -1353,6 +1407,8 @@ def api_update_account(
                 raise _input_error("该账户为 ChatGPT 订阅账户，请重新授权或导入订阅凭据", "api_key")
             if body.credential and body.credential.strip():
                 raise _input_error("请选择一种 OpenAI 凭据，不要同时提交项目 Key 和订阅凭据", "credential")
+            if explicit_login:
+                raise _input_error("项目 API Key 账户不支持配置 ChatGPT 自动登录凭据", "login_email")
             credential = _official_secret(request, _user, body.api_key)
             profile = {"base_url": db.OPENAI_API_BASE}
         elif body.credential and body.credential.strip():
@@ -1362,6 +1418,12 @@ def api_update_account(
                 request, _user, body.credential, body.proxy_id if body.proxy_id is not None else old_profile.get("proxy_id")
             )
             profile = {**old_profile, **new_profile}
+            if explicit_login:
+                credential = {**credential, **_validated_login_fields(explicit_login)}
+        elif explicit_login:
+            if not old_is_oauth:
+                raise _input_error("仅 ChatGPT 订阅账户支持配置自动登录凭据", "login_email")
+            login_update = _validated_login_fields(explicit_login)
     elif body.credential is not None and body.credential.strip():
         try:
             credential, profile = providers.parse_credential(
@@ -1500,6 +1562,11 @@ def api_update_account(
             enabled_checkin=enabled_checkin,
             enabled_test=enabled_test,
         )
+        if login_update is not None and credential is None:
+            if not db.update_official_login_fields(
+                account_id, existing.get("_official_credential_id"), login_update
+            ):
+                raise HTTPException(status_code=409, detail="ChatGPT 凭据已变更，请刷新后重试")
         if dots_change is not None:
             try:
                 dot_bridge.set_enabled(account_id, dots_change)

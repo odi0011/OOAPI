@@ -28,6 +28,13 @@ export function officialAccountPayload(values, editing, options = {}) {
     const credential = trimmed(values.credential);
     if (credential) body.credential = credential;
     if (!editing && !credential) throw new Error('请粘贴订阅凭据');
+    const loginEmail = trimmed(values.login_email);
+    if (loginEmail) body.login_email = loginEmail;
+    if (typeof values.login_password === 'string' && values.login_password) {
+      body.login_password = values.login_password;
+    }
+    const totp = trimmed(values.totp_secret);
+    if (totp) body.totp_secret = totp;
     const proxyId = trimmed(values.proxy_id);
     const previousProxy = trimmed(options.account?.profile?.proxy_id);
     if (!editing) {

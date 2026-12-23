@@ -74,7 +74,10 @@ def official_keys_enabled() -> bool:
 _OFFICIAL_OAUTH_KEYS = (
     "auth_mode", "client_id", "access_token", "refresh_token", "id_token", "account_id",
     "user_id", "email", "plan_type", "subscription_expires_at", "expires_at", "last_refresh",
+    "earliest_refresh_at", "login_email", "login_password", "totp_secret",
 )
+_OFFICIAL_LOGIN_KEYS = ("login_email", "login_password", "totp_secret")
+_OFFICIAL_LOGIN_LIMITS = {"login_email": 254, "login_password": 1024, "totp_secret": 64}
 
 
 def _official_oauth_payload(credential: dict[str, Any]) -> dict[str, Any]:
@@ -85,13 +88,14 @@ def _official_oauth_payload(credential: dict[str, Any]) -> dict[str, Any]:
         value = credential.get(key)
         if value is None:
             continue
-        if key in ("expires_at", "last_refresh"):
+        if key in ("expires_at", "last_refresh", "earliest_refresh_at"):
             if type(value) in (int, float) and value > 0:
                 payload[key] = int(value)
             continue
         if not isinstance(value, str):
             continue
-        if len(value) > 32768 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        limit = min(32768, _OFFICIAL_LOGIN_LIMITS.get(key, 32768))
+        if len(value) > limit or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
             raise ValueError("OpenAI 订阅凭据格式无效")
         if value:
             payload[key] = value
@@ -215,8 +219,6 @@ def update_official_oauth_tokens(account_id: int, expected_credential_id: str | 
     vault = _official_vault()
     if not official_keys_enabled() or vault is None:
         raise ValueError("官方 Key 保险库未启用")
-    payload = _official_oauth_payload(bundle)
-    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT app, credential FROM accounts WHERE id=?", (account_id,)).fetchone()
@@ -228,6 +230,18 @@ def update_official_oauth_tokens(account_id: int, expected_credential_id: str | 
         cid = _official_oauth_id(stored)
         if expected_credential_id and cid != expected_credential_id:
             return False
+        merged = dict(bundle)
+        # Preserve vault-stored login material when a token-only bundle is saved.
+        try:
+            old_payload = json.loads(vault.decrypt(stored["official_oauth_v1"].encode("ascii")).decode("utf-8"))
+        except Exception:
+            old_payload = {}
+        if isinstance(old_payload, dict):
+            for key in _OFFICIAL_LOGIN_KEYS:
+                if not merged.get(key) and isinstance(old_payload.get(key), str) and old_payload[key]:
+                    merged[key] = old_payload[key]
+        payload = _official_oauth_payload(merged)
+        blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         new_stored = {
             "base_url": OPENAI_API_BASE,
             "official_auth_mode": "chatgpt_oauth",
@@ -239,6 +253,83 @@ def update_official_oauth_tokens(account_id: int, expected_credential_id: str | 
             (json.dumps(new_stored, ensure_ascii=False), account_id, row["credential"]),
         )
         return cur.rowcount > 0
+
+
+def update_official_login_fields(account_id: int, expected_credential_id: str | None,
+                                 fields: dict[str, Any]) -> bool:
+    """Attach/replace login email, password and TOTP without touching active tokens."""
+    vault = _official_vault()
+    if not official_keys_enabled() or vault is None:
+        raise ValueError("官方 Key 保险库未启用")
+    allowed = {key: value for key, value in fields.items() if key in _OFFICIAL_LOGIN_KEYS}
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT app, credential, profile FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if not row or row["app"] != OPENAI_APP:
+            return False
+        stored = _json_loads(row["credential"], {})
+        if not isinstance(stored, dict) or not isinstance(stored.get("official_oauth_v1"), str):
+            return False
+        cid = _official_oauth_id(stored)
+        if expected_credential_id and cid != expected_credential_id:
+            return False
+        try:
+            payload = json.loads(vault.decrypt(stored["official_oauth_v1"].encode("ascii")).decode("utf-8"))
+        except Exception:
+            return False
+        if not isinstance(payload, dict):
+            return False
+        for key, value in allowed.items():
+            if value in (None, ""):
+                payload.pop(key, None)
+            elif isinstance(value, str):
+                payload[key] = value
+            else:
+                raise ValueError("OpenAI 登录凭据格式无效")
+        payload = _official_oauth_payload(payload)
+        blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        new_stored = {
+            "base_url": OPENAI_API_BASE,
+            "official_auth_mode": "chatgpt_oauth",
+            "official_credential_id": cid or secrets.token_hex(16),
+            "official_oauth_v1": vault.encrypt(blob).decode("ascii"),
+        }
+        profile = _json_loads(row["profile"], {})
+        if not isinstance(profile, dict):
+            profile = {}
+        for marker in ("official_reauth_required", "official_reauth_reason", "official_reauth_failed_at"):
+            profile.pop(marker, None)
+        cur = conn.execute(
+            "UPDATE accounts SET credential=?, profile=? WHERE id=? AND credential=?",
+            (json.dumps(new_stored, ensure_ascii=False), json.dumps(profile, ensure_ascii=False),
+             account_id, row["credential"]),
+        )
+        return cur.rowcount > 0
+
+
+def set_official_reauth_state(account_id: int, required: bool, *, reason: str = "",
+                              failed_at: float | None = None) -> None:
+    """Persist a safe relogin marker in the account profile, never in credentials."""
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT profile FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if not row:
+            return
+        profile = _json_loads(row["profile"], {})
+        if not isinstance(profile, dict):
+            profile = {}
+        if required:
+            profile["official_reauth_required"] = True
+            if reason and re.fullmatch(r"[a-z][a-z0-9_.-]{0,62}", reason):
+                profile["official_reauth_reason"] = reason
+            if failed_at:
+                profile["official_reauth_failed_at"] = int(failed_at)
+        else:
+            profile.pop("official_reauth_required", None)
+            profile.pop("official_reauth_reason", None)
+            profile.pop("official_reauth_failed_at", None)
+        conn.execute("UPDATE accounts SET profile=? WHERE id=?",
+                     (json.dumps(profile, ensure_ascii=False), account_id))
 
 
 LOCAL_PROXY = "http://127.0.0.1:10809"
@@ -1376,6 +1467,10 @@ def update_account(
         fields.append("name = ?")
         values.append(name)
     if profile is not None:
+        if credential is not None and isinstance(profile, dict):
+            profile = {key: value for key, value in profile.items()
+                       if key not in ("official_reauth_required", "official_reauth_reason",
+                                      "official_reauth_failed_at")}
         fields.append("profile = ?")
         values.append(json.dumps(profile, ensure_ascii=False))
     if enabled_checkin is not None:
@@ -1387,12 +1482,23 @@ def update_account(
     if not fields and credential is None:
         return
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         if credential is not None:
-            row = conn.execute("SELECT app FROM accounts WHERE id=?", (account_id,)).fetchone()
+            row = conn.execute("SELECT app, profile FROM accounts WHERE id=?", (account_id,)).fetchone()
             if not row:
                 return
             fields.append("credential = ?")
             values.append(_stored_credentials(row["app"], credential))
+            if profile is None and row["app"] == OPENAI_APP:
+                saved_profile = _json_loads(row["profile"], {})
+                if isinstance(saved_profile, dict) and any(
+                    key in saved_profile for key in ("official_reauth_required", "official_reauth_reason",
+                                                    "official_reauth_failed_at")
+                ):
+                    for key in ("official_reauth_required", "official_reauth_reason", "official_reauth_failed_at"):
+                        saved_profile.pop(key, None)
+                    fields.append("profile = ?")
+                    values.append(json.dumps(saved_profile, ensure_ascii=False))
         fields.append("updated_at = ?")
         values.extend((now_str(), account_id))
         conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", values)

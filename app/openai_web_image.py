@@ -353,7 +353,9 @@ def generate_image(
     trace["endpoint"] = "/backend-api/f/conversation"
     if not proxy:
         raise WebImageError("生图测试需要绑定有效代理", status_code=503, code="proxy_unavailable")
-    base_headers = _base_headers(credential, str(uuid.uuid4()))
+    account_id = str(credential.get("account_id") or "")
+    device_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "odai:chatgpt-web-device:" + account_id)) if account_id else str(uuid.uuid4())
+    base_headers = _base_headers(credential, device_id)
     started = time.monotonic()
     deadline = started + max(10.0, float(timeout))
     files: list[str] = []

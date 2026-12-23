@@ -5,6 +5,7 @@ import asyncio
 import json
 import math
 import re
+import uuid
 from urllib.parse import urlencode
 
 import httpx
@@ -25,10 +26,12 @@ _OAUTH_EXCLUDED_MODEL = re.compile(
 
 
 class OpenAIError(Exception):
-    def __init__(self, message, status_code=502, code="upstream_error"):
+    def __init__(self, message, status_code=502, code="upstream_error", upstream_code=""):
         super().__init__(message)
+        self.message = message
         self.status_code = status_code
         self.code = code
+        self.upstream_code = upstream_code
 
 
 def _auth_mode(credential):
@@ -62,12 +65,25 @@ def _printable_token(value, *, label, max_len=32768):
     return value
 
 
-def _oauth_headers(credential, stream=False):
+def _codex_session(credential):
+    account_id = str((credential or {}).get("account_id") or "")
+    installation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "odai:codex-installation:" + account_id))
+    session_id = str(uuid.uuid4())
+    thread_id = str(uuid.uuid4())
+    return {
+        "installation_id": installation_id,
+        "session_id": session_id,
+        "thread_id": thread_id,
+        "window_id": str(uuid.uuid4()),
+    }
+
+
+def _oauth_headers(credential, stream=False, session=None):
     token = _printable_token(credential.get("access_token"), label="access_token")
     account_id = _printable_token(credential.get("account_id"), label="chatgpt_account_id", max_len=256)
     if any(ch.isspace() for ch in account_id):
         raise OpenAIError("OpenAI 订阅账号标识无效", 401, "invalid_upstream_credential")
-    return {
+    headers = {
         "Authorization": "Bearer " + token,
         "Accept": "text/event-stream" if stream else "application/json",
         "User-Agent": openai_subscription.USER_AGENT,
@@ -76,11 +92,20 @@ def _oauth_headers(credential, stream=False):
         "OpenAI-Beta": "responses=experimental",
         "chatgpt-account-id": account_id,
     }
+    if session:
+        headers.update({
+            "session-id": session["session_id"],
+            "thread-id": session["thread_id"],
+            "x-client-request-id": session["thread_id"],
+            "x-codex-installation-id": session["installation_id"],
+            "x-codex-window-id": session["window_id"],
+        })
+    return headers
 
 
-def _headers(credential, stream=False):
+def _headers(credential, stream=False, session=None):
     if _auth_mode(credential) == "chatgpt_oauth":
-        return _oauth_headers(credential, stream)
+        return _oauth_headers(credential, stream, session)
     key = credential.get("api_key") if isinstance(credential, dict) else None
     if not isinstance(key, str) or not key.startswith("sk-") or key.startswith("sk-admin-") or not key.isascii() or not all(33 <= ord(c) <= 126 for c in key):
         raise OpenAIError("需要 OpenAI 项目 API Key", 401, "invalid_upstream_credential")
@@ -91,7 +116,42 @@ def _origin(credential):
     return CHATGPT_ORIGIN if _auth_mode(credential) == "chatgpt_oauth" else ORIGIN
 
 
-def _status(resp):
+_SAFE_AUTH_CODES = frozenset({
+    "token_expired", "token_revoked", "token_invalidated", "invalid_token", "unauthorized",
+    "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated",
+    "account_deactivated", "invalid_api_key",
+})
+
+
+def _safe_auth_code(resp, raw=None):
+    try:
+        if raw is None:
+            raw = resp.content
+        if not isinstance(raw, (bytes, bytearray)):
+            return ""
+        if len(raw) > 16384:
+            raw = raw[:16384]
+        data = json.loads(bytes(raw))
+    except (ValueError, UnicodeError, TypeError, AttributeError):
+        return ""
+    candidates = []
+    if isinstance(data, dict):
+        for container in (data.get("error"), data.get("detail"), data.get("data")):
+            if isinstance(container, dict):
+                candidates.extend((container.get("code"), container.get("type"), container.get("error_code")))
+            elif isinstance(container, str):
+                candidates.append(container)
+        candidates.extend((data.get("code"), data.get("error_code"), data.get("reason")))
+    for value in candidates:
+        if not isinstance(value, str):
+            continue
+        code = value.strip().lower()
+        if code in _SAFE_AUTH_CODES:
+            return code
+    return ""
+
+
+def _status(resp, raw=None):
     if resp.is_success:
         return
     status = resp.status_code
@@ -99,6 +159,13 @@ def _status(resp):
         raise OpenAIError("OpenAI 官方端点返回重定向，已拒绝跟随", 502)
     # Error bodies can contain sensitive request text or partially echoed credentials.
     code = {401: "upstream_auth", 403: "upstream_permission", 429: "upstream_throttled"}.get(status)
+    upstream_code = ""
+    if status == 401:
+        upstream_code = _safe_auth_code(resp, raw)
+        message = "OpenAI 官方接口返回 HTTP 401"
+        if upstream_code:
+            message += f"（{upstream_code}）"
+        raise OpenAIError(message, status, code, upstream_code=upstream_code)
     if status == 429:
         try:
             if resp.json()["error"].get("code") == "insufficient_quota":
@@ -418,7 +485,7 @@ def list_models(credential, proxy=None):
                 resp = client.get(url, headers=_headers(credential))
             else:
                 resp = client.get(ORIGIN + "/models", headers=_headers(credential))
-            _status(resp)
+            _status(resp, resp.content)
             payload = _json_obj(resp)
     except httpx.HTTPError:
         raise OpenAIError("无法连接 OpenAI 模型目录", 502, "upstream_retryable") from None
@@ -593,9 +660,10 @@ def _content_text(value):
     raise _unsupported()
 
 
-def _subscription_request(req):
+def _subscription_request(req, session=None):
     if req.protocol not in ("openai", "openai_responses"):
         raise _unsupported()
+    session = session or _codex_session({})
     instructions = []
     items = []
     for message in req.messages or []:
@@ -647,6 +715,14 @@ def _subscription_request(req):
         "stream": True,
         "store": False,
         "max_output_tokens": output_limit(req.max_tokens),
+        "prompt_cache_key": session["session_id"],
+        "client_metadata": {
+            "x-codex-installation-id": session["installation_id"],
+            "originator": openai_subscription.ORIGINATOR,
+            "session_id": session["session_id"],
+            "thread_id": session["thread_id"],
+            "x-codex-window-id": session["window_id"],
+        },
     }
     tools = []
     for tool in req.tools or []:
@@ -665,8 +741,7 @@ def _subscription_request(req):
         if isinstance(fn.get("strict"), bool):
             item["strict"] = fn["strict"]
         tools.append(item)
-    if tools:
-        data["tools"] = tools
+    data["tools"] = tools
     if req.tool_choice is not None:
         choice = req.tool_choice
         if isinstance(choice, str):
@@ -681,6 +756,9 @@ def _subscription_request(req):
             data["tool_choice"] = {"type": "function", "name": name.strip()}
         else:
             raise _unsupported()
+    else:
+        data["tool_choice"] = "auto"
+    data.setdefault("parallel_tool_calls", False)
     extra = req.extra if isinstance(req.extra, dict) else {}
     if isinstance(extra.get("parallel_tool_calls"), bool):
         data["parallel_tool_calls"] = extra["parallel_tool_calls"]
@@ -692,9 +770,9 @@ def _subscription_request(req):
     return "/responses", data
 
 
-def _request(req, stream, auth_mode="api_key"):
+def _request(req, stream, auth_mode="api_key", session=None):
     if auth_mode == "chatgpt_oauth":
-        return _subscription_request(req)
+        return _subscription_request(req, session=session)
     maximum = output_limit(req.max_tokens)
     if req.protocol == "openai_responses":
         src = req.native_input or {}
@@ -846,17 +924,17 @@ def _accept_event_stream(resp, oauth):
 async def complete(req, credential, timeout, proxy=None):
     oauth = _auth_mode(credential) == "chatgpt_oauth"
     if oauth:
-        path, data = _request(req, True, auth_mode="chatgpt_oauth")
+        session = _codex_session(credential)
+        path, data = _request(req, True, auth_mode="chatgpt_oauth", session=session)
         client_proxy = _client_proxy(credential, proxy)
         try:
             async def run():
                 async with (_async_client(timeout, client_proxy) if client_proxy else _async_client(timeout)) as client:
                     async with client.stream("POST", _origin(credential) + path,
-                                             headers=_headers(credential, True), json=data) as resp:
+                                             headers=_headers(credential, True, session), json=data) as resp:
                         if not resp.is_success:
-                            if resp.status_code == 429:
-                                await resp.aread()
-                            _status(resp)
+                            raw = await resp.aread()
+                            _status(resp, raw)
                         if not _accept_event_stream(resp, oauth):
                             raise OpenAIError("OpenAI 未返回事件流")
                         return await _complete_from_sse(resp)
@@ -969,16 +1047,16 @@ class _Decoder:
 
 async def stream(req, credential, timeout, proxy=None):
     oauth = _auth_mode(credential) == "chatgpt_oauth"
-    path,data=_request(req,True,auth_mode="chatgpt_oauth" if oauth else "api_key")
+    session = _codex_session(credential) if oauth else None
+    path,data=_request(req,True,auth_mode="chatgpt_oauth" if oauth else "api_key",session=session)
     dec=_Decoder(path=="/responses")
     client_proxy = _client_proxy(credential, proxy)
     try:
         async with (_async_client(timeout, client_proxy) if client_proxy else _async_client(timeout)) as client:
-            async with client.stream("POST",_origin(credential)+path,headers=_headers(credential,True),json=data) as resp:
+            async with client.stream("POST",_origin(credential)+path,headers=_headers(credential,True,session),json=data) as resp:
                 if not resp.is_success:
-                    if resp.status_code == 429:
-                        await resp.aread()
-                    _status(resp)
+                    raw = await resp.aread()
+                    _status(resp, raw)
                 if not _accept_event_stream(resp, oauth):
                     raise OpenAIError("OpenAI 未返回事件流")
                 async for line in resp.aiter_lines():
@@ -995,14 +1073,18 @@ async def stream(req, credential, timeout, proxy=None):
 
 def panel_stream(req, credential, timeout=60.0, proxy=None):
     oauth = _auth_mode(credential) == "chatgpt_oauth"
-    path,data=_request(req,True,auth_mode="chatgpt_oauth" if oauth else "api_key")
+    session = _codex_session(credential) if oauth else None
+    path,data=_request(req,True,auth_mode="chatgpt_oauth" if oauth else "api_key",session=session)
     dec=_Decoder(path=="/responses")
     client_proxy = _client_proxy(credential, proxy)
     try:
         with (_sync_client(timeout, client_proxy) if client_proxy else _sync_client(timeout)) as client:
             yield {"type":"request"}
-            with client.stream("POST",_origin(credential)+path,headers=_headers(credential,True),json=data) as resp:
-                _status(resp)
+            with client.stream("POST",_origin(credential)+path,headers=_headers(credential,True,session),json=data) as resp:
+                raw = None
+                if not resp.is_success:
+                    raw = resp.read()
+                _status(resp, raw)
                 if not _accept_event_stream(resp, oauth):
                     raise OpenAIError("OpenAI 未返回事件流")
                 yield {"type":"connected"}
