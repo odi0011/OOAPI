@@ -1773,6 +1773,17 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         if not isinstance(body, dict):
             raise router.GatewayError("请求体必须是 JSON 对象", status_code=400, code="invalid_json")
 
+        if subpath == "/images/generations" and not beta_alias:
+            from . import image_gateway
+            model = image_gateway.validate(body)
+            await asyncio.to_thread(router.finalize_gateway_request, key_info, model=model)
+            group = await asyncio.to_thread(gateway_db.get_group, key_info["group_id"])
+            if db.official_keys_enabled():
+                await _prefetch_models([m["account_id"] for m in (group or {}).get("members", [])
+                                        if image_gateway.needs_warmup(m)])
+            payload = await asyncio.to_thread(image_gateway.execute, body, key_info, norm_path, client_ip)
+            return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
         try:
             if subpath == "/chat/completions":
                 canonical = proto.parse_openai_chat(body)
@@ -1820,6 +1831,8 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         await asyncio.to_thread(
             router.finalize_gateway_request, key_info, model=canonical.model
         )
+        if canonical.model in openai_provider.IMAGE_TEST_MODELS:
+            raise router.GatewayError("生图模型请使用 " + prefix + "/images/generations", code="wrong_endpoint")
         key_info["_ip"] = client_ip
         key_info["_official_unsupported"] = openai_provider.unsupported_options(canonical.protocol, body)
         key_info["_official_unsupported_oauth"] = openai_provider.unsupported_options(

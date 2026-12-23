@@ -723,6 +723,31 @@ class SubscriptionGateway(unittest.TestCase):
             logs = [dict(r) for r in conn.execute("select * from gateway_usage_logs order by id")]
         return wallet, holds, logs
 
+    def test_image_gateway_charge(self):
+        aid = self.client.post("/api/accounts",json=dict(app="openai",name="image",credential=access_token(offset=7200))).json()["account"]["id"]
+        g = gateway_db.create_group(dict(name="images", members=[dict(account_id=aid)], allowed_models=["gpt-image-2"]))
+        _,raw = gateway_db.create_gateway_key(self.user["id"],dict(name="probe",group_id=g["id"]))
+        with db.db() as c:
+            c.execute("update users set balance_od=1 where id=?", (self.user["id"],))
+        headers={"Authorization":"Bearer "+raw}
+        sample="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        def call(mid="gpt-image-2"):
+            return self.client.post("/v1/images/generations",headers=headers,json=dict(model=mid,prompt="test"))
+        with patch.object(chat,"_official_proxy",return_value="http://localhost:1234"), patch.object(openai_provider,"generate_test_image",return_value=sample) as gen:
+            self.assertEqual(call("gpt-image-1").status_code,403)
+            self.assertEqual(call().status_code,503)
+            gen.assert_not_called()
+            platform_db.save_account_billing(aid,dict(image_mode="per_call",image_per_call=.05))
+            result=call()
+            self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(result.json()["data"][0]["b64_json"],sample)
+            gen.side_effect=openai_provider.OpenAIError("failed",403)
+            self.assertEqual(call().status_code,403)
+        wallet,holds,logs=self.snapshot()
+        self.assertEqual((wallet,holds),(.95,0))
+        self.assertEqual([l["cost_od"] for l in logs],[0,.05,0])
+        self.assertEqual(logs[1]["protocol"],"openai_images")
+
     def test_scheduled_and_batch_tests(self):
         from app import service
         account = self.client.post("/api/accounts", json={

@@ -1561,7 +1561,7 @@ USAGE_FIELDS = {
     "client": "coalesce(nullif(json_extract(l.archive_json,'$.client.name'),''), json_extract(l.archive_json,'$.client.id'))",
     "effort": "l.reasoning_effort", "status": "cast(l.status_code as text)",
     "type": """CASE WHEN l.protocol IN ('ws','websocket') THEN 'WS'
-                  WHEN l.protocol='live' THEN 'Live' WHEN l.is_stream=1 THEN '流式'
+                  WHEN l.protocol='openai_images' THEN '生图' WHEN l.protocol='live' THEN 'Live' WHEN l.is_stream=1 THEN '流式'
                   WHEN l.is_stream=0 THEN '同步' ELSE '—' END""",
     "user": "json_extract(l.archive_json,'$.username')",
 }
