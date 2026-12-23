@@ -8,10 +8,10 @@ import { ModelIcon } from './Models';
 
 const labels = { success: '成功', already: '已签到', info: '提示', failed: '失败', unknown: '无记录' };
 const colors = { success: 'success', already: 'success', info: 'warning', failed: 'error', unknown: 'default' };
-const slowSuccess = run => (run?.status === 'success' || run?.status === 'already') && run.duration_ms > 10000;
+const slowSuccess = run => run?.kind !== 'image' && (run?.status === 'success' || run?.status === 'already') && run.duration_ms > 10000;
 const tone = run => slowSuccess(run) ? 'info' : (run?.status || 'unknown');
 const runLabel = run => slowSuccess(run) ? '成功（响应较慢）' : labels[run.status];
-const kinds = { test: '状态测试', checkin: '签到', chat: '对话测试', compact: 'Compact 探测' };
+const kinds = { image: '生图测试', test: '状态测试', checkin: '签到', chat: '对话测试', compact: 'Compact 探测' };
 const count = 60;
 const taskLabel = (run) => `${run.trigger === 'schedule' ? '定时' : '手动'}${kinds[run.kind] || '对话测试'}`;
 const resultText = (run) => (run.status === 'failed' && run.message) || run.response || run.message || '—';
@@ -38,6 +38,7 @@ function ModelValue({ app, catalog, icons, modelKey: key }) {
 function RunTip({ run, app, catalog, icons }) {
   if (!run) return <Typography.Text type="secondary">无记录</Typography.Text>;
   return <Flex vertical gap={8} className="run-tip" role="region" aria-label="测试摘要">
+    {run.preview && <img className="run-preview" key={run.id} src={run.preview} alt="生图测试结果" onError={e=>{e.currentTarget.hidden=true}} />}
     <Flex align="center" className={`run-tip-result is-${tone(run)}`}>
       <span className="run-tip-result-text">{resultText(run)}</span>
     </Flex>
@@ -158,8 +159,9 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
   if (!row?.runs) return <Typography.Text type="secondary">状态记录暂不可用</Typography.Text>;
   const runs = row.runs.slice(-count);
   const slots = [...Array(count - runs.length).fill(null), ...runs];
-  const ok = runs.filter((r) => r.status === 'success' || r.status === 'already').length;
-  const failed = runs.filter((r) => r.status === 'failed').length;
+  const chats = runs.filter(r => r.kind !== 'image');
+  const ok = chats.filter((r) => r.status === 'success' || r.status === 'already').length;
+  const failed = chats.filter((r) => r.status === 'failed').length;
   const total = ok + failed;
   const uptime = total ? `${Number((ok * 100 / total).toFixed(2))}%` : '—';
   const activeIndex = hover ?? count - 1;
@@ -232,7 +234,7 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
               <QuotaRing key={period.seconds + '-' + index} period={period} />)}
           </Flex>
         ) : <Tooltip trigger={['hover', 'focus', 'click']}
-          title={`仅统计对话测试：成功 ${ok} 次（其中超过 10 秒 ${runs.filter(slowSuccess).length} 次），失败 ${failed} 次，其他 ${runs.length - total} 次。`}>
+          title={`仅统计对话测试：成功 ${ok} 次（其中超过 10 秒 ${runs.filter(slowSuccess).length} 次），失败 ${failed} 次，其他 ${chats.length - total} 次。`}>
           <Button type="text" size="small" className="uptime-help">
             <Typography.Text type="secondary">可用率</Typography.Text><Typography.Text strong>{uptime}</Typography.Text>
           </Button>
@@ -249,7 +251,7 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
         onPointerEnter={point} onPointerMove={point} onPointerLeave={(event) => { if (event.pointerType !== 'touch') closeHover(); }}
         onPointerCancel={closeHover} onClick={openDetail}>
         {slots.map((item, index) => (
-          <span className={`status-bar ${tone(item)}${open && activeIndex === index ? ' current' : ''}`}
+          <span className={`status-bar ${tone(item)}${item?.kind === 'image' ? ' image-bar' : ''}${open && activeIndex === index ? ' current' : ''}`}
             key={index} data-run={item?.id} data-index={index} aria-hidden="true" />
         ))}
         <Popover ref={popover} open={open} trigger={[]} transitionName="" fresh placement="top"

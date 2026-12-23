@@ -132,7 +132,7 @@ function AccountGroups({ groups, onGroup }) {
 }
 
 export function AccountCard({ onResume, onReview, onGroup, groups = [], account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
-  const latestRun = row?.runs?.length ? row.runs[row.runs.length - 1] : null;
+  const latestRun = row?.runs?.findLast(r => r.kind !== 'image');
   const failedPulse = !stream && latestRun?.status === 'failed';
   const windows = account.app === 'openai' ? catalog?.balance?.values?.windows || [] : [];
   const [label, value] = accountBalance(account, app.login_mode === 'relay', catalog?.balance);

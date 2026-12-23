@@ -1,5 +1,7 @@
+import GridReveal from './GridReveal';
+import { PictureOutlined } from '@ant-design/icons';
 import React, { useState, useEffect } from 'react';
-import { Alert, Button, Flex, Image, Input, Modal, Segmented, Select, Tooltip, Typography } from 'antd';
+import { Alert, Button, Flex, Input, Modal, Segmented, Select, Tooltip, Typography } from 'antd';
 import {
   CheckCircleFilled, ClockCircleOutlined, CloseCircleFilled, CompressOutlined, LoadingOutlined,
   MessageOutlined, ReloadOutlined, ThunderboltOutlined,
@@ -43,16 +45,19 @@ function ProbeResult({ running, test, compact, error, loading, path }) {
 }
 
 export default function ConnectionTest({ account, app, prompt, stream, outcome, onReset, onStart, onClose,
-  catalog, initialModel, onReload, onManageKeys, icons }) {
+  catalog, onImageDone, initialModel, onReload, onManageKeys, icons }) {
   const { models: regular = [], hiddenModels = [], imageModels = [], loading = !catalog, error, selected } = catalog || {};
-  const models = [...regular, ...hiddenModels, ...imageModels];
+  const [size,setSize] = useState('1024x1024');
+  const [quality,setQuality] = useState('low');
+  const free = account.profile?.plan_type?.toLowerCase() === 'free';
+  const [aspect,setAspect] = useState(null);
   const [imagePrompt, setImagePrompt] = useState('白色背景上的蓝色圆形');
   const [imageResult, setImageResult] = useState(null);
   const [generating, setGenerating] = useState(false);
   const controller = React.useRef(null);
   useEffect(() => () => controller.current?.abort(), []);
   const [choice, setChoice] = useState(stream?.model || initialModel);
-  const [mode, setMode] = useState(stream?.mode || 'regular');
+  const [mode, setMode] = useState(stream?.mode || (imageModels.some(m=>m.id===initialModel) ? 'image' : 'regular'));
   const [protocol, setProtocol] = useState(stream?.protocol || (app.id === 'sub2api' ? 'native' : 'legacy'));
   const [input, setInput] = useState(stream?.prompt || prompt);
   const running = stream?.kind === 'test';
@@ -65,28 +70,34 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
     ? (relay ? (protocol === 'native' ? '/v1/responses' : '/v1/responses/compact') : '/v1/responses/compact (网关智能压缩)')
     : relay ? '/v1/chat/completions' : '';
   const unsupported = false;
-  const model = models.some((m) => m.id === choice) ? choice : selected || models[0]?.id;
-  const isImage = imageModels.some(m => m.id === model);
+  const isImage = mode === 'image';
+  const models = isImage ? imageModels : [...regular,...hiddenModels].filter(m=>m.kind !== 'image' && !/(^|\/)gpt-image-/i.test(m.id));
+  const model = models.some((m) => m.id === choice) ? choice : models.find(m=>m.id===selected)?.id || models[0]?.id;
   const busy = !!stream || generating;
   const generate = async () => {
     if (busy || !imagePrompt.trim()) return;
     controller.current = new AbortController();
+    setAspect(null);
     setGenerating(true);
     setImageResult(null);
     try {
       const result = await api(`/api/accounts/${account.id}/images/generations`, {
-        method: 'POST', signal: controller.current.signal, body: { model, prompt: imagePrompt.trim() },
+        method: 'POST', signal: controller.current.signal, body: { model, prompt: imagePrompt.trim(), ...(!free && {size,quality}) },
       });
+      const img = new window.Image();
+      img.src = 'data:image/png;base64,' + result.b64_json;
+      await img.decode();
+      setAspect(img.naturalWidth / img.naturalHeight);
       setImageResult(result);
       onReload?.();
     } catch (e) {
       if (e.name !== 'AbortError') setImageResult({ error: e.message });
-    } finally { setGenerating(false); }
+    } finally { onImageDone?.(); setGenerating(false); }
   };
   const label = error ? '重新加载模型' : outcome?.error ? '重试' : outcome ? '再次测试' : compact ? '测试压缩' : '开始测试';
   const refreshModels = () => { onReset(); onReload(); };
 
-  return <Modal open centered className="panel-modal connection-test" width={590} onCancel={onClose}
+  return <Modal open centered className="panel-modal connection-test" width={isImage ? 880 : 590} onCancel={onClose}
     title={<Flex align="center" gap={10} className="probe-title"><AppIcon app={app} size={28} />
       <span className="probe-heading">模型连接测试</span>
       <Text type="secondary" ellipsis={{ tooltip: `${app.short} · ${account.name}` }} className="probe-context">{app.short} · {account.name}</Text>
@@ -101,8 +112,8 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
         </Button>}
     </Flex>}>
     <Flex vertical className="probe-form">
-      {!isImage && <Segmented block aria-label="测试方式" value={mode} options={modes} disabled={busy}
-        onChange={(value) => { setMode(value); onReset(); }} />}
+      {<Segmented block aria-label="测试方式" value={mode} options={imageModels.length ? [...modes,{value:'image', label:'生图测试', icon:<PictureOutlined/>}] : modes} disabled={busy}
+        onChange={(value) => { setMode(value); setImageResult(null); onReset(); }} />}
       {unsupported ? <Alert type="info" showIcon message={`${app.short} 的当前接口不提供 Responses 压缩`}
         description="Compact 需要支持 Responses 的中转站。请在 Sub2API 或 New API 账户中选择 OpenAI 分组的 Key 测试。" /> : <>
         {relay && account.key_bound && <Flex align="center" justify="space-between" gap={8} wrap className="probe-field">
@@ -111,10 +122,12 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
           </Text>
           {onManageKeys && <Button type="link" disabled={busy} onClick={onManageKeys}>管理绑定</Button>}
         </Flex>}
+        <div className={isImage ? 'image-layout' : 'dialog-layout'}>
+        <div className="probe-controls">
         <div className={compact && relay ? 'probe-mode' : undefined}>
           <Flex vertical className="probe-field">
             <label htmlFor="test-model">测试模型</label>
-            <Select id="test-model" showSearch value={test?.model || model} loading={loading} placeholder="选择模型"
+            <Select id="test-model" showSearch value={isImage ? model : test?.model || model} loading={loading} placeholder="选择模型"
               disabled={busy || loading || !!error} virtual={false} onChange={(value) => { setChoice(value); setImageResult(null); onReset(); }}
               prefix={model && <ModelIcon {...{ app, icons }} model={models.find((item) => item.id === model) || { id: model }} />}
               optionRender={({ data }) => <Flex align="center" gap={8}>
@@ -131,11 +144,19 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
           </Flex>}
         </div>
         {isImage ? <Flex vertical className="probe-field" gap={10}>
+          {free ? <Text type="secondary">网页自动选型 · 尺寸与画质由上游决定</Text> : <>
+            <label>图片尺寸</label>
+            <Select aria-label="图片尺寸" disabled={busy} value={size} onChange={v=>{setSize(v);setImageResult(null)}}
+              options={['1024x1024','1536x1024','1024x1536'].map(value=>({value,label:value.replace('x',' × ')}))}/>
+            <label>画质</label>
+            <Segmented block disabled={busy} value={quality} onChange={v=>{setQuality(v);setImageResult(null)}}
+              options={['low','medium','high'].map((value,i)=>({value,label:['低','中','高'][i]}))}/>
+          </>}
           <label htmlFor="image-prompt">图片描述</label>
           <Input.TextArea id="image-prompt" value={imagePrompt} disabled={busy} maxLength={1000}
-            autoSize={{ minRows: 2, maxRows: 5 }} onChange={e => { setImagePrompt(e.target.value); setImageResult(null); }} />
+            autoSize={{ minRows: 5, maxRows: 8 }} onChange={e => { setImagePrompt(e.target.value); setImageResult(null); }} />
           {imageResult?.error && <Alert type="error" showIcon message={imageResult.error} />}
-          {imageResult?.b64_json && <Image width={240} alt="生成结果" src={'data:image/png;base64,' + imageResult.b64_json} />}
+          {imageResult?.quote && <Text type="secondary">试算 · {imageResult.quote.amount_od == null ? '待核价' : imageResult.quote.amount_od + ' OD币'}</Text>}
         </Flex> : <>
         <Flex vertical className="probe-field">
           <Flex justify="space-between" align="center"><label htmlFor="test-input">本次提示词</label>
@@ -149,6 +170,15 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
         </Flex>
         <ProbeResult {...{ test, running, compact, error, loading, path }} />
         </>}
+        </div>
+        {isImage && <div className="image-stage" aria-live="polite">
+          {generating || imageResult?.b64_json ? <GridReveal className="probe-grid" alt="生图测试结果"
+            estimatedDuration={30000} aspect={aspect || 1} style={{maxWidth:460*(aspect || 1)}}
+            src={imageResult?.b64_json ? 'data:image/png;base64,'+imageResult.b64_json : null} />
+            : <Flex vertical align="center" gap={10}><PictureOutlined style={{fontSize:32}}/>图片预览</Flex>}
+          {imageResult?.b64_json && <a download="preview.png" href={'data:image/png;base64,'+imageResult.b64_json}>下载原图</a>}
+        </div>}
+        </div>
       </>}
     </Flex>
   </Modal>;

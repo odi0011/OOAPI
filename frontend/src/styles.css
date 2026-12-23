@@ -1362,3 +1362,16 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 }
 .status-label .quota-period.image-quota { color: #4f6b8a; }
 .status-label .quota-period.image-quota.is-empty { color: #d4380d; }
+
+.probe-controls{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;min-width:0;align-content:start}
+.image-layout{display:grid;grid-template-columns:minmax(240px,38%) minmax(0,1fr);gap:20px}
+.image-stage{position:relative;display:grid;grid-template-columns:minmax(0,1fr);place-items:center;min-height:380px;border-radius:16px;overflow:hidden;background:#f3f6fc;color:#8592af}
+.image-stage a{position:absolute;bottom:12px;right:12px;padding:5px 10px;border-radius:12px;background:#fffe}
+.probe-grid{width:100%;position:relative;overflow:hidden;border-radius:14px}
+.probe-grid canvas{display:block;width:100%;height:100%}
+.run-preview{width:100%;max-height:220px;object-fit:contain;border-radius:9px}
+.status-bars .status-bar.image-bar{background:linear-gradient(165deg,#a04be9,#486eff,#ff79c8,#a04be9) 0 0/100% 300%;animation:image-flow 3s ease-in-out infinite alternate}
+.status-bars .image-bar.failed{box-shadow:inset 0 -7px #e03a54}
+@keyframes image-flow{to{background-position:0 100%}}
+@media(prefers-reduced-motion:reduce){.status-bars .status-bar.image-bar{animation:none}}
+@media(max-width:660px){.image-layout{grid-template-columns:1fr}.image-stage{min-height:210px}.connection-test .probe-form{max-height:65dvh;overflow:auto}}

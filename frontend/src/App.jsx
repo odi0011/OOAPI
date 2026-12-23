@@ -825,7 +825,7 @@ export default function ODAIApp() {
             catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
             canUpdate={canUpdate && (detail.app !== 'openai' || isSuperadmin)} canDelete={canDelete && (detail.app !== 'openai' || isSuperadmin)} canExecute={canExecute && (detail.app !== 'openai' || isSuperadmin)} canBill={isSuperadmin}
             onClose={close} onEdit={() => setPanel({ type: 'editor', id: detail.id, fromDetail: true })} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
-          {panel?.type === 'test' && detail && appById.get(detail.app) && data?.settings && canExecute && (detail.app !== 'openai' || isSuperadmin) && <ConnectionTest key={detail.id} account={detail} app={appById.get(detail.app)}
+          {panel?.type === 'test' && detail && appById.get(detail.app) && data?.settings && canExecute && (detail.app !== 'openai' || isSuperadmin) && <ConnectionTest onImageDone={() => refresh()} key={detail.id} account={detail} app={appById.get(detail.app)}
             prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
             icons={data.settings.model_icons} initialModel={panel.model || detail.rules?.test?.model}
             catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}

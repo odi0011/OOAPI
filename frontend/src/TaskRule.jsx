@@ -91,7 +91,7 @@ export default function TaskRule({ kind, account, settings, catalog, disabled = 
       {account && <>
         <Form.Item label="测试模型" name={[kind, 'model']}>
           <Select disabled={disabled} showSearch optionFilterProp="label" allowClear placeholder="使用账号默认模型"
-            options={[...(catalog?.models || []), ...(catalog?.hiddenModels || [])].filter(m => account.app !== 'openai' || (!m.id.startsWith('gpt-image-') && m.id !== 'dot')).map((m) => ({ label: m.name || m.id, value: m.id }))} />
+            options={[...(catalog?.models || []), ...(catalog?.hiddenModels || [])].filter(m => m.kind !== 'image' && !/(^|\/)gpt-image-/i.test(m.id) && (account.app !== 'openai' || m.id !== 'dot')).map((m) => ({ label: m.name || m.id, value: m.id }))} />
         </Form.Item>
         <Form.Item label="测试提示词" name={[kind, 'prompt']}>
           <Input.TextArea disabled={disabled} placeholder={settings.chat_prompt} maxLength={1000} rows={2} />

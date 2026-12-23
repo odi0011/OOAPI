@@ -1,5 +1,5 @@
 export function availability(runs = []) {
-  const recent = runs.slice(-60);
+  const recent = runs.slice(-60).filter(r => r.kind !== 'image');
   const ok = recent.filter(r => r.status === 'success' || r.status === 'already').length;
   const total = ok + recent.filter(r => r.status === 'failed').length;
   return total ? Number((100 * ok / total).toFixed(2)) : null;

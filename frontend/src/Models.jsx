@@ -1,3 +1,4 @@
+import { Image as ImageGlyph } from 'lucide-react';
 import LoadingIcon from './LoadingIcon';
 import React, { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Button, Flex, Input, Popconfirm, Popover, Tag, Tooltip, Typography } from 'antd';
@@ -105,6 +106,7 @@ export function ModelTag({ app, model, icons, hold, onResume }) {
   const tag = <Tag className={`model-tag${hold ? ' is-cooling' : ''}`} title={title}>
     <ModelIcon app={model.iconApp || app} model={model} icons={icons} />
     <span className="model-name">{label}</span>
+    {(model.kind === 'image' || /(^|\/)gpt-image-/i.test(model.id)) && <ImageGlyph size={13} color="#8055d9" aria-label="生图" />}
     {model.multiplier != null && <span className={`model-factor factor-text ${factorClass(model.multiplier)}`}>{fmtFactor(model.multiplier)}</span>}
   </Tag>;
   if (!hold || !onResume) return tag;
