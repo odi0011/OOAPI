@@ -68,6 +68,13 @@ def log_facets(global_view: bool = False, user: dict = Depends(auth.get_current_
     return data
 
 
+@router.get("/api/logs/today")
+def log_today_usage(global_view: bool = False, user: dict = Depends(auth.get_current_user)):
+    if global_view and user["role"] != "superadmin":
+        raise HTTPException(403, "无权读取全局日志")
+    return gateway_db.today_usage_summary(None if global_view else user["id"])
+
+
 def _log_filters(request: Request):
     return {k[2:]: v for k,v in request.query_params.items() if k.startswith("f_")}
 

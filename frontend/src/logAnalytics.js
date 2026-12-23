@@ -211,3 +211,109 @@ export function buildTrendSeries(rows, maxBuckets = 14) {
   for (const item of parsed) bins[Math.floor((item.time-start)/step)].push(item.row);
   return bins.map((list,i)=>({time:start+i*step,label:labelOf(start+i*step),...bucketValues(list)}));
 }
+
+const TODAY_STEPS = [
+  { sec: 10, label: '10 秒', short: '10s' },
+  { sec: 30, label: '30 秒', short: '30s' },
+  { sec: 60, label: '1 分钟', short: '1m' },
+  { sec: 120, label: '2 分钟', short: '2m' },
+  { sec: 300, label: '5 分钟', short: '5m' },
+  { sec: 600, label: '10 分钟', short: '10m' },
+  { sec: 900, label: '15 分钟', short: '15m' },
+  { sec: 1800, label: '30 分钟', short: '30m' },
+  { sec: 3600, label: '1 小时', short: '1h' },
+  { sec: 7200, label: '2 小时', short: '2h' },
+  { sec: 10800, label: '3 小时', short: '3h' },
+];
+
+function parseDaySeconds(ts) {
+  const m = String(ts || '').match(/(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return null;
+  const sec = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3] || 0);
+  return Number.isFinite(sec) ? Math.max(0, Math.min(86399, sec)) : null;
+}
+
+function fmtClock(sec, withSeconds = false) {
+  const clamped = Math.max(0, Math.min(86400, Math.round(sec)));
+  const hh = String(Math.floor(clamped / 3600)).padStart(2, '0');
+  const mm = String(Math.floor((clamped % 3600) / 60)).padStart(2, '0');
+  if (!withSeconds) return `${hh}:${mm}`;
+  const ss = String(clamped % 60).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function buildTodayTrendSeries(points, maxNodes = 15) {
+  const parsed = (points || [])
+    .map(p => ({ p, sec: parseDaySeconds(p.t ?? p.created_at) }))
+    .filter(item => item.sec !== null)
+    .sort((a, b) => a.sec - b.sec);
+
+  if (!parsed.length) return { buckets: [], step: null };
+
+  const minSec = parsed[0].sec;
+  const maxSec = parsed[parsed.length - 1].sec;
+
+  let chosen = TODAY_STEPS[TODAY_STEPS.length - 1];
+  let start = 0;
+  let end = 0;
+
+  if (maxSec === minSec) {
+    chosen = TODAY_STEPS[2]; // 1m window centered around the single call
+    const center = Math.floor(minSec / chosen.sec) * chosen.sec;
+    start = Math.max(0, center - chosen.sec * 2);
+    end = Math.min(86400 - chosen.sec, start + chosen.sec * 4);
+  } else {
+    for (const candidate of TODAY_STEPS) {
+      const s = Math.floor(minSec / candidate.sec) * candidate.sec;
+      let e = Math.floor(maxSec / candidate.sec) * candidate.sec;
+      if (e <= s) e = Math.min(86400 - candidate.sec, s + candidate.sec);
+      const nodes = Math.floor((e - s) / candidate.sec) + 1;
+      if (nodes <= maxNodes) {
+        chosen = candidate;
+        start = s;
+        end = e;
+        break;
+      }
+    }
+    if (end <= start) {
+      start = Math.floor(minSec / chosen.sec) * chosen.sec;
+      end = Math.max(start + chosen.sec, Math.floor(maxSec / chosen.sec) * chosen.sec);
+    }
+  }
+
+  const withSec = chosen.sec < 60;
+  const count = Math.max(2, Math.floor((end - start) / chosen.sec) + 1);
+  const buckets = Array.from({ length: count }, (_, idx) => {
+    const s = start + idx * chosen.sec;
+    const e = Math.min(86400, s + chosen.sec);
+    return {
+      sec: s,
+      label: fmtClock(s, withSec),
+      range: `${fmtClock(s, withSec)} – ${fmtClock(e, withSec)}`,
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 0,
+      requests: 0,
+    };
+  });
+
+  for (const { p, sec } of parsed) {
+    const idx = Math.min(count - 1, Math.max(0, Math.floor((sec - start) / chosen.sec)));
+    const b = buckets[idx];
+    const input = Number(p.i ?? Math.max(0, (Number(p.prompt_tokens) || 0) - (Number(p.cache_read_tokens) || 0) - (Number(p.cache_write_tokens) || 0))) || 0;
+    const output = Number(p.o ?? p.completion_tokens) || 0;
+    const cacheRead = Number(p.r ?? p.cache_read_tokens) || 0;
+    const cacheWrite = Number(p.w ?? p.cache_write_tokens) || 0;
+    const reqs = Number(p.n) || 1;
+    b.input += input;
+    b.output += output;
+    b.cacheRead += cacheRead;
+    b.cacheWrite += cacheWrite;
+    b.total += input + output + cacheRead + cacheWrite;
+    b.requests += reqs;
+  }
+
+  return { buckets, step: chosen };
+}

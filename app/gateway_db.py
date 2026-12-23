@@ -1637,6 +1637,100 @@ def usage_facets(uid):
     return result
 
 
+def today_usage_summary(uid: int | None) -> dict[str, Any]:
+    """Return complete, uncapped today-only usage summary and timestamped points (Beijing date)."""
+    today = db.today_str()
+    start = f"{today} 00:00:00"
+    end = f"{today} 23:59:59"
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        clauses = ["created_at >= ?", "created_at <= ?"]
+        params: list[Any] = [start, end]
+        if uid is not None:
+            clauses.append("user_id = ?")
+            params.append(uid)
+        rows = conn.execute(
+            f"""
+            SELECT created_at, cost_od, prompt_tokens, completion_tokens,
+                   cache_read_tokens, cache_write_tokens, latency_ms, status_code
+            FROM gateway_usage_logs
+            WHERE {' AND '.join(clauses)}
+            ORDER BY created_at ASC, id ASC
+            """,
+            params,
+        ).fetchall()
+
+    cost = 0.0
+    tokens = 0
+    requests = 0
+    success = 0
+    latency_sum = 0.0
+    latency_count = 0
+    prompt_total = 0
+    cache_read_total = 0
+    cache_write_total = 0
+
+    collapse_minute = len(rows) > 3000
+    minute_buckets: dict[str, dict[str, Any]] = {}
+    points: list[dict[str, Any]] = []
+
+    for r in rows:
+        created_at = str(r["created_at"] or "")
+        cost += float(r["cost_od"] or 0.0)
+        prompt = max(0, int(r["prompt_tokens"] or 0))
+        completion = max(0, int(r["completion_tokens"] or 0))
+        read = max(0, int(r["cache_read_tokens"] or 0))
+        write = max(0, int(r["cache_write_tokens"] or 0))
+        uncached = max(0, prompt - read - write)
+        latency = float(r["latency_ms"] or 0.0)
+        status = int(r["status_code"] or 0)
+
+        tokens += prompt + completion
+        requests += 1
+        if 200 <= status < 300:
+            success += 1
+        if latency > 0:
+            latency_sum += latency
+            latency_count += 1
+        prompt_total += prompt
+        cache_read_total += read
+        cache_write_total += write
+
+        if not created_at:
+            continue
+        if collapse_minute:
+            key = created_at[:16] + ":00"
+            slot = minute_buckets.get(key)
+            if slot is None:
+                slot = {"t": key, "i": 0, "o": 0, "r": 0, "w": 0, "n": 0}
+                minute_buckets[key] = slot
+                points.append(slot)
+            slot["i"] += uncached
+            slot["o"] += completion
+            slot["r"] += read
+            slot["w"] += write
+            slot["n"] += 1
+        else:
+            points.append({"t": created_at, "i": uncached, "o": completion, "r": read, "w": write, "n": 1})
+
+    return {
+        "today": today,
+        "summary": {
+            "cost": cost,
+            "tokens": tokens,
+            "requests": requests,
+            "success": success,
+            "failed": max(0, requests - success),
+            "avg_latency": (latency_sum / latency_count) if latency_count else 0.0,
+            "prompt": prompt_total,
+            "cache_read": cache_read_total,
+            "cache_write": cache_write_total,
+            "cache_hit_rate": min(100.0, (cache_read_total * 100.0) / prompt_total) if prompt_total > 0 else 0.0,
+        },
+        "points": points,
+    }
+
+
 def list_usage_logs(
     *,
     user_id: int | None = None,

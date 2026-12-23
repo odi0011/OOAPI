@@ -1,24 +1,32 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { fmtOD } from './shared';
-import { buildTrendSeries, formatLatency, formatTokens, summarizeUsage } from './logAnalytics';
+import { buildTodayTrendSeries, formatLatency, formatTokens, summarizeUsage } from './logAnalytics';
 
 const SERIES = [
-  { key: 'input', label: '未缓存输入', color: '#315fde' },
+  { key: 'cacheRead', label: '缓存读取', color: '#10b981' },
+  { key: 'input', label: '未缓存输入', color: '#3b82f6' },
   { key: 'output', label: '输出', color: '#8b5cf6' },
-  { key: 'cacheRead', label: '缓存读取', color: '#16a34a' },
   { key: 'cacheWrite', label: '缓存写入', color: '#f59e0b' },
 ];
 
-function niceMax(value) {
-  if (!value || value <= 0) return 1;
-  const exp = Math.floor(Math.log10(value));
+const NICE_STEPS = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+
+function niceScale(maxRaw, intervals = 3) {
+  if (!maxRaw || maxRaw <= 0) {
+    return { yMax: intervals, ticks: Array.from({ length: intervals + 1 }, (_, i) => i) };
+  }
+  const rough = maxRaw / intervals;
+  const exp = Math.floor(Math.log10(rough));
   const base = 10 ** exp;
-  const n = value / base;
-  const mult = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
-  return mult * base;
+  const norm = rough / base;
+  const mult = NICE_STEPS.find(s => s >= norm) ?? 10;
+  const step = mult * base;
+  const yMax = step * intervals;
+  const ticks = Array.from({ length: intervals + 1 }, (_, i) => i * step);
+  return { yMax, ticks };
 }
 
-function smoothPath(points) {
+function smoothPath(points, yFloor) {
   const n = points.length;
   if (!n) return '';
   if (n === 1) return `M ${points[0].x} ${points[0].y}`;
@@ -56,69 +64,137 @@ function smoothPath(points) {
       tangents[i + 1] = t * b * slopes[i];
     }
   }
+  const clampY = y => Math.min(yFloor, y);
   let d = `M ${points[0].x} ${points[0].y}`;
   for (let i = 0; i < n - 1; i += 1) {
     const p1 = points[i];
     const p2 = points[i + 1];
     const h = dx[i];
     const c1x = p1.x + h / 3;
-    const c1y = p1.y + (tangents[i] * h) / 3;
+    const c1y = clampY(p1.y + (tangents[i] * h) / 3);
     const c2x = p2.x - h / 3;
-    const c2y = p2.y - (tangents[i + 1] * h) / 3;
+    const c2y = clampY(p2.y - (tangents[i + 1] * h) / 3);
     d += ` C ${c1x} ${c1y}, ${c2x} ${c2y}, ${p2.x} ${p2.y}`;
   }
   return d;
 }
 
-export default function UsageTrend({ rows = [] }) {
-  const summary = useMemo(() => summarizeUsage(rows), [rows]);
-  const series = useMemo(() => buildTrendSeries(rows), [rows]);
+function areaPath(lineD, points, yFloor) {
+  if (!lineD || points.length < 2) return '';
+  return `${lineD} L ${points[points.length - 1].x} ${yFloor} L ${points[0].x} ${yFloor} Z`;
+}
+
+export default function UsageTrend({ data = null, rows = [] }) {
+  const uid = useId().replace(/:/g, '');
+  const summary = useMemo(() => {
+    if (data?.summary) {
+      const s = data.summary;
+      return {
+        cost: Number(s.cost) || 0,
+        tokens: Number(s.tokens) || 0,
+        requests: Number(s.requests) || 0,
+        success: Number(s.success) || 0,
+        failed: Number(s.failed) || Math.max(0, (Number(s.requests) || 0) - (Number(s.success) || 0)),
+        avgLatency: Number(s.avg_latency) || 0,
+        prompt: Number(s.prompt) || 0,
+        cacheRead: Number(s.cache_read) || 0,
+        cacheWrite: Number(s.cache_write) || 0,
+        cacheHitRate: Number(s.cache_hit_rate) || 0,
+      };
+    }
+    const s = summarizeUsage(rows);
+    return { ...s, failed: Math.max(0, s.requests - s.success) };
+  }, [data, rows]);
+
+  const { buckets: series, step } = useMemo(
+    () => buildTodayTrendSeries(data ? data.points : rows),
+    [data, rows],
+  );
+
   const seriesTotals = useMemo(() => {
     const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     for (const item of series) {
-      for (const key of Object.keys(totals)) totals[key] += item[key] || 0;
+      totals.input += item.input || 0;
+      totals.output += item.output || 0;
+      totals.cacheRead += item.cacheRead || 0;
+      totals.cacheWrite += item.cacheWrite || 0;
     }
     return totals;
   }, [series]);
+
   const wrapRef = useRef(null);
-  const [width, setWidth] = useState(640);
+  const [box, setBox] = useState({ width: 560, height: 118 });
   const [hover, setHover] = useState(null);
+  const [hidden, setHidden] = useState([]);
 
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return undefined;
-    const measure = () => setWidth(Math.max(280, Math.round(el.clientWidth || 640)));
+    const measure = () => setBox({
+      width: Math.max(260, Math.round(el.clientWidth || 560)),
+      height: Math.max(98, Math.round(el.clientHeight || 118)),
+    });
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
 
-  const [hidden,setHidden]=useState([]);
-  const visible=SERIES.filter(s=>!hidden.includes(s.key));
-  const height = 110;
-  const pad = { left: 44, right: 22, top: 14, bottom: 26 };
+  const visible = SERIES.filter(s => !hidden.includes(s.key));
+  const drawn = visible
+    .filter(s => seriesTotals[s.key] > 0)
+    .sort((a, b) => (seriesTotals[b.key] || 0) - (seriesTotals[a.key] || 0));
+
+  const { width, height } = box;
+  const pad = { left: 42, right: 14, top: 10, bottom: 22 };
   const plotW = Math.max(20, width - pad.left - pad.right);
-  const plotH = height - pad.top - pad.bottom;
-  const maxRaw = Math.max(1, ...series.flatMap(item => visible.map(s => item[s.key] || 0)));
-  const yMax = niceMax(maxRaw);
+  const plotH = Math.max(36, height - pad.top - pad.bottom);
+  const yFloor = pad.top + plotH;
+
+  const maxRaw = Math.max(
+    0,
+    ...series.flatMap(item => (drawn.length ? drawn : visible).map(s => item[s.key] || 0)),
+  );
+  const { yMax, ticks } = niceScale(maxRaw, 3);
   const xOf = index => (series.length <= 1 ? pad.left + plotW / 2 : pad.left + (plotW * index) / (series.length - 1));
-  const compressed = visible.some(s=>seriesTotals[s.key]>0 && seriesTotals[s.key]*10<Math.max(...visible.map(v=>seriesTotals[v.key])));
-  const yOf = value => {
-    const fraction = Math.min(value || 0, yMax) / yMax;
-    return pad.top + plotH * (1 - (compressed ? Math.sqrt(fraction) : fraction));
-  };
-  const pointsBySeries = visible.map(segment => series.map((bucket, index) => ({
-    x: xOf(index),
-    y: yOf(bucket[segment.key] || 0),
-    value: bucket[segment.key] || 0,
-  })));
-  const ticks = [0, 0.25, 0.5, 0.75, 1].map(ratio => (compressed ? ratio**2 : ratio) * yMax);
-  const labelEvery = Math.max(1, Math.ceil(series.length / (width<420?4:6)));
+  const yOf = value => pad.top + plotH * (1 - Math.min(value || 0, yMax) / Math.max(1, yMax));
+
+  const paths = drawn.map(segment => {
+    const pts = series.map((bucket, index) => ({
+      x: xOf(index),
+      y: yOf(bucket[segment.key] || 0),
+      value: bucket[segment.key] || 0,
+    }));
+    const lineD = smoothPath(pts, yFloor);
+    const fillD = areaPath(lineD, pts, yFloor);
+    return { segment, pts, lineD, fillD };
+  });
+
+  // Pick clean, non-overlapping X-axis tick indices (always keeping start & end)
+  const maxLabels = Math.max(3, Math.floor(plotW / 58));
+  const labelIndices = useMemo(() => {
+    const n = series.length;
+    if (!n) return new Set();
+    if (n <= maxLabels) return new Set(series.map((_, i) => i));
+    const stride = Math.ceil((n - 1) / (maxLabels - 1));
+    const set = new Set([0, n - 1]);
+    for (let i = stride; i < n - 1; i += stride) {
+      if ((n - 1 - i) >= Math.ceil(stride * 0.55)) set.add(i);
+    }
+    return set;
+  }, [series, maxLabels]);
+
   const hovered = hover != null ? series[hover] : null;
   const hoverX = hover != null ? xOf(hover) : 0;
+  const tipWidth = 176;
+  const placeLeft = hoverX > width * 0.54;
   const tooltipStyle = hover != null
-    ? { left: Math.min(Math.max(hoverX, 82), Math.max(82, width - 82)), top: 4 }
+    ? {
+      left: placeLeft
+        ? Math.max(8, hoverX - tipWidth - 12)
+        : Math.min(Math.max(8, width - tipWidth - 8), hoverX + 12),
+      top: 4,
+    }
     : undefined;
 
   const handleMove = event => {
@@ -134,100 +210,196 @@ export default function UsageTrend({ rows = [] }) {
     setHover(Math.min(series.length - 1, Math.max(0, Math.round(ratio * (series.length - 1)))));
   };
 
+  const toggleSeries = key => setHidden(prev => (
+    prev.includes(key)
+      ? prev.filter(k => k !== key)
+      : prev.length === SERIES.length - 1 ? [] : [...prev, key]
+  ));
+
   return (
-    <section className="logs-widget usage-trend" aria-label="使用趋势">
-      <div className="usage-kpis">
-        <div className="usage-kpi">
-          <small>总消费</small>
+    <section className="logs-widget usage-trend" aria-label="今日使用趋势">
+      <div className="usage-kpi-strip">
+        <div className="usage-metric">
+          <small>今日消费</small>
           <b title={`${fmtOD(summary.cost)} OD币`}>{fmtOD(summary.cost)}</b>
           <span>OD币</span>
         </div>
-        <div className="usage-kpi">
+        <div className="usage-metric">
+          <small>今日用量</small>
+          <b title={`${formatTokens(summary.tokens)} 词元`}>{formatTokens(summary.tokens, true)}</b>
+          <span>缓存读 {formatTokens(summary.cacheRead, true)}</span>
+        </div>
+        <div className="usage-metric">
           <small>平均耗时</small>
           <b>{formatLatency(summary.avgLatency)}</b>
           <span>{summary.requests ? `${summary.success} 次成功` : '暂无请求'}</span>
         </div>
-        <div className="usage-kpi">
-          <small>总用量</small>
-          <b title={`${formatTokens(summary.tokens)} 词元`}>{formatTokens(summary.tokens, true)}</b>
-          <span>缓存读 {formatTokens(summary.cacheRead, true)}</span>
-        </div>
-        <div className="usage-kpi">
-          <small>总请求</small>
+        <div className="usage-metric">
+          <small>今日请求</small>
           <b>{summary.requests.toLocaleString('zh-CN')}</b>
-          <span>失败 {Math.max(0, summary.requests - summary.success)} 次</span>
+          <span className={summary.failed > 0 ? 'is-err' : undefined}>
+            {summary.failed > 0 ? `失败 ${summary.failed} 次` : summary.requests ? '全部成功' : '今日 0 次'}
+          </span>
         </div>
       </div>
 
-      <div className="usage-chart-legend">
-        {SERIES.map(segment => (
-          <button type="button" key={segment.key} aria-pressed={!hidden.includes(segment.key)}
-            onClick={()=>setHidden(prev=>prev.includes(segment.key)?prev.filter(k=>k!==segment.key):prev.length===SERIES.length-1?[]:[...prev,segment.key])}>
-            <i style={{ background: segment.color }} />
-            {segment.label} <b>{formatTokens(seriesTotals[segment.key], true)}</b>
-          </button>
-        ))}
-        <span className="usage-hit-pill" title={`缓存读取 ${formatTokens(summary.cacheRead)} / 输入 ${formatTokens(summary.prompt)}`}>
-          缓存命中 {summary.cacheHitRate.toFixed(1)}%
-        </span>
+      <div className="usage-meta-bar">
+        <div className="usage-chart-legend">
+          {SERIES.map(segment => {
+            const total = seriesTotals[segment.key] || 0;
+            const off = hidden.includes(segment.key);
+            return (
+              <button
+                type="button"
+                key={segment.key}
+                aria-pressed={!off}
+                className={total === 0 && !off ? 'is-zero' : undefined}
+                onClick={() => toggleSeries(segment.key)}
+              >
+                <i style={{ background: segment.color }} />
+                <span>{segment.label}</span>
+                <b>{formatTokens(total, true)}</b>
+              </button>
+            );
+          })}
+        </div>
+        <div className="usage-badges">
+          <span
+            className="usage-hit-pill"
+            title={`今日缓存读取 ${formatTokens(summary.cacheRead)} / 输入 ${formatTokens(summary.prompt)}`}
+          >
+            命中 {summary.cacheHitRate.toFixed(1)}%
+          </span>
+          <span
+            className="usage-step-pill"
+            title={step ? `仅统计今日数据 · X 轴动态按 ${step.label} 切分` : '仅统计今日数据'}
+          >
+            {step ? `今日 · ${step.short}` : '今日'}
+          </span>
+        </div>
       </div>
 
-      <div className="usage-chart-wrap" ref={wrapRef} onPointerMove={handleMove} onPointerLeave={() => setHover(null)}>
+      <div
+        className="usage-chart-wrap"
+        ref={wrapRef}
+        onPointerMove={handleMove}
+        onPointerLeave={() => setHover(null)}
+      >
         {series.length > 0 ? (
           <>
-            <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="usage-line-svg"
-              role="img" aria-label="输入、输出、缓存读取、缓存写入 用量趋势图">
-              {ticks.map((value, index) => (
-                <g key={index}>
-                  <line x1={pad.left} x2={width - pad.right} y1={yOf(value)} y2={yOf(value)} className="usage-grid-line" />
-                  <text x={pad.left - 8} y={yOf(value) + 3.5} textAnchor="end" className="usage-axis-text">
-                    {formatTokens(value, true)}
-                  </text>
-                </g>
-              ))}
+            <svg
+              width={width}
+              height={height}
+              viewBox={`0 0 ${width} ${height}`}
+              className="usage-line-svg"
+              role="img"
+              aria-label="今日输入、输出、缓存读取、缓存写入 用量趋势图"
+            >
+              <defs>
+                {drawn.map(segment => (
+                  <linearGradient key={segment.key} id={`${uid}-${segment.key}`} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={segment.color} stopOpacity="0.18" />
+                    <stop offset="100%" stopColor={segment.color} stopOpacity="0" />
+                  </linearGradient>
+                ))}
+              </defs>
+
+              {ticks.map((value, index) => {
+                const y = yOf(value);
+                const isBase = index === 0;
+                return (
+                  <g key={index}>
+                    <line
+                      x1={pad.left}
+                      x2={width - pad.right}
+                      y1={y}
+                      y2={y}
+                      className={isBase ? 'usage-base-line' : 'usage-grid-line'}
+                    />
+                    <text x={pad.left - 7} y={y + 3.5} textAnchor="end" className="usage-axis-text">
+                      {maxRaw > 0 ? formatTokens(value, true) : (isBase ? '0' : '')}
+                    </text>
+                  </g>
+                );
+              })}
+
               {series.map((bucket, index) => (
-                index % labelEvery === 0 ? (
-                  <text key={`${bucket.time}-${index}`} x={xOf(index)} y={height - 7} textAnchor="middle" className="usage-axis-text">
+                labelIndices.has(index) ? (
+                  <text
+                    key={`${bucket.sec}-${index}`}
+                    x={xOf(index)}
+                    y={height - 5}
+                    textAnchor={index === 0 ? 'start' : index === series.length - 1 ? 'end' : 'middle'}
+                    className="usage-axis-text"
+                  >
                     {bucket.label}
                   </text>
                 ) : null
               ))}
+
+              {paths.map(({ segment, fillD }) => (
+                fillD ? (
+                  <path
+                    key={`area-${segment.key}`}
+                    d={fillD}
+                    fill={`url(#${uid}-${segment.key})`}
+                  />
+                ) : null
+              ))}
+
               {hover != null && (
-                <line x1={hoverX} x2={hoverX} y1={pad.top} y2={pad.top + plotH} className="usage-hover-line" />
+                <line x1={hoverX} x2={hoverX} y1={pad.top} y2={yFloor} className="usage-hover-line" />
               )}
-              {visible.map((segment, seriesIndex) => {
-                const points = pointsBySeries[seriesIndex];
-                return (
-                  <g key={segment.key}>
-                    {points.length > 1 && (
-                      <path d={smoothPath(points)} fill="none" stroke={segment.color} strokeWidth="2.1"
-                        strokeLinecap="round" strokeLinejoin="round" />
-                    )}
-                    {points.map((point, pointIndex) => (
-                      (hover === pointIndex || series.length <= 4)
-                        ? (
-                          <circle key={pointIndex} cx={point.x} cy={point.y} r={hover === pointIndex ? 4 : 2.7}
-                            fill={segment.color} stroke="#fff" strokeWidth="1.5" />
-                        ) : null
-                    ))}
-                  </g>
-                );
-              })}
+
+              {paths.map(({ segment, pts, lineD }) => (
+                <g key={`line-${segment.key}`}>
+                  {pts.length > 1 && (
+                    <path
+                      d={lineD}
+                      fill="none"
+                      stroke={segment.color}
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  )}
+                  {hover != null && pts[hover] && (
+                    <>
+                      <circle cx={pts[hover].x} cy={pts[hover].y} r="6.5" fill={segment.color} fillOpacity="0.18" />
+                      <circle
+                        cx={pts[hover].x}
+                        cy={pts[hover].y}
+                        r="3.4"
+                        fill={segment.color}
+                        stroke="#fff"
+                        strokeWidth="1.6"
+                      />
+                    </>
+                  )}
+                </g>
+              ))}
             </svg>
             {hovered && (
               <div className="usage-tooltip" style={tooltipStyle}>
-                <b>{hovered.label}</b>
-                {SERIES.map(segment => (
-                  <div key={segment.key}>
-                    <span><i style={{ background: segment.color }} />{segment.label}</span>
-                    <strong>{formatTokens(hovered[segment.key])}</strong>
-                  </div>
-                ))}
+                <div className="usage-tip-head">
+                  <b>{hovered.range}</b>
+                  <span>{hovered.requests} 次</span>
+                </div>
+                {SERIES.map(segment => {
+                  const val = hovered[segment.key] || 0;
+                  if (val === 0 && (seriesTotals[segment.key] || 0) === 0) return null;
+                  return (
+                    <div key={segment.key} className="usage-tip-row">
+                      <span><i style={{ background: segment.color }} />{segment.label}</span>
+                      <strong>{formatTokens(val)}</strong>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </>
         ) : (
-          <div className="usage-empty">暂无使用趋势数据</div>
+          <div className="usage-empty">今日暂无调用趋势</div>
         )}
       </div>
     </section>

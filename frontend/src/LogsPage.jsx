@@ -192,6 +192,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   const [modelIcons, setModelIcons] = useState({});
   const [clientIcons, setClientIcons] = useState({});
   const [overviewLogs, setOverviewLogs] = useState([]);
+  const [todayUsage, setTodayUsage] = useState(null);
   const [overviewLoading, setOverviewLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('usage');
 
@@ -223,10 +224,12 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     setOverviewLoading(true);
     try {
       const endpoint = isAdminView ? '/api/admin/logs' : '/api/logs/my';
-      const data = await api(`${endpoint}?category=usage&limit=300`);
-      setOverviewLogs(data.usage_logs || []);
-    } catch {
-      setOverviewLogs([]);
+      const [ov, today] = await Promise.all([
+        api(`${endpoint}?category=usage&limit=300`).catch(() => ({ usage_logs: [] })),
+        api(`/api/logs/today?global_view=${isAdminView}`).catch(() => null),
+      ]);
+      setOverviewLogs(ov?.usage_logs || []);
+      setTodayUsage(today);
     } finally {
       setOverviewLoading(false);
     }
@@ -386,7 +389,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
               summaryValue={groupActivity.length}
             />
           </div>
-          <UsageTrend rows={overviewLogs} />
+          <UsageTrend data={todayUsage} />
         </div>
       )}
       <Card className="logs-panel" size="small">

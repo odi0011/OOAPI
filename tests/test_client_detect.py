@@ -213,6 +213,70 @@ class ClientCaptureAndLogsIntegrationTest(unittest.TestCase):
         res = platform_api.api_my_logs(req, category="usage", q="", limit=20, user=self.viewer)
         self.assertEqual(res["client_icons"]["codex"], tiny_png)
 
+    def test_today_usage_summary_filters_strictly_to_today(self):
+        # Record one log today and backdate another to yesterday
+        today_id = gateway_db.record_usage(
+            user_id=self.viewer["id"],
+            key_id=self.key["id"],
+            group_id=self.gid,
+            account_id=self.aid,
+            model="deepseek-flash",
+            native_model="deepseek-v4.1-flash",
+            native_app="workbuddy",
+            protocol="openai",
+            endpoint="/v1/chat/completions",
+            prompt_tokens=1000,
+            completion_tokens=200,
+            cache_read_tokens=800,
+            cache_write_tokens=0,
+            cost_od=0.12,
+            latency_ms=1500,
+            status_code=200,
+        )
+        old_id = gateway_db.record_usage(
+            user_id=self.viewer["id"],
+            key_id=self.key["id"],
+            group_id=self.gid,
+            account_id=self.aid,
+            model="deepseek-flash",
+            native_model="deepseek-v4.1-flash",
+            native_app="workbuddy",
+            protocol="openai",
+            endpoint="/v1/chat/completions",
+            prompt_tokens=99999,
+            completion_tokens=9999,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            cost_od=1.5,
+            latency_ms=5000,
+            status_code=500,
+        )
+        with db.db() as conn:
+            conn.execute("UPDATE gateway_usage_logs SET created_at = '2020-01-01 10:00:00' WHERE id = ?", (old_id,))
+            conn.commit()
+
+        res = platform_api.log_today_usage(global_view=False, user=self.viewer)
+        self.assertEqual(res["today"], db.today_str())
+        self.assertEqual(res["summary"]["requests"], 1)
+        self.assertEqual(res["summary"]["success"], 1)
+        self.assertEqual(res["summary"]["failed"], 0)
+        self.assertEqual(res["summary"]["tokens"], 1200)
+        self.assertAlmostEqual(res["summary"]["cost"], 0.12, places=6)
+        self.assertAlmostEqual(res["summary"]["cache_hit_rate"], 80.0, places=3)
+        self.assertEqual(len(res["points"]), 1)
+        self.assertEqual(res["points"][0]["i"], 200)
+        self.assertEqual(res["points"][0]["o"], 200)
+        self.assertEqual(res["points"][0]["r"], 800)
+        self.assertTrue(today_id > 0)
+
+        from fastapi import HTTPException
+        with self.assertRaises(HTTPException) as ctx:
+            platform_api.log_today_usage(global_view=True, user=self.viewer)
+        self.assertEqual(ctx.exception.status_code, 403)
+
+        admin_res = platform_api.log_today_usage(global_view=True, user=self.admin)
+        self.assertEqual(admin_res["summary"]["requests"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
