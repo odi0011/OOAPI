@@ -299,10 +299,11 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   </div>;
   const time = r => <div className="log-pair"><b>{r.created_at?.slice(11,19) || '—'}</b><small>{r.created_at?.slice(0,10)}</small></div>;
   const model = r => {
+    const sameOpenAIModel = (r.native_app || r.icon_app) === 'openai' && r.native_model === r.model;
     const app = {id:r.native_app || r.icon_app || 'gateway',icon:r.native_icon || '/static/icons/odai-logo.png'};
     return <div className="log-identity"><ModelIcon app={app} model={{id:r.model || '',name:r.model || ''}} icons={r.model_icons} size={21}/>
       <div className="log-pair"><b title={r.model}>{r.model || '—'}</b>
-        {r.native_model ? <NativeModel row={r} showRate={showSensitive}/> : <small title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}>{pathFor(r)}</small>}</div></div>;
+        {r.native_model ? !sameOpenAIModel && <NativeModel row={r} showRate={showSensitive}/> : <small title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}>{pathFor(r)}</small>}</div></div>;
   };
   const group = r => {
     const sub = showSensitive
