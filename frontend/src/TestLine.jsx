@@ -16,11 +16,11 @@ export function useLiveFaces(id) {
   return useSyncExternalStore(subscribe, () => active[id]);
 }
 
-export function Faces({id, size = 17}) {
+export function Faces({id}) {
   const data = useLiveFaces(id);
   if (!data) return null;
-  return <span className="live-faces" title={`${data.count} 人正在调用`} aria-label={data.count+' 人正在调用'}>
-    {data.faces.map((face,i)=><LoadingIcon key={i} src={face.src} fallback={face.initial} size={size}/>)}
+  return <span className="live-faces" aria-label={data.count+' 人正在调用'}>
+    {data.faces.map((face,i)=><LoadingIcon key={i} src={face.src} fallback={face.initial} size={17}/>)}
     {data.count>3 && <span>+{data.count-2}</span>}
   </span>;
 }

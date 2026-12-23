@@ -37,7 +37,7 @@ function RailCard({g,card,cardsReady,apps,icons,selected,onSelect}) {
       {selected && <CheckOutlined className="rail-checked" aria-hidden="true"/>}
     </button>
     <div className="rail-foot">
-      {live && <Faces id={'g:'+g.id} size={16}/>}
+      {live && <Faces id={'g:'+g.id}/>}
       {!cardsReady ? (
         <span className="model-placeholders rail-foot-sk" aria-label="加载模型"><i/><i/></span>
       ) : !card ? (
