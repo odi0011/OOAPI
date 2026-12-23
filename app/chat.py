@@ -1977,6 +1977,18 @@ def cached_official_catalog(account_id: int, *, include_hidden=False) -> tuple[s
     return cached[2], [row for row in cached[1] if include_hidden or not row.get("upstream_hidden")]
 
 
+def official_gateway_catalog(account_id):
+    snapshot = cached_official_catalog(account_id, include_hidden=True)
+    if snapshot is None:
+        return None
+    revision, rows = snapshot
+    if any(row.get("_subscription_images") for row in rows):
+        rows = [r for r in rows if r["id"] not in openai_provider.IMAGE_TEST_MODELS]
+        rows.extend({"id": mid, "name": label, "kind": "image", "_official_openai": True}
+                    for mid, label in openai_provider.IMAGE_TEST_MODELS.items())
+    return revision, rows
+
+
 def ensure_official_credential(account_id: int, *, force: bool = False) -> dict[str, Any] | None:
     secret = db.get_account_secret(account_id)
     if secret is None:
@@ -2014,6 +2026,8 @@ def _fetch_official_models(account_id: int, secret: dict[str, Any], generation: 
         rows = (openai_provider.list_models(secret["credential"], proxy=proxy) if proxy
                 else openai_provider.list_models(secret["credential"]))
         models = [dict(row, _official_openai=True) for row in rows]
+        if proxy and secret["credential"].get("auth_mode") == "chatgpt_oauth":
+            models = [dict(row, _subscription_images=True) for row in models]
     except openai_provider.OpenAIError as exc:
         with _models_lock:
             if generation == _models_generation.get(account_id, 0):

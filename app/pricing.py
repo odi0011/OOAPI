@@ -405,7 +405,7 @@ def official_member_catalog(member: dict[str, Any]) -> tuple[str, dict[str, dict
     """Return the revision and public mapping from the same verified project directory."""
     from . import chat
     aid = member["account_id"]
-    snapshot = chat.cached_official_catalog(aid)
+    snapshot = chat.official_gateway_catalog(aid)
     dots_enabled = member.get("_dots_enabled") is True
     if snapshot is None:
         if not dots_enabled:

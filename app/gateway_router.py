@@ -468,6 +468,9 @@ def select_candidates(
             continue
         for variant in (meta.get('_variants') or [meta]):
             native_id = variant['_native']
+            if variant.get("kind") == "image" or native_id.lower().startswith("gpt-image-"):
+                incompatible.append("生图模型请使用 /images/generations")
+                continue
             cand = dict(m)
             if m["app"] == "openai":
                 is_dot_variant = bool(variant.get("_dot"))

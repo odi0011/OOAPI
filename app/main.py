@@ -2119,7 +2119,7 @@ def api_pricing_adapters(
         cached = {aid: list(row[1]) for aid, row in chat._models_cache.items() if aid in legacy_ids}
     for a in accounts:
         if a["app"] == db.OPENAI_APP:
-            snapshot = chat.cached_official_catalog(a["id"])
+            snapshot = chat.official_gateway_catalog(a["id"])
             if snapshot is not None:
                 rows = list(snapshot[1])
             elif dot_bridge.is_enabled(a["id"]):
