@@ -54,7 +54,7 @@ export function useModels(accounts, appById, active = true) {
     update({ loading: true, error: '', ...(keyChanged && { models: [], selected: undefined, balance: null, key_multiplier: null }) });
     try {
       const result = await api(`/api/accounts/${id}/models${force ? '?refresh=true' : ''}`, { signal: controller.signal });
-      if (!controller.signal.aborted) update({ models: result.models, hiddenModels: result.hidden_models || [], selected: result.selected, loading: false, warning: '' });
+      if (!controller.signal.aborted) update({ models: result.models, hiddenModels: result.hidden_models || [], imageModels: result.image_models || [], selected: result.selected, loading: false, warning: '' });
     } catch (err) {
       if (!controller.signal.aborted) setCatalogs((prev) => {
         const last = prev[id];
@@ -105,7 +105,6 @@ export function ModelTag({ app, model, icons, hold, onResume }) {
   const tag = <Tag className={`model-tag${hold ? ' is-cooling' : ''}`} title={title}>
     <ModelIcon app={model.iconApp || app} model={model} icons={icons} />
     <span className="model-name">{label}</span>
-    {model.upstream_hidden && <span className="model-factor" style={{ color: "#64748b" }}>隐藏</span>}
     {model.multiplier != null && <span className={`model-factor factor-text ${factorClass(model.multiplier)}`}>{fmtFactor(model.multiplier)}</span>}
   </Tag>;
   if (!hold || !onResume) return tag;
@@ -121,7 +120,7 @@ export function ModelTag({ app, model, icons, hold, onResume }) {
 
 export function ModelList({ app, icons, catalog, onReload, onTest, account, onResume }) {
   const [q, setQ] = useState('');
-  const models = useMemo(() => [...(catalog?.models || []), ...(catalog?.hiddenModels || [])], [catalog?.models, catalog?.hiddenModels]);
+  const models = useMemo(() => [...(catalog?.models || []), ...(catalog?.hiddenModels || []), ...(catalog?.imageModels || [])], [catalog?.models, catalog?.hiddenModels, catalog?.imageModels]);
   const filtered = models.filter((m) => `${m.name} ${m.id}`.toLowerCase().includes(q.trim().toLowerCase()));
   return <Flex vertical gap={12} className="model-list" role="region" aria-label={`${app.short} 模型列表`}>
     <Flex gap={8}>
@@ -132,7 +131,7 @@ export function ModelList({ app, icons, catalog, onReload, onTest, account, onRe
     {catalog?.error && <Typography.Text type="danger">{catalog.error}</Typography.Text>}
     {catalog?.warning && <Typography.Text type="warning">{catalog.warning}</Typography.Text>}
     <Flex wrap gap={8} className="model-cloud">
-      {filtered.map((model) => (onTest && !model.upstream_hidden && !account?.model_cooldowns?.[model.id] ? (
+      {filtered.map((model) => (onTest &&  !account?.model_cooldowns?.[model.id] ? (
         <Button type="text" size="small" key={model.id} onClick={() => onTest(model.id)}>
           <ModelTag {...{ app, icons, model }} />
         </Button>
@@ -149,7 +148,7 @@ export function ModelRow(props) {
   const [overflow, setOverflow] = useState(false);
   const track = useRef(null);
   const { catalog, app, icons, onReload, account, onManageKeys } = props;
-  const models = useMemo(() => [...(catalog?.models || []), ...(catalog?.hiddenModels || [])], [catalog?.models, catalog?.hiddenModels]);
+  const models = useMemo(() => [...(catalog?.models || []), ...(catalog?.hiddenModels || []), ...(catalog?.imageModels || [])], [catalog?.models, catalog?.hiddenModels, catalog?.imageModels]);
   useLayoutEffect(() => {
     const el = track.current;
     if (!el) { setOverflow(false); return; }

@@ -30,7 +30,7 @@ const columns = [
 ];
 
 function display(key, value) {
-  if (key === 'mode') return value === 'compact' ? 'Compact 探测' : '常规请求';
+  if (key === 'mode') return value === 'image' ? '生图测试' : value === 'compact' ? 'Compact 探测' : '常规请求';
   if (key === 'metrics') return [
     value.requests != null && `请求 ${value.requests} 次`, value.tokens != null && `${value.tokens} tokens`,
     value.latency_ms != null && fmtDuration(value.latency_ms), value.credits != null && `${fmtCredits(value.credits)} 积分`,
@@ -60,7 +60,7 @@ function RunDetails({ run }) {
 
 export default function RunHistory({ runs }) {
   const [filter, setFilter] = useState('all');
-  const rows = runs.filter((r) => filter === 'all' || filter === r.kind || (filter === 'test' && ['chat', 'compact'].includes(r.kind)));
+  const rows = runs.filter((r) => filter === 'all' || filter === r.kind || (filter === 'test' && ['chat', 'compact', 'image'].includes(r.kind)));
   return <Flex vertical gap={16}>
     <Segmented block value={filter} onChange={setFilter} options={Object.entries(kinds).map(([value, label]) => ({ value, label }))} />
     {rows.length ? <Collapse size="small" expandIconPosition="end" items={rows.map((run) => ({
@@ -68,7 +68,7 @@ export default function RunHistory({ runs }) {
       className: run.status === 'failed' ? 'run-failed-item' : undefined,
       label: <Flex vertical gap={3} className="history-row">
         <Flex justify="space-between" align="center" wrap gap={6}>
-          <Flex align="center" gap={8}><Typography.Text strong>{{ chat: '对话测试', compact: 'Compact 探测' }[run.kind] || kinds[run.kind]}</Typography.Text><RunBadge run={run} /></Flex>
+          <Flex align="center" gap={8}><Typography.Text strong>{{ image: '生图测试', chat: '对话测试', compact: 'Compact 探测' }[run.kind] || kinds[run.kind]}</Typography.Text><RunBadge run={run} /></Flex>
           <Typography.Text type="secondary">{fmtTime(run.created_at)}</Typography.Text>
         </Flex>
         <Typography.Text type="secondary" ellipsis>{run.message}</Typography.Text>

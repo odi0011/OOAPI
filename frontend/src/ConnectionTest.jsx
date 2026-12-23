@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
-import { Alert, Button, Flex, Input, Modal, Segmented, Select, Tooltip, Typography } from 'antd';
+import React, { useState, useEffect } from 'react';
+import { Alert, Button, Flex, Image, Input, Modal, Segmented, Select, Tooltip, Typography } from 'antd';
 import {
   CheckCircleFilled, ClockCircleOutlined, CloseCircleFilled, CompressOutlined, LoadingOutlined,
   MessageOutlined, ReloadOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
 import { fmtCredits, AppIcon, factorClass, fmtDuration, fmtFactor } from './shared';
+import { api } from './api';
 import { ModelIcon } from './Models';
 
 const { Text } = Typography;
@@ -43,7 +44,13 @@ function ProbeResult({ running, test, compact, error, loading, path }) {
 
 export default function ConnectionTest({ account, app, prompt, stream, outcome, onReset, onStart, onClose,
   catalog, initialModel, onReload, onManageKeys, icons }) {
-  const { models = [], loading = !catalog, error, selected } = catalog || {};
+  const { models: regular = [], hiddenModels = [], imageModels = [], loading = !catalog, error, selected } = catalog || {};
+  const models = [...regular, ...hiddenModels, ...imageModels];
+  const [imagePrompt, setImagePrompt] = useState('白色背景上的蓝色圆形');
+  const [imageResult, setImageResult] = useState(null);
+  const [generating, setGenerating] = useState(false);
+  const controller = React.useRef(null);
+  useEffect(() => () => controller.current?.abort(), []);
   const [choice, setChoice] = useState(stream?.model || initialModel);
   const [mode, setMode] = useState(stream?.mode || 'regular');
   const [protocol, setProtocol] = useState(stream?.protocol || (app.id === 'sub2api' ? 'native' : 'legacy'));
@@ -59,7 +66,22 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
     : relay ? '/v1/chat/completions' : '';
   const unsupported = false;
   const model = models.some((m) => m.id === choice) ? choice : selected || models[0]?.id;
-  const busy = !!stream;
+  const isImage = imageModels.some(m => m.id === model);
+  const busy = !!stream || generating;
+  const generate = async () => {
+    if (busy || !imagePrompt.trim()) return;
+    controller.current = new AbortController();
+    setGenerating(true);
+    setImageResult(null);
+    try {
+      const result = await api(`/api/accounts/${account.id}/images/generations`, {
+        method: 'POST', signal: controller.current.signal, body: { model, prompt: imagePrompt.trim() },
+      });
+      setImageResult(result);
+    } catch (e) {
+      if (e.name !== 'AbortError') setImageResult({ error: e.message });
+    } finally { setGenerating(false); }
+  };
   const label = error ? '重新加载模型' : outcome?.error ? '重试' : outcome ? '再次测试' : compact ? '测试压缩' : '开始测试';
   const refreshModels = () => { onReset(); onReload(); };
 
@@ -71,15 +93,15 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
     footer={<Flex align="center" justify="space-between" gap={8} className="probe-footer">
       <Button type="text" icon={<ReloadOutlined aria-hidden />} disabled={busy || loading || unsupported} onClick={refreshModels}>刷新模型</Button>
       {unsupported ? <Button onClick={() => setMode('regular')}>返回对话测试</Button> :
-        <Button type="primary" loading={running} icon={outcome ? <ReloadOutlined aria-hidden /> : <ThunderboltOutlined aria-hidden />}
-          disabled={!running && (busy || loading || (!error && (!model || !input.trim())))}
-          onClick={error ? refreshModels : () => onStart({ model, mode, prompt: input.trim(), protocol: compact ? protocol : undefined })}>
-          {running ? '测试中' : label}
+        <Button type="primary" loading={running || generating} icon={outcome ? <ReloadOutlined aria-hidden /> : <ThunderboltOutlined aria-hidden />}
+          disabled={!running && (busy || loading || (!error && (!model || !(isImage ? imagePrompt : input).trim())))}
+          onClick={error ? refreshModels : isImage ? generate : () => onStart({ model, mode, prompt: input.trim(), protocol: compact ? protocol : undefined })}>
+          {generating ? '生成中' : isImage && !error ? '生成图片' : running ? '测试中' : label}
         </Button>}
     </Flex>}>
     <Flex vertical className="probe-form">
-      <Segmented block aria-label="测试方式" value={mode} options={modes} disabled={busy}
-        onChange={(value) => { setMode(value); onReset(); }} />
+      {!isImage && <Segmented block aria-label="测试方式" value={mode} options={modes} disabled={busy}
+        onChange={(value) => { setMode(value); onReset(); }} />}
       {unsupported ? <Alert type="info" showIcon message={`${app.short} 的当前接口不提供 Responses 压缩`}
         description="Compact 需要支持 Responses 的中转站。请在 Sub2API 或 New API 账户中选择 OpenAI 分组的 Key 测试。" /> : <>
         {relay && account.key_bound && <Flex align="center" justify="space-between" gap={8} wrap className="probe-field">
@@ -92,7 +114,7 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
           <Flex vertical className="probe-field">
             <label htmlFor="test-model">测试模型</label>
             <Select id="test-model" showSearch value={test?.model || model} loading={loading} placeholder="选择模型"
-              disabled={busy || loading || !!error} virtual={false} onChange={(value) => { setChoice(value); onReset(); }}
+              disabled={busy || loading || !!error} virtual={false} onChange={(value) => { setChoice(value); setImageResult(null); onReset(); }}
               prefix={model && <ModelIcon {...{ app, icons }} model={models.find((item) => item.id === model) || { id: model }} />}
               optionRender={({ data }) => <Flex align="center" gap={8}>
                 <ModelIcon app={app} icons={icons} model={data.model} /><Text ellipsis>{data.label}</Text>
@@ -107,6 +129,13 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
               onChange={(value) => { setProtocol(value); onReset(); }} />
           </Flex>}
         </div>
+        {isImage ? <Flex vertical className="probe-field" gap={10}>
+          <label htmlFor="image-prompt">图片描述</label>
+          <Input.TextArea id="image-prompt" value={imagePrompt} disabled={busy} maxLength={1000}
+            autoSize={{ minRows: 2, maxRows: 5 }} onChange={e => { setImagePrompt(e.target.value); setImageResult(null); }} />
+          {imageResult?.error && <Alert type="error" showIcon message={imageResult.error} />}
+          {imageResult?.b64_json && <Image width={240} alt="生成结果" src={'data:image/png;base64,' + imageResult.b64_json} />}
+        </Flex> : <>
         <Flex vertical className="probe-field">
           <Flex justify="space-between" align="center"><label htmlFor="test-input">本次提示词</label>
             {input !== prompt && <Tooltip title={prompt}><Button type="link" disabled={busy}
@@ -118,6 +147,7 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
           {!input.trim() && <Text type="danger" role="alert">请输入测试提示词</Text>}
         </Flex>
         <ProbeResult {...{ test, running, compact, error, loading, path }} />
+        </>}
       </>}
     </Flex>
   </Modal>;
