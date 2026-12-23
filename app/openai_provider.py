@@ -133,6 +133,14 @@ IMAGE_TEST_MODELS = {
 }
 
 
+def _image_trace_label(trace):
+    if trace.get("request_id"):
+        return "Request ID " + trace["request_id"]
+    if trace.get("cf_ray"):
+        return "Ray ID " + trace["cf_ray"]
+    return ""
+
+
 def _image_error(data, trace, status=502):
     import re
     if not isinstance(data, dict):
@@ -157,7 +165,11 @@ def _image_error(data, trace, status=502):
     if status == 429 and trace.get("upstream_code") == "insufficient_quota":
         kind = "upstream_quota"
     reason = trace.get("upstream_message") or trace.get("upstream_code") or "未提供可安全展示的原因"
-    rid = trace.get("request_id") or trace.get("cf_ray")
+    if status == 403:
+        reason = "上游拒绝图片请求 · " + reason
+    elif trace.get("upstream_param") == "tool_choice":
+        reason = "上游未识别指定的生图工具 · " + reason
+    rid = _image_trace_label(trace)
     raise OpenAIError(f"生图失败（HTTP {status}）{reason}" + (f" · {rid}" if rid else ""), status, kind)
 
 
@@ -228,7 +240,9 @@ def generate_test_image(credential, prompt, proxy, model=IMAGE_TEST_MODEL, *, di
                     if item.get("type") == "image_generation_call" and item.get("result"):
                         encoded = item["result"]
             if not completed or not encoded:
-                raise OpenAIError("上游未返回完整的生图结果")
+                reason = "上游响应已结束，但没有返回图片" if completed else "生图响应流未完整结束"
+                trace["image_result"] = "no_image" if completed else "incomplete"
+                raise OpenAIError((reason + " " + _image_trace_label(trace)).strip())
         else:
             payload = json.loads(raw)
             if isinstance(payload, dict) and payload.get("error"):

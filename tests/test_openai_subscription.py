@@ -922,6 +922,7 @@ class ImageProbeTest(unittest.TestCase):
             with patch.object(openai_provider, "_sync_client", return_value=httpx.Client(transport=httpx.MockTransport(handler))):
                 with self.assertRaises(openai_provider.OpenAIError) as exc:
                     openai_provider.generate_test_image(self.credential, "test prompt", "http://localhost:1234", diagnostics=trace)
+                self.assertIn("Request ID req_123", str(exc.exception))
                 self.assertEqual(trace["request_id"], "req_123")
                 self.assertEqual(trace["cf_ray"], "abc-DFW")
                 self.assertEqual(trace.get("upstream_message"), "Forbidden" if detail=="Forbidden" else None)
@@ -948,4 +949,6 @@ class ImageProbeTest(unittest.TestCase):
             with patch.object(openai_provider,"_sync_client",return_value=httpx.Client(transport=httpx.MockTransport(handler))):
                 with self.assertRaises(openai_provider.OpenAIError) as error:
                     openai_provider.generate_test_image(self.credential,"test","http://localhost:1234",model)
+                if model == "gpt-image-1":
+                    self.assertIn("没有返回图片", str(error.exception))
                 self.assertEqual(error.exception.status_code,502 if model=="gpt-image-1" else 403)
