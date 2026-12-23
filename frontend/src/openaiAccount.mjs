@@ -14,10 +14,14 @@ export const canEnterOpenAISubscription = canEnterOpenAIKey;
 
 const trimmed = (value) => String(value ?? '').trim();
 
+export const DEFAULT_OPENAI_OAUTH_NAME = 'ChatGPT';
+export const DEFAULT_OPENAI_API_KEY_NAME = 'OpenAI API';
+
 export function officialAccountPayload(values, editing, options = {}) {
-  const name = trimmed(values.name);
-  if (!name) throw new Error('请输入账户名称');
   const kind = options.kind || 'api_key';
+  const name = trimmed(values.name) ||
+    (editing ? '' : (kind === 'oauth' ? DEFAULT_OPENAI_OAUTH_NAME : DEFAULT_OPENAI_API_KEY_NAME));
+  if (!name) throw new Error('请输入账户名称');
   const dots = typeof values.dots_enabled === 'boolean' ? { dots_enabled: values.dots_enabled } : {};
   if (kind === 'oauth') {
     const body = { name, ...(editing ? {} : { app: 'openai' }), ...dots };

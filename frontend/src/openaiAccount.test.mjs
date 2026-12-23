@@ -23,7 +23,10 @@ test('official payload has an allowlist and an omitted edit key is never replace
   assert.deepEqual(officialAccountPayload({ ...values, api_key:'  ' }, true), { name:'My project', proxy_id:'foreign' });
   assert.deepEqual(officialAccountPayload(values, true), { name:'My project', proxy_id:'foreign', api_key:'test-fixture-key' });
   assert.throws(() => officialAccountPayload({ name:'demo' }, false));
-  assert.throws(() => officialAccountPayload({ name:'  ', api_key:'test' }, false));
+  assert.deepEqual(officialAccountPayload({ api_key:'test-fixture-key' }, false),
+    { app:'openai', name:'OpenAI API', api_key:'test-fixture-key' });
+  assert.deepEqual(officialAccountPayload({ name:'  ', api_key:'test-fixture-key' }, false),
+    { app:'openai', name:'OpenAI API', api_key:'test-fixture-key' });
 });
 test('subscription payload supports import and only sends changed proxy on edit', () => {
   const values = { name: ' Sub ', credential: ' rt_fixture ', proxy_id: 'px_1', api_key: 'ignored', base_url: 'https://invalid.example' };
@@ -34,6 +37,10 @@ test('subscription payload supports import and only sends changed proxy on edit'
   assert.deepEqual(officialAccountPayload({ name: 'Sub', proxy_id: '', credential: ' at ' }, true, { kind: 'oauth', account }),
     { name: 'Sub', credential: 'at', proxy_id: '' });
   assert.throws(() => officialAccountPayload({ name: 'Sub' }, false, { kind: 'oauth' }));
+  assert.deepEqual(officialAccountPayload({ credential: ' rt_fixture ' }, false, { kind: 'oauth' }),
+    { name: 'ChatGPT', app: 'openai', credential: 'rt_fixture' });
+  assert.deepEqual(officialAccountPayload({ name: '  ', credential: 'rt_fixture' }, false, { kind: 'oauth' }),
+    { name: 'ChatGPT', app: 'openai', credential: 'rt_fixture' });
 });
 test('official payload only includes Dot for subscriptions', () => {
   const base = { name: 'Dot account', api_key: 'sk-proj-fixture', dots_enabled: true };

@@ -13,6 +13,7 @@ import { ProxySelect } from './proxyTags';
 import { api } from './api';
 
 const required = (message) => [{ required: true, whitespace: true, message }];
+const defaultAccountName = (app) => String(app?.short || app?.name || '账户').trim().slice(0, 60) || '账户';
 const rule = (check) => ({
   validator: (_, value) => {
     const error = check(value);
@@ -77,6 +78,7 @@ function ProxyField({ proxies = [], app, isNew = false }) {
 }
 
 function ManualFields({ app, account, proxies, credentialCount = 0 }) {
+  const fallbackName = defaultAccountName(app);
   return <>
     {!account && app.login_mode === 'manual' && (
       <Alert
@@ -92,8 +94,8 @@ function ManualFields({ app, account, proxies, credentialCount = 0 }) {
         ) : null}
       />
     )}
-    <Form.Item label="账户名称" name="name" rules={required('请输入账户名称')}>
-      <Input maxLength={60} autoComplete="off" placeholder={app.short} />
+    <Form.Item label={account ? '账户名称' : '账户名称（选填）'} name="name" rules={account ? required('请输入账户名称') : []}>
+      <Input maxLength={60} autoComplete="off" placeholder={account ? fallbackName : `留空默认 ${fallbackName}`} />
     </Form.Item>
     <Form.Item label="凭据" name="credential" rules={account ? [] : required('请输入凭据')}>
       <Input.TextArea autoSize={{ minRows: 3, maxRows: 6 }} autoComplete="off" spellCheck={false}
@@ -115,6 +117,7 @@ function ManualFields({ app, account, proxies, credentialCount = 0 }) {
 }
 
 function RelayKeyFields({ app, account, proxies }) {
+  const fallbackName = defaultAccountName(app);
   return <>
     <SiteField />
     <Form.Item name="api_key" label={account ? 'API Key（留空不修改）' : 'API Key'}
@@ -125,8 +128,8 @@ function RelayKeyFields({ app, account, proxies }) {
       ]}>
       <Input.Password placeholder={account ? '留空不修改' : 'sk-...'} autoComplete="off" spellCheck={false} />
     </Form.Item>
-    <Form.Item name="name" label="账户名称" rules={required('请输入账户名称')}>
-      <Input maxLength={60} autoComplete="off" placeholder={app.short} />
+    <Form.Item name="name" label={account ? '账户名称' : '账户名称（选填）'} rules={account ? required('请输入账户名称') : []}>
+      <Input maxLength={60} autoComplete="off" placeholder={account ? fallbackName : `留空默认 ${fallbackName}`} />
     </Form.Item>
     <ProxyField proxies={proxies} app={app} isNew={!account} />
   </>;
@@ -150,7 +153,7 @@ function RelayFields({ app, proxies }) {
 }
 
 function manualPayload(values, account, app) {
-  const body = { name: values.name.trim() };
+  const body = { name: values.name?.trim() || account?.name || defaultAccountName(app) };
   if (!account) body.app = app.id;
   if (values.credential?.trim()) body.credential = values.credential.trim();
   if (values.device_id?.trim()) body.device_id = values.device_id.trim();
@@ -414,8 +417,8 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   }
 
   async function submitCredentialBatch(values, entries) {
-    const baseName = String(values.name || '').trim();
-    if (!baseName) throw new Error('请输入账户名称');
+    const baseName = String(values.name || '').trim()
+      || (official ? (officialOauth ? 'ChatGPT' : 'OpenAI API') : defaultAccountName(app));
     const created = [];
     const failed = [];
     let nextName = 1;
@@ -512,7 +515,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
         finish(result);
       } else if (relayKey) {
         const body = {
-          name: values.name.trim(),
+          name: values.name?.trim() || account?.name || defaultAccountName(app),
           base_url: values.base_url.trim(),
           proxy_id: (values.proxy_id || '').trim(),
         };

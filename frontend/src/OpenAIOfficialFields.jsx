@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Alert, Button, Flex, Form, Input, Segmented, Spin, Switch, Typography } from 'antd';
 import { ExportOutlined } from '@ant-design/icons';
 import { ProxySelect } from './proxyTags';
+import { DEFAULT_OPENAI_API_KEY_NAME, DEFAULT_OPENAI_OAUTH_NAME } from './openaiAccount.mjs';
 
 const accountLabel = (account) => account?.profile?.email || account?.profile?.uid || '已保存 ChatGPT 订阅';
 
@@ -59,8 +60,10 @@ export default function OpenAIOfficialFields({
         <Segmented block disabled value="oauth" options={[{ value: 'oauth', label: 'ChatGPT 订阅' }]} />
       </Form.Item>}
       {gateWarning}
-      <Form.Item name="name" label="账户名称" rules={[{ required: true, whitespace: true, message: '请输入账户名称' }]}>
-        <Input maxLength={60} autoComplete="off" placeholder="例如：ChatGPT 订阅号" disabled={!allowed && !canRename} />
+      <Form.Item name="name" label={editing ? '账户名称' : '账户名称（选填）'}
+        rules={editing ? [{ required: true, whitespace: true, message: '请输入账户名称' }] : []}>
+        <Input maxLength={60} autoComplete="off" disabled={!allowed && !canRename}
+          placeholder={editing ? '例如：ChatGPT 订阅号' : `留空默认 ${DEFAULT_OPENAI_OAUTH_NAME}（例如：ChatGPT 订阅号）`} />
       </Form.Item>
       {dotField}
       {editing && <Alert type="info" showIcon
@@ -90,7 +93,7 @@ export default function OpenAIOfficialFields({
           {!editing && credentialCount <= 1 && ' 支持每行一个凭据；检测到多条时将依次导入。'}
         </Typography.Paragraph>
       </>}
-      {!waiting && (editing || oauthMode === 'login') && proxyField}
+      {!waiting && proxyField}
       {waiting && authSession}
       {failed && sessionError}
       {allowed && editing && !waiting && (
@@ -115,8 +118,10 @@ export default function OpenAIOfficialFields({
       <Segmented block disabled value="api_key" options={[{ value: 'api_key', label: '项目 API Key' }]} />
     </Form.Item>}
     {gateWarning}
-    <Form.Item name="name" label="账户名称" rules={[{ required: true, whitespace: true, message: '请输入账户名称' }]}>
-      <Input maxLength={60} autoComplete="off" placeholder="例如：生产项目" disabled={!allowed && !canRename} />
+    <Form.Item name="name" label={editing ? '账户名称' : '账户名称（选填）'}
+      rules={editing ? [{ required: true, whitespace: true, message: '请输入账户名称' }] : []}>
+      <Input maxLength={60} autoComplete="off" disabled={!allowed && !canRename}
+        placeholder={editing ? '例如：生产项目' : `留空默认 ${DEFAULT_OPENAI_API_KEY_NAME}（例如：生产项目）`} />
     </Form.Item>
     {allowed && proxyField}
     {allowed && editing && !rotating && <Flex align="center" gap={12}>
