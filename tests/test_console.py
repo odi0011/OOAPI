@@ -323,6 +323,16 @@ class ConsoleTest(unittest.TestCase):
         self.assertNotIn("client_ip",gateway_db.list_usage_logs(is_superadmin=False)[0])
         self.assertEqual(gateway_api._effort({"reasoning_effort":"unknown"}),"")
 
+    def test_account_total_usage_in_overview(self):
+        key = self.key()
+        self.charge(key, 0)
+        gateway_db.record_usage(key_id=key["id"], user_id=self.uid, group_id=self.gid,
+            account_id=self.aid, protocol="openai", model="example",
+            prompt_tokens=7, completion_tokens=9)
+        accounts = main._overview(self.admin)["accounts"]
+        account = next(item for item in accounts if item["id"] == self.aid)
+        self.assertEqual(account["total_usage"], {"calls": 2, "tokens": 24})
+
     def test_card_visibility_is_not_gateway_access(self):
         viewer = {"role":"viewer","id":self.uid,"permissions":["accounts:read"]}
         def ids(user):

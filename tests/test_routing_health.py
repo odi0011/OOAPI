@@ -335,6 +335,9 @@ class InAccountVariantFailoverTest(unittest.TestCase):
                 self.assertEqual(stats["calls"], 3)
                 self.assertEqual(stats["input"], sum(r["prompt_tokens"] for r in rows))
                 self.assertEqual(stats["output"], sum(r["completion_tokens"] for r in rows))
+                totals = gateway_db.account_usage_totals()[aid]
+                self.assertEqual(totals, {"calls": 3,
+                    "tokens": sum(r["prompt_tokens"] + r["completion_tokens"] for r in rows)})
                 for row in rows:
                     self.assertEqual(row['status_code'], 200)
                     self.assertEqual(row['native_model'], 'deepseek-v4.1-flash-sg')

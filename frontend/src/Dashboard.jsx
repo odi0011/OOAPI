@@ -11,6 +11,7 @@ import StatusBars from './StatusBars';
 import { accountBalance } from './AccountFacts';
 import { ModelRow } from './Models';
 import { consecutiveFailureCount } from './accountFilterUtils';
+import { formatTokens } from './logAnalytics';
 
 const { Text } = Typography;
 
@@ -136,6 +137,8 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
   const latestRun = row?.runs?.findLast(r => r.kind !== 'image');
   const failedPulse = !stream && latestRun?.status === 'failed';
   const suspectedLocked = !stream && consecutiveFailureCount(row?.runs || []) >= 3;
+  const totalCalls = Math.max(0, Number(account.total_usage?.calls) || 0);
+  const totalTokens = Math.max(0, Number(account.total_usage?.tokens) || 0);
   const windows = account.app === 'openai' ? catalog?.balance?.values?.windows || [] : [];
   const [label, value] = accountBalance(account, app.login_mode === 'relay', catalog?.balance);
   const region = [app.region, account.proxy?.region, account.proxy?.port].filter(Boolean).join(':');
@@ -191,10 +194,11 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
       <StatusBars usage={account.daily_usage} name={account.name} row={row} app={app} catalog={catalog} icons={icons} />
       <TestLine {...{account, app, catalog, icons, stream, latestRun}} />
     </Flex>
-    {suspectedLocked && <div className="account-locked-mask" role="status">
-      <div className="account-locked-center">
-        <span className="account-locked-icon" aria-hidden="true"><LockFilled /></span>
-        <span className="account-locked-text">账户疑似封禁，已暂停调度</span>
+    {suspectedLocked && <div className="account-locked-mask" role="status"
+      aria-label={`账户疑似封禁，已暂停调度。已提供了${totalCalls}次调用，共计${totalTokens} token，晚安！`}>
+      <div className="account-locked-center" aria-hidden="true">
+        <span className="account-locked-icon"><LockFilled /></span>
+        <p className="account-locked-art">已提供了{formatTokens(totalCalls, true)}次调用，共计{formatTokens(totalTokens, true)} token，晚安！</p>
       </div>
     </div>}
   </Card>;

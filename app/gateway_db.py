@@ -1544,6 +1544,16 @@ def record_usage(
     return usage_id
 
 
+def account_usage_totals():
+    with db.db() as conn:
+        rows = conn.execute("""SELECT account_id, COUNT(*) calls,
+            COALESCE(SUM(prompt_tokens + completion_tokens), 0) tokens
+            FROM gateway_usage_logs WHERE account_id IS NOT NULL
+            GROUP BY account_id""")
+        return {int(r["account_id"]): {"calls": int(r["calls"] or 0), "tokens": int(r["tokens"] or 0)}
+                for r in rows}
+
+
 def account_usage_today(day):
     with db.db() as conn:
         rows = conn.execute("""SELECT account_id, COUNT(*) calls, SUM(prompt_tokens) input,

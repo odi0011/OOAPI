@@ -540,12 +540,14 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
     settings = db.load_settings()
     today = db.today_str()
     usage_today = gateway_db.account_usage_today(today)
+    usage_totals = gateway_db.account_usage_totals()
     failed_today = 0
     can_edit_accounts = bool(user and auth.has_permission(user, "accounts:update"))
     can_manage_settings = bool(user and auth.has_permission(user, "settings:manage"))
     for account in accounts:
         _mask_account(account, user)
         account["daily_usage"] = usage_today.get(account["id"], {})
+        account["total_usage"] = usage_totals.get(account["id"], {"calls": 0, "tokens": 0})
         profile = account.get("profile") or {}
         proxy_item = db.find_proxy(settings, profile.get("proxy_id"))
         account["proxy_route"] = db.proxy_label(settings, profile)
