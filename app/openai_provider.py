@@ -181,12 +181,28 @@ def subscription_usage(credential, proxy=None):
                 result["credit_balance"] = amount
         except ValueError:
             pass
-    window = (data.get("rate_limit") or {}).get("primary_window") or {}
-    used = window.get("used_percent")
-    if type(used) in (int, float) and 0 <= used <= 100:
-        result["remaining_percent"] = 100 - used
-        if type(window.get("limit_window_seconds")) is int:
-            result["window_seconds"] = window["limit_window_seconds"]
+    limits = data.get("rate_limit") or {}
+    windows = []
+    for field in ("primary_window", "secondary_window"):
+        window = limits.get(field)
+        if not isinstance(window, dict):
+            continue
+        used = window.get("used_percent")
+        seconds = window.get("limit_window_seconds")
+        if type(used) not in (int, float) or not 0 <= used <= 100:
+            continue
+        if field == "primary_window":
+            result["remaining_percent"] = 100 - used
+        if type(seconds) is not int or seconds <= 0:
+            continue
+        entry = {"seconds": seconds, "remaining": 100 - used}
+        if type(window.get("reset_at")) is int and 0 < window["reset_at"] < 100000000000:
+            entry["reset_at"] = window["reset_at"]
+        windows.append(entry)
+    if windows:
+        result.setdefault("remaining_percent", windows[0]["remaining"])
+        result["window_seconds"] = windows[0]["seconds"]
+        result["windows"] = sorted(windows, key=lambda row: row["seconds"])
     return result
 
 

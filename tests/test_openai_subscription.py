@@ -827,7 +827,8 @@ class SubscriptionUsageTest(unittest.TestCase):
                 get.return_value = httpx.Response(200, json={
                     "credits":{"balance":amount}, "email":"private",
                     "rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":86400}}})
-                expected = {"remaining_percent":75, "window_seconds":86400}
+                expected = {"remaining_percent":75, "window_seconds":86400,
+                            "windows":[{"seconds":86400,"remaining":75}]}
                 if amount is not None:
                     expected["credit_balance"] = float(amount)
                 self.assertEqual(openai_provider.subscription_usage(cred, "http://localhost:1234"), expected)
@@ -849,3 +850,15 @@ class HiddenCatalogTest(unittest.TestCase):
             self.assertEqual(len(chat.cached_official_catalog(123, include_hidden=True)[1]),3)
             self.assertEqual([m["id"] for m in chat.cached_official_catalog(123)[1]],["gpt-6-luna"])
             self.assertEqual([m["id"] for m in chat._with_dot_model(123, rows)],["gpt-6-luna"])
+
+    def test_both_windows_keep_zero_and_ignore_invalid_credits(self):
+        cred = {"auth_mode":"chatgpt_oauth","access_token":"at-fixture","account_id":"acct_fixture"}
+        with patch.object(openai_provider, "_sync_client") as factory:
+            factory.return_value.__enter__.return_value.get.return_value = httpx.Response(200, json={
+                "credits":{"balance":None,"has_credits":False},
+                "rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000},
+                              "secondary_window":{"used_percent":2.5,"limit_window_seconds":604800,"reset_at":1800000000}}})
+            values = openai_provider.subscription_usage(cred, "http://localhost:1234")
+            self.assertNotIn("credit_balance", values)
+            self.assertEqual(values["windows"], [{"seconds":18000,"remaining":0},
+                              {"seconds":604800,"remaining":97.5,"reset_at":1800000000}])
