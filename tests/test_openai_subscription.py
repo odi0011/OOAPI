@@ -469,6 +469,20 @@ class SubscriptionAPI(unittest.TestCase):
 
 
 class SubscriptionTransport(unittest.TestCase):
+    def test_zcode_encrypted_include(self):
+        for effort in ("none","high",None):
+            body = dict(input="hello", model="gpt-6-luna", store=False, stream=True,
+                        include=["reasoning.encrypted_content"])
+            if effort:
+                body["reasoning"] = {"effort":effort}
+            self.assertFalse(openai_provider.unsupported_options("openai_responses",body,"chatgpt_oauth"))
+            req = proto.parse_openai_responses(body)
+            req.native_input = body
+            req.extra = {"reasoning_effort":effort}
+            self.assertEqual(openai_provider._subscription_request(req)[1]["include"],body["include"])
+        for bad in ("reasoning.encrypted_content",["other"],["reasoning.encrypted_content","other"]):
+            self.assertTrue(openai_provider.unsupported_options("openai_responses",dict(body,include=bad),"chatgpt_oauth"))
+
     def test_unsupported_options_for_oauth_are_strict(self):
         chat_body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
         self.assertFalse(openai_provider.unsupported_options("openai", chat_body, auth_mode="chatgpt_oauth"))

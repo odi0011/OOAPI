@@ -1804,6 +1804,8 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                     )
                 canonical = proto.parse_gemini_generate(gm.group(1), body, stream=(gm.group(2) == "streamGenerateContent"))
             canonical.native_input = native_stream.safe_fields(canonical.protocol,body)
+            if canonical.protocol == "openai_responses" and body.get("include") == ["reasoning.encrypted_content"]:
+                canonical.native_input["include"] = ["reasoning.encrypted_content"]
             canonical.endpoint = norm_path
             canonical.reasoning_effort = _effort(body)
             canonical.raw_tools = bool(

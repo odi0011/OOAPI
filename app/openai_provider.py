@@ -564,7 +564,9 @@ def unsupported_options(protocol, body, auth_mode="api_key"):
             return True
         return False
     if protocol == "openai_responses":
-        allowed = common | {"input","instructions","max_output_tokens","max_tokens","reasoning","text","previous_response_id"}
+        if body.get("include") not in (None, [], ["reasoning.encrypted_content"]):
+            return True
+        allowed = common | {"include","input","instructions","max_output_tokens","max_tokens","reasoning","text","previous_response_id"}
         r = body.get("reasoning")
         if set(body) - allowed or body.get("previous_response_id") or (
                 r is not None and (not isinstance(r,dict) or set(r) - {"effort"})):
@@ -685,6 +687,7 @@ def _subscription_request(req):
     effort = extra.get("reasoning_effort")
     if isinstance(effort, str) and effort.strip():
         data["reasoning"] = {"effort": effort.strip()}
+    if "reasoning" in data or (req.native_input or {}).get("include") == ["reasoning.encrypted_content"]:
         data["include"] = ["reasoning.encrypted_content"]
     return "/responses", data
 
@@ -698,7 +701,7 @@ def _request(req, stream, auth_mode="api_key"):
         if "input" not in src:
             raise _unsupported()
         data = {k: src[k] for k in ("input","instructions","tools","tool_choice","temperature",
-                                     "top_p","parallel_tool_calls","text","reasoning") if k in src}
+                                     "top_p","parallel_tool_calls","text","reasoning","include") if k in src}
         if any(not isinstance(t, dict) or t.get("type") != "function" for t in data.get("tools") or []):
             raise _unsupported()
         inp = data["input"]
