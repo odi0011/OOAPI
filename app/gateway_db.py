@@ -1573,14 +1573,68 @@ def usage_facets(uid):
     fields = [k for k in USAGE_FIELDS if k not in ("type", "user") or (k=="user" and uid is None)]
     out = {k:set() for k in fields}
     columns = ", ".join(USAGE_FIELDS[k] for k in fields)
+    meta: dict[str, dict[str, Any]] = {
+        "group": {},
+        "app": {},
+        "model": {},
+        "native": {},
+        "client": {},
+    }
+    if uid is None:
+        meta["user"] = {}
     with db.db() as conn:
         scope = "WHERE l.user_id=?" if uid is not None else ""
-        for row in conn.execute(f"SELECT DISTINCT {columns} FROM gateway_usage_logs l {scope}",
-                                (uid,) if uid is not None else ()):
+        params = (uid,) if uid is not None else ()
+        for row in conn.execute(f"SELECT DISTINCT {columns} FROM gateway_usage_logs l {scope}", params):
             for k, value in zip(fields, row):
                 if value:
                     out[k].add(str(value))
-    return {k:sorted(v) for k,v in out.items()}
+        # Collect icon lookup metadata for facet dropdowns (most recent row wins per value).
+        for row in conn.execute(
+            f"""
+            SELECT l.model, l.native_model, l.native_app,
+                   json_extract(l.archive_json, '$.group_name'),
+                   json_extract(l.archive_json, '$.group_apps'),
+                   coalesce(nullif(json_extract(l.archive_json, '$.native_label'), ''), l.native_app),
+                   json_extract(l.archive_json, '$.native_icon'),
+                   json_extract(l.archive_json, '$.client'),
+                   json_extract(l.archive_json, '$.username'),
+                   json_extract(l.archive_json, '$.avatar')
+            FROM gateway_usage_logs l
+            {scope}
+            ORDER BY l.id DESC
+            LIMIT 2000
+            """,
+            params,
+        ):
+            model_id, native_model, native_app, group_name, group_apps_raw, app_label, native_icon, client_raw, username, avatar = row
+            if group_name and group_name not in meta["group"] and group_apps_raw:
+                try:
+                    parsed_apps = json.loads(group_apps_raw)
+                    if isinstance(parsed_apps, list) and parsed_apps:
+                        meta["group"][str(group_name)] = parsed_apps
+                except ValueError:
+                    pass
+            icon_url = native_icon or (history.app_info(native_app)["icon"] if native_app else "")
+            if app_label and app_label not in meta["app"]:
+                meta["app"][str(app_label)] = {"id": native_app or "", "icon": icon_url}
+            if model_id and model_id not in meta["model"] and (native_app or icon_url):
+                meta["model"][str(model_id)] = {"app": native_app or "", "icon": icon_url}
+            if native_model and native_model not in meta["native"] and (native_app or icon_url):
+                meta["native"][str(native_model)] = {"app": native_app or "", "icon": icon_url}
+            if client_raw:
+                try:
+                    cobj = client_detect.enrich_client_view(json.loads(client_raw))
+                    cname = cobj.get("name") or cobj.get("id") or ""
+                    if cname and cname not in meta["client"]:
+                        meta["client"][str(cname)] = cobj.get("id") or ""
+                except ValueError:
+                    pass
+            if uid is None and username and username not in meta["user"]:
+                meta["user"][str(username)] = avatar or ""
+    result: dict[str, Any] = {k: sorted(v) for k, v in out.items()}
+    result["meta"] = meta
+    return result
 
 
 def list_usage_logs(

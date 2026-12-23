@@ -177,9 +177,14 @@ class ClientCaptureAndLogsIntegrationTest(unittest.TestCase):
         self.assertEqual(admin_row["client"]["user-agent"], "opencode/latest/2.5.1/desktop")
         self.assertEqual(admin_row["client"]["method"], "POST")
 
-        # Client facet works
+        # Client facet and icon metadata work
         facets = gateway_db.usage_facets(self.viewer["id"])
         self.assertEqual(facets["client"], ["OpenCode"])
+        self.assertEqual(facets["meta"]["client"]["OpenCode"], "opencode")
+        self.assertIn("pool-a", facets["meta"]["group"])
+        self.assertNotIn("user", facets["meta"])
+        admin_facets = gateway_db.usage_facets(None)
+        self.assertIn("cl-user", admin_facets["meta"]["user"])
         filtered = gateway_db.list_usage_logs(user_id=self.viewer["id"], filters={"client": "OpenCode"}, is_superadmin=False)
         self.assertEqual(len(filtered), 1)
 

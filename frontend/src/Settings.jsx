@@ -205,7 +205,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
     { key: 'tools', label: '筛选与批量操作', icon: <ToolOutlined aria-hidden />, children: tools },
     ...(!embedded ? [
       { key: 'groups', label: '账户分组', icon: <AppstoreOutlined aria-hidden />, children: <GroupSettings {...{accounts, apps, catalogs}} icons={settings.model_icons} /> },
-      { key: 'pricing', label: '模型定价', icon: <DollarOutlined aria-hidden />, children: <PricingSettings /> },
+      { key: 'pricing', label: '模型定价', icon: <DollarOutlined aria-hidden />, children: <PricingSettings apps={apps} icons={settings.model_icons} /> },
       { key: 'gateway', label: '网关配置', icon: <ApiOutlined aria-hidden />, children: <GatewaySettings /> },
       ...(canManageUsers ? [{ key: 'users', label: '用户与权限', icon: <TeamOutlined aria-hidden />, children: <UserPermissions currentUserId={user?.id} /> }] : []),
     ] : []),

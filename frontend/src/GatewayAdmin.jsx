@@ -7,6 +7,9 @@ import { DeleteOutlined, EditOutlined, PlusOutlined, SyncOutlined } from '@ant-d
 import { api } from './api';
 import { GroupIcon } from './GroupIcon';
 import GroupModels from './GroupModels';
+import LoadingIcon from './LoadingIcon';
+import { ModelIcon } from './Models';
+import { brandFor, brandImage, brands } from './modelIcons';
 import { Avatar } from 'antd';
 import { UserOutlined } from '@ant-design/icons';
 import { AppIcon, fmtOD } from './shared';
@@ -264,8 +267,10 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
   );
 }
 
-export function PricingSettings() {
+export function PricingSettings({ apps = [], icons = {} }) {
   const { message } = AntApp.useApp();
+  const byApp = new Map(apps.map((app) => [app.id, app]));
+  const defaultApp = { id: 'gateway', icon: '/static/icons/odai-logo.png' };
   const [data, setData] = useState({ items: [], total: 0, last_price_sync_at: '', price_sync_source: 'litellm' });
   const [search, setSearch] = useState('');
   const [overridesOnly, setOverridesOnly] = useState(false);
@@ -376,7 +381,7 @@ export function PricingSettings() {
         ]} />
         {view === 'adapters' && <Button size="small" icon={<SyncOutlined />} loading={adapters.loading} onClick={() => loadAdapters(true)}>刷新适配目录</Button>}
       </Flex>
-      {view === 'checks' ? <RouteChecks/> : view === 'adapters' ? (
+      {view === 'checks' ? <RouteChecks apps={apps} icons={icons} /> : view === 'adapters' ? (
         <Flex vertical gap={10}>
           <Table
             size="small"
@@ -387,8 +392,33 @@ export function PricingSettings() {
             scroll={{ x: 'max-content' }}
             locale={{ emptyText: '暂无渠道模型目录，可点击「刷新适配目录」从账户拉取' }}
             columns={[
-              { title: '统一模型 ID', dataIndex: 'model_id', render: (v) => <Typography.Text code>{v}</Typography.Text> },
-              { title: '厂商', dataIndex: 'vendor', width: 100 },
+              {
+                title: '统一模型 ID',
+                dataIndex: 'model_id',
+                render: (v, r) => {
+                  const firstApp = byApp.get(r.aliases?.[0]?.app) || defaultApp;
+                  return (
+                    <span className="entity-cell">
+                      <ModelIcon app={firstApp} model={{ id: v, name: v }} icons={icons} size={18} />
+                      <Typography.Text code>{v}</Typography.Text>
+                    </span>
+                  );
+                },
+              },
+              {
+                title: '厂商',
+                dataIndex: 'vendor',
+                width: 130,
+                render: (v) => {
+                  const fam = v && (Object.hasOwn(brands, String(v).toLowerCase()) ? String(v).toLowerCase() : brandFor({ id: String(v), name: String(v) }));
+                  return (
+                    <span className="entity-cell">
+                      {fam && <LoadingIcon className="model-icon" src={brandImage(fam)} fallback={v} size={16} />}
+                      <span>{v || '—'}</span>
+                    </span>
+                  );
+                },
+              },
               { title:'参考价', render:(_,r)=>r.price_source==='fallback'?<Tag color="warning">兜底</Tag>:r.price_source },
               {
                 title: '思考模式',
@@ -407,15 +437,20 @@ export function PricingSettings() {
                 title: '上游原始 ID（自动映射）',
                 render: (_, r) => (
                   <Flex vertical gap={4}>
-                    {(r.aliases || []).slice(0, 4).map((a) => (
-                      <Flex key={`${a.account_id}-${a.native_id}`} gap={5} align="center" wrap>
-                        <Tag color="processing" bordered={false}>{a.account_name}</Tag>
-                        <Typography.Text type="secondary">{a.native_id}</Typography.Text>
-                        {a.free_variant && <Tag color="cyan" bordered={false}>免费渠道</Tag>}
-                        {a.region && <Tag bordered={false}>{a.region === "intl" ? "国际" : a.region}</Tag>}
-                        {a.multiplier != null && <Tag bordered={false}>{a.multiplier}×</Tag>}
-                      </Flex>
-                    ))}
+                    {(r.aliases || []).slice(0, 4).map((a) => {
+                      const appMeta = byApp.get(a.app) || { id: a.app, short: a.app, icon: '' };
+                      return (
+                        <Flex key={`${a.account_id}-${a.native_id}`} gap={5} align="center" wrap>
+                          <Tag color="processing" bordered={false} className="entity-tag">
+                            <span className="entity-opt"><AppIcon app={appMeta} size={14} /><span>{a.account_name}</span></span>
+                          </Tag>
+                          <Typography.Text type="secondary">{a.native_id}</Typography.Text>
+                          {a.free_variant && <Tag color="cyan" bordered={false}>免费渠道</Tag>}
+                          {a.region && <Tag bordered={false}>{a.region === "intl" ? "国际" : a.region}</Tag>}
+                          {a.multiplier != null && <Tag bordered={false}>{a.multiplier}×</Tag>}
+                        </Flex>
+                      );
+                    })}
                     {(r.aliases || []).length > 4 && <Typography.Text type="secondary">还有 {r.aliases.length - 4} 个渠道映射</Typography.Text>}
                   </Flex>
                 ),
@@ -473,10 +508,11 @@ export function PricingSettings() {
             dataIndex: 'model_id',
             ellipsis: true,
             render: (mid, r) => (
-              <Space size={4}>
-                <span>{mid}</span>
+              <span className="entity-cell">
+                <ModelIcon app={defaultApp} model={{ id: mid, name: mid }} icons={icons} size={18} />
+                <span className="entity-text">{mid}</span>
                 {r.is_override && <Tag color="gold" bordered={false}>超管覆盖</Tag>}
-              </Space>
+              </span>
             ),
           },
           { title: '输入 (OD/1M)', dataIndex: 'input_per_m', width: 110 },
@@ -504,7 +540,12 @@ export function PricingSettings() {
       <Modal
         open={Boolean(editing)}
         centered
-        title={editing?.model_id ? `设定模型价格：${editing.model_id}` : '新增自定义模型定价'}
+        title={editing?.model_id ? (
+          <span className="entity-cell">
+            <ModelIcon app={defaultApp} model={{ id: editing.model_id, name: editing.model_id }} icons={icons} size={20} />
+            <span>设定模型价格：{editing.model_id}</span>
+          </span>
+        ) : '新增自定义模型定价'}
         confirmLoading={saving}
         onOk={savePrice}
         onCancel={() => setEditing(null)}

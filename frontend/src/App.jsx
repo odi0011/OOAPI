@@ -670,7 +670,10 @@ export default function ODAIApp() {
           <Button size="small" loading={refreshing} onClick={() => refresh(true)}>重试</Button>
         } />}
         {(selected !== 'all' || query) && <Flex justify="space-between" align="center">
-          <span>{appById.get(selected)?.short} {query} · {shown.length} 个账户</span>
+          <span className="entity-cell">
+            {appById.get(selected) && <AppIcon app={appById.get(selected)} size={18} />}
+            <span>{appById.get(selected)?.short} {query} · {shown.length} 个账户</span>
+          </span>
           <Button size="small" onClick={clearFilters}>清空筛选</Button>
         </Flex>}
         {!shown.length && !!accounts.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的账户" />}

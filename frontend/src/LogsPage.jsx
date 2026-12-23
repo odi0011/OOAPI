@@ -5,7 +5,7 @@ import { Database } from 'lucide-react';
 import CacheRing from './CacheRing';
 import { ModelIcon } from './Models';
 import { GroupIcon } from './GroupIcon';
-import { clientIcon, clients as clientCatalogMap } from './clientIcons';
+import { CLIENT_CATALOG, clientIcon, clients as clientCatalogMap } from './clientIcons';
 import { GitHubActivity } from '@/components/ui/github-activity';
 import { SubscriptionCalendar } from '@/components/ui/subscription-calendar';
 import UsageTrend from './UsageTrend';
@@ -94,6 +94,7 @@ function RequestTags({row}) {
   </Flex>;
 }
 const pathFor = r => r.endpoint || legacyPaths[r.protocol] || '—';
+const clientIdByName = Object.fromEntries(CLIENT_CATALOG.map((item) => [item.name.toLowerCase(), item.id]));
 
 function ClientTag({ row, icons }) {
   const cid = row.client_id || '';
@@ -188,6 +189,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     return () => observer.disconnect();
   }, []);
   const [usageLogs, setUsageLogs] = useState([]);
+  const [modelIcons, setModelIcons] = useState({});
   const [clientIcons, setClientIcons] = useState({});
   const [overviewLogs, setOverviewLogs] = useState([]);
   const [overviewLoading, setOverviewLoading] = useState(true);
@@ -209,6 +211,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       if(seq!==revision.current) return;
       setAuditLogs(data.audit_logs || []);
       setUsageLogs(data.usage_logs || []);
+      if (data.model_icons) setModelIcons(data.model_icons);
       if (data.client_icons) setClientIcons(data.client_icons);
     } catch (err) {
       message.error(err.message);
@@ -257,6 +260,33 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   },[overviewLogs]);
   const refresh = () => { load(); loadOverview(); loadFacets(); };
 
+  const activeModelIcons = facets.model_icons || modelIcons;
+  const activeClientIcons = facets.client_icons || clientIcons;
+  const facetMeta = facets.meta || {};
+  const facetLabel = (field, v, display) => {
+    if (field === 'group') {
+      const apps = facetMeta.group?.[v];
+      return <span className="entity-opt">{!!apps?.length && <GroupIcon apps={apps} size={18} />}<span>{display}</span></span>;
+    }
+    if (field === 'app') {
+      const info = facetMeta.app?.[v];
+      return <span className="entity-opt"><LoadingIcon src={info?.icon} fallback={display} size={16} /><span>{display}</span></span>;
+    }
+    if (field === 'model' || field === 'native') {
+      const info = facetMeta[field]?.[v];
+      const app = { id: info?.app || 'gateway', icon: info?.icon || '/static/icons/odai-logo.png' };
+      return <span className="entity-opt"><ModelIcon app={app} model={{ id: v, name: v }} icons={activeModelIcons} size={16} /><span>{display}</span></span>;
+    }
+    if (field === 'client') {
+      const cid = facetMeta.client?.[v] || clientIdByName[String(v).toLowerCase()] || (Object.hasOwn(clientCatalogMap, v) ? v : '');
+      return <span className="entity-opt"><LoadingIcon className="log-client-icon" src={clientIcon(cid, activeClientIcons)} fallback={display} size={15} /><span>{display}</span></span>;
+    }
+    if (field === 'user') {
+      const avatar = facetMeta.user?.[v] || '';
+      return <span className="entity-opt"><LoadingIcon className="facet-avatar" src={avatar} fallback={display} size={18} /><span>{display}</span></span>;
+    }
+    return display;
+  };
   const visibleLogs = usageLogs.filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.status_label,r.key_name,r.key_prefix,r.group_name,r.account_name,r.account_id != null ? `#${r.account_id}` : '',r.client_name,r.client_id,r.client_ua,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
   const mobile = width < 790;
   const user = r => <div className="log-identity log-user">
@@ -405,7 +435,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
             onChange={v=>setFilters(prev=>({...prev,[field]:v}))}
             options={(field==='type'?Object.keys(typeColors):facets[field]||[]).map(v=>{
               const display=field==='effort'?effortNames[v]||v:field==='status'?({200:'200 成功',400:'400 请求错误',429:'429 限流',503:'503 暂不可用'})[v]||v:v;
-              return {value:v,search:v+' '+display,label:display};
+              return {value:v,search:v+' '+display,label:facetLabel(field,v,display)};
             })}/>)}
         <DatePicker.RangePicker size="small" value={dates} onChange={setDates} placeholder={['开始日期','结束日期']}/>
         <Button size="small" type="link" onClick={()=>{setFilters({});setDates(null);setQ('');}}>重置</Button>

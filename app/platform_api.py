@@ -61,7 +61,11 @@ def api_me_summary(
 def log_facets(global_view: bool = False, user: dict = Depends(auth.get_current_user)):
     if global_view and user["role"] != "superadmin":
         raise HTTPException(403, "无权读取全局日志")
-    return gateway_db.usage_facets(None if global_view else user["id"])
+    data = gateway_db.usage_facets(None if global_view else user["id"])
+    settings = db.load_settings()
+    data["model_icons"] = settings.get("model_icons") or {}
+    data["client_icons"] = settings.get("client_icons") or {}
+    return data
 
 
 def _log_filters(request: Request):
@@ -90,10 +94,12 @@ def api_my_logs(
         if cat in (None, "usage")
         else []
     )
+    settings = db.load_settings()
     return {
         "audit_logs": audit_items,
         "usage_logs": usage_items,
-        "client_icons": db.load_settings().get("client_icons") or {},
+        "model_icons": settings.get("model_icons") or {},
+        "client_icons": settings.get("client_icons") or {},
     }
 
 
@@ -126,10 +132,12 @@ def api_admin_logs(
         if cat in (None, "usage")
         else []
     )
+    settings = db.load_settings()
     return {
         "audit_logs": audit_items,
         "usage_logs": usage_items,
-        "client_icons": db.load_settings().get("client_icons") or {},
+        "model_icons": settings.get("model_icons") or {},
+        "client_icons": settings.get("client_icons") or {},
     }
 
 

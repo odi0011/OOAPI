@@ -1323,6 +1323,13 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .log-facets .ant-select{flex:1 1 106px;min-width:102px;max-width:220px}
 .log-facets .ant-picker{max-width:240px}
 .log-facets .ant-select-selection-placeholder{color:#52627b}
+.entity-opt,.entity-cell{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;vertical-align:middle}
+.entity-opt>*:first-child,.entity-cell>*:first-child{flex:none}
+.entity-opt>span:last-child,.entity-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.entity-tag.ant-tag{display:inline-flex;align-items:center;margin:0}
+.facet-avatar{border-radius:50%!important}
+.ant-select-selection-item .entity-opt{display:flex;height:100%}
+.ant-select-item-option-content .entity-opt{display:flex}
 
 .fine-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 20px}
 .fine-grid .wide{grid-column:1/-1}

@@ -2,6 +2,7 @@ import React from 'react';
 import { Button, Checkbox, Flex, Form, Input, InputNumber, Segmented, Select, Switch, TimePicker, Typography } from 'antd';
 import { CloseOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
+import { ModelIcon } from './Models';
 
 export const riskFields = [
   ['max_retries', '最大重试次数', 0, 10, 1], ['retry_base_sec', '初始等待 (秒)', 0, 60, 0.1],
@@ -59,7 +60,7 @@ export function ruleError(rule) {
 
 const days = [...'一二三四五六日'].map((text, i) => ({ label: text, value: i + 1 }));
 
-export default function TaskRule({ kind, account, settings, catalog, disabled = false }) {
+export default function TaskRule({ kind, account, app, settings, catalog, disabled = false }) {
   const path = account ? [kind] : [`${kind}_rule`];
   const enabledName = account ? [kind, 'enabled'] : `${kind}_enabled`;
   const timesName = account ? [kind, 'times'] : `${kind}_times`;
@@ -90,8 +91,17 @@ export default function TaskRule({ kind, account, settings, catalog, disabled = 
       </Form.Item>
       {account && <>
         <Form.Item label="测试模型" name={[kind, 'model']}>
-          <Select disabled={disabled} showSearch optionFilterProp="label" allowClear placeholder="使用账号默认模型"
-            options={[...(catalog?.models || []), ...(catalog?.hiddenModels || [])].filter(m => m.kind !== 'image' && !/(^|\/)gpt-image-/i.test(m.id) && (account.app !== 'openai' || m.id !== 'dot')).map((m) => ({ label: m.name || m.id, value: m.id }))} />
+          <Select disabled={disabled} showSearch optionFilterProp="keywords" allowClear placeholder="使用账号默认模型"
+            options={[...(catalog?.models || []), ...(catalog?.hiddenModels || [])].filter(m => m.kind !== 'image' && !/(^|\/)gpt-image-/i.test(m.id) && (account.app !== 'openai' || m.id !== 'dot')).map((m) => ({
+              value: m.id,
+              keywords: `${m.name || ''} ${m.id}`,
+              label: (
+                <span className="entity-opt">
+                  <ModelIcon app={app || { id: account.app, icon: '/static/icons/odai-logo.png' }} model={m} icons={settings.model_icons} size={16} />
+                  <span>{m.name || m.id}</span>
+                </span>
+              ),
+            }))} />
         </Form.Item>
         <Form.Item label="测试提示词" name={[kind, 'prompt']}>
           <Input.TextArea disabled={disabled} placeholder={settings.chat_prompt} maxLength={1000} rows={2} />

@@ -1,8 +1,9 @@
 import LoadingIcon from './LoadingIcon';
 import React, { useState } from 'react';
 import { App as AntApp, Button, Flex, Input, Select, Space, Tooltip, Typography, Upload } from 'antd';
-import { ReloadOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons';
+import { AppstoreOutlined, ReloadOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons';
 import { brandFor, brandImage, brands, modelIcon, modelKey } from './modelIcons';
+import { AppLabel } from './shared';
 
 const options = Object.entries(brands).map(([value, label]) => ({ value, label }));
 const preview = (src) => <LoadingIcon className="model-icon" src={src} size={23} />;
@@ -36,8 +37,11 @@ export default function IconSettings({ accounts, apps, catalogs, value = {}, onC
     if (a.app !== scope) continue;
     for (const m of catalogs[a.id]?.models || []) records.set(m.id, m);
   }
-  const choices = [{ value: 'brands', label: '全部厂商' }, ...apps.filter((a) => accounts.some((it) => it.app === a.id))
-    .map((a) => ({ value: a.id, label: `${a.short} ${a.region}` }))];
+  const choices = [
+    { value: 'brands', label: <span className="entity-opt"><AppstoreOutlined aria-hidden /><span>全部厂商</span></span> },
+    ...apps.filter((a) => accounts.some((it) => it.app === a.id))
+      .map((a) => ({ value: a.id, label: <AppLabel app={a} size={18} /> })),
+  ];
   const rows = app ? [...records.values()].map((model) => ({
     key: modelKey(app, model), name: model.name || model.id, id: model.id, family: brandFor(model), src: modelIcon(app, model, value),
   })) : options.map(({ value: id, label }) => {

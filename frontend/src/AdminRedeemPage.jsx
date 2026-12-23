@@ -5,6 +5,7 @@ import {
 } from 'antd';
 import { DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { api } from './api';
+import LoadingIcon from './LoadingIcon';
 import { fmtOD } from './shared';
 
 const { Text } = Typography;
@@ -141,7 +142,17 @@ export function AdminRedeemPage() {
                 pagination={{ pageSize: 20, showSizeChanger: false }}
                 columns={[
                   { title: '时间', dataIndex: 'created_at', width: 165 },
-                  { title: '用户', dataIndex: 'username', width: 120 },
+                  {
+                    title: '用户',
+                    dataIndex: 'username',
+                    width: 145,
+                    render: (v, r) => (
+                      <span className="entity-cell">
+                        <LoadingIcon className="facet-avatar" src={r.avatar} fallback={v || '—'} size={20} />
+                        <span className="entity-text">{v || '—'}</span>
+                      </span>
+                    ),
+                  },
                   { title: '名称', dataIndex: 'code_name', render: v=>v || '—' },
                   { title: '兑换码', dataIndex: 'code', render: (v) => <Text code>{v}</Text> },
                   { title: '面额', dataIndex: 'amount_od', render: (v) => <Tag color="gold">+{fmtOD(v)}</Tag> },

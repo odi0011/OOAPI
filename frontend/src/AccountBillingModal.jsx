@@ -5,10 +5,12 @@ import {
 } from 'antd';
 import { CalculatorOutlined, SaveOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { ModelIcon } from './Models';
+import { AppIcon } from './shared';
 
 const { Text } = Typography;
 
-export function AccountBillingModal({ account, open, onClose }) {
+export function AccountBillingModal({ account, app, icons = {}, open, onClose }) {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -95,7 +97,12 @@ export function AccountBillingModal({ account, open, onClose }) {
   return (
     <Modal
       open={open}
-      title={`计费规则设置 · ${account?.name || ''}`}
+      title={
+        <span className="entity-cell">
+          {app && <AppIcon app={app} size={22} />}
+          <span>计费规则设置 · {account?.name || ''}</span>
+        </span>
+      }
       onCancel={onClose}
       width={880}
       footer={
@@ -205,7 +212,18 @@ export function AccountBillingModal({ account, open, onClose }) {
         scroll={{ x: 'max-content', y: 260 }}
         pagination={false}
         columns={[
-          { title: '模型', dataIndex: 'name', width: 170, ellipsis: true, render: (v, r) => <Text code>{v || r.model_id}</Text> },
+          {
+            title: '模型',
+            dataIndex: 'name',
+            width: 210,
+            ellipsis: true,
+            render: (v, r) => (
+              <span className="entity-cell">
+                <ModelIcon app={app || { id: account?.app || 'gateway', icon: '/static/icons/odai-logo.png' }} model={{ id: r.model_id, name: v || r.model_id }} icons={icons} size={18} />
+                <Text code>{v || r.model_id}</Text>
+              </span>
+            ),
+          },
           ...(mode === 'cost' ? [{
             title: '积分倍率',
             width: 110,

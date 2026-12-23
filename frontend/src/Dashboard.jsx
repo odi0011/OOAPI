@@ -18,9 +18,9 @@ export function Tools({ data, selected, onFilter, query, onQuery, onRefresh, ref
   const counts = new Map();
   for (const { app } of accounts) counts.set(app, (counts.get(app) || 0) + 1);
   const options = [
-    { value: 'all', label: '全部应用', count: accounts.length },
+    { value: 'all', label: <span className="entity-opt"><AppstoreOutlined aria-hidden /><span>全部应用</span></span>, count: accounts.length },
     ...apps.filter((app) => counts.has(app.id)).map((app) => ({
-      value: app.id, label: `${app.short} ${app.region}`, count: counts.get(app.id), app,
+      value: app.id, label: <AppLabel app={app} size={18} />, count: counts.get(app.id), app,
     })),
   ];
   return <Flex vertical gap={16}>

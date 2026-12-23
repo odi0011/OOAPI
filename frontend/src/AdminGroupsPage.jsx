@@ -5,12 +5,18 @@ import {
 } from 'antd';
 import { CalculatorOutlined, DeleteOutlined, DollarOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { GroupIcon } from './GroupIcon';
+import { ModelIcon } from './Models';
 import { GatewaySettings, GroupSettings, PricingSettings } from './GatewayAdmin';
 
 const { Text } = Typography;
 
-function UnifiedPricingPanel() {
+function UnifiedPricingPanel({ accounts = [], apps = [], icons = {} }) {
   const { message } = App.useApp();
+  const byApp = new Map(apps.map((app) => [app.id, app]));
+  const byAccount = new Map(accounts.map((a) => [a.id, byApp.get(a.app)]));
+  const groupAppsFor = (g) => (g.members || []).map((m) => byAccount.get(m.account_id) || byApp.get(m.app)).filter(Boolean);
+  const defaultApp = { id: 'gateway', icon: '/static/icons/odai-logo.png' };
   const previewId = useRef(0);
   const catalogId = useRef(0);
   const [groups, setGroups] = useState([]);
@@ -123,10 +129,22 @@ function UnifiedPricingPanel() {
         <span>选择分组：</span>
         <Select
           aria-label="选择分组"
-          style={{ width: 'min(240px, 70vw)' }}
+          style={{ width: 'min(280px, 70vw)' }}
           value={groupId}
           onChange={setGroupId}
-          options={groups.map((g) => ({ value: g.id, label: `${g.name} (${(g.members || []).length} 账户)` }))}
+          showSearch
+          optionFilterProp="keywords"
+          options={groups.map((g) => ({
+            value: g.id,
+            keywords: g.name,
+            label: (
+              <span className="entity-opt">
+                <GroupIcon apps={groupAppsFor(g)} size={20} />
+                <span>{g.name}</span>
+                <Text type="secondary" style={{ fontSize: 11.5, flex: 'none' }}>({(g.members || []).length} 账户)</Text>
+              </span>
+            ),
+          }))}
         />
         <Button size="small" disabled={!groupId} icon={<ReloadOutlined aria-hidden />} onClick={() => loadModels(groupId)} loading={loading}>
           刷新模型计价
@@ -141,7 +159,20 @@ function UnifiedPricingPanel() {
         scroll={{ x: 'max-content' }}
         pagination={{ pageSize: 15, showSizeChanger: false }}
         columns={[
-          { title: '模型', dataIndex: 'name', width: 180, render: (v, r) => <Text code>{v || r.model_id}</Text> },
+          {
+            title: '模型',
+            dataIndex: 'name',
+            width: 210,
+            render: (v, r) => {
+              const app = byApp.get(r.icon_app) || defaultApp;
+              return (
+                <span className="entity-cell">
+                  <ModelIcon app={app} model={{ id: r.model_id, name: v || r.model_id }} icons={icons} size={18} />
+                  <Text code>{v || r.model_id}</Text>
+                </span>
+              );
+            },
+          },
           {
             title: '计价状态',
             width: 120,
@@ -176,7 +207,12 @@ function UnifiedPricingPanel() {
 
       <Modal
         open={Boolean(editModel)}
-        title={`分组统一计价 · ${editModel?.model_id || ''}`}
+        title={
+          <span className="entity-cell">
+            {editModel && <ModelIcon app={byApp.get(editModel.icon_app) || defaultApp} model={{ id: editModel.model_id, name: editModel.name || editModel.model_id }} icons={icons} size={20} />}
+            <span>分组统一计价 · {editModel?.model_id || ''}</span>
+          </span>
+        }
         onCancel={() => setEditModel(null)}
         footer={
           <Space wrap>
@@ -249,8 +285,8 @@ export function AdminGroupsPage({ accounts = [], apps, catalogs, icons, gateway,
   }
   const sections = [
     { key: 'groups', label: '账户分组与权限', children: <GroupSettings {...{accounts, apps, catalogs, icons}} /> },
-    { key: 'unified', label: '分组模型统一计价', destroyOnHidden: true, children: <UnifiedPricingPanel /> },
-    { key: 'pricing', label: '官方标准定价库', children: <PricingSettings /> },
+    { key: 'unified', label: '分组模型统一计价', destroyOnHidden: true, children: <UnifiedPricingPanel {...{accounts, apps, icons}} /> },
+    { key: 'pricing', label: '官方标准定价库', children: <PricingSettings apps={apps} icons={icons} /> },
     { key: 'gateway', label: '统一网关配置', children: gateway ? (
       <Form layout="vertical" initialValues={{ gateway }} onFinish={saveGateway} disabled={saving}>
         <GatewaySettings />

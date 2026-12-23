@@ -344,9 +344,12 @@ export function KeysPage({ icons, isSuperadmin = false }) {
           dataSource={catalog.filter(r=>r.model_id.toLowerCase().includes(modelQuery.trim().toLowerCase()))}
           scroll={{x:740,y:390}} pagination={{pageSize:10,hideOnSinglePage:true,showSizeChanger:false}}
           columns={[
-            {title:'模型',width:184,render:(_,r)=><div className="route-model">
-              <ModelIcon app={{id:r.icon_app || 'gateway'}} model={{id:r.model_id,name:r.name}} icons={icons} size={19}/>
-              <b title={r.model_id}>{r.model_id}</b></div>},
+            {title:'模型',width:184,render:(_,r)=>{
+              const app = (groupApps[prefKey?.group_id] || []).find(a => a.id === r.icon_app) || {id:r.icon_app || 'gateway'};
+              return <div className="route-model">
+                <ModelIcon app={app} model={{id:r.model_id,name:r.name}} icons={icons} size={19}/>
+                <b title={r.model_id}>{r.model_id}</b></div>;
+            }},
             {title:'调度偏好',width:154,render:(_,r)=><Select style={{width:'100%'}}
               aria-label={r.model_id+' 调度偏好'} value={draftPrefs[r.model_id] || 'default'}
               popupMatchSelectWidth={310} optionLabelProp="label"

@@ -8,7 +8,7 @@ import { api } from './api';
 import { AppIcon, fmtClock, Region } from './shared';
 import AccountFacts from './AccountFacts';
 import OpenAIDotPanel from './OpenAIDotPanel';
-import { ModelList } from './Models';
+import { ModelIcon, ModelList } from './Models';
 import RelayKeyTags from './RelayKeyTags';
 import RunHistory from './RunHistory';
 import TaskRule, { RiskFields, ruleError, systemRule } from './TaskRule';
@@ -67,7 +67,7 @@ function RelayKeyManager({ account, app, onRefresh, onReload, stream }) {
   </Flex>;
 }
 
-function AccountRule({ kind, account, settings, catalog }) {
+function AccountRule({ kind, account, app, settings, catalog }) {
   const follow = Form.useWatch(['follow', kind]);
   const defaults = { ...settings.risk, ...settings.app_risk[account.app] };
   const model = [...(catalog?.models || []), ...(catalog?.hiddenModels || [])].find((m) => m.id === (account.profile?.selected_model || catalog?.selected));
@@ -79,7 +79,7 @@ function AccountRule({ kind, account, settings, catalog }) {
       ]} />
     </Form.Item>
     {follow === 'custom' ? <>
-      <TaskRule {...{ kind, account, settings, catalog }} />
+      <TaskRule {...{ kind, account, app, settings, catalog }} />
       <Collapse size="small" items={[{ key: kind, label: '重试与风控', children:
         <RiskFields path={[kind, 'risk']} defaults={defaults} /> }]} />
     </> : <Flex vertical gap={12} className="rule-preview">
@@ -88,7 +88,13 @@ function AccountRule({ kind, account, settings, catalog }) {
       {rule.enabled && <Typography.Text>执行日：{rule.weekdays.length === 7 ? '每天' : rule.weekdays.map((n) => `周${'一二三四五六日'[n - 1]}`).join('、')}</Typography.Text>}
       {kind === 'test' ? <>
         <Typography.Text>定时与批量测试：{rule.test_type === 'model' ? '模型连接测试' : '账号状态查询'}</Typography.Text>
-        <Typography.Text>测试模型：{model?.name || catalog?.selected || '自动选择'}</Typography.Text>
+        <Typography.Text>
+          <span className="entity-cell">
+            <span>测试模型：</span>
+            {(model || catalog?.selected) && <ModelIcon app={app} model={model || { id: catalog.selected, name: catalog.selected }} icons={settings.model_icons} size={16} />}
+            <span>{model?.name || catalog?.selected || '自动选择'}</span>
+          </span>
+        </Typography.Text>
         <Typography.Text>提示词：{settings.chat_prompt}</Typography.Text>
         <Typography.Text>描述词：{settings.test_descriptions[account.app] || settings.test_description || '上游原文'}</Typography.Text>
       </> : <Typography.Text>当日已签则跳过：{rule.skip_checked ? '是' : '否'}</Typography.Text>}
@@ -221,11 +227,11 @@ export default function AccountDetail(props) {
     <Form form={form} layout="vertical" initialValues={initial} requiredMark={false} onValuesChange={() => setDirty(true)}>
       <Tabs activeKey={tab} onChange={setTab} tabBarGutter={20} items={[
         { key: 'overview', label: '账户详情', children: overview },
-        ...availableKinds.map((kind) => ({ key: kind, label: titles[kind], children: <AccountRule {...{ kind, account, settings, catalog }} /> })),
+        ...availableKinds.map((kind) => ({ key: kind, label: titles[kind], children: <AccountRule {...{ kind, account, app, settings, catalog }} /> })),
         { key: 'history', label: '运行记录', children: error ? <Alert type="error" message={error} action={<Button onClick={() => setRetry(retry + 1)}>重试</Button>} /> :
           runs ? <RunHistory runs={runs} /> : <Skeleton title={false} active /> },
       ]} />
     </Form>
-    {canBill && <AccountBillingModal account={account} open={billingOpen} onClose={() => setBillingOpen(false)} />}
+    {canBill && <AccountBillingModal account={account} app={app} icons={settings.model_icons} open={billingOpen} onClose={() => setBillingOpen(false)} />}
   </Modal>;
 }
