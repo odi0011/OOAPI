@@ -677,6 +677,8 @@ def api_balance(
         if not refresh and cached and time.monotonic() - cached[0] < 300:
             return cached[1]
     proxies = db.resolve_proxies(db.load_settings(), account["app"], account["profile"])
+    if not proxies and db.proxy_required(account["app"], account["profile"]):
+        raise HTTPException(503, "代理节点不可用，请重新选择")
     values: dict[str, Any] = {}
     warning = ""
     if account["app"] in db.RELAY_APPS and account["credential"].get("api_key"):

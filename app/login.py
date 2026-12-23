@@ -249,7 +249,9 @@ def _login_proxy_for(app: str, profile: dict[str, Any] | None = None) -> str | N
     try:
         proxies = db.resolve_proxies(db.load_settings(), app, profile)
     except Exception:
-        return db.LOCAL_PROXY if db.is_international(app, profile) else None
+        raise LoginError("代理配置读取失败") from None
+    if not proxies and db.proxy_required(app, profile):
+        raise LoginError("代理节点不可用，请重新选择")
     return proxies[0] if proxies else None
 
 
@@ -281,7 +283,7 @@ def _request(
     if relay:
         client_kwargs["event_hooks"] = relay_http.request_hooks(proxy)
     elif proxy:
-        client_kwargs['mounts'] = codebuddy_proxy.mounts(url, proxy)
+        client_kwargs["mounts"] = codebuddy_proxy.mounts(url, proxy)
     if proxy:
         client_kwargs["proxy"] = proxy
     hdrs = dict(headers or {})

@@ -83,7 +83,9 @@ def _proxy_for(app: str, profile: dict[str, Any] | None = None) -> str | None:
     try:
         proxies = db.resolve_proxies(db.load_settings(), app, profile)
     except Exception:
-        return db.LOCAL_PROXY if db.is_international(app, profile) else None
+        raise ChatError("代理配置读取失败") from None
+    if not proxies and db.proxy_required(app, profile):
+        raise ChatError("代理节点不可用，请重新选择")
     return proxies[0] if proxies else None
 
 
@@ -373,8 +375,8 @@ def _client(timeout: float = 60.0, proxy: str | None = None, *, relay: bool = Fa
         kwargs["proxy"] = proxy
     if relay:
         kwargs["event_hooks"] = relay_http.request_hooks(proxy)
-    elif target and proxy:
-        kwargs['mounts'] = codebuddy_proxy.mounts(target, proxy)
+    elif proxy:
+        kwargs["mounts"] = codebuddy_proxy.mounts(target, proxy)
     return httpx.Client(**kwargs)
 
 
@@ -513,6 +515,8 @@ def _wb_models(
         headers["X-Requested-With"] = "XMLHttpRequest"
         headers["X-Product"] = "SaaS"
     proxies = db.resolve_proxies(settings, app, profile)
+    if not proxies and db.proxy_required(app, profile):
+        raise ChatError("代理节点不可用，请重新选择", result="NETWORK")
     for attempt in range(2 if global_region else 1):
         proxy = proxies[attempt % len(proxies)] if proxies else None
         try:
@@ -522,8 +526,7 @@ def _wb_models(
                 break
         except httpx.HTTPError as exc:
             if not global_region or attempt:
-                route = '已选代理' if proxy else '直连'
-                raise ChatError(f"{route}获取模型清单失败（{type(exc).__name__}）", result='NETWORK') from None
+                raise ChatError("模型目录：" + codebuddy_proxy.failure(exc, proxy), result="NETWORK") from None
         time.sleep(0.35)
     if resp.status_code == 401:
         raise ChatError("登录态已失效（HTTP 401），请重新登录")
@@ -793,7 +796,7 @@ def _stream_openai_sse(
                         if isinstance(content, str) and content:
                             yield {"type": "delta", "text": content}
         except httpx.HTTPError as exc:
-            raise ChatError(f"对话请求失败（{type(exc).__name__}）") from None
+            raise ChatError(codebuddy_proxy.failure(exc, proxy), result="NETWORK") from None
     if not finished:
         raise ChatError("上游流提前断开，未收到结束标记")
     from . import reconciliation

@@ -1,51 +1,50 @@
-"""Resolve CodeBuddy's CDN locally for a loopback HTTP CONNECT proxy.
-
-HTTPX uses the CONNECT target as the TLS hostname. Keep the original service
-name for both SNI and certificate verification when the target is an IP.
-"""
-
-import ipaddress
+"HTTPS proxies receive hostnames via CONNECT. Never pin a local CDN IP."
+from functools import lru_cache
+from urllib.parse import urlsplit
 import socket
 import ssl
-from urllib.parse import urlsplit
-
 import httpx
 
-HOST = 'www.codebuddy.ai'
+
+def failure(exc, proxy):
+    route = "代理链路" if proxy else "直连"
+    cause = exc
+    while cause:
+        if isinstance(cause, socket.gaierror):
+            return route + " DNS 解析失败"
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            return route + " TLS 证书验证失败"
+        cause = cause.__cause__
+    if isinstance(exc, httpx.ProxyError):
+        return "代理拒绝连接或隧道建立失败"
+    if isinstance(exc, httpx.ConnectTimeout):
+        return route + "连接超时（TCP/TLS）"
+    if isinstance(exc, httpx.TimeoutException):
+        return route + "请求超时"
+    return route + "连接失败（" + type(exc).__name__ + "）"
 
 
-class _ServiceTLS(ssl.SSLContext):
-    def wrap_socket(self, sock, **kwargs):
-        kwargs['server_hostname'] = HOST
-        return super().wrap_socket(sock, **kwargs)
+@lru_cache(maxsize=8)
+def _pool(proxy):
+    return httpx.HTTPTransport(proxy=proxy, trust_env=False,
+        limits=httpx.Limits(max_connections=48, max_keepalive_connections=8, keepalive_expiry=45))
 
 
-class _LocalConnect(httpx.HTTPTransport):
-    def __init__(self, proxy: str):
-        context = _ServiceTLS(ssl.PROTOCOL_TLS_CLIENT)
-        context.load_default_certs()
-        super().__init__(verify=context, proxy=proxy, trust_env=False)
+class _Shared(httpx.BaseTransport):
+    # Clients own headers and cookies. Only the TLS pool survives client.close().
+    def __init__(self, proxy):
+        self.pool = _pool(proxy)
 
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if request.url.host != HOST or request.url.scheme != 'https' or request.url.port not in (None, 443):
-            raise httpx.ConnectError('CodeBuddy 服务地址不匹配', request=request)
+    def handle_request(self, request):
         try:
-            addresses = socket.getaddrinfo(HOST, 443, socket.AF_INET, socket.SOCK_STREAM)
-            ip = next(row[4][0] for row in addresses if ipaddress.ip_address(row[4][0]).is_global)
-        except (OSError, StopIteration, ValueError):
-            raise httpx.ConnectError('无法解析 CodeBuddy 国际版地址', request=request) from None
-        # Retain the original URL for cookies and redirects on the outer client.
-        headers = request.headers.copy()
-        headers['Host'] = HOST
-        pinned = httpx.Request(request.method, request.url.copy_with(host=ip), headers=headers,
-                               stream=request.stream, extensions=request.extensions)
-        return super().handle_request(pinned)
+            return self.pool.handle_request(request)
+        except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
+            if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                raise
+            return self.pool.handle_request(request)
 
 
-def mounts(url: str, proxy: str | None) -> dict:
-    if not proxy or urlsplit(url).hostname != HOST:
-        return {}
-    parts = urlsplit(proxy)
-    if parts.scheme != 'http' or parts.hostname not in ('127.0.0.1', 'localhost', '::1'):
-        return {}
-    return {f'https://{HOST}': _LocalConnect(proxy)}
+def mounts(url, proxy):
+    if proxy and urlsplit(url).hostname == "www.codebuddy.ai":
+        return {"https://www.codebuddy.ai": _Shared(proxy)}
+    return {}

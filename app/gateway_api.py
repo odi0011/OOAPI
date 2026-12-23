@@ -30,7 +30,7 @@ def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
 
 def _account_proxy(secret: dict[str, Any], settings: dict[str, Any]) -> str | None:
     proxies = db.resolve_proxies(settings, secret["app"], secret.get("profile"))
-    if secret["app"] == "openai" and (secret.get("profile") or {}).get("proxy_id") and not proxies:
+    if not proxies and db.proxy_required(secret["app"], secret.get("profile")):
         raise router.GatewayError("代理节点不可用，请重新选择", status_code=503, code="proxy_unavailable")
     return proxies[0] if proxies else None
 

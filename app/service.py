@@ -190,6 +190,8 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
         if exc.details.get('terminal'):
             status = 'info' if exc.result in ('BUSY', 'COOLDOWN') else 'failed'
             raise providers.ProviderError(exc.message, status=status, result=exc.result, details={**details, **exc.details}) from None
+        if exc.result == "NETWORK":
+            raise providers.ProviderError(exc.message, result="NETWORK", details=details) from None
         if "HTTP 429" in exc.message:
             raise providers.ProviderError(exc.message, result="RATE_LIMITED", details=details) from None
         if any(marker in exc.message for marker in ("HTTP 5", "ConnectError", "Timeout", "ProxyError")):
@@ -215,6 +217,9 @@ def _run_with_risk(
     jitter = float(risk.get("jitter_sec") or 0)
     timeout = float(risk.get("timeout_sec") or 20)
     proxies = db.resolve_proxies(settings, app, secret["profile"])
+    if not proxies and db.proxy_required(app, secret["profile"]):
+        return {"status":"failed", "result":"NETWORK", "message":"代理节点不可用，请重新选择",
+                "details":{"attempts":0, "metrics":{}}}, 0, []
     metrics: dict[str, Any] = {}
     risk_events: list[dict[str, Any]] = []
     attempts = 0

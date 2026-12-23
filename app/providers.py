@@ -666,19 +666,19 @@ def _http(
         if relay:
             client_kwargs["event_hooks"] = relay_http.request_hooks(proxy)
         elif proxy:
-            client_kwargs['mounts'] = codebuddy_proxy.mounts(url, proxy)
+            client_kwargs["mounts"] = codebuddy_proxy.mounts(url, proxy)
         if proxy:
             client_kwargs["proxy"] = proxy
         with httpx.Client(**client_kwargs) as client:
             resp = client.request(method, url, headers=headers, **kwargs)
-    except httpx.TimeoutException:
+    except httpx.TimeoutException as exc:
         _emit_progress({"type": "progress", "stage": "timeout", "message": "请求超时"})
-        raise ProviderError("请求超时，请稍后重试", result="TIMEOUT") from None
+        raise ProviderError(codebuddy_proxy.failure(exc, proxy), result="TIMEOUT") from None
     except httpx.HTTPError as exc:
         _emit_progress(
             {"type": "progress", "stage": "network", "message": f"网络异常（{type(exc).__name__}）"}
         )
-        raise ProviderError(f"网络请求失败（{type(exc).__name__}）", result="NETWORK") from None
+        raise ProviderError(codebuddy_proxy.failure(exc, proxy), result="NETWORK") from None
     except ValueError as exc:
         raise ProviderError(f"请求地址无效：{exc}", result="ERROR") from None
     elapsed_ms = int((time.monotonic() - started) * 1000)

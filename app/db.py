@@ -830,12 +830,16 @@ def proxy_label(settings: dict[str, Any] | None, profile: dict[str, Any] | None 
     return "直连"
 
 
+def proxy_required(app, profile):
+    return app in INTERNATIONAL_APPS or bool((profile or {}).get("proxy_id"))
+
+
 def resolve_proxies(settings: dict[str, Any] | None, app: str, profile: dict[str, Any] | None = None) -> list[str]:
     prof = profile or {}
     pid = str(prof.get("proxy_id") or "").strip()
     if pid:
         item = find_proxy(settings, pid)
-        return [item["url"]] if item and item.get("url") else []
+        return [item["url"]] if item and item.get("enabled", True) and item.get("url") else []
     proxy_mode = str(prof.get("proxy_mode") or "").strip().lower()
     if proxy_mode == "custom":
         raw_custom = str(prof.get("proxy_url") or "")
