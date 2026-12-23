@@ -1069,8 +1069,14 @@ class ImageProbeTest(unittest.TestCase):
                 return httpx.Response(200, headers={"content-type": "text/event-stream", "x-request-id": "web_req_1"},
                                       content=stream_body())
             if path == f"/backend-api/files/{file_id}/download":
+                self.assertEqual(request.headers["authorization"], "Bearer at-fixture")
+                self.assertEqual(request.headers["chatgpt-account-id"], "acct_fixture")
                 return httpx.Response(200, json={"download_url": "https://files.example.test/out.png"})
             if request.url.host == "files.example.test" and path == "/out.png":
+                self.assertTrue(request.headers["user-agent"].startswith("Mozilla/5.0"))
+                self.assertEqual(request.headers["origin"], "https://chatgpt.com")
+                self.assertNotIn("authorization", request.headers)
+                self.assertNotIn("chatgpt-account-id", request.headers)
                 return httpx.Response(200, content=base64.b64decode(sample))
             raise AssertionError((request.method, str(request.url)))
 

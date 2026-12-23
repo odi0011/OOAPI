@@ -264,11 +264,28 @@ def _response_request_id(response: httpx.Response, trace: dict[str, Any]) -> Non
             trace.setdefault(key, value)
 
 
-def _download_bytes(client: httpx.Client, url: str, trace: dict[str, Any]) -> bytes:
+def _download_bytes(
+    client: httpx.Client, url: str, trace: dict[str, Any], base_headers: dict[str, str] | None = None,
+) -> bytes:
     parsed = urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise WebImageError("ChatGPT 网页返回了无效的图片下载地址", status_code=502)
-    with client.stream("GET", url, timeout=httpx.Timeout(90, connect=15)) as response:
+    headers = {
+        "User-Agent": WEB_USER_AGENT,
+        "Origin": WEB_ORIGIN,
+        "Referer": WEB_ORIGIN + "/",
+        "Accept": "image/*,*/*;q=0.8",
+    }
+    host = parsed.hostname.lower()
+    if base_headers and (host == "chatgpt.com" or host.endswith((
+            ".chatgpt.com", ".oaiusercontent.com", ".openai.com"))):
+        for key in (
+            "Authorization", "chatgpt-account-id", "oai-device-id", "oai-language",
+            "oai-client-version", "oai-client-build-number", "Accept-Language",
+        ):
+            if base_headers.get(key):
+                headers[key] = base_headers[key]
+    with client.stream("GET", url, headers=headers, timeout=httpx.Timeout(90, connect=15)) as response:
         if response.status_code != 200:
             raise _status_error(response.status_code, "图片下载")
         raw = bytearray()
@@ -461,14 +478,14 @@ def generate_image(
                     path = f"/backend-api/files/{file_id}/download"
                     url = _fetch_download_url(client, base_headers, path)
                     if url:
-                        return base64.b64encode(_download_bytes(client, url, trace)).decode("ascii")
+                        return base64.b64encode(_download_bytes(client, url, trace, base_headers)).decode("ascii")
                 for sediment_id in sediments:
                     if not conversation_id:
                         continue
                     path = f"/backend-api/conversation/{conversation_id}/attachment/{sediment_id}/download"
                     url = _fetch_download_url(client, base_headers, path)
                     if url:
-                        return base64.b64encode(_download_bytes(client, url, trace)).decode("ascii")
+                        return base64.b64encode(_download_bytes(client, url, trace, base_headers)).decode("ascii")
                 if time.monotonic() >= deadline:
                     break
                 if conversation_id:
