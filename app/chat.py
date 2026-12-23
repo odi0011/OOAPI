@@ -1964,7 +1964,7 @@ _EXTRA_CHAT_APPS = frozenset({
 })
 
 
-def cached_official_catalog(account_id: int) -> tuple[str, list[dict[str, Any]]] | None:
+def cached_official_catalog(account_id: int, *, include_hidden=False) -> tuple[str, list[dict[str, Any]]] | None:
     """Return one verified snapshot, including a successful but empty list."""
     with _models_lock:
         cached = _official_models_cache.get(account_id)
@@ -1974,7 +1974,7 @@ def cached_official_catalog(account_id: int) -> tuple[str, list[dict[str, Any]]]
     # not see invalidate_models(), but they do see the committed key revision.
     if db.official_credential_revision(account_id) != cached[2]:
         return None
-    return cached[2], cached[1]
+    return cached[2], [row for row in cached[1] if include_hidden or not row.get("upstream_hidden")]
 
 
 def ensure_official_credential(account_id: int, *, force: bool = False) -> dict[str, Any] | None:
@@ -2034,7 +2034,7 @@ def _fetch_official_models(account_id: int, secret: dict[str, Any], generation: 
 
 def _with_dot_model(account_id: int, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Append the local Dot model only when the account explicitly enabled it."""
-    out = [dict(row) for row in rows]
+    out = [dict(row) for row in rows if not row.get("upstream_hidden")]
     if dot_bridge.is_enabled(account_id) and not any(
         str(row.get("id") or "").strip().lower() == dot_bridge.MODEL for row in out
     ):

@@ -137,16 +137,19 @@ def _subscription_models(data):
     for item in rows:
         if not isinstance(item, dict):
             continue
-        if item.get("visibility") in ("hide", "none") or item.get("supported_in_api") is False:
+        hidden = item.get("visibility") in ("hide", "none")
+        if not hidden and item.get("supported_in_api") is False:
             continue
         model_id = item.get("slug") or item.get("id")
         if not isinstance(model_id, str) or not model_id.strip():
             continue
         model_id = model_id.strip()
-        if len(model_id) > 200 or _excluded_subscription_model(model_id) or model_id in seen:
+        if len(model_id) > 200 or (not hidden and _excluded_subscription_model(model_id)) or model_id in seen:
             continue
         seen.add(model_id)
         row = {"id": model_id, "name": str(item.get("display_name") or item.get("name") or model_id).strip() or model_id}
+        if hidden:
+            row["upstream_hidden"] = True
         context = item.get("context_window") or item.get("max_context_window")
         if type(context) is int and context > 0:
             row["context_length"] = context

@@ -747,7 +747,12 @@ def api_account_models(
         selected = models[0]["id"]
     if account["app"] in db.RELAY_APPS:
         account = db.get_account(account_id) or account
-    return {"models": models, "selected": selected, "key_multiplier": account.get("key_multiplier"),
+    hidden = []
+    if account["app"] == db.OPENAI_APP:
+        snapshot = chat.cached_official_catalog(account_id, include_hidden=True)
+        if snapshot:
+            hidden = [row for row in snapshot[1] if row.get("upstream_hidden")]
+    return {"models": models, "hidden_models": hidden, "selected": selected, "key_multiplier": account.get("key_multiplier"),
             "key_bound": account.get("key_bound")}
 
 

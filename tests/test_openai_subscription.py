@@ -474,7 +474,8 @@ class SubscriptionTransport(unittest.TestCase):
         cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
         with patch.object(openai_provider, "_sync_client", side_effect=fake_client):
             models = openai_provider.list_models(cred)
-        self.assertEqual([m["id"] for m in models], ["gpt-5.4"])
+        self.assertEqual([m["id"] for m in models], ["gpt-5.4", "hidden-model"])
+        self.assertTrue(models[1]["upstream_hidden"])
         self.assertEqual(models[0]["context_length"], 400000)
         method, url, headers = captured[0]
         parsed = urlsplit(url)
@@ -831,3 +832,20 @@ class SubscriptionUsageTest(unittest.TestCase):
                     expected["credit_balance"] = float(amount)
                 self.assertEqual(openai_provider.subscription_usage(cred, "http://localhost:1234"), expected)
                 factory.assert_called_with(10, "http://localhost:1234")
+
+
+class HiddenCatalogTest(unittest.TestCase):
+    def test_hidden_rows_are_display_only(self):
+        import time
+        from app import chat
+        rows = openai_provider._subscription_models({"models": [
+            {"slug": "codex-auto-review", "visibility":"hide"},
+            {"slug": "gpt-6-luna", "visibility":"list"},
+            {"slug": "gpt-reserve", "visibility":"hide"},
+        ]})
+        with patch.dict(chat._official_models_cache,{123:(time.time(),rows,"rev")}), \
+             patch.object(chat.db, "official_credential_revision", return_value="rev"), \
+             patch.object(chat.dot_bridge, "is_enabled", return_value=False):
+            self.assertEqual(len(chat.cached_official_catalog(123, include_hidden=True)[1]),3)
+            self.assertEqual([m["id"] for m in chat.cached_official_catalog(123)[1]],["gpt-6-luna"])
+            self.assertEqual([m["id"] for m in chat._with_dot_model(123, rows)],["gpt-6-luna"])
