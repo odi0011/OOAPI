@@ -893,6 +893,19 @@ class SubscriptionUsageTest(unittest.TestCase):
         self.assertNotIn("image_gen_remaining", values)
         self.assertNotIn("image_gen_reset_after", values)
 
+    def test_conversation_init_missing_image_feature_is_zero(self):
+        cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
+        def handler(request):
+            if request.url.path == "/backend-api/conversation/init":
+                return httpx.Response(200, json={"limits_progress": [
+                    {"feature_name": "file_upload", "remaining": 3},
+                ]})
+            return httpx.Response(200, json={"credits": {"balance": None}, "rate_limit": {}})
+        with patch.object(openai_provider, "_sync_client", return_value=httpx.Client(
+                transport=httpx.MockTransport(handler))):
+            values = openai_provider.subscription_usage(cred, "http://localhost:1234")
+        self.assertEqual(values["image_gen_remaining"], 0)
+
     def test_conversation_init_rejects_invalid_image_quota_values(self):
         cred = {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct_fixture"}
         for progress in ({"feature_name": "image_gen", "remaining": True},

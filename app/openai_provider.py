@@ -317,8 +317,11 @@ def _subscription_image_quota(client, credential):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("limits_progress"), list):
         return None
-    for item in data["limits_progress"]:
-        if not isinstance(item, dict) or item.get("feature_name") != "image_gen":
+    features = [item for item in data["limits_progress"] if isinstance(item, dict)]
+    if not features:
+        return None
+    for item in features:
+        if item.get("feature_name") != "image_gen":
             continue
         remaining = item.get("remaining")
         if type(remaining) is not int or remaining < 0 or remaining > 1_000_000:
@@ -328,7 +331,7 @@ def _subscription_image_quota(client, credential):
         if isinstance(reset, str) and 0 < len(reset) <= 64:
             result["image_gen_reset_after"] = reset
         return result
-    return None
+    return {"image_gen_remaining": 0}
 
 
 def subscription_usage(credential, proxy=None):
