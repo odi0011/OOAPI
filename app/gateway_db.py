@@ -1517,6 +1517,8 @@ def _status_summary(item, snapshot):
     """Use the historical decision, without disclosing the private route trace."""
     status = item["status_code"]
     error = item.get("error") or ""
+    if item.get("protocol") == "openai_images" and "预核官价" in error:
+        return "缺少生图价格", error
     if status == 429:
         return "请求限流", error
     if status == 402:

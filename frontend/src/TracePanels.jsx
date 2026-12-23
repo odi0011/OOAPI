@@ -16,6 +16,16 @@ function Raw({data,label='原始 JSON'}) {
 
 export function Billing({r}) {
   const s=r.price_snapshot, m=s?.meter, rates=s?.cost;
+  if(r.protocol==='openai_images') return <>
+    <div className="od-bill">
+      <div><small>成功出图</small><strong>{r.status_code===200?1:0} 张</strong></div>
+      <div><small>单次价格（OD币）</small><strong>{num(s?.unit_price_od)}</strong></div>
+      <div><small>扣费（OD币）</small><strong>{num(r.cost_od)}</strong></div>
+    </div>
+    <div className="od-math"><b>{r.status_code===200?'按成功次数计费':'未成功出图，不扣费'}</b>
+      <p>{s?.size || 'auto'} · {s?.quality || 'auto'} · 上游成本未回传</p></div>
+    <Raw data={s}/>
+  </>;
   const p=Math.max(0,+r.prompt_tokens||0), read=Math.min(p,Math.max(0,+r.cache_read_tokens||0));
   const write=rates?.cache_write_per_m>0 ? Math.min(p-read,Math.max(0,+r.cache_write_tokens||0)) : 0;
   const terms=[

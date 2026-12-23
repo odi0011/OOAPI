@@ -288,7 +288,9 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   };
   const key = r => <div className="log-pair"><b title={r.backfilled ? '旧记录，按迁移时可查信息补录' : r.key_name}>{r.key_name || '历史未留存'}</b>
     <small title={r.key_prefix} className="log-prefix">{r.key_prefix || '—'}</small></div>;
-  const fee = r => showSensitive
+  const fee = r => showSensitive && r.protocol==='openai_images'
+    ? <div className="log-pair"><b>—</b><small>扣费 {fmtOD(r.cost_od)}</small></div>
+    : showSensitive
     ? <b style={{color:r.profit_od < 0 ? '#cf3646' : r.profit_od > 0 ? '#00865f' : undefined}}>{r.profit_od == null ? '—' : fmtOD(r.profit_od)}</b>
     : <div className="log-pair log-charge"><b>{fmtOD(r.cost_od)}</b></div>;
   const status = r => {
@@ -305,7 +307,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     col('模型 / 上游 ID',model,224),
     col('KEY',key,168),
     col(showSensitive?'分组 / 上游':'分组',group,145),
-    col('Token',r=><Tokens row={r}/>,188),
+    col('用量',r=>r.protocol==='openai_images'?<span>{r.status_code===200?1:0} 张</span>:<Tokens row={r}/>,188),
     col(showSensitive ? '毛利 (OD币)' : '扣费 (OD币)',fee,115),
     col('耗时',r=><Timing row={r}/>,155),
     col('端点',r=><div className="log-pair log-endpoint-cell">
