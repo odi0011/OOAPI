@@ -8,7 +8,7 @@ const accountLabel = (account) => account?.profile?.email || account?.profile?.u
 export default function OpenAIOfficialFields({
   editing, allowed, canRename, browserSecure, validateKey,
   kind, onKindChange, oauthMode, onOauthModeChange,
-  account, proxies, session, onStartOAuth, oauthStarting,
+  account, proxies, session, onStartOAuth, oauthStarting, credentialCount = 0,
 }) {
   const [rotating, setRotating] = useState(false);
   const oauth = kind === 'oauth';
@@ -82,10 +82,12 @@ export default function OpenAIOfficialFields({
           rules={!editing ? [{ required: true, whitespace: true, message: '请粘贴订阅凭据' }] : []}>
           <Input.TextArea autoSize={{ minRows: 3, maxRows: 7 }} autoComplete="off" spellCheck={false}
             disabled={!allowed}
-            placeholder={editing ? '留空不修改；可粘贴 RT / AT / auth.json 替换订阅凭据' : '粘贴 refresh token（rt_...）、access token，或 Codex auth.json / Sub2API / CLIProxyAPI 凭据 JSON'} />
+            placeholder={editing ? '留空不修改；可粘贴 RT / AT / auth.json 替换订阅凭据' : '粘贴 refresh token（rt_...）、access token，或 Codex auth.json / Sub2API / CLIProxyAPI 凭据 JSON；每行一个可批量导入'} />
         </Form.Item>
         <Typography.Paragraph type="secondary" style={{ marginTop: -8, marginBottom: 0 }}>
           支持 JSON 凭据与 refresh token / access token。仅 access token 时过期后无法自动续期；建议使用带 refresh token 的 auth.json。
+          {!editing && credentialCount > 1 && ` 已检测到 ${credentialCount} 个凭据，将按行依次导入并自动为账户名称追加序号。`}
+          {!editing && credentialCount <= 1 && ' 支持每行一个凭据；检测到多条时将依次导入。'}
         </Typography.Paragraph>
       </>}
       {!waiting && (editing || oauthMode === 'login') && proxyField}

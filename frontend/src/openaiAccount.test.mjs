@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canEnterOpenAIKey, canEnterOpenAISubscription, isLegacyRelay, officialAccountPayload, pickerApps } from './openaiAccount.mjs';
+import { batchCredentialName, credentialButtonLabel, parseCredentialEntries } from './credentialBatch.mjs';
 
 const official = { id: 'openai', name: 'OpenAI 官方', credential_entry_enabled: true, login_mode: 'api_key' };
 const https = { location: { protocol: 'https:' }, isSecureContext: true };
@@ -55,4 +56,31 @@ test('picker promotes two relay presets without modifying the registry; legacy i
   assert.deepEqual(pickerApps(registry,'',true).slice(-2).map(a=>a.id),['voapi','oneapi']);
   assert.deepEqual(registry.map(a=>a.id),before);
   assert.equal(isLegacyRelay({ ...official, login_mode:'relay' }),false);
+});
+
+test('credential batch parser splits one entry per line but keeps pretty JSON as one', () => {
+  assert.deepEqual(parseCredentialEntries('rt_a\n\n  rt_b  \r\nrt_c'), ['rt_a', 'rt_b', 'rt_c']);
+  assert.deepEqual(parseCredentialEntries('  rt_single  '), ['rt_single']);
+  assert.deepEqual(parseCredentialEntries(''), []);
+  const pretty = '{\n  "refresh_token": "rt_pretty",\n  "account_id": "acct_1"\n}';
+  assert.deepEqual(parseCredentialEntries(pretty), [pretty]);
+  assert.deepEqual(parseCredentialEntries('{"refresh_token":"rt_1"}\n{"refresh_token":"rt_2"}'), [
+    '{"refresh_token":"rt_1"}', '{"refresh_token":"rt_2"}',
+  ]);
+  assert.deepEqual(parseCredentialEntries('{"token":"a"}\nrt_two'), ['{"token":"a"}', 'rt_two']);
+  const brokenPretty = '{\n  "refresh_token": "rt_broken"';
+  assert.deepEqual(parseCredentialEntries(brokenPretty), [brokenPretty]);
+});
+test('credential batch button label includes only multi-entry count and names get suffixes', () => {
+  assert.equal(credentialButtonLabel('导入订阅账户', 0), '导入订阅账户');
+  assert.equal(credentialButtonLabel('导入订阅账户', 1), '导入订阅账户');
+  assert.equal(credentialButtonLabel('导入订阅账户', 3), '导入订阅账户（3）');
+  assert.equal(credentialButtonLabel('添加账户', 2), '添加账户（2）');
+  assert.equal(batchCredentialName('OpenAI', 1), 'OpenAI');
+  assert.equal(batchCredentialName('OpenAI', 2), 'OpenAI 2');
+  const long = 'x'.repeat(60);
+  const suffixed = batchCredentialName(long, 12);
+  assert.equal(suffixed.length, 60);
+  assert.ok(suffixed.endsWith(' 12'));
+  assert.equal(batchCredentialName('  ', 2), '');
 });

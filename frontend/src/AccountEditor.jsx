@@ -8,6 +8,7 @@ import { AppIcon, AppLabel } from './shared';
 import RelayKeyTags from './RelayKeyTags';
 import OpenAIOfficialFields from './OpenAIOfficialFields';
 import { canEnterOpenAIKey, isLegacyRelay, isOfficialOpenAI, officialAccountPayload, pickerApps } from './openaiAccount.mjs';
+import { batchCredentialName, credentialButtonLabel, parseCredentialEntries } from './credentialBatch.mjs';
 import { ProxySelect } from './proxyTags';
 import { api } from './api';
 
@@ -75,7 +76,7 @@ function ProxyField({ proxies = [], app, isNew = false }) {
   </Form.Item>;
 }
 
-function ManualFields({ app, account, proxies }) {
+function ManualFields({ app, account, proxies, credentialCount = 0 }) {
   return <>
     {!account && app.login_mode === 'manual' && (
       <Alert
@@ -98,6 +99,11 @@ function ManualFields({ app, account, proxies }) {
       <Input.TextArea autoSize={{ minRows: 3, maxRows: 6 }} autoComplete="off" spellCheck={false}
         placeholder={account ? '留空不修改' : app.credential_placeholder} />
     </Form.Item>
+    {!account && <Typography.Text type="secondary" style={{ display: 'block', marginTop: -12, marginBottom: 12 }}>
+      {credentialCount > 1
+        ? `已检测到 ${credentialCount} 个凭据，将按行依次导入并自动为账户名称追加序号。`
+        : '支持粘贴多行凭据，每行一个；检测到多条时将依次导入。'}
+    </Typography.Text>}
     {app.device_id && <Form.Item label="设备 ID" name="device_id"><Input placeholder="可选" /></Form.Item>}
     <ProxyField proxies={proxies} app={app} isNew={!account} />
     <Collapse size="small" items={[{
@@ -168,7 +174,7 @@ function defaultModeForApp(item) {
 }
 
 export default function AccountEditor({ apps, account, initialApp, proxies = [], isSuperadmin = false, onBack, onClose, onSaved }) {
-  const { message } = AntApp.useApp();
+  const { message, modal } = AntApp.useApp();
   const startingApp = apps.find((item) => item.id === (account?.app || (initialApp === 'all' ? apps[0]?.id : initialApp))) || apps[0];
   const [step, setStep] = useState(() => (account ? 'configure' : 'pick'));
   const [appId, setAppId] = useState(startingApp?.id);
@@ -202,6 +208,13 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   const manual = mode === 'manual' || manualOnly;
   const relayKey = relay && mode === 'relay-key';
   const selectedProxy = Form.useWatch('proxy_id', form);
+  const credentialValue = Form.useWatch('credential', form);
+  const credentialInputActive = !account && ((official && officialOauth && openaiOauthMode === 'import') || manual);
+  const credentialEntries = useMemo(
+    () => (credentialInputActive ? parseCredentialEntries(credentialValue) : []),
+    [credentialInputActive, credentialValue],
+  );
+  const credentialCount = credentialEntries.length;
   const needsProxy = !account && !session && (
     (!official && app?.region === '国际') || (officialOauth && proxies.length > 0)
   );
@@ -368,10 +381,90 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
     return () => { stopped = true; clearTimeout(timer); };
   }, [session?.id, session?.status]);
 
+  function showBatchFailures(title, failed) {
+    modal.warning({
+      title,
+      okText: '知道了',
+      content: (
+        <div>
+          {failed.map((item) => (
+            <div key={item.line}>第 {item.line} 行：{item.message}</div>
+          ))}
+        </div>
+      ),
+    });
+  }
+
+  async function importCredentialEntry(values, entry, name) {
+    const nextValues = { ...values, name, credential: entry };
+    if (official) {
+      const payloadValues = officialAllowed ? nextValues : { ...nextValues, dots_enabled: undefined };
+      const payload = officialAccountPayload(payloadValues, false, { kind: 'oauth' });
+      if (!officialAllowed && (!allowOfficialRename || payload.credential || Object.hasOwn(payload, 'proxy_id'))) {
+        throw new Error('当前管理入口不接收 ChatGPT 订阅凭据');
+      }
+      const result = await api('/api/accounts', { method: 'POST', body: payload });
+      return result.account;
+    }
+    if (manual) {
+      const result = await api('/api/accounts', { method: 'POST', body: manualPayload(nextValues, null, app) });
+      return result.account;
+    }
+    throw new Error('当前模式不支持批量导入');
+  }
+
+  async function submitCredentialBatch(values, entries) {
+    const baseName = String(values.name || '').trim();
+    if (!baseName) throw new Error('请输入账户名称');
+    const created = [];
+    const failed = [];
+    let nextName = 1;
+    for (let index = 0; index < entries.length; index += 1) {
+      let account = null;
+      let lastError = null;
+      for (let attempt = 0; attempt < 500; attempt += 1) {
+        const name = batchCredentialName(baseName, nextName);
+        try {
+          account = await importCredentialEntry(values, entries[index], name);
+          nextName += 1;
+          lastError = null;
+          break;
+        } catch (err) {
+          lastError = err;
+          if (err?.field === 'name' && /同名/.test(err.message || '')) {
+            nextName += 1;
+            continue;
+          }
+          break;
+        }
+      }
+      if (account) created.push(account);
+      else failed.push({ line: index + 1, message: lastError?.message || '导入失败' });
+    }
+    if (!created.length) {
+      const error = new Error(failed.length === 1 ? failed[0].message : `全部 ${failed.length} 个凭据导入失败`);
+      error.batchFailures = failed;
+      throw error;
+    }
+    finished.current = true;
+    savedRef.current(created[created.length - 1], false);
+    if (failed.length) {
+      showBatchFailures(`已依次导入 ${created.length} 个，失败 ${failed.length} 个`, failed);
+    } else {
+      message.success(`已依次导入 ${created.length} 个账户`);
+    }
+  }
+
   async function submit(values) {
     if (busy) return;
     setBusy(true);
     try {
+      const batchMode = !account && ((official && officialOauth && openaiOauthMode === 'import') || manual);
+      const entries = batchMode ? parseCredentialEntries(values.credential) : [];
+      if (entries.length > 1) {
+        await submitCredentialBatch(values, entries);
+        return;
+      }
       if (official) {
         if (officialOauth) {
           const callback = session?.status === 'pending' && session.mode === 'callback';
@@ -446,7 +539,9 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
         else setSession(login);
       }
     } catch (err) {
-      if (err.field && Object.hasOwn(values, err.field)) {
+      if (err.batchFailures) {
+        showBatchFailures(`有 ${err.batchFailures.length} 个凭据导入失败`, err.batchFailures);
+      } else if (err.field && Object.hasOwn(values, err.field)) {
         form.setFields([{ name: err.field, errors: [err.message] }]);
         requestAnimationFrame(() => form.scrollToField(err.field, { focus: true }));
       } else message.error(err.message);
@@ -477,10 +572,11 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   const canGoBack = (!account && (step === 'configure' || !!session)) || (Boolean(account) && Boolean(onBack));
   const waiting = session?.status === 'pending';
   const callbackSession = waiting && session.mode === 'callback';
-  const primary = callbackSession ? (officialOauth ? '完成授权' : '导入') :
+  const basePrimary = callbackSession ? (officialOauth ? '完成授权' : '导入') :
     account ? '保存' : official ? (officialOauth ? (openaiOauthMode === 'login' ? '一键登录' : '导入订阅账户') : '添加官方账户') :
       manual ? '添加账户' : relayKey ? '验证并添加' : relay ? '登录并导入' :
         session?.status === 'error' ? '重试' : session ? '导入' : '一键登录';
+  const primary = credentialButtonLabel(basePrimary, credentialCount);
 
   const modalTitle = canGoBack ? (
     <Flex align="center" gap={8}>
@@ -583,7 +679,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
             allowed={officialAllowed} canRename={allowOfficialRename} browserSecure={secureBrowser} validateKey={rule(keyError)}
             kind={openaiKind} onKindChange={changeOpenAIKind}
             oauthMode={openaiOauthMode} onOauthModeChange={changeOpenAIOauthMode}
-            account={account} proxies={proxies} session={session}
+            account={account} proxies={proxies} session={session} credentialCount={credentialCount}
             onStartOAuth={startOfficialOAuth} oauthStarting={busy} /> : session ? waiting ? <>
             <Flex vertical align="center" gap={12} className="authorization">
               <Image preview={false} src={`/api/login/${session.id}/qr.svg`} alt="授权二维码" width={180} height={180} />
@@ -625,7 +721,7 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
                 />
                 <ProxyField proxies={proxies} app={app} isNew />
               </Flex>
-            ) : manual ? <ManualFields app={app} account={account} proxies={proxies} /> :
+            ) : manual ? <ManualFields app={app} account={account} proxies={proxies} credentialCount={credentialCount} /> :
               relay ? (relayKey ? <RelayKeyFields app={app} account={account} proxies={proxies} /> : <RelayFields app={app} proxies={proxies} />) : null}
           </>}
         </Form>
