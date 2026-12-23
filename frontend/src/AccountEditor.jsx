@@ -176,7 +176,7 @@ function defaultModeForApp(item) {
   return 'login';
 }
 
-export default function AccountEditor({ apps, account, initialApp, proxies = [], isSuperadmin = false, onBack, onClose, onSaved }) {
+export default function AccountEditor({ apps, account, initialApp, proxies = [], onBack, onClose, onSaved }) {
   const { message, modal } = AntApp.useApp();
   const startingApp = apps.find((item) => item.id === (account?.app || (initialApp === 'all' ? apps[0]?.id : initialApp))) || apps[0];
   const [step, setStep] = useState(() => (account ? 'configure' : 'pick'));
@@ -203,8 +203,8 @@ export default function AccountEditor({ apps, account, initialApp, proxies = [],
   const official = isOfficialOpenAI(app);
   const officialOauth = official && openaiKind === 'oauth';
   const secureBrowser = typeof window !== 'undefined' && window.location.protocol === 'https:' && window.isSecureContext === true;
-  const officialAllowed = isSuperadmin && canEnterOpenAIKey(app, typeof window === 'undefined' ? null : window);
-  const allowOfficialRename = Boolean(account && isSuperadmin);
+  const officialAllowed = canEnterOpenAIKey(app, typeof window === 'undefined' ? null : window);
+  const allowOfficialRename = Boolean(account);
   const relay = !official && app?.login_mode === 'relay';
   const manualOnly = app?.login_mode === 'manual';
   const oauth = app?.login_mode === 'qr' || app?.login_mode === 'callback';

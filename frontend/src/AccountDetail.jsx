@@ -219,7 +219,7 @@ export default function AccountDetail(props) {
           disabled={stream?.kind === 'checkin' || (app.login_mode === 'relay' && !account.key_bound)}>
           {app.chat_supported === false ? '探测状态' : (stream?.kind === 'test' ? '查看测试' : '测试连接')}
         </Button>}
-        {canExecute && account.app !== 'openai' && account.checkin_supported !== false && <Button type="primary" icon={<CheckCircleOutlined aria-hidden />} onClick={() => onRun(account, 'checkin')}
+        {canExecute && account.checkin_supported !== false && <Button type="primary" icon={<CheckCircleOutlined aria-hidden />} onClick={() => onRun(account, 'checkin')}
           loading={stream?.kind === 'checkin'} disabled={stream?.kind === 'test'}>签到</Button>}
       </> : <Button onClick={onClose}>关闭</Button>}
     </Flex>}>

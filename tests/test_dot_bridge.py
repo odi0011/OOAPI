@@ -110,18 +110,31 @@ class DotBase(unittest.TestCase):
 
 
 class DotAccountAPI(DotBase):
-    def test_enable_is_superadmin_https_gated_and_token_never_listed(self):
+    def test_enable_is_https_gated_by_permission_and_token_never_listed(self):
         account = self.create_account(dots=False)
         aid = account["id"]
         self.assertFalse(self.connection(aid)["enabled"])
 
-        # Plain HTTP and non-superadmin cannot toggle Dots.
+        # Plain HTTP and missing account permission cannot toggle Dots.
         denied = self.plain.patch(f"/api/accounts/{aid}", json={"dots_enabled": True})
         self.assertEqual(denied.status_code, 403)
         normal = {"id": 11, "username": "viewer", "role": "viewer", "permissions": []}
         with patch.dict(main.app.dependency_overrides, {auth.get_current_user: lambda: normal}):
             response = self.secure.patch(f"/api/accounts/{aid}", json={"dots_enabled": True})
         self.assertEqual(response.status_code, 403)
+        editor = {"id": 12, "username": "editor", "role": "viewer",
+                  "permissions": ["accounts:read", "accounts:update"]}
+        with patch.dict(main.app.dependency_overrides, {auth.get_current_user: lambda: editor}):
+            response = self.secure.patch(f"/api/accounts/{aid}", json={"dots_enabled": True})
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("ChatGPT 订阅", response.text)
+            subscription = self.create_account(dots=True)
+            sub_id = subscription["id"]
+            self.assertEqual(self.secure.patch(f"/api/accounts/{sub_id}", json={"dots_enabled": False}).status_code, 200)
+            enabled = self.secure.patch(f"/api/accounts/{sub_id}", json={"dots_enabled": True})
+            self.assertEqual(enabled.status_code, 200, enabled.text)
+            self.assertTrue(enabled.json()["account"]["profile"].get("dots_enabled"))
+            self.assertIn("/dot/mcp/", self.secure.get(f"/api/accounts/{sub_id}/dot").json()["mcp_url"])
         # Non-OpenAI account creation rejects the Dot option before any upstream call.
         other = self.secure.post("/api/accounts", json={
             "app": "newapi", "name": "Relay", "base_url": "https://relay.example.test",
@@ -147,7 +160,7 @@ class DotAccountAPI(DotBase):
         self.assertNotIn(token, json.dumps(overview, ensure_ascii=False))
         detail = self.secure.get(f"/api/accounts/{aid}").json()
         self.assertNotIn(token, json.dumps(detail, ensure_ascii=False))
-        # Connection URL requires the trusted HTTPS superadmin entry.
+        # Connection URL requires the trusted HTTPS entry.
         self.assertEqual(self.plain.get(f"/api/accounts/{aid}/dot").status_code, 403)
         with db.db() as conn:
             row = conn.execute("SELECT token_enc, token_hash FROM dot_connectors WHERE account_id=?", (aid,)).fetchone()

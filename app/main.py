@@ -494,10 +494,9 @@ CHAT_SUPPORTED_APPS: set[str] = {
 }
 
 
-def _official_entry_enabled(request: Request | None, user: dict[str, Any] | None) -> bool:
+def _official_entry_enabled(request: Request | None, user: dict[str, Any] | None = None) -> bool:
     # Use the server-resolved scheme, never parse a client-supplied forwarding header here.
-    return bool(request and user and user.get("role") == "superadmin"
-                and request.scope.get("scheme") == "https" and db.official_keys_enabled())
+    return bool(request and request.scope.get("scheme") == "https" and db.official_keys_enabled())
 
 
 def _apps_meta(request: Request | None = None, user: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -535,8 +534,6 @@ def _mask_account(account, user):
 
 def _overview(user: dict[str, Any] | None = None, request: Request | None = None) -> dict[str, Any]:
     accounts = db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"), applicant=user and user["id"])
-    if not user or user.get("role") != "superadmin":
-        accounts = [account for account in accounts if account["app"] != db.OPENAI_APP]
     settings = db.load_settings()
     today = db.today_str()
     usage_today = gateway_db.account_usage_today(today)
@@ -649,13 +646,9 @@ def resume_model(account_id: int, body: dict = Body(...), user=Depends(auth.get_
 def _account_access(account_id: int, user=Depends(auth.get_current_user)):
     if user["role"] != "superadmin":
         with db.db() as conn:
-            row = conn.execute("SELECT app, pending_by FROM accounts WHERE id=?", (account_id,)).fetchone()
+            row = conn.execute("SELECT pending_by FROM accounts WHERE id=?", (account_id,)).fetchone()
             if row and row["pending_by"] is not None:
                 raise HTTPException(404, "账户不存在")
-            if row and row["app"] == db.OPENAI_APP:
-                # Gateway group permissions, billing and quotas apply at /v1. Non-admins
-                # must not be able to call this managed upstream through diagnostics.
-                raise HTTPException(403, "官方上游账户只允许超管管理")
 
 
 @app.get("/api/accounts/{account_id}", dependencies=[Depends(_account_access)])
@@ -793,10 +786,8 @@ def _dot_http_error(exc: dot_bridge.DotError) -> HTTPException:
 def api_account_dot(
     account_id: int,
     request: Request,
-    _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
+    _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
 ) -> Response:
-    if _user.get("role") != "superadmin":
-        raise HTTPException(403, "仅超管可管理 Dot 连接")
     account = db.get_account(account_id)
     if account is None:
         raise HTTPException(404, "账户不存在")
@@ -806,7 +797,7 @@ def api_account_dot(
         return JSONResponse({"enabled": False, "model": dot_bridge.MODEL},
                             headers={"Cache-Control": "no-store, private"})
     if not _official_entry_enabled(request, _user):
-        raise HTTPException(403, "请通过可信 HTTPS 超管入口查看 Dot 接入信息")
+        raise HTTPException(403, "请通过可信 HTTPS 管理入口查看 Dot 接入信息")
     try:
         payload = _dot_connection_payload(request, account_id)
     except dot_bridge.DotError as exc:
@@ -820,8 +811,6 @@ def api_rotate_account_dot(
     request: Request,
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:update")),
 ) -> Response:
-    if _user.get("role") != "superadmin":
-        raise HTTPException(403, "仅超管可管理 Dot 连接")
     account = db.get_account(account_id)
     if account is None:
         raise HTTPException(404, "账户不存在")
@@ -830,7 +819,7 @@ def api_rotate_account_dot(
     if not dot_bridge.is_enabled(account_id):
         raise HTTPException(400, "请先启用该账户的 Dot 模型")
     if not _official_entry_enabled(request, _user):
-        raise HTTPException(403, "请通过可信 HTTPS 超管入口管理 Dot 接入地址")
+        raise HTTPException(403, "请通过可信 HTTPS 管理入口管理 Dot 接入地址")
     try:
         dot_bridge.rotate(account_id)
         chat.invalidate_models(account_id)
@@ -951,8 +940,6 @@ class ImageProbe(BaseModel):
 def api_image_probe(account_id: int, body: ImageProbe,
                     _user=Depends(auth.require_permission("accounts:execute"))):
     from . import openai_provider as provider
-    if _user.get("role") != "superadmin":
-        raise HTTPException(403, "仅超管可测试官方生图")
     account = db.get_account_secret(account_id)
     if not account:
         raise HTTPException(404, "账户不存在")
@@ -1200,8 +1187,6 @@ def _official_account_input(
     *,
     allow_credential: bool = False,
 ) -> None:
-    if user.get("role") != "superadmin":
-        raise HTTPException(403, "仅超管可管理官方 OpenAI 账户")
     for field in ("base_url", "device_id", "extra_headers", "proxy_mode", "proxy_url"):
         if getattr(body, field, None) is not None:
             raise _input_error("官方 OpenAI 接入地址固定且不可覆盖请求参数", field)
@@ -1350,7 +1335,7 @@ def api_update_account(
         old_dots = bool(old_profile.get("dots_enabled"))
         if bool(body.dots_enabled) != old_dots:
             if not _official_entry_enabled(request, _user):
-                raise HTTPException(403, "请通过可信 HTTPS 超管入口配置 Dot 模型")
+                raise HTTPException(403, "请通过可信 HTTPS 管理入口配置 Dot 模型")
             dots_change = bool(body.dots_enabled)
     if app_id == db.OPENAI_APP:
         old_is_oauth = (old_credential.get("auth_mode") == "chatgpt_oauth"
@@ -1670,9 +1655,7 @@ def api_run_all(
 ) -> dict[str, Any]:
     if body.kind not in ("test", "checkin"):
         raise HTTPException(status_code=400, detail="任务类型只能是 test 或 checkin")
-    ids = db.all_account_ids(exclude_managed_official=(
-        body.kind != "test" or _user.get("role") != "superadmin"
-    ))
+    ids = db.all_account_ids()
     if body.kind == "checkin":
         checkable: list[int] = []
         for aid in ids:
@@ -2103,8 +2086,7 @@ def api_pricing_adapters(
     _user: dict[str, Any] = Depends(auth.require_permission('settings:manage')),
 ) -> dict[str, Any]:
     all_accounts = db.list_accounts()
-    accounts = [{k: a[k] for k in ('id', 'name', 'app')} for a in all_accounts
-                if a['app'] != db.OPENAI_APP or (_user.get("role") == "superadmin" and db.official_keys_enabled())]
+    accounts = [{k: a[k] for k in ('id', 'name', 'app')} for a in all_accounts]
     if refresh and accounts:
         from concurrent.futures import ThreadPoolExecutor
 

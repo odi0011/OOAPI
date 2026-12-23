@@ -335,6 +335,21 @@ class ConsoleTest(unittest.TestCase):
         viewer = {"role": "viewer", "id": self.uid, "permissions": ["accounts:read"]}
         visible = next(item for item in main._overview(viewer)["accounts"] if item["id"] == self.aid)
         self.assertEqual(visible["total_usage"], {"calls": 2, "tokens": 24})
+        class Vault:
+            def encrypt(self, raw): return b"vault-fixture"
+        with patch.object(db, "official_keys_enabled", return_value=True), \
+             patch.object(db, "_official_vault", return_value=Vault()):
+            official_id = db.create_account(db.OPENAI_APP, "Official fixture",
+                {"auth_mode": "chatgpt_oauth", "access_token": "at-fixture", "account_id": "acct-fixture",
+                 "email": "hidden@example.test", "plan_type": "free"},
+                {"official_auth_mode": "chatgpt_oauth", "plan_type": "free", "email": "hidden@example.test"})
+        viewer_cards = {item["id"]: item for item in main._overview(viewer)["accounts"]}
+        official = viewer_cards[official_id]
+        self.assertEqual(official["name"], f"账户 #{official_id}")
+        self.assertNotIn("email", official["profile"])
+        self.assertNotIn("credential", official)
+        self.assertEqual(official["total_usage"], {"calls": 0, "tokens": 0})
+        self.assertIsNone(main._account_access(official_id, viewer))
 
     def test_card_visibility_is_not_gateway_access(self):
         viewer = {"role":"viewer","id":self.uid,"permissions":["accounts:read"]}

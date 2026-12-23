@@ -1228,8 +1228,11 @@ def _store_openai_subscription(
     credential: dict[str, Any], profile: dict[str, Any], *, session: dict[str, Any]
 ) -> tuple[dict[str, Any], bool]:
     app = db.OPENAI_APP
+    pending_applicant = applicant.get()
     target_id = session.get("account_id")
     if target_id:
+        if pending_applicant:
+            raise LoginError("账户已存在或正在审核", status_code=409)
         existing = db.get_account_secret(int(target_id))
         if not existing or existing["app"] != app:
             raise LoginError("要更新的 OpenAI 订阅账户不存在", status_code=404)
@@ -1256,6 +1259,8 @@ def _store_openai_subscription(
             saved = account.get("profile") or {}
             if (account["app"] == app and saved.get("official_auth_mode") == "chatgpt_oauth"
                     and str(saved.get("uid") or "") == uid):
+                if pending_applicant or account.get("pending"):
+                    raise LoginError("账户已存在或正在审核", status_code=409)
                 merged = {**saved, **profile}
                 db.update_account(account["id"], credential=credential, profile=merged)
                 if session.get("dots_enabled") is True and not saved.get("dots_enabled"):
@@ -1273,11 +1278,11 @@ def _store_openai_subscription(
         suffix = f" {index}"
         name = base[: 60 - len(suffix)] + suffix
         index += 1
-    enable_dots = session.get("dots_enabled") is True
+    enable_dots = session.get("dots_enabled") is True and not pending_applicant
     create_profile = {**profile, "dots_enabled": True} if enable_dots else profile
     import sqlite3
     try:
-        account_id = db.create_account(app, name, credential, create_profile)
+        account_id = db.create_account(app, name, credential, create_profile, applicant=pending_applicant)
     except sqlite3.IntegrityError:
         raise LoginError("已有同名 OpenAI 账户，请修改账户名称", status_code=409) from None
     if enable_dots:

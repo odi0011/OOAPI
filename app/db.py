@@ -1525,10 +1525,9 @@ def recent_runs(account_ids: list[int], limit: int = 60) -> dict[int, list[dict[
         )][::-1] for aid in account_ids}
 
 
-def all_account_ids(*, exclude_managed_official: bool = False) -> list[int]:
+def all_account_ids() -> list[int]:
     with db() as conn:
-        rows = conn.execute("SELECT id FROM accounts WHERE pending_by IS NULL AND (NOT ? OR app != ?) ORDER BY id ASC",
-                            (exclude_managed_official, OPENAI_APP)).fetchall()
+        rows = conn.execute("SELECT id FROM accounts WHERE pending_by IS NULL ORDER BY id ASC").fetchall()
         return [int(row["id"]) for row in rows]
 
 

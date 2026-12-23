@@ -38,8 +38,8 @@ export default function OpenAIOfficialFields({
 
   const sessionError = failed ? <Alert type="error" showIcon message={session.message || '授权失败，请重新发起'} /> : null;
 
-  const gateWarning = !allowed && <Alert type="warning" showIcon message={browserSecure ? '此处未开放官方 OpenAI 凭据录入' : '请通过 HTTPS 管理入口添加或更换凭据'}
-    description={browserSecure ? '仅限超管在已启用官方接入的受信入口操作。' : '当前页面不接收 OpenAI 密钥或订阅令牌。'} />;
+  const gateWarning = !allowed && <Alert type="warning" showIcon message={browserSecure ? '当前入口未开放官方 OpenAI 凭据录入' : '请通过 HTTPS 管理入口添加或更换凭据'}
+    description={browserSecure ? '请通过已启用官方接入的受信 HTTPS 入口操作。' : '当前页面不接收 OpenAI 密钥或订阅令牌。'} />;
 
   const dotField = allowed && <>
     <Form.Item name="dots_enabled" valuePropName="checked" label="Dot 模型">

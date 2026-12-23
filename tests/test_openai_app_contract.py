@@ -61,6 +61,10 @@ class OfficialAccountAPI(unittest.TestCase):
         for relay in ("sub2api", "newapi", "oneapi"):
             self.assertIn(relay, rows)
         self.assertIs(self.metadata(self.plain)["openai"]["credential_entry_enabled"], False)
+        viewer = {"id": 11, "username": "fixture-viewer", "role": "viewer",
+                  "permissions": ["accounts:read"]}
+        with patch.dict(main.app.dependency_overrides, {auth.get_current_user: lambda: viewer}):
+            self.assertIs(self.metadata(self.secure)["openai"]["credential_entry_enabled"], True)
 
     def test_official_account_uses_the_bundled_openai_logo(self):
         icon = self.metadata(self.secure)["openai"]["icon"]
@@ -160,12 +164,19 @@ class OfficialAccountAPI(unittest.TestCase):
         self.assertEqual(gateway_db.get_group(gid)["members"], before)
         self.assertEqual(before[0]["model_routes"], {"shown-model": "native-fixture"})
 
-    def test_non_admin_cannot_store_official_key(self):
+    def test_viewer_can_submit_official_key_for_review_like_other_apps(self):
         self.user.update(role="viewer", permissions=["accounts:read"])
         result = self.create()
-        self.assertEqual(result.status_code, 403)
+        self.assertEqual(result.status_code, 200, result.text)
         self.assertNotIn(KEY_A, result.text)
-        self.assertEqual(db.list_accounts(applicant=self.user["id"]), [])
+        submitted = db.list_accounts(applicant=self.user["id"])
+        self.assertEqual(len(submitted), 1)
+        self.assertTrue(submitted[0]["pending"])
+        self.assertEqual(db.get_account_secret(submitted[0]["id"])["credential"]["api_key"], KEY_A)
+        self.user.update(permissions=[])
+        denied = self.create()
+        self.assertEqual(denied.status_code, 403)
+        self.assertNotIn(KEY_A, denied.text)
 
 
 class OfficialCatalogue(unittest.TestCase):
