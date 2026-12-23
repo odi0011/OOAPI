@@ -590,6 +590,16 @@ def _wait_chatgpt_ready(cdp: _CDP, timeout: float = 45.0) -> None:
     cdp.wait_for(ready, timeout, "ChatGPT 首页")
 
 
+def _visible(cdp: _CDP, selector: str) -> bool:
+    js = """(() => { const el=document.querySelector(%s); if(!el) return false;
+      const r=el.getBoundingClientRect(), s=getComputedStyle(el);
+      return r.width>0 && r.height>0 && s.visibility!=='hidden' && s.display!=='none'; })()""" % json.dumps(selector)
+    try:
+        return bool(cdp.evaluate(js))
+    except BrowserAuthError:
+        return False
+
+
 def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str) -> None:
     if not email or not password:
         raise BrowserAuthError("账户缺少邮箱或密码，无法自动重新登录", status_code=400, code="browser_login_unavailable")
@@ -606,39 +616,45 @@ def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str)
                 break
     if not clicked:
         raise BrowserAuthError("ChatGPT 登录入口未出现登录按钮", status_code=502, code="browser_login_failed")
-    cdp.wait_for(lambda: cdp.host_path()[0] == "auth.openai.com", 25, "OpenAI 授权页")
-    _wait_auth_ready(cdp, 45)
-    if not cdp.wait_selector("input[type=email]", 20):
-        raise BrowserAuthError("ChatGPT 登录入口未出现邮箱输入框", status_code=502, code="browser_login_failed")
-    if not cdp.fill("input[type=email]", email):
-        raise BrowserAuthError("无法填写 ChatGPT 登录邮箱", status_code=502, code="browser_login_failed")
-    cdp.press_enter()
-    if not cdp.wait_selector("input[type=password]", 20):
-        if cdp.has_text_button(r"Continue with password"):
-            cdp.click_text(r"Continue with password")
-        if not cdp.wait_selector("input[type=password]", 20):
-            body = cdp.body_text(600).lower()
-            if "inbox" in body or "email" in body and "code" in body:
-                raise BrowserAuthError("ChatGPT 登录要求邮箱验证码，当前凭据仅支持 TOTP 验证",
-                                       status_code=400, code="browser_login_unavailable")
-            raise BrowserAuthError("ChatGPT 登录未出现密码输入页", status_code=502, code="browser_login_failed")
-    if not cdp.fill("input[type=password]", password):
-        raise BrowserAuthError("无法填写 ChatGPT 登录密码", status_code=502, code="browser_login_failed")
-    cdp.press_enter()
+
+    # Newer ChatGPT landing pages show an inline email dialog on chatgpt.com
+    # before handing off to auth.openai.com; older flows navigate directly.
+    email_submitted = False
+
+    def login_entry_ready() -> bool:
+        host, _ = cdp.host_path()
+        if host == "auth.openai.com":
+            return True
+        if _visible(cdp, "input[type=email]"):
+            return True
+        return False
+
+    cdp.wait_for(login_entry_ready, 30, "ChatGPT 登录页")
+    if _visible(cdp, "input[type=email]") and not _visible(cdp, "input[type=password]"):
+        if not cdp.fill("input[type=email]", email):
+            raise BrowserAuthError("无法填写 ChatGPT 登录邮箱", status_code=502, code="browser_login_failed")
+        cdp.press_enter()
+        email_submitted = True
 
     login_error: list[BrowserAuthError] = []
 
-    def next_step() -> bool:
+    def password_step_ready() -> bool:
         host, path = cdp.host_path()
         if host == "chatgpt.com" and _has_session_cookie(cdp):
             return True
-        if cdp.wait_selector("input[name=code]", 0.01):
+        if _visible(cdp, "input[type=password]"):
             return True
-        body = cdp.body_text(500).lower()
-        if any(text in body for text in ("incorrect password", "wrong password", "invalid password")):
-            login_error.append(BrowserAuthError("ChatGPT 登录密码无效", status_code=401, code="browser_login_failed"))
+        if _visible(cdp, "input[name=code]"):
             return True
-        if "check your inbox" in body or ("email" in body and "verification code" in body and "authenticator" not in body):
+        if cdp.has_text_button(r"Continue with password"):
+            cdp.click_text(r"Continue with password")
+            return False
+        body = cdp.body_text(700).lower()
+        if any(text in body for text in ("incorrect email", "invalid email", "account not found", "no account found")):
+            login_error.append(BrowserAuthError("ChatGPT 登录邮箱无效", status_code=401, code="browser_login_failed"))
+            return True
+        if ("check your inbox" in body or ("verification code" in body and "authenticator" not in body)
+                and not email_submitted):
             login_error.append(BrowserAuthError(
                 "ChatGPT 登录要求邮箱验证码，当前凭据仅支持 TOTP 验证",
                 status_code=400, code="browser_login_unavailable",
@@ -646,9 +662,44 @@ def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str)
             return True
         return False
 
-    cdp.wait_for(next_step, 35, "ChatGPT 登录下一步")
+    cdp.wait_for(password_step_ready, 45, "OpenAI 登录密码页")
     if login_error:
         raise login_error[0]
+    if cdp.host_path()[0] == "chatgpt.com" and _has_session_cookie(cdp):
+        return
+    if not _visible(cdp, "input[name=code]"):
+        if not cdp.wait_selector("input[type=password]", 10):
+            if cdp.has_text_button(r"Continue with password"):
+                cdp.click_text(r"Continue with password")
+            if not cdp.wait_selector("input[type=password]", 20):
+                raise BrowserAuthError("ChatGPT 登录未出现密码输入页", status_code=502, code="browser_login_failed")
+        if not cdp.fill("input[type=password]", password):
+            raise BrowserAuthError("无法填写 ChatGPT 登录密码", status_code=502, code="browser_login_failed")
+        cdp.press_enter()
+
+    mfa_error: list[BrowserAuthError] = []
+
+    def next_step() -> bool:
+        host, path = cdp.host_path()
+        if host == "chatgpt.com" and _has_session_cookie(cdp):
+            return True
+        if _visible(cdp, "input[name=code]"):
+            return True
+        body = cdp.body_text(500).lower()
+        if any(text in body for text in ("incorrect password", "wrong password", "invalid password")):
+            mfa_error.append(BrowserAuthError("ChatGPT 登录密码无效", status_code=401, code="browser_login_failed"))
+            return True
+        if "check your inbox" in body or ("verification code" in body and "authenticator" not in body):
+            mfa_error.append(BrowserAuthError(
+                "ChatGPT 登录要求邮箱验证码，当前凭据仅支持 TOTP 验证",
+                status_code=400, code="browser_login_unavailable",
+            ))
+            return True
+        return False
+
+    cdp.wait_for(next_step, 40, "ChatGPT 登录下一步")
+    if mfa_error:
+        raise mfa_error[0]
     if cdp.host_path()[0] == "chatgpt.com" and _has_session_cookie(cdp):
         return
     host, path = cdp.host_path()
