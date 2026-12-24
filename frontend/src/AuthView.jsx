@@ -3,6 +3,7 @@ import { Alert, App as AntApp, Button, Flex, Form, Input, Modal } from 'antd';
 import { LockOutlined, MailOutlined, SafetyCertificateOutlined, UserOutlined } from '@ant-design/icons';
 import { api } from './api';
 import AvatarPicker from './AvatarPicker';
+import AuthLogoParticles from './AuthLogoParticles';
 
 export function GitHubMark({ size = 16 }) {
   return (
@@ -202,9 +203,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
       <div className={`auth-shell${isRegister ? ' is-register' : ''}`}>
         <div className="auth-card">
           <div className="auth-head">
-            <span className="auth-logo-badge" aria-hidden="true">
-              <img src="/static/icons/odai-logo.png" alt="" />
-            </span>
+            <AuthLogoParticles size={isRegister ? 38 : 44} triggerKey={mode} />
             <h2>{isRegister ? '创建 ODAI 账号' : '登录 ODAI'}</h2>
             <p>
               {isRegister

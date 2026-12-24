@@ -1626,15 +1626,28 @@ button.spec-chip:hover { border-color:#93b4f5; color:#1d4ed8; }
 }
 .auth-head {
   display:flex; flex-direction:column; align-items:center; text-align:center;
-  margin-bottom:22px;
+  margin-bottom:20px;
 }
-.auth-logo-badge {
-  width:38px; height:38px; border-radius:11px; margin-bottom:14px;
-  display:inline-flex; align-items:center; justify-content:center;
-  background:#fff; border:1px solid rgba(15,23,42,.08);
-  box-shadow:0 2px 8px -2px rgba(15,23,42,.1);
+.auth-logo-stage {
+  position:relative; display:inline-flex; align-items:center; justify-content:center;
+  margin:0 0 10px; padding:0; border:0; background:transparent; cursor:pointer;
+  overflow:visible; -webkit-tap-highlight-color:transparent;
 }
-.auth-logo-badge img { width:24px; height:24px; object-fit:contain; display:block; }
+.auth-logo-stage:focus-visible { outline:2px solid #315fde; outline-offset:4px; border-radius:999px; }
+.auth-logo-core {
+  position:relative; z-index:1; display:inline-flex; align-items:center; justify-content:center;
+  border-radius:999px; will-change:transform, opacity;
+  filter:drop-shadow(0 6px 14px rgba(15,23,42,.14));
+  transition:filter .2s ease;
+}
+.auth-logo-stage:hover .auth-logo-core {
+  filter:drop-shadow(0 8px 18px rgba(49,95,222,.24));
+}
+.auth-logo-core svg { display:block; }
+.auth-logo-canvas {
+  position:absolute; left:50%; top:50%; transform:translate(-50%,-50%);
+  z-index:2; pointer-events:none; display:block;
+}
 .auth-head h2 {
   margin:0; font-size:19px; font-weight:700; letter-spacing:-.025em; color:#0f172a; line-height:1.3;
 }
@@ -1705,8 +1718,8 @@ button.spec-chip:hover { border-color:#93b4f5; color:#1d4ed8; }
 .auth-avatar-item .avatar-picker-grid { display:flex; flex-wrap:wrap; gap:8px; justify-content:space-between; }
 .auth-avatar-item .avatar-picker-img { width:42px!important; height:42px!important; }
 .auth-shell.is-register .auth-card { padding:22px 28px 20px; }
-.auth-shell.is-register .auth-head { margin-bottom:14px; }
-.auth-shell.is-register .auth-logo-badge { width:34px; height:34px; margin-bottom:10px; }
+.auth-shell.is-register .auth-head { margin-bottom:12px; }
+.auth-shell.is-register .auth-logo-stage { margin:0 0 6px; }
 .auth-shell.is-register .auth-divider { margin:12px 0; }
 .auth-shell.is-register .auth-form .ant-form-item { margin-bottom:10px; }
 .auth-shell.is-register .auth-tray { padding:12px 24px; }
