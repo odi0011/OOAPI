@@ -13,7 +13,6 @@ class Routing(unittest.TestCase):
                       for i,app,weight in [(1,'trae',3),(2,'newapi',1)]]
         self.enterContext(patch.object(db,'load_settings',return_value={'gateway':{'max_failover_attempts':1}}))
         self.enterContext(patch.object(gateway_db,'get_group',return_value=dict(enabled=True,strategy='lowest_latency',members=self.members)))
-        self.enterContext(patch.object(platform_db,'list_group_unified_prices',return_value={}))
         self.enterContext(patch.object(pricing,'_account_cached_models_map',return_value={}))
 
     def first(self,scope=None,**kw):
@@ -25,8 +24,7 @@ class Routing(unittest.TestCase):
                    (2,"model","original"):dict(ms=2000,hit=.97,success=1,n=100)}
         with (patch.object(route_modes,"samples",return_value=samples),
               patch.object(pricing,"resolve_model_price",return_value={}),
-              patch.object(platform_db,"list_account_billings",return_value={}),
-              patch.object(pricing,"compute_account_model_pricing",side_effect=lambda aid,*a,**k:dict(composite_sale=aid))):
+              ):
             for mode, aid in (("cache",2),("speed",1),("price",1),("stable",2),("balanced",2)):
                 self.assertEqual(self.first(key_prefs={"model":mode}),aid)
             self.members[1]["_holds"]={"original":dict(reason="冷却",until=9999999999)}
@@ -102,11 +100,9 @@ class Routing(unittest.TestCase):
 
     def test_smart_does_not_rank_by_provider_category(self):
         self.members[0]['app'] = 'workbuddy'
-        with patch.object(platform_db,'list_account_billings',return_value={}), patch.object(
-            pricing,'compute_account_model_pricing',return_value={'composite_sale':1}):
-            self.assertEqual(self.first(strategy='smart'),1)
-            self.h.deny_channel(1,self.scope)
-            self.assertEqual(self.first(strategy='smart'),2)
+        self.assertEqual(self.first(strategy='smart'),1)
+        self.h.deny_channel(1,self.scope)
+        self.assertEqual(self.first(strategy='smart'),2)
 
     def test_context_and_affinity(self):
         def meta(m):
@@ -197,7 +193,6 @@ class Routing(unittest.TestCase):
         scope = ('openai', True, 'deepseek-flash', False)
         with (patch.object(chat, '_models_cache', cache),
               patch.object(pricing, '_account_cached_models_map', side_effect=lambda aid: {m['id']: m for m in cache[aid][1]}),
-              patch.object(platform_db, 'list_account_billings', return_value={}),
               patch.object(db, 'load_settings', return_value={'gateway': {'max_failover_attempts': 2}})):
             cands = router.select_candidates(1, model='deepseek-flash', strategy='smart', scope=scope)
             self.assertEqual(

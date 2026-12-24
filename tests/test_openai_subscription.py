@@ -72,14 +72,8 @@ class SyncChunks(httpx.SyncByteStream):
 
 class SubscriptionAPI(unittest.TestCase):
     def test_image_billing(self):
-        from app.pricing import image_quote
-        cfg = platform_db.save_account_billing(db.create_account("workbuddy","test",{},{}), {"image_mode":"per_call","image_per_call":0.02})
-        self.assertEqual(image_quote(cfg,"auto",{})["amount_od"], 0.02)
-        with self.assertRaises(ValueError):
-            platform_db.normalize_account_billing({"image_mode":"per_call","image_per_call":-1})
-        self.assertIsNone(image_quote({}, "auto", {})["amount_od"])
-        usage = dict(input_tokens=100, cached_tokens=20, output_tokens=1000)
-        self.assertEqual(image_quote({}, "gpt-image-2.6-flare", usage)["amount_od"], 0.030425)
+        from app.pricing import tariff
+        self.assertEqual(tariff("gpt-image-2", .5, image=True)["unit_price_od"],.025)
 
     def test_random_prompts(self):
         saved = db.save_settings({"chat_prompts":["one","two"],"image_prompts":["a","b"]})
@@ -1092,9 +1086,6 @@ class SubscriptionGateway(unittest.TestCase):
             return self.client.post("/v1/images/generations",headers=headers,json=dict(model=mid,prompt="test"))
         with patch.object(chat,"_official_proxy",return_value="http://localhost:1234"), patch.object(openai_provider,"generate_test_image",return_value=sample) as gen:
             self.assertEqual(call("gpt-image-1").status_code,403)
-            self.assertEqual(call().status_code,503)
-            gen.assert_not_called()
-            platform_db.save_account_billing(aid,dict(image_mode="per_call",image_per_call=.05))
             result=call()
             self.assertEqual(result.status_code,200,result.text)
             self.assertEqual(result.json()["data"][0]["b64_json"],sample)
@@ -1105,8 +1096,8 @@ class SubscriptionGateway(unittest.TestCase):
         wallet,holds,logs=self.snapshot()
         self.assertEqual(logs[-1]["status_code"],403)
         self.assertEqual((wallet,holds),(.95,0))
-        self.assertEqual([l["cost_od"] for l in logs],[0,.05,0])
-        self.assertEqual(logs[1]["protocol"],"openai_images")
+        self.assertEqual([l["cost_od"] for l in logs],[.05,0])
+        self.assertEqual(logs[0]["protocol"],"openai_images")
 
     def test_scheduled_and_batch_tests(self):
         from app import service
@@ -1191,7 +1182,6 @@ class SubscriptionGateway(unittest.TestCase):
         from app import key_test
         created = self.client.post("/api/accounts", json={"app":"openai","name":"effort","credential":access_token(offset=7200)})
         aid = created.json()["account"]["id"]
-        platform_db.save_account_billing(aid, {"mode":"standard","sale_markup_pct":0.0})
         gateway_db.upsert_model_price_override("gpt-5.4", {"input_per_m":10.0,"output_per_m":20.0,"cache_read_per_m":2.0})
         self.client.get(f"/api/accounts/{aid}/models?refresh=true")
         gid = gateway_db.create_group({"name":"effort","members":[{"account_id":aid}]})["id"]
@@ -1217,7 +1207,6 @@ class SubscriptionGateway(unittest.TestCase):
         })
         self.assertEqual(created.status_code, 200, created.text)
         aid = created.json()["account"]["id"]
-        platform_db.save_account_billing(aid, {"mode": "standard", "sale_markup_pct": 0.0})
         gateway_db.upsert_model_price_override("gpt-5.4", {
             "input_per_m": 10.0, "output_per_m": 20.0, "cache_read_per_m": 2.0,
         })
@@ -1289,7 +1278,6 @@ class SubscriptionGateway(unittest.TestCase):
 
 
     def _sub_group_key(self, aid, public="public-sub-gpt"):
-        platform_db.save_account_billing(aid, {"mode": "standard", "sale_markup_pct": 0.0})
         gateway_db.upsert_model_price_override("gpt-5.4", {
             "input_per_m": 10.0, "output_per_m": 20.0, "cache_read_per_m": 2.0,
         })

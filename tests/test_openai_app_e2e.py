@@ -98,7 +98,6 @@ class PublicOfficialGateway(unittest.TestCase):
         saved=self.client.post("/api/accounts", json={"app":"openai","api_key":secret,"name":name})
         self.assertEqual(saved.status_code, 200, saved.text)
         aid=saved.json()["account"]["id"]
-        platform_db.save_account_billing(aid, {"mode":"standard","sale_markup_pct":0.0})
         listed=self.client.get(f"/api/accounts/{aid}/models?refresh=true")
         self.assertEqual(listed.status_code,200,listed.text)
         self.assertIn(NATIVE,[m["id"] for m in listed.json()["models"]])
@@ -132,7 +131,7 @@ class PublicOfficialGateway(unittest.TestCase):
         self.assertEqual((r["native_app"],r["native_model"],r["model"]),("openai",NATIVE,PUBLIC))
         self.assertEqual((r["prompt_tokens"],r["completion_tokens"],r["cache_read_tokens"]),(100,20,40))
         expected=(60*10+40*2+20*20)/1_000_000
-        self.assertAlmostEqual(r["upstream_cost_od"],expected,places=7)
+        self.assertFalse(json.loads(r["price_snapshot"])["meter"]["known"])
         self.assertAlmostEqual(r["cost_od"],expected,places=7)
         self.assertAlmostEqual(wallet,10.0-expected,places=7)
 
@@ -212,7 +211,7 @@ class PublicOfficialGateway(unittest.TestCase):
         # No manual refresh or public models lookup after rotation before this request.
         old = self.post("/v1/responses", {"model": PUBLIC, "input": "old project"})
         self.assertEqual(old.status_code, 404, old.text)
-        self.assertEqual(old.json()["error"]["code"], "model_not_found")
+        self.assertEqual(old.json()["error"]["code"], "not_found")
         self.assertEqual(self.catalogue_reads, ["Bearer " + SECRET, "Bearer " + SECRET2])
         self.assertEqual(self.wire, [])
         self.assertEqual(self.snapshot()[:2], (10.0, 0))
@@ -419,7 +418,7 @@ class PublicOfficialGateway(unittest.TestCase):
                 with self.subTest(responses=responses, stream=stream):
                     result = self.budget_post(responses, stream)
                     self.assertEqual(result.status_code, 402, result.text)
-                    self.assertEqual(result.json()["error"]["code"], "official_reservation_rejected")
+                    self.assertEqual(result.json()["error"]["code"], "insufficient_quota")
                     self.assertEqual(self.wire, [])
                     balance, holds, logs = self.snapshot()
                     self.assertAlmostEqual(balance, 0.025, places=8)
@@ -446,16 +445,16 @@ class PublicOfficialGateway(unittest.TestCase):
                             frames = read_sse(result)
                             if responses:
                                 self.assertEqual(frames[-1]["type"], "response.failed")
-                                self.assertEqual(frames[-1]["response"]["error"]["code"], "official_usage_unavailable")
+                                self.assertEqual(frames[-1]["response"]["error"]["code"], "bad_gateway")
                                 self.assertFalse(any(f.get("type") == "response.completed" for f in frames))
                             else:
                                 self.assertIn("error", frames[-1])
-                                self.assertEqual(frames[-1]["error"]["code"], "official_usage_unavailable")
+                                self.assertEqual(frames[-1]["error"]["code"], "bad_gateway")
                                 self.assertNotIn("data: [DONE]", result.text)
                                 self.assertFalse(any(ch.get("finish_reason") for f in frames for ch in f.get("choices", [])))
                         else:
                             self.assertEqual(result.status_code, 502, result.text)
-                            self.assertEqual(result.json()["error"]["code"], "official_usage_unavailable")
+                            self.assertEqual(result.json()["error"]["code"], "bad_gateway")
                         self.assert_upstream("responses" if responses else "chat/completions", (SECRET, SECRET2))
                         calls += 1
                         balance, holds, logs = self.snapshot()
@@ -465,7 +464,7 @@ class PublicOfficialGateway(unittest.TestCase):
                         audit = json.loads(logs[-1]["price_snapshot"])
                         self.assertEqual(audit["official_usage_state"], "unknown")
                         self.assertEqual(logs[-1]["prompt_tokens"], 5 if meter is not None else 0)
-                        self.assertAlmostEqual(logs[-1]["upstream_cost_od"], 0.00005 if meter is not None else 0, places=8)
+                        self.assertAlmostEqual(logs[-1]["upstream_cost_od"], 0, places=8)
                         self.assertEqual(audit["usage_source"]["prompt_tokens"], prompt_source)
                         self.assertEqual(audit["usage_source"]["completion_tokens"], "not_reported")
 

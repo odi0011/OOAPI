@@ -374,12 +374,41 @@ class ConsoleTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.key(rpm_limit=value)
 
+    def test_tariff_wallet(self):
+        from app import reconciliation
+        from decimal import Decimal
+        import json
+        gateway_db.upsert_model_price_override('example',dict(input_per_m=2,output_per_m=8,cache_read_per_m=.2,cache_write_per_m=3))
+        gateway_db.update_group(self.gid,dict(price_factor=.5))
+        platform_db.adjust_user_balance(self.uid,10)
+        key=self.key()
+        cfg=platform_db.save_account_billing(self.aid,dict(mode="balance",units=100,amount=80))
+        frozen=pricing.request_tariff(self.gid,"example",None)
+        gateway_db.update_group(self.gid,dict(price_factor=0))
+        usage=dict(prompt_tokens=1000000,completion_tokens=100000,cache_read_tokens=500000,cache_write_tokens=100000)
+        bill=pricing.calculate_request_billing(self.gid,self.aid,"example",frozen=frozen,**usage)
+        self.assertEqual(bill["sale_cost_od"],1)
+        self.assertEqual(pricing.calculate_request_billing(self.gid,self.aid,"example",**usage)["sale_cost_od"],0)
+        snap=bill["price_snapshot"]
+        reconciliation.init()
+        snap["meter"].update(request_id="example123",origin="test",reconciliation="pending")
+        gateway_db.record_usage(key_id=key["id"],user_id=self.uid,group_id=self.gid,account_id=self.aid,
+            protocol="openai",model="example",cost_od=1,price_snapshot=snap,**usage)
+        with db.db() as c:
+            row=c.execute("SELECT l.*,q.log_id,q.attempt FROM gateway_usage_logs l JOIN usage_receipts q ON q.log_id=l.id").fetchone()
+            reconciliation.settle(c,row,(Decimal("0.75"),{}),None,100)
+        self.assertEqual(platform_db.get_user_balance(self.uid),9)
+        self.assertEqual(platform_db.cost_report(self.aid)["total"]["profit"],.4)
+        platform_db.save_account_billing(self.aid,dict(mode="subscription",start=db.today_str(),end=db.today_str(),amount=.3))
+        self.assertEqual(platform_db.cost_report(self.aid)["periods"][0]["profit"],.7)
+        self.assertEqual(platform_db.get_user_balance(self.uid),9)
+
     def test_preview_and_groups(self):
         gateway_db.upsert_model_price_override('example', {'input_per_m': 2, 'output_per_m': 5})
-        preview = pricing.compute_optimal_unified_price(self.gid, 'example')
-        self.assertEqual(preview['max_cost']['output_per_m'], 5)
-        self.assertEqual(preview['weighted_cost']['input_per_m'], 2)
-        self.assertEqual(len(preview['weighted_cost']), 4)
+        gateway_db.update_group(self.gid, {"price_factor":0.5})
+        preview = pricing.request_tariff(self.gid, 'example', None)
+        self.assertEqual(preview["sale"]["output_per_m"], 2.5)
+        self.assertEqual(preview["sale"]["input_per_m"], 1)
         group, = gateway_db.list_groups(user_id=self.uid, is_superadmin=False)
         self.assertEqual(set(group), {'id', 'name', 'description', 'member_count', 'visibility'})
         self.assertEqual(group['visibility'], 'public')
@@ -479,7 +508,7 @@ class ConsoleTest(unittest.TestCase):
             self.assertGreater(cancelled[0]['cost_od'], 0)
             self.assertAlmostEqual(
                 platform_db.user_totals(self.uid)['total_spent_od'],
-                round(0.000012 + cancelled[0]['cost_od'], 8), places=8,
+                round(0.000010 + cancelled[0]['cost_od'], 8), places=8,
             )
             with db.db() as conn:
                 self.assertEqual(conn.execute('SELECT COUNT(*) FROM gateway_charge_holds').fetchone()[0], 0)

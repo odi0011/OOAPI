@@ -508,7 +508,7 @@ class DotGatewayE2E(DotBase):
             models = self.secure.get("/v1/models", headers=self.headers)
         self.assertEqual(models.status_code, 200, models.text)
         self.assertEqual([m["id"] for m in models.json()["data"]], ["dot"])
-        self.assertEqual(platform_db.get_account_billing(self.aid)["mode"], "standard")
+        self.assertEqual(platform_db.get_account_billing(self.aid)["mode"], "unconfigured")
         group = gateway_db.get_group(self.group["id"])
         member = dict(group["members"][0])
         self.assertEqual(member["_dots_enabled"], True)
@@ -519,7 +519,8 @@ class DotGatewayE2E(DotBase):
         self.assertEqual(market["source"], "dot_builtin")
         self.assertGreater(market["output_per_m"], 0)
         # Model matches group catalog and unified pricing views.
-        priced = pricing.compute_group_model_catalog(self.group["id"])
+        from app import route_modes
+        priced = route_modes.preview(self.group["id"],{},[],with_routes=True)
         self.assertIn("dot", [row["model_id"] for row in priced])
         # Tools are rejected before creating any task.
         rejected = self.secure.post("/v1/chat/completions", headers=self.dot_headers(), json={

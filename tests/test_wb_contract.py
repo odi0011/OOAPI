@@ -48,7 +48,6 @@ class Contract(unittest.TestCase):
         self.enterContext(patch.object(router.gateway_db,"get_group",return_value=dict(
             strategy="priority",enabled=True,members=[m])))
         self.enterContext(patch.object(router.db,"load_settings",return_value={}))
-        self.enterContext(patch("app.platform_db.list_group_unified_prices",return_value={}))
         req=api.proto.CanonicalRequest("claude","deepseek-flash",[dict(role="user",content="private")],
             extra={"thinking":{"type":"enabled"},"reasoning_effort":"high"},max_tokens=32000)
         def route(limit):

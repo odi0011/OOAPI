@@ -108,7 +108,7 @@ class QoderRoutesTest(unittest.TestCase):
             {'account_id': aid, 'model_routes': {'flash': 'ds-flash', 'pro': 'ds-pro'}},
         ]})['id']
         self.assertEqual([m['account_id'] for m in gateway_router.select_candidates(gid, model='pro')], [aid])
-        self.assertEqual(pricing.compute_optimal_unified_price(gid, 'pro')['member_count'], 1)
+        self.assertEqual(pricing.request_tariff(gid,'pro',None)['factor'],1)
         key, _ = gateway_db.create_gateway_key(uid, {'name': 'demo', 'group_id': gid})
         key['group_strategy'] = 'smart'
         called = []

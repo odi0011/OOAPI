@@ -12,10 +12,8 @@ from app import chat, db, gateway_api as api, gateway_db, gateway_router as rout
 class CandidateDiversity(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(router, 'health_tracker', router.HealthTracker()))
-        self.enterContext(patch.object(platform_db, 'list_group_unified_prices', return_value={}))
         self.enterContext(patch.object(pricing, '_account_cached_models_map', return_value={}))
         self.enterContext(patch.object(pricing, 'resolve_model_price', return_value={}))
-        self.enterContext(patch.object(platform_db, 'list_account_billings', return_value={}))
 
     def select(self, members, strategy='priority', attempts=3, **kwargs):
         self.enterContext(patch.object(db, 'load_settings', return_value={'gateway': {'max_failover_attempts': attempts}}))
@@ -70,9 +68,7 @@ class CandidateDiversity(unittest.TestCase):
             dict(account_id=2, app='workbuddy_ai', weight=100, priority=9, enabled=True, model_routes={'model': 'original'}),
         ]
         self.assertEqual(self.select(members, affinity=2)[0]['account_id'], 2)
-        with (patch.object(route_modes, 'samples', return_value={}),
-              patch.object(pricing, 'compute_account_model_pricing',
-                           side_effect=lambda aid, *a, **k: {'composite_sale': aid})):
+        with patch.object(route_modes,'samples',return_value={}):
             self.assertEqual(self.select(members, affinity=2, key_prefs={'model': 'price'})[0]['account_id'], 2)
 
     def test_unknown_relay_kept_after_confirmed_even_with_higher_priority(self):

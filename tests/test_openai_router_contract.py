@@ -44,8 +44,6 @@ class OfficialRouting(unittest.TestCase):
         self.enterContext(patch.object(gateway_db, 'get_group', return_value=self.group))
         self.lookup = self.enterContext(patch.object(gateway_db, 'get_model_price_row',
                                                      side_effect=self.rates.get))
-        self.enterContext(patch.object(platform_db, 'list_account_billings', return_value=self.accounts))
-        self.enterContext(patch.object(platform_db, 'list_group_unified_prices', return_value=self.unified))
         self.enterContext(patch.object(route_modes, 'samples', return_value={}))
 
     def select(self, protocol='openai', **kwargs):
@@ -69,7 +67,7 @@ class OfficialRouting(unittest.TestCase):
         self.cache[21] = (time.time(), [dict(id='other-model', _official_openai=True)], self.revision)
         self.expect_error('model_not_found')
         self.assertEqual(pricing.member_catalog(self.member), {})
-        self.assertEqual(pricing.compute_group_model_catalog(1), [])
+        self.assertEqual([r for r in route_modes.preview(1,{},[],with_routes=True) if r["routes"]], [])
         self.assertEqual(route_modes.preview(1, {'ghost': 'speed'}, [], with_routes=False), [])
 
     def test_legacy_cache_entry_is_not_official_entitlement(self):
@@ -81,7 +79,7 @@ class OfficialRouting(unittest.TestCase):
         self.revision = 'replacement-envelope-fixture'
         self.expect_error('catalog_unavailable')
         self.assertEqual(pricing.member_catalog(self.member), {})
-        self.assertEqual(pricing.compute_group_model_catalog(1), [])
+        self.assertEqual([r for r in route_modes.preview(1,{},[],with_routes=True) if r["routes"]], [])
 
     def test_confirmed_project_and_both_native_protocols(self):
         for protocol in ('openai', 'openai_responses'):
@@ -101,7 +99,7 @@ class OfficialRouting(unittest.TestCase):
         self.rates.clear()
         self.rates[self.public] = self.row
         self.expect_error('pricing_unavailable')
-        self.assertEqual(pricing.compute_group_model_catalog(1), [])
+        self.assertEqual([r for r in route_modes.preview(1,{},[],with_routes=True) if r["routes"]], [])
         items = route_modes.preview(1, {}, [], with_routes=True)
         self.assertTrue(all(not x['routes'] for x in items))
 
@@ -119,18 +117,15 @@ class OfficialRouting(unittest.TestCase):
                 self.row['input_per_m'] = invalid
                 self.expect_error('pricing_unavailable')
 
-    def test_full_explicit_account_override_supports_unknown_native(self):
+    def test_account_override_cannot_price_unknown_native(self):
         self.rates.clear()
         self.accounts[21] = {'model_overrides': {self.public: {'cost_input_per_m': 5.0,
                                 'cost_output_per_m': 9.0, 'cost_cache_read_per_m': 0.0}}}
-        chosen, = self.select()
-        self.assertEqual(chosen['_official_market']['source'], 'account_override')
-        del self.accounts[21]['model_overrides'][self.public]['cost_cache_read_per_m']
         self.expect_error('pricing_unavailable')
 
     def test_wallet_key_permissions_and_group_prices_do_not_create_membership(self):
         self.unified['ghost'] = {'enabled': True}
-        self.assertFalse(any(r['model_id']=='ghost' for r in pricing.compute_group_model_catalog(1)))
+        self.assertFalse(any(r['model_id']=='ghost' for r in [r for r in route_modes.preview(1,{},[],with_routes=True) if r["routes"]]))
         self.assertFalse(any(r['model_id']=='ghost' for r in route_modes.preview(1, {'ghost':'speed'},
                                                                                   [], with_routes=True)))
         helper = dict(id=21, app='openai', name='unit')
@@ -168,10 +163,10 @@ class OfficialRouting(unittest.TestCase):
                                      'sale_output_per_m': 999, 'sale_cache_read_per_m': 999,
                                      'sale_cache_write_per_m': 999}
         bill = pricing.calculate_request_billing(1,21,self.public,official_market=rates,
-                    upstream_model=self.native,prompt_tokens=100,cache_read_tokens=40,completion_tokens=20)
-        self.assertAlmostEqual(bill['upstream_cost_od'], 0.00048, places=8)
+                    frozen=pricing.tariff(self.public,1,market=rates),cost_config={"mode":"unconfigured"}, upstream_model=self.native,prompt_tokens=100,cache_read_tokens=40,completion_tokens=20)
+        self.assertAlmostEqual(bill['upstream_cost_od'], 0, places=8)
         self.assertAlmostEqual(bill['sale_cost_od'], 0.00048, places=8)
-        self.assertEqual(bill['pricing_source'], 'optimal')
+        self.assertEqual(bill['pricing_source'], 'group_factor')
         self.assertEqual(bill['price_snapshot']['market']['source'], 'manual')
 
 
@@ -276,7 +271,7 @@ class OfficialRevisionFixture(unittest.TestCase):
                 key = dict(id=1, user_id=1, group_id=1, _route={"steps":[]})
                 response = asyncio.run(execute(req, key, ""))
                 self.assertEqual(response.status_code, 503)
-                self.assertEqual(json.loads(response.body)["error"]["code"], "catalog_unavailable")
+                self.assertEqual(json.loads(response.body)["error"]["code"], "service_unavailable")
                 reserve.assert_not_called()
                 complete.assert_not_called()
                 stream.assert_not_called()
