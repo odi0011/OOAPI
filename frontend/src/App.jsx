@@ -260,7 +260,7 @@ function useDashboard(enabled, active) {
     current.current = null;
     setRefreshing(false);
     const reason = overview.reason || history.reason;
-    if (reason?.status === 401) return;
+    if (reason?.sessionExpired) return;
     if (overview.status === 'fulfilled') setData(overview.value);
     if (history.status === 'fulfilled') setStatus(history.value);
     setError(reason?.name === 'AbortError' ? '请求超时' : reason?.message || '');
@@ -306,9 +306,18 @@ export default function ODAIApp() {
   const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true, authConfig: null });
   const [activePage, setActivePage] = useState(resolvePageFromLocation);
 
+  const authRevision = useRef(0);
   const loadAuth = useCallback(async () => {
+    const revision = ++authRevision.current;
     try {
-      const res = await api('/api/auth/me');
+      const res = await api('/api/auth/me', { cache:'no-store' });
+      if (revision !== authRevision.current) return;
+      if (res.authenticated === false) {
+        setPanel(null);
+        setDrawerOpen(false);
+      } else if (!res.authenticated || !res.user) {
+        throw new Error('无效的会话响应');
+      }
       setAuth({
         loading: false,
         user: res.user || null,
@@ -316,16 +325,12 @@ export default function ODAIApp() {
         authConfig: res.auth_config || null,
       });
     } catch {
-      setAuth((prev) => ({ ...prev, loading: false, user: null }));
+      if (revision === authRevision.current) setAuth(prev => ({ ...prev, loading:false }));
     }
   }, []);
   useEffect(() => { loadAuth(); }, [loadAuth]);
-  const handleUnauthorized = useCallback(() => {
-    setPanel(null);
-    setDrawerOpen(false);
-    setAuth((prev) => ({ ...prev, loading: false, user: null }));
-    loadAuth();
-  }, [loadAuth]);
+  // A delayed 401 can belong to a previous session. Check the current cookie first.
+  const handleUnauthorized = loadAuth;
   useEffect(() => {
     setUnauthorizedHandler(handleUnauthorized);
     return () => setUnauthorizedHandler(null);
@@ -464,6 +469,7 @@ export default function ODAIApp() {
     if (typeof window !== 'undefined' && (window.location.pathname !== '/' || window.location.hash)) {
       window.history.replaceState(null, '', '/');
     }
+    ++authRevision.current;
     setAuth((prev) => ({ ...prev, loading: false, user: null, hasUsers: true }));
     message.success('已退出登录');
   }

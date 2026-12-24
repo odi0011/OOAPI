@@ -28,9 +28,9 @@ async function request(path, { body, ...options } = {}) {
     const err = new Error(errorMessage(data, response.status));
     err.status = response.status;
     err.field = data?.detail?.field;
-    if (response.status === 401 && !String(path).startsWith('/api/auth/login') && onUnauthorized) {
-      onUnauthorized();
-    }
+    err.sessionExpired = response.status === 401 &&
+      response.headers.get('X-ODAI-Session') === 'invalid' && path !== '/api/auth/me';
+    if (err.sessionExpired) onUnauthorized?.();
     throw err;
   }
   return response;

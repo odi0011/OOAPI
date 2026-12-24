@@ -87,8 +87,7 @@ export function useWalletLive(userId, onBalance, onExpired) {
         updateActivity({});
         setState((prev) => ({ ...prev, connected: false }));
         if (event.code === 4401) {
-          expiredRef.current?.();
-          return;
+          if (!disposed) expiredRef.current?.();
         }
         schedule();
       };
