@@ -31,6 +31,19 @@ class ConsoleTest(unittest.TestCase):
         self.aid = db.create_account('zcode', 'demo', {}, {})
         self.gid = gateway_db.create_group({'name': 'test', 'members': [{'account_id': self.aid}]})['id']
 
+    def test_platform_owner_history(self):
+        from app import sharing
+        platform_db.adjust_user_balance(self.uid,3)
+        self.charge(self.key(),1)
+        report=sharing.overview(user=self.admin)
+        self.assertEqual([a["aid"] for a in report["accounts"]],[self.aid])
+        self.assertEqual(report["accounts"][0]["groups"],["test"])
+        self.assertEqual(report["total"],1)
+        self.assertEqual(report["logs"][0]["account_name"],"demo")
+        db.delete_account(self.aid)
+        self.assertEqual(sharing.overview(user=self.admin)["count"],1)
+        self.assertFalse(sharing.overview(user={"id":self.uid,"role":"viewer"})["logs"])
+
     def test_hosting(self):
         from app import sharing as sh
         owner=auth.register_user("other-owner",self.password)

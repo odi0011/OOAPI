@@ -50,6 +50,9 @@ def init(c):
       requested INTEGER, stopped INTEGER DEFAULT 0, paused INTEGER DEFAULT 0,
       percent REAL DEFAULT 100, total REAL, calls INTEGER DEFAULT 0,tokens INTEGER DEFAULT 0,images INTEGER DEFAULT 0);
     CREATE INDEX IF NOT EXISTS idx_host_owner ON hosting(owner);
+    CREATE TABLE IF NOT EXISTS platform_ownership(aid INTEGER PRIMARY KEY,owner INTEGER NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS platform_claim AFTER INSERT ON hosting WHEN NEW.shared=0 AND NEW.owner IS NOT NULL
+      BEGIN INSERT OR IGNORE INTO platform_ownership VALUES(NEW.aid,NEW.owner); END;
     CREATE TABLE IF NOT EXISTS hosting_requests(
       rid TEXT PRIMARY KEY,aid INTEGER,uid INTEGER,owner INTEGER,shared INTEGER,fee REAL,identity TEXT,
       expires INTEGER,log_id INTEGER UNIQUE,created_at TEXT,charge REAL,commission REAL,income REAL,detail TEXT);
@@ -68,6 +71,7 @@ def init(c):
     for r in c.execute("SELECT * FROM accounts WHERE id NOT IN (SELECT aid FROM hosting)").fetchall():
         claim(c,r["id"],r["pending_by"] or admin,bool(r["pending_by"]),None)
     c.execute("UPDATE hosting SET owner=? WHERE owner IS NULL", (admin,))
+    c.execute("INSERT OR IGNORE INTO platform_ownership SELECT aid,owner FROM hosting WHERE shared=0 AND owner IS NOT NULL")
     for r in c.execute("SELECT * FROM accounts WHERE id NOT IN (SELECT aid FROM hosting_identity)").fetchall():
         cred=json.loads(r["credential"])
         if r["app"]==db.OPENAI_APP:
@@ -280,8 +284,41 @@ def overview(manage:bool=False,page:int=1,user=Depends(read)):
         accounts=[dict(r) for r in c.execute("""SELECT h.*,a.app,a.name,a.pending_by,a.created_at,u.username,u.avatar,g.name requested_name,
            (SELECT coalesce(round(sum(income),8),0) FROM hosting_requests x WHERE x.aid=h.aid AND x.owner=h.owner) earned
            FROM hosting h JOIN accounts a ON a.id=h.aid LEFT JOIN users u ON u.id=h.owner
-           LEFT JOIN account_groups g ON g.id=h.requested WHERE ? OR (h.owner=? AND h.shared=1)
-           ORDER BY a.pending_by IS NULL,a.id DESC""",(manage,uid))]
+           LEFT JOIN account_groups g ON g.id=h.requested WHERE ? OR (h.owner=? AND (h.shared=1 OR ?))
+           ORDER BY a.pending_by IS NULL,a.id DESC""",(manage,uid,user["role"]=="superadmin"))]
+        visible={a["aid"]:a for a in accounts}
+        for a in accounts:
+            a.update(groups=[],calls=0,tokens=0,cached=0,revenue=0,commission=0,
+                     suspended=db.dispatch_paused(c,a["aid"]))
+            last=c.execute("SELECT status,created_at FROM runs WHERE account_id=? AND kind='chat' ORDER BY id DESC LIMIT 1",(a["aid"],)).fetchone()
+            a["test"]=dict(last) if last else None
+        for aid,name,enabled in c.execute("""SELECT m.account_id,g.name,g.enabled AND m.enabled
+                FROM account_group_members m JOIN account_groups g ON g.id=m.group_id ORDER BY g.name"""):
+            if aid in visible:
+                visible[aid]["groups"].append(name if enabled else name+"（停用）")
+        for r in c.execute("""SELECT account_id,count(*) calls,sum(prompt_tokens+completion_tokens) tokens,
+                sum(cache_read_tokens) cached,round(sum(cost_od),8) revenue,round(sum(profit_od),8) commission
+                FROM gateway_usage_logs WHERE created_at>=? GROUP BY account_id""",(db.today_str(),)):
+            if r[0] in visible:
+                visible[r[0]].update(dict(r))
+        if user["role"]!="superadmin":
+            for a in accounts:
+                a.pop("commission",None)
+        if manage:
+            return dict(accounts=accounts,admin=True)
+        if user["role"]=="superadmin":
+            source=""" FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id WHERE p.owner=?"""
+            count,total=c.execute("SELECT count(*),coalesce(round(sum(cost_od),8),0)"+source,(uid,)).fetchone()
+            logs=[]
+            for r in c.execute("""SELECT l.id log_id,account_id aid,l.created_at,cost_od charge,model,native_model,
+                    prompt_tokens,completion_tokens,status_code,latency_ms,cache_read_tokens,archive_json,
+                    CASE WHEN json_extract(price_snapshot,'$.meter.known')=1 THEN profit_od END profit"""
+                    +source+" ORDER BY l.id DESC LIMIT 25 OFFSET ?",(uid,max(0,page-1)*25)):
+                item=dict(r)
+                archive=json.loads(item.pop("archive_json") or "{}")
+                item.update({k:archive.get(k) for k in ("username","avatar","group_name","account_name")})
+                logs.append(item)
+            return dict(accounts=accounts,admin=True,logs=logs,count=count,total=total,decisions=[])
         count,total=c.execute("SELECT count(*),coalesce(round(sum(income),8),0) FROM hosting_requests WHERE owner=? AND log_id IS NOT NULL",(uid,)).fetchone()
         logs=[]
         for r in c.execute("""SELECT x.log_id,x.aid,x.created_at,x.charge,x.commission,x.income,x.detail,l.model,l.native_model,
