@@ -381,7 +381,7 @@ def _merge_model_spec(
                 live_out.append(out_max)
             wb_r = v.get("wb_reasoning") if isinstance(v.get("wb_reasoning"), dict) else {}
             reg_cap = registry.capability(mid, app_id)
-            cap = wb_r if wb_r else reg_cap
+            cap = v.get("reasoning_cap") or wb_r or reg_cap
             if isinstance(cap.get("levels"), list) and cap["levels"]:
                 live_levels_sets.append([str(x) for x in cap["levels"]])
             if cap.get("default"):
@@ -421,16 +421,14 @@ def _merge_model_spec(
         modalities = {"vision": False, "video": False, "pdf": False, "audio": False, "tools": False, "compact": False}
     else:
         if live_levels_sets:
-            # Prefer intersection if non-empty (safe across all pool routes), otherwise union
-            common = set(live_levels_sets[0])
-            for s in live_levels_sets[1:]:
-                common &= set(s)
-            chosen = common if common else set().union(*live_levels_sets)
+            chosen = set().union(*live_levels_sets)
+            reasoning["default"] = None
+            reasoning["partial"] = sorted(chosen - set.intersection(*map(set, live_levels_sets)))
             ordered = [lv for lv in _EFFORT_ORDER if lv in chosen] + sorted(lv for lv in chosen if lv not in _EFFORT_ORDER)
             reasoning["supported"] = True
             reasoning["levels"] = ordered
         if live_defaults:
-            reasoning["default"] = live_defaults[0]
+            reasoning["default"] = live_defaults[0] if len(set(live_defaults)) == 1 else None
         if live_switches:
             # If any channel forbids disabling thinking, warn conservatively unless all allow
             reasoning["can_disable"] = all(live_switches)

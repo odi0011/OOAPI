@@ -380,6 +380,17 @@ def _subscription_models(data):
         row = {"id": model_id, "name": str(item.get("display_name") or item.get("name") or model_id).strip() or model_id}
         if hidden:
             row["upstream_hidden"] = True
+        declared = item.get("supported_reasoning_levels")
+        if isinstance(declared, list):
+            levels = []
+            for entry in declared:
+                value = entry.get("effort") if isinstance(entry, dict) else entry
+                if isinstance(value, str) and re.fullmatch(r"[a-z0-9_-]{1,20}", value) and value not in levels:
+                    levels.append(value)
+            if levels:
+                default = item.get("default_reasoning_level")
+                row["reasoning_cap"] = {"levels": levels, "default": default if default in levels else None,
+                                        "switch": "none" in levels}
         context = item.get("context_window") or item.get("max_context_window")
         if type(context) is int and context > 0:
             row["context_length"] = context
