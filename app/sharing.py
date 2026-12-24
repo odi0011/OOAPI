@@ -282,11 +282,66 @@ def save(body:dict,user=Depends(read)):
     return cfg
 
 
+def _proxy_filter_key(settings, profile):
+    prof = profile or {}
+    pid = str(prof.get("proxy_id") or "").strip()
+    if pid:
+        item = db.find_proxy(settings, pid)
+        if not item or not item.get("enabled", True) or not item.get("url"):
+            return "__broken__"
+        return pid
+    if str(prof.get("proxy_mode") or "").strip().lower() == "custom":
+        return "__custom__"
+    return "__direct__"
+
+
+def _status_sql():
+    return """CASE WHEN a.pending_by IS NOT NULL THEN '待审核'
+     WHEN h.stopped THEN '管理停用'
+     WHEN h.paused THEN '已暂停'
+     WHEN (SELECT sum(status='failed') FROM (SELECT status FROM runs WHERE account_id=a.id AND kind='chat' AND status IN ('success','already','failed') ORDER BY id DESC LIMIT 4))=4 THEN '探测恢复中'
+     WHEN EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND m.enabled AND t.enabled) THEN '已启用'
+     ELSE '未分配' END"""
+
+
+def _group_apps_map(c):
+    icons = {}
+    for name, app_id in c.execute("""SELECT g.name, a.app
+            FROM account_groups g JOIN account_group_members m ON m.group_id=g.id
+            JOIN accounts a ON a.id=m.account_id
+            WHERE m.enabled=1 ORDER BY m.priority DESC, m.weight DESC, a.id"""):
+        icons.setdefault(name, {})[app_id] = history.app_info(app_id)
+    return {name: list(apps.values()) for name, apps in icons.items()}
+
+
 @router.get("")
-def overview(manage:bool=False,page:int=1,user=Depends(read),account:int=0,q:str="",app:str="",origin:str="",group:str="",status:str=""):
+def overview(
+    manage:bool=False,
+    page:int=1,
+    user=Depends(read),
+    account:int=0,
+    q:str="",
+    app:str="",
+    origin:str="",
+    group:str="",
+    status:str="",
+    owner:str="",
+    proxy:str="",
+    sort:str="default",
+    log_q:str="",
+    log_account:int=0,
+    log_user:str="",
+    log_group:str="",
+    log_model:str="",
+    log_status:str="",
+    log_from:str="",
+    log_to:str="",
+):
     uid=user["id"]
     if manage:
         admin(user)
+    settings=db.load_settings()
+    today_prefix=db.today_str()
     with db.db() as c:
         own=c.execute("SELECT allowed FROM hosting_self WHERE uid=?",(uid,)).fetchone()
         source=""" FROM hosting h JOIN accounts a ON a.id=h.aid LEFT JOIN users u ON u.id=h.owner
@@ -300,93 +355,375 @@ def overview(manage:bool=False,page:int=1,user=Depends(read),account:int=0,q:str
             if origin:
                 conditions.append("h.shared=?")
                 args.append(int(origin=="托管"))
+            if owner:
+                conditions.append("u.username=?")
+                args.append(owner)
             if q.strip():
-                conditions.append("instr(lower(a.name||' '||a.id||' '||coalesce(u.username,'')),lower(?))>0")
+                conditions.append("""instr(lower(
+                    a.name||' '||a.id||' '||a.app||' '||coalesce(u.username,'')||' '||
+                    coalesce(json_extract(a.profile,'$.email'),'')||' '||
+                    coalesce(json_extract(a.profile,'$.site'),'')||' '||
+                    coalesce(json_extract(a.profile,'$.base_url'),'')
+                ),lower(?))>0""")
                 args.append(q.strip())
             if group:
-                conditions.append("EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND t.name=?)")
-                args.append(group)
+                if group == "__none__":
+                    conditions.append("NOT EXISTS(SELECT 1 FROM account_group_members m WHERE m.account_id=a.id)")
+                else:
+                    conditions.append("EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND t.name=?)")
+                    args.append(group)
             if status:
-                conditions.append("""CASE WHEN a.pending_by IS NOT NULL THEN '待审核' WHEN h.stopped THEN '管理停用'
-                 WHEN h.paused THEN '已暂停' WHEN (SELECT sum(status='failed') FROM (SELECT status FROM runs WHERE account_id=a.id AND kind='chat' AND status IN ('success','already','failed') ORDER BY id DESC LIMIT 4))=4 THEN '探测恢复中'
-                 WHEN EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND m.enabled AND t.enabled) THEN '已启用' ELSE '未分配' END=?""")
+                conditions.append(_status_sql()+"=?")
                 args.append(status)
-        source+=" WHERE "+" AND ".join(conditions)
+            if proxy:
+                all_profiles = c.execute("SELECT id, profile FROM accounts").fetchall()
+                matched_ids = [
+                    r["id"] for r in all_profiles
+                    if _proxy_filter_key(settings, json.loads(r["profile"] or "{}")) == proxy
+                ]
+                if not matched_ids:
+                    conditions.append("0")
+                else:
+                    conditions.append("a.id IN (" + ",".join("?" for _ in matched_ids) + ")")
+                    args.extend(matched_ids)
+        where_sql = source + " WHERE " + " AND ".join(conditions)
+        order_sql = " ORDER BY a.id DESC"
         if manage:
-            total=c.execute("SELECT count(*)"+source,args).fetchone()[0]
-        accounts=[dict(r) for r in c.execute("""SELECT h.*,a.app,a.name,a.pending_by,a.created_at,u.username,u.avatar,g.name requested_name,
+            if sort == "created_asc":
+                order_sql = " ORDER BY a.id ASC"
+            elif sort == "calls":
+                order_sql = """ ORDER BY (SELECT count(*) FROM gateway_usage_logs l WHERE l.account_id=a.id AND l.created_at>=?) DESC, a.id DESC"""
+            elif sort == "tokens":
+                order_sql = """ ORDER BY (SELECT coalesce(sum(l.prompt_tokens+l.completion_tokens),0) FROM gateway_usage_logs l WHERE l.account_id=a.id AND l.created_at>=?) DESC, a.id DESC"""
+            elif sort == "revenue":
+                order_sql = """ ORDER BY (SELECT coalesce(sum(l.cost_od),0) FROM gateway_usage_logs l WHERE l.account_id=a.id AND l.created_at>=?) DESC, a.id DESC"""
+        if manage:
+            total=c.execute("SELECT count(*)"+where_sql,args).fetchone()[0]
+        sort_args = [today_prefix] if (manage and sort in ("calls", "tokens", "revenue")) else []
+        accounts=[dict(r) for r in c.execute("""SELECT h.*,a.app,a.name,a.pending_by,a.created_at,a.profile _profile,u.username,u.avatar,g.name requested_name,
            (SELECT coalesce(round(sum(income),8),0) FROM hosting_requests x WHERE x.aid=h.aid AND x.owner=h.owner) earned"""
-           +source+" ORDER BY a.id DESC"+(" LIMIT 25 OFFSET ?" if manage else ""),args+([max(0,page-1)*25] if manage else []))]
+           +where_sql+order_sql+(" LIMIT 25 OFFSET ?" if manage else ""),args+sort_args+([max(0,page-1)*25] if manage else []))]
         visible={a["aid"]:a for a in accounts}
         for a in accounts:
-            a.update(groups=[],calls=0,tokens=0,cached=0,revenue=0,commission=0,
+            prof=json.loads(a.pop("_profile") or "{}")
+            pnode=db.find_proxy(settings, prof.get("proxy_id")) if prof.get("proxy_id") else None
+            a.update(groups=[],calls=0,tokens=0,inputs=0,writes=0,cached=0,revenue=0,commission=0,profit=None,
+                     proxy_route=db.proxy_label(settings,prof),
+                     proxy_key=_proxy_filter_key(settings,prof),
+                     proxy_region=pnode.get("region") if pnode and pnode.get("enabled",True) else None,
                      suspended=db.dispatch_paused(c,a["aid"]))
             last=c.execute("SELECT status,created_at FROM runs WHERE account_id=? AND kind='chat' ORDER BY id DESC LIMIT 1",(a["aid"],)).fetchone()
             a["test"]=dict(last) if last else None
-        c.execute("CREATE TEMP TABLE host_page(id INTEGER PRIMARY KEY)")
+        c.execute("CREATE TEMP TABLE IF NOT EXISTS host_page(id INTEGER PRIMARY KEY)")
+        c.execute("DELETE FROM host_page")
         c.executemany("INSERT INTO host_page VALUES(?)",[(i,) for i in visible])
         for aid,name,enabled in c.execute("""SELECT m.account_id,g.name,g.enabled AND m.enabled
                 FROM account_group_members m JOIN account_groups g ON g.id=m.group_id WHERE m.account_id IN host_page ORDER BY g.name"""):
             if aid in visible:
                 visible[aid]["groups"].append(name if enabled else name+"（停用）")
         badges={}
-        for gid,name,visibility,factor,app in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
+        for gid,name,visibility,factor,app_id in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
                 FROM account_groups g JOIN account_group_members m ON m.group_id=g.id
                 JOIN accounts a ON a.id=m.account_id WHERE m.enabled=1 AND g.id IN (SELECT group_id FROM account_group_members WHERE account_id IN host_page) ORDER BY m.priority DESC,m.weight DESC,a.id"""):
             badge=badges.setdefault(name,dict(visibility=visibility,factor=factor,apps={}))
-            badge["apps"][app]=history.app_info(app)
+            badge["apps"][app_id]=history.app_info(app_id)
         for a in accounts:
             a["badges"]={}
             for label in a["groups"]:
                 b=badges.get(label.removesuffix("（停用）"))
                 if b:
                     a["badges"][label]=dict(b,apps=list(b["apps"].values()))
-        for r in c.execute("""SELECT account_id,count(*) calls,sum(prompt_tokens+completion_tokens) tokens,sum(prompt_tokens) inputs,sum(cache_write_tokens) writes,
-                sum(cache_read_tokens) cached,round(sum(cost_od),8) revenue,round(sum(profit_od),8) commission
-                FROM gateway_usage_logs WHERE created_at>=? AND account_id IN host_page GROUP BY account_id""",(db.today_str(),)):
+        for r in c.execute("""SELECT account_id,count(*) calls,
+                coalesce(sum(prompt_tokens+completion_tokens),0) tokens,
+                coalesce(sum(prompt_tokens),0) inputs,
+                coalesce(sum(cache_write_tokens),0) writes,
+                coalesce(sum(cache_read_tokens),0) cached,
+                coalesce(round(sum(cost_od),8),0) revenue,
+                round(sum(CASE WHEN json_extract(price_snapshot,'$.meter.known')=1 THEN profit_od END),8) profit
+                FROM gateway_usage_logs WHERE created_at>=? AND account_id IN host_page GROUP BY account_id""",(today_prefix,)):
             if r[0] in visible:
                 visible[r[0]].update(dict(r))
+        for r in c.execute("""SELECT aid, coalesce(round(sum(commission),8),0) commission
+                FROM hosting_requests WHERE log_id IS NOT NULL AND created_at>=? AND aid IN host_page GROUP BY aid""",(today_prefix,)):
+            if r[0] in visible:
+                visible[r[0]]["commission"]=r[1]
         if user["role"]!="superadmin":
             for a in accounts:
                 a.pop("commission",None)
+                a.pop("profit",None)
         if manage:
-            return dict(accounts=accounts,admin=True,totalRows=total)
+            owners=[dict(r) for r in c.execute("""SELECT u.id,u.username,u.avatar,count(*) count
+                FROM hosting h JOIN users u ON u.id=h.owner GROUP BY u.id ORDER BY count DESC, u.id""")]
+            proxy_keys=set()
+            for r in c.execute("SELECT profile FROM accounts"):
+                proxy_keys.add(_proxy_filter_key(settings, json.loads(r[0] or "{}")))
+            proxy_facets=[]
+            if "__direct__" in proxy_keys:
+                proxy_facets.append(dict(value="__direct__",label="直连",kind="direct"))
+            for p in settings.get("proxies") or []:
+                pid=p.get("id")
+                if pid and (pid in proxy_keys or p.get("enabled",True)):
+                    port=p.get("port")
+                    region=p.get("region") or "节点"
+                    proxy_facets.append(dict(value=pid,label=f"{region} :{port}" if port else region,region=region,port=port,note=p.get("note",""),kind="node"))
+            if "__custom__" in proxy_keys:
+                proxy_facets.append(dict(value="__custom__",label="独立代理",kind="custom"))
+            if "__broken__" in proxy_keys:
+                proxy_facets.append(dict(value="__broken__",label="代理不可用",kind="broken"))
+            return dict(accounts=accounts,admin=True,totalRows=total,facets=dict(owners=owners,proxies=proxy_facets))
+
+        eff_account = log_account or account
+        model_icons = settings.get("model_icons") or {}
+        live_group_apps = _group_apps_map(c)
+
         if user["role"]=="superadmin":
-            source=""" FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id WHERE p.owner=? AND (?=0 OR p.aid=?)"""
-            count,total=c.execute("SELECT count(*),coalesce(round(sum(cost_od),8),0)"+source,(uid,account,account)).fetchone()
+            base_from = """ FROM gateway_usage_logs l
+                JOIN platform_ownership p ON p.aid=l.account_id
+                LEFT JOIN users lu ON lu.id=l.user_id
+                LEFT JOIN account_groups lg ON lg.id=l.group_id
+                LEFT JOIN accounts la ON la.id=l.account_id """
+            log_conds = ["p.owner=?"]
+            log_args = [uid]
+            if eff_account:
+                log_conds.append("l.account_id=?")
+                log_args.append(eff_account)
+            if log_user:
+                log_conds.append("coalesce(json_extract(l.archive_json,'$.username'),lu.username,'')=?")
+                log_args.append(log_user)
+            if log_group:
+                log_conds.append("coalesce(json_extract(l.archive_json,'$.group_name'),lg.name,'')=?")
+                log_args.append(log_group)
+            if log_model:
+                log_conds.append("l.model=?")
+                log_args.append(log_model)
+            if log_status:
+                if log_status == "ok":
+                    log_conds.append("l.status_code BETWEEN 200 AND 299")
+                elif log_status == "err":
+                    log_conds.append("(l.status_code IS NULL OR l.status_code>=400)")
+                elif log_status.isdigit():
+                    log_conds.append("l.status_code=?")
+                    log_args.append(int(log_status))
+            if log_from:
+                log_conds.append("substr(l.created_at,1,10)>=?")
+                log_args.append(log_from[:10])
+            if log_to:
+                log_conds.append("substr(l.created_at,1,10)<=?")
+                log_args.append(log_to[:10])
+            if log_q.strip():
+                log_conds.append("""instr(lower(
+                    coalesce(l.model,'')||' '||coalesce(l.native_model,'')||' '||
+                    coalesce(json_extract(l.archive_json,'$.group_name'),lg.name,'')||' '||
+                    coalesce(json_extract(l.archive_json,'$.account_name'),la.name,'')||' '||
+                    coalesce(json_extract(l.archive_json,'$.username'),lu.username,'')||' #'||
+                    coalesce(l.account_id,'')||' '||coalesce(l.status_code,'')
+                ),lower(?))>0""")
+                log_args.append(log_q.strip())
+            log_where = base_from + " WHERE " + " AND ".join(log_conds)
+            count,total=c.execute("SELECT count(*),coalesce(round(sum(l.cost_od),8),0)"+log_where,log_args).fetchone()
             logs=[]
-            for r in c.execute("""SELECT l.id log_id,account_id aid,l.created_at,cost_od charge,model,native_model,
-                    prompt_tokens,completion_tokens,status_code,latency_ms,cache_read_tokens,cache_write_tokens,ttft_ms,protocol,native_app,archive_json,json_extract(price_snapshot,'$.factor') factor,
-                    json_extract(price_snapshot,'$.meter.receipt.raw') debit_raw,
-                    json_extract(price_snapshot,'$.meter.receipt.unit') debit_unit,
-                    json_extract(price_snapshot,'$.meter.credits') debit_credits,
-                    CASE WHEN json_extract(price_snapshot,'$.meter.known')=1 THEN profit_od END profit"""
-                    +source+" ORDER BY l.id DESC LIMIT 25 OFFSET ?",(uid,account,account,max(0,page-1)*25)):
+            for r in c.execute("""SELECT l.id log_id,l.account_id aid,l.created_at,l.cost_od charge,l.model,l.native_model,
+                    l.prompt_tokens,l.completion_tokens,l.status_code,l.latency_ms,l.cache_read_tokens,l.cache_write_tokens,l.ttft_ms,l.protocol,l.native_app,l.archive_json,json_extract(l.price_snapshot,'$.factor') factor,
+                    json_extract(l.price_snapshot,'$.meter.receipt.raw') debit_raw,
+                    json_extract(l.price_snapshot,'$.meter.receipt.unit') debit_unit,
+                    json_extract(l.price_snapshot,'$.meter.credits') debit_credits,
+                    lu.username _lu_username, lu.avatar _lu_avatar, lg.name _lg_name, la.name _la_name,
+                    CASE WHEN json_extract(l.price_snapshot,'$.meter.known')=1 THEN l.profit_od END profit"""
+                    +log_where+" ORDER BY l.id DESC LIMIT 25 OFFSET ?",log_args+[max(0,page-1)*25]):
                 item=dict(r)
                 archive=json.loads(item.pop("archive_json") or "{}")
+                lu_u=item.pop("_lu_username")
+                lu_a=item.pop("_lu_avatar")
+                lg_n=item.pop("_lg_name")
+                la_n=item.pop("_la_name")
                 item.update({k:archive.get(k) for k in ("username","avatar","group_name","account_name","native_icon","group_apps","group_visibility","group_factor","model_icons","native_multiplier")})
+                if not item.get("username") and lu_u:
+                    item["username"]=lu_u
+                if not item.get("avatar") and lu_a:
+                    item["avatar"]=lu_a
+                if not item.get("group_name") and lg_n:
+                    item["group_name"]=lg_n
+                if not item.get("account_name") and la_n:
+                    item["account_name"]=la_n
+                if not item.get("group_apps") and item.get("group_name"):
+                    item["group_apps"]=live_group_apps.get(item["group_name"], [])
                 item["group_factor"]=item.pop("factor") or item.get("group_factor")
                 logs.append(item)
-            return dict(accounts=accounts,admin=True,logs=logs,count=count,total=total,decisions=[])
-        count,total=c.execute("SELECT count(*),coalesce(round(sum(income),8),0) FROM hosting_requests WHERE owner=? AND log_id IS NOT NULL AND (?=0 OR aid=?)",(uid,account,account)).fetchone()
+            acct_map = {}
+            for a in accounts:
+                info = history.app_info(a["app"])
+                acct_map[a["aid"]] = dict(aid=a["aid"], name=a["name"], app=a["app"], icon=info.get("icon"), short=info.get("short") or a["app"])
+            for r in c.execute("""SELECT l.account_id aid,
+                    coalesce(max(la.name), max(json_extract(l.archive_json,'$.account_name')), '#'||l.account_id) name,
+                    coalesce(max(la.app), max(l.native_app), '') app
+                FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id LEFT JOIN accounts la ON la.id=l.account_id
+                WHERE p.owner=? GROUP BY l.account_id ORDER BY max(l.id) DESC""", (uid,)):
+                if r["aid"] and r["aid"] not in acct_map:
+                    info = history.app_info(r["app"]) if r["app"] else {}
+                    acct_map[r["aid"]] = dict(aid=r["aid"], name=r["name"], app=r["app"], icon=info.get("icon"), short=info.get("short") or r["app"])
+            user_facets = [
+                dict(username=r[0], avatar=r[1] or "")
+                for r in c.execute("""SELECT coalesce(json_extract(l.archive_json,'$.username'),lu.username) uname,
+                        coalesce(max(lu.avatar), max(json_extract(l.archive_json,'$.avatar')), '') avatar
+                    FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id LEFT JOIN users lu ON lu.id=l.user_id
+                    WHERE p.owner=? AND coalesce(json_extract(l.archive_json,'$.username'),lu.username) IS NOT NULL
+                    GROUP BY uname ORDER BY count(*) DESC, uname""", (uid,))
+                if r[0]
+            ]
+            group_facets = []
+            for r in c.execute("""SELECT coalesce(json_extract(l.archive_json,'$.group_name'),lg.name) gname,
+                    max(json_extract(l.archive_json,'$.group_apps')) gapps
+                FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id LEFT JOIN account_groups lg ON lg.id=l.group_id
+                WHERE p.owner=? AND coalesce(json_extract(l.archive_json,'$.group_name'),lg.name) IS NOT NULL
+                GROUP BY gname ORDER BY count(*) DESC, gname""", (uid,)):
+                if r[0]:
+                    apps_list = []
+                    if r[1]:
+                        try:
+                            apps_list = json.loads(r[1]) if isinstance(r[1], str) else r[1]
+                        except Exception:
+                            apps_list = []
+                    if not apps_list:
+                        apps_list = live_group_apps.get(r[0], [])
+                    group_facets.append(dict(name=r[0], apps=apps_list or []))
+            model_facets = []
+            for r in c.execute("""SELECT l.model, max(l.native_app) app, max(json_extract(l.archive_json,'$.native_icon')) icon
+                FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id
+                WHERE p.owner=? AND l.model IS NOT NULL AND l.model!=''
+                GROUP BY l.model ORDER BY count(*) DESC, l.model""", (uid,)):
+                info = history.app_info(r[1]) if r[1] else {}
+                model_facets.append(dict(model=r[0], app=r[1] or "", icon=r[2] or info.get("icon") or "/static/icons/odai-logo.png"))
+            status_facets = [
+                r[0] for r in c.execute("""SELECT DISTINCT l.status_code
+                    FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id
+                    WHERE p.owner=? AND l.status_code IS NOT NULL ORDER BY l.status_code""", (uid,))
+            ]
+            log_facets = dict(
+                accounts=list(acct_map.values()),
+                users=user_facets,
+                groups=group_facets,
+                models=model_facets,
+                statuses=status_facets,
+                model_icons=model_icons,
+            )
+            return dict(accounts=accounts,admin=True,logs=logs,count=count,total=total,decisions=[],log_facets=log_facets)
+
+        host_from = " FROM hosting_requests x LEFT JOIN gateway_usage_logs l ON l.id=x.log_id "
+        h_conds = ["x.owner=?", "x.log_id IS NOT NULL"]
+        h_args = [uid]
+        if eff_account:
+            h_conds.append("x.aid=?")
+            h_args.append(eff_account)
+        if log_user:
+            h_conds.append("coalesce(json_extract(x.detail,'$.username'),'')=?")
+            h_args.append(log_user)
+        if log_group:
+            h_conds.append("coalesce(json_extract(x.detail,'$.group_name'),'')=?")
+            h_args.append(log_group)
+        if log_model:
+            h_conds.append("l.model=?")
+            h_args.append(log_model)
+        if log_status:
+            if log_status == "ok":
+                h_conds.append("l.status_code BETWEEN 200 AND 299")
+            elif log_status == "err":
+                h_conds.append("(l.status_code IS NULL OR l.status_code>=400)")
+            elif log_status.isdigit():
+                h_conds.append("l.status_code=?")
+                h_args.append(int(log_status))
+        if log_from:
+            h_conds.append("substr(x.created_at,1,10)>=?")
+            h_args.append(log_from[:10])
+        if log_to:
+            h_conds.append("substr(x.created_at,1,10)<=?")
+            h_args.append(log_to[:10])
+        if log_q.strip():
+            h_conds.append("""instr(lower(
+                coalesce(l.model,'')||' '||coalesce(l.native_model,'')||' '||
+                coalesce(json_extract(x.detail,'$.group_name'),'')||' '||
+                coalesce(json_extract(x.detail,'$.account_name'),'')||' '||
+                coalesce(json_extract(x.detail,'$.username'),'')||' #'||
+                coalesce(x.aid,'')||' '||coalesce(l.status_code,'')
+            ),lower(?))>0""")
+            h_args.append(log_q.strip())
+        h_where = host_from + " WHERE " + " AND ".join(h_conds)
+        count,total=c.execute("SELECT count(*),coalesce(round(sum(x.income),8),0)"+h_where,h_args).fetchone()
         logs=[]
         for r in c.execute("""SELECT x.log_id,x.aid,x.created_at,x.charge,x.commission,x.income,x.detail,l.model,l.native_model,
             l.prompt_tokens,l.completion_tokens,l.status_code,l.latency_ms,l.cache_read_tokens,l.ttft_ms,l.cache_write_tokens,l.protocol,l.native_app,
             l.archive_json,json_extract(l.price_snapshot,'$.factor') factor,
                     json_extract(l.price_snapshot,'$.meter.receipt.raw') debit_raw,
                     json_extract(l.price_snapshot,'$.meter.receipt.unit') debit_unit,
-                    json_extract(l.price_snapshot,'$.meter.credits') debit_credits
-            FROM hosting_requests x LEFT JOIN gateway_usage_logs l ON l.id=x.log_id WHERE x.owner=? AND x.log_id IS NOT NULL AND (?=0 OR x.aid=?)
-            ORDER BY x.log_id DESC LIMIT 25 OFFSET ?""",(uid,account,account,max(0,page-1)*25)):
+                    json_extract(l.price_snapshot,'$.meter.credits') debit_credits"""
+            +h_where+" ORDER BY x.log_id DESC LIMIT 25 OFFSET ?",h_args+[max(0,page-1)*25]):
             item=dict(r)
-            item.update(json.loads(item.pop("detail")))
+            item.update(json.loads(item.pop("detail") or "{}"))
             snapshot=json.loads(item.pop("archive_json") or "{}")
             for name in ("group_apps","group_visibility","model_icons","group_factor"):
                 item[name]=snapshot.get(name)
+            if not item.get("group_apps") and item.get("group_name"):
+                item["group_apps"]=live_group_apps.get(item["group_name"], [])
             item["group_factor"]=item.pop("factor") or item.get("group_factor")
             logs.append(item)
+        acct_map = {}
+        for a in accounts:
+            info = history.app_info(a["app"])
+            acct_map[a["aid"]] = dict(aid=a["aid"], name=a["name"], app=a["app"], icon=info.get("icon"), short=info.get("short") or a["app"])
+        for r in c.execute("""SELECT x.aid,
+                coalesce(max(json_extract(x.detail,'$.account_name')), '#'||x.aid) name,
+                coalesce(max(l.native_app), '') app,
+                max(json_extract(x.detail,'$.native_icon')) icon
+            FROM hosting_requests x LEFT JOIN gateway_usage_logs l ON l.id=x.log_id
+            WHERE x.owner=? AND x.log_id IS NOT NULL GROUP BY x.aid ORDER BY max(x.log_id) DESC""", (uid,)):
+            if r[0] and r[0] not in acct_map:
+                info = history.app_info(r[2]) if r[2] else {}
+                acct_map[r[0]] = dict(aid=r[0], name=r[1], app=r[2], icon=r[3] or info.get("icon"), short=info.get("short") or r[2])
+        user_facets = [
+            dict(username=r[0], avatar=r[1] or "")
+            for r in c.execute("""SELECT json_extract(x.detail,'$.username') uname,
+                    coalesce(max(json_extract(x.detail,'$.avatar')), '') avatar
+                FROM hosting_requests x WHERE x.owner=? AND x.log_id IS NOT NULL AND json_extract(x.detail,'$.username') IS NOT NULL
+                GROUP BY uname ORDER BY count(*) DESC, uname""", (uid,))
+            if r[0]
+        ]
+        group_facets = []
+        for r in c.execute("""SELECT json_extract(x.detail,'$.group_name') gname,
+                max(json_extract(l.archive_json,'$.group_apps')) gapps
+            FROM hosting_requests x LEFT JOIN gateway_usage_logs l ON l.id=x.log_id
+            WHERE x.owner=? AND x.log_id IS NOT NULL AND json_extract(x.detail,'$.group_name') IS NOT NULL
+            GROUP BY gname ORDER BY count(*) DESC, gname""", (uid,)):
+            if r[0]:
+                apps_list = []
+                if r[1]:
+                    try:
+                        apps_list = json.loads(r[1]) if isinstance(r[1], str) else r[1]
+                    except Exception:
+                        apps_list = []
+                if not apps_list:
+                    apps_list = live_group_apps.get(r[0], [])
+                group_facets.append(dict(name=r[0], apps=apps_list or []))
+        model_facets = []
+        for r in c.execute("""SELECT l.model, max(l.native_app) app, max(json_extract(x.detail,'$.native_icon')) icon
+            FROM hosting_requests x LEFT JOIN gateway_usage_logs l ON l.id=x.log_id
+            WHERE x.owner=? AND x.log_id IS NOT NULL AND l.model IS NOT NULL AND l.model!=''
+            GROUP BY l.model ORDER BY count(*) DESC, l.model""", (uid,)):
+            info = history.app_info(r[1]) if r[1] else {}
+            model_facets.append(dict(model=r[0], app=r[1] or "", icon=r[2] or info.get("icon") or "/static/icons/odai-logo.png"))
+        status_facets = [
+            r[0] for r in c.execute("""SELECT DISTINCT l.status_code
+                FROM hosting_requests x LEFT JOIN gateway_usage_logs l ON l.id=x.log_id
+                WHERE x.owner=? AND x.log_id IS NOT NULL AND l.status_code IS NOT NULL ORDER BY l.status_code""", (uid,))
+        ]
+        log_facets = dict(
+            accounts=list(acct_map.values()),
+            users=user_facets,
+            groups=group_facets,
+            models=model_facets,
+            statuses=status_facets,
+            model_icons=model_icons,
+        )
         decisions=[dict(r) for r in c.execute("SELECT * FROM hosting_decisions WHERE uid=? ORDER BY rowid DESC LIMIT 10",(uid,))]
-        return dict(accounts=accounts,own=bool(own and own[0]),logs=logs,count=count,total=total,decisions=decisions)
+        return dict(accounts=accounts,own=bool(own and own[0]),logs=logs,count=count,total=total,decisions=decisions,log_facets=log_facets)
 
 
 @router.get("/{aid}/runs")
