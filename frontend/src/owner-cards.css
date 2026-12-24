@@ -44,3 +44,12 @@
 .oc-admin .log-identity+.log-identity{margin-top:6px}
 
 .oc-filters .ant-select-selection-item .ant-space{display:flex;align-items:center}.oc-filters .ant-space-item{min-width:0}.oc-strip .oc-stats.oc-stats{gap:7px;justify-content:flex-start}.oc-strip .oc-money{font-size:11px}
+
+.oc-strip .oc-item{flex:0 0 284px;padding:9px 10px}
+.oc-strip .oc-stats.oc-stats{gap:6px;font-size:11px;flex-wrap:nowrap;letter-spacing:-.15px}
+.oc-strip .oc-stats>span{gap:2px}
+.oc-strip .oc-money{margin-left:auto;font-size:11px}
+.oc-groups{--left:0px;--right:0px;mask-image:linear-gradient(to right,transparent,#000 var(--left),#000 calc(100% - var(--right)),transparent);overscroll-behavior-x:contain}
+.oc-groups.fade-left{--left:20px}
+.oc-groups.fade-right{--right:20px}
+.oc-groups .oc-group{flex-shrink:0}

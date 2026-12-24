@@ -18,7 +18,6 @@ function Group({name,b={}}){
 }
 function wheel(e){
   const el=e.currentTarget
-  if(el.classList.contains('oc-groups')&&!e.shiftKey)return
   if(!e.deltaY||e.ctrlKey||Math.abs(e.deltaX)>Math.abs(e.deltaY))return
   if(e.deltaY<0?el.scrollLeft<=1:el.scrollLeft+el.clientWidth>=el.scrollWidth-1)return
   e.preventDefault()
@@ -27,7 +26,20 @@ function wheel(e){
 }
 function Rail({className,children}){
   const ref=useRef()
-  useEffect(()=>{const el=ref.current;el.addEventListener('wheel',wheel,{passive:false});return()=>el.removeEventListener('wheel',wheel)},[])
+  useEffect(()=>{
+    const el=ref.current
+    const update=()=>{
+      el.classList.toggle('fade-left',el.scrollLeft>1)
+      el.classList.toggle('fade-right',el.scrollLeft+el.clientWidth<el.scrollWidth-1)
+    }
+    const ro=new ResizeObserver(update)
+    ro.observe(el)
+    for(const child of el.children)ro.observe(child)
+    el.addEventListener('scroll',update,{passive:true})
+    el.addEventListener('wheel',wheel,{passive:false})
+    update()
+    return()=>{ro.disconnect();el.removeEventListener('scroll',update);el.removeEventListener('wheel',wheel)}
+  },[children])
   return <div ref={ref} className={className} tabIndex={0}>{children}</div>
 }
 export default function OwnerCards({rows,accounts,apps,admin,manage,ids,I,state,actions,amount,who,aid,selectAccount,open,page:serverPage,P,totalRows}){
@@ -82,7 +94,8 @@ export default function OwnerCards({rows,accounts,apps,admin,manage,ids,I,state,
           <span><Layers size={13}/>{compact(r.tokens)}</span>
           <span><Database size={13}/>{compact(r.cached)}</span>
           <span data-tone={rate==null?undefined:rate<30?'bad':rate<80?'warn':'good'}><CacheRing ratio={rate}/>{rate==null?'—':rate.toFixed(1)+'%'}</span>
-          <span className="oc-money" title={amount(admin?r.revenue:r.earned)+' OD'}>{compact(amount(admin?r.revenue:r.earned))} OD</span>
+          <span className="oc-money" title={(admin?'今日收入':'累计收益')+' · OD币 '+amount(admin?r.revenue:r.earned)}>OD币 {Number(amount(admin?r.revenue:r.earned).toPrecision(3))}</span>
+
         </div>
       </article>
     })}</Rail>
