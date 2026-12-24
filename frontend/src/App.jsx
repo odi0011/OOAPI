@@ -451,6 +451,7 @@ export default function ODAIApp() {
     }
   };
   const testPrompt = data?.settings.chat_prompt?.trim() || DEFAULT_PROMPT;
+  const pickPrompt = (pool, fallback) => pool?.length ? pool[Math.floor(Math.random()*pool.length)] : fallback;
 
   async function logout() {
     try { await api('/api/auth/logout', { method: 'POST' }); }
@@ -474,7 +475,7 @@ export default function ODAIApp() {
     const test = kind === 'test';
     const model = options.model || account.profile?.selected_model || undefined;
     const path = `/api/accounts/${id}/${test ? 'chat' : 'run/checkin'}/stream`;
-    const body = test ? { model, prompt: options.prompt || account.rules?.test?.prompt || testPrompt,
+    const body = test ? { model, prompt: options.prompt || account.rules?.test?.prompt || pickPrompt(data.settings.chat_prompts, testPrompt),
       mode: options.mode || 'regular', protocol: options.protocol } : undefined;
     const update = (fn) => setStreams((prev) => ({ ...prev, [id]: fn(prev[id]) }));
     update(() => ({ kind, ...body, text: '', status: test ? '正在连接…' : '签到中…' }));
@@ -828,7 +829,7 @@ export default function ODAIApp() {
             catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
             canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute} canBill={isSuperadmin}
             onClose={close} onEdit={() => setPanel({ type: 'editor', id: detail.id, fromDetail: true })} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
-          {panel?.type === 'test' && detail && appById.get(detail.app) && data?.settings && canExecute && <ConnectionTest imageRule={detail.rules?.image || data.settings.image_rule} onImageDone={() => refresh()} key={detail.id} account={detail} app={appById.get(detail.app)}
+          {panel?.type === 'test' && detail && appById.get(detail.app) && data?.settings && canExecute && <ConnectionTest chatPool={detail.rules?.test?.prompt ? null : data.settings.chat_prompts} imagePool={detail.rules?.image ? null : data.settings.image_prompts} imageRule={detail.rules?.image || data.settings.image_rule} onImageDone={() => refresh()} key={detail.id} account={detail} app={appById.get(detail.app)}
             prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
             icons={data.settings.model_icons} initialModel={panel.model || detail.rules?.test?.model}
             catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}

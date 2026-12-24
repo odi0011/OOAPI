@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { App as AntApp, AutoComplete, Button, Card, Empty, Flex, Form, Grid, InputNumber, Input, Modal, Select, Tabs, Typography } from 'antd';
 import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, LaptopOutlined, MailOutlined, PictureOutlined, PlusOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
 import { api } from './api';
-import { appOptions, DEFAULT_PROMPT } from './shared';
+import { appOptions } from './shared';
 import TaskRule, { RiskFields, ruleError, systemRule, Toggle } from './TaskRule';
 import CommunitySettings from './CommunitySettings';
 import IconSettings from './IconSettings';
@@ -23,13 +23,26 @@ function Scope({ apps, children }) {
   </>;
 }
 
+function PromptList({ name, label }) {
+  return <Form.List name={name}>{(fields, { add, remove }) => <Flex vertical gap={10}>
+    <Flex align="center" justify="space-between">
+      <Typography.Text>{label} · 随机选取</Typography.Text>
+      <Button size="small" icon={<PlusOutlined/>} onClick={() => add('')}>添加提示词</Button>
+    </Flex>
+    {fields.map(({ key, name: index }) => <Flex key={key} gap={8} align="start">
+      <Form.Item name={index} style={{ flex:1, margin:0 }}>
+        <Input.TextArea aria-label={label + (index+1)} maxLength={1000} autoSize={{minRows:2,maxRows:7}}/>
+      </Form.Item>
+      {fields.length > 1 && <Button type="text" danger onClick={() => remove(index)}>删除</Button>}
+    </Flex>)}
+  </Flex>}</Form.List>;
+}
+
 function Testing({ apps }) {
   return <Flex vertical gap={16}>
     <Toggle name="auto_test_after_add" label="添加账户后自动测试" />
     <Flex vertical>
-      <Form.Item name="chat_prompt" label="默认测试提示词">
-        <Input.TextArea maxLength={1000} rows={3} placeholder={DEFAULT_PROMPT} />
-      </Form.Item>
+      <PromptList name="chat_prompts" label="默认对话提示词"/>
       <Scope apps={apps}>{(id) => <Form.Item name={id ? ['test_descriptions', id] : 'test_description'}
         label={id ? '应用测试描述词' : '统一测试描述词'} tooltip="{message}、{app}、{name}">
         <Input maxLength={200} allowClear placeholder={id ? '继承全局默认' : '上游原文'} />
@@ -177,6 +190,11 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
       const problem = ruleError(systemRule(values, kind));
       if (problem) { setTab(kind); message.error(problem); return; }
     }
+    for (const [key,section] of [['chat_prompts','test'],['image_prompts','image']]) {
+      if (!values[key]?.length || values[key].some(v=>!v?.trim())) {
+        setTab(section); message.error('请填写空白提示词或删除该项'); return;
+      }
+    }
     const image = values.image_rule;
     if (!image?.prompt?.trim() || !Number.isInteger(image.interval) || image.interval < 1 || image.interval > 10080 || !image.model) {
       setTab('image'); message.error('请检查生图模型、间隔和提示词'); return;
@@ -204,9 +222,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
           <Select options={Object.entries(settings.image_models || {}).map(([value,label])=>({value,label}))}/>
         </Form.Item>
       </Flex>
-      <Form.Item label="默认生图提示词" name={['image_rule','prompt']}>
-        <Input.TextArea maxLength={1000} rows={5} showCount/>
-      </Form.Item>
+      <PromptList name="image_prompts" label="默认生图提示词"/>
     </Flex> },
     { key: 'icons', label: '模型图标', icon: <PictureOutlined aria-hidden />, children: <Form.Item name="model_icons" noStyle>
       <IconSettings {...{ accounts, apps, catalogs }} />

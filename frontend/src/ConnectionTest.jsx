@@ -45,14 +45,16 @@ function ProbeResult({ running, test, compact, error, loading, path }) {
   </Flex>;
 }
 
-export default function ConnectionTest({ imageRule, account, app, prompt, stream, outcome, onReset, onStart, onClose,
+export default function ConnectionTest({ chatPool, imagePool, imageRule, account, app, prompt: fallbackPrompt, stream, outcome, onReset, onStart, onClose,
   catalog, onImageDone, initialModel, onReload, onManageKeys, icons }) {
   const { models: regular = [], hiddenModels = [], imageModels = [], loading = !catalog, error, selected } = catalog || {};
   const [size,setSize] = useState('1024x1024');
   const [quality,setQuality] = useState('low');
   const free = account.profile?.plan_type?.toLowerCase() === 'free';
   const [aspect,setAspect] = useState(null);
-  const [imagePrompt, setImagePrompt] = useState(imageRule?.prompt || DEFAULT_IMAGE_PROMPT);
+  const pick = (pool, fallback) => pool?.length ? pool[Math.floor(Math.random()*pool.length)] : fallback;
+  const [prompt] = useState(() => pick(chatPool, fallbackPrompt));
+  const [imagePrompt, setImagePrompt] = useState(() => pick(imagePool, imageRule?.prompt || DEFAULT_IMAGE_PROMPT));
   const [composition, setComposition] = useState('自动');
   const [style, setStyle] = useState('自动');
   const [attempt, setAttempt] = useState(0);

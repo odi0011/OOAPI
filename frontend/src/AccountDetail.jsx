@@ -96,7 +96,7 @@ function AccountRule({ kind, account, app, settings, catalog }) {
             <span>{model?.name || catalog?.selected || '自动选择'}</span>
           </span>
         </Typography.Text>
-        <Typography.Text>提示词：{settings.chat_prompt}</Typography.Text>
+        <Typography.Text>提示词：{settings.chat_prompts?.length > 1 ? settings.chat_prompts.length+' 条随机选取' : settings.chat_prompt}</Typography.Text>
         <Typography.Text>描述词：{settings.test_descriptions[account.app] || settings.test_description || '上游原文'}</Typography.Text>
       </> : <Typography.Text>当日已签则跳过：{rule.skip_checked ? '是' : '否'}</Typography.Text>}
       <Typography.Text type="secondary">{defaults.enabled ? `重试 ${defaults.max_retries} 次 · 超时 ${defaults.timeout_sec} 秒 · 冷却 ${defaults.cooldown_sec} 秒` : '风控已关闭'}</Typography.Text>
@@ -245,7 +245,7 @@ export default function AccountDetail(props) {
           </Form.Item>
           {!ownImage ? <Flex vertical gap={10}>
             <Typography.Text>{settings.image_rule?.enabled ? '每 '+settings.image_rule.interval+' 分钟' : '未启用'} · {settings.image_rule?.model}</Typography.Text>
-            <Typography.Text type="secondary">{settings.image_rule?.prompt}</Typography.Text>
+            <Typography.Text type="secondary">{settings.image_prompts?.length > 1 ? settings.image_prompts.length+' 条提示词随机选取' : settings.image_rule?.prompt}</Typography.Text>
           </Flex> : <>
           <Form.Item label="定时生图" name={['image','enabled']} valuePropName="checked"><Switch /></Form.Item>
           <Form.Item label="间隔（分钟）" name={['image','interval']}>
