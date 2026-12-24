@@ -411,7 +411,7 @@ def select_candidates(
     key_prefs: dict[str, str] | None = None,
     allowed_apps: set[str] | None = None,
     scope: tuple | None = None, affinity=None, trace=None, input_estimate=0, output_limit=0,
-    options=None, requested_effort="", smart_adapt=False,
+    options=None, requested_effort="", smart_adapt=False, caller=None,
 ) -> list[dict[str, Any]]:
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
@@ -426,7 +426,8 @@ def select_candidates(
 
     raw_model = registry.canonical(model or '')
     target_model = raw_model.lower()
-    enabled = [m for m in group['members'] if m['enabled']]
+    from . import sharing
+    enabled = sharing.candidates([m for m in group['members'] if m['enabled']],caller)
     members = [dict(m) for m in enabled if not m.get("_paused")]
     if enabled and not members:
         raise GatewayError("分组账户连续四次对话测试失败，对话调度已暂停，等待对话测试成功",

@@ -1415,11 +1415,15 @@ def _check_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group_id:
             raise SettlementError(429, f"本次请求超出{name}周限额，未扣费")
 
 
-def reserve_charge(request_id: str, key: dict[str, Any], amount: float) -> None:
+def reserve_charge(request_id: str, key: dict[str, Any], amount: float, aid=None, image=False) -> None:
     """Reserve estimated usage across workers. Expire abandoned holds after a crash."""
+    from . import sharing
+    checked=sharing.probe(aid,request_id) if aid else None
     now = int(time.time())
     with db.db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if aid:
+            sharing.hold(conn,request_id,aid,key["user_id"],now,checked,image)
         conn.execute("DELETE FROM gateway_charge_holds WHERE expires_at <= ?", (now,))
         conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
         _check_charge(conn, key["id"], key["user_id"], key["group_id"], amount)
@@ -1429,6 +1433,7 @@ def reserve_charge(request_id: str, key: dict[str, Any], amount: float) -> None:
 
 def release_charge(request_id: str) -> None:
     with db.db() as conn:
+        conn.execute("DELETE FROM hosting_requests WHERE rid=? AND log_id IS NULL",(request_id,))
         conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
 
 
@@ -1472,6 +1477,9 @@ def record_usage(
         conn.execute("BEGIN IMMEDIATE")
         now = db.now_str()
         if request_id:
+            done=conn.execute("SELECT log_id FROM hosting_requests WHERE rid=? AND log_id IS NOT NULL",(request_id,)).fetchone()
+            if done:
+                return done[0]
             conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
         if cost_val > 0:
             try:
@@ -1503,6 +1511,11 @@ def record_usage(
                     cost_val, profit_val = 0.0, -up_cost_val
                     status_code, error = exc.status_code, str(exc)
         archive = history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured,client=client)
+        from . import sharing
+        price_snapshot=dict(price_snapshot or {})
+        split=sharing.settle(conn,request_id,account_id,user_id,cost_val,price_snapshot,archive,now)
+        if split:
+            up_cost_val,profit_val,billing_mode=split[1],split[2],"shared"
         if group_id and (price_snapshot or {}).get("factor") is None:
             row = conn.execute("SELECT price_factor FROM account_groups WHERE id=?", (group_id,)).fetchone()
             if row:
@@ -1555,10 +1568,14 @@ def record_usage(
             )
         usage_id = int(cur.lastrowid)
         from . import reconciliation
-        reconciliation.enqueue(conn,usage_id,price_snapshot)
+        sharing.finish(conn,request_id,usage_id,now,split,cost_val,archive)
+        if not split:
+            reconciliation.enqueue(conn,usage_id,price_snapshot)
     if cost_val > 0 and user_id:
         from . import wallet_hub
         wallet_hub.notify(user_id)
+        if split:
+            wallet_hub.notify(split[0])
     if rejected:
         raise rejected
     return usage_id

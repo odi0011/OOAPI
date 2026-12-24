@@ -699,7 +699,8 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
     if _scope(req)[6]:
         allowed = advanced if allowed else advanced | {'trae','trae_global'}
     missing, official_ids = [], []
-    for m in group['members']:
+    from . import sharing
+    for m in await asyncio.to_thread(sharing.candidates,group["members"],key.get("user_id")):
         if not m['enabled'] or m.get('_paused') or (allowed and m['app'] not in allowed):
             continue
         aid = m['account_id']
@@ -726,7 +727,7 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
             preferred = None
     key["_route"] = {"scope": _scope(req), "steps": []}
     try:
-        return await asyncio.to_thread(router.select_candidates, key['group_id'], trace=key["_route"]["steps"],
+        return await asyncio.to_thread(router.select_candidates, key['group_id'], caller=key.get('user_id'), trace=key["_route"]["steps"],
                                    affinity=preferred if expires > time.monotonic() else None, model=req.model,
                                    strategy=key['group_strategy'], key_prefs=key.get('model_price_prefs'),
                                    input_estimate=_input_estimate(req),
@@ -804,7 +805,7 @@ def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request
             if rates.get(cache_rate, 0) > rates.get("input_per_m", 0):
                 amount = max(amount, float(pricing._calc_tokens_od(
                     rates, prompt_tokens=prompt, completion_tokens=output, **{field: prompt})))
-    gateway_db.reserve_charge(request_id, key, amount)
+    gateway_db.reserve_charge(request_id, key, amount, aid)
     if official_budget is not None:
         official_budget["reserved_od"] = amount
     return output
@@ -1093,6 +1094,10 @@ async def _execute_nonstream(
             key_info["_reply"] = text
             return JSONResponse(body, headers={"X-ODAI-Cost-OD": f"{cost_od:.8f}", "X-ODAI-Protocol": req.protocol})
         except gateway_db.SettlementError as exc:
+            if exc.status_code==503 and not pending:
+                last_err=router.GatewayError(str(exc),status_code=503,code="sharing_limit")
+                key_info["_route"]["steps"].append(_rejection_step(aid,last_err,model=native.model))
+                continue
             if official_budget is not None and not pending:
                 last_err = router.GatewayError(str(exc), status_code=exc.status_code,
                                                code="official_reservation_rejected")
@@ -1592,6 +1597,10 @@ async def _execute_stream(
                             price_snapshot=_failure_price_snapshot(key_info), status_code=499, error="客户端取消")
                 raise
             except gateway_db.SettlementError as exc:
+                if exc.status_code==503 and not pending:
+                    last_err=router.GatewayError(str(exc),status_code=503,code="sharing_limit")
+                    key_info["_route"]["steps"].append(_rejection_step(aid,last_err,model=native.model))
+                    continue
                 if official_budget is not None and not pending:
                     last_err = router.GatewayError(str(exc), status_code=exc.status_code,
                                                    code="official_reservation_rejected")

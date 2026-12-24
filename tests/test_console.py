@@ -31,6 +31,60 @@ class ConsoleTest(unittest.TestCase):
         self.aid = db.create_account('zcode', 'demo', {}, {})
         self.gid = gateway_db.create_group({'name': 'test', 'members': [{'account_id': self.aid}]})['id']
 
+    def test_hosting(self):
+        from app import sharing as sh
+        owner=auth.register_user("other-owner",self.password)
+        sh.save(dict(apps=["zcode"],groups=[self.gid],fee=5),self.admin)
+        a,b=[db.create_account("zcode",n,{},{"uid":n},applicant=dict(owner,requested=self.gid)) for n in ("first","second")]
+        with self.assertRaises(main.HTTPException):
+            db.create_account("zcode","dup",{},{"uid":"first"})
+        sh.change(dict(ids=[a,b],action="approve"),self.admin)
+        self.assertFalse(sh.candidates([dict(account_id=a)],owner["id"]))
+        platform_db.adjust_user_balance(self.uid,5)
+        k=self.key()
+        gateway_db.reserve_charge("req",dict(k,user_id=self.uid),1,a)
+        for _ in range(2):
+            gateway_db.record_usage(request_id="req",key_id=k["id"],user_id=self.uid,group_id=self.gid,account_id=a,protocol="openai",model="example",prompt_tokens=1,completion_tokens=2,cost_od=1)
+        sh.change(dict(ids=[a],action="withdraw"),owner)
+        report=sh.overview(user=owner)
+        self.assertEqual(report["total"],.95)
+        self.assertEqual(report["logs"][0]["commission"],.05)
+        self.assertEqual(len(report["accounts"]),1)
+        self.assertFalse(sh.below_limit({"percent":40,"total":100},{"balance":60}))
+
+    def test_hosting_access_and_limits(self):
+        from app import sharing as sh
+        viewer=auth.register_user("owner-user",self.password)
+        uid=viewer["id"]
+        client=TestClient(main.app,headers={"authorization":"Bearer "+auth.create_session(uid)})
+        self.assertEqual(client.get("/api/hosting?manage=true").status_code,403)
+        self.assertEqual(client.put("/api/hosting/policy",json={}).status_code,403)
+        self.assertEqual(client.post("/api/hosting/action",json={"action":"withdraw","ids":[self.aid]}).status_code,403)
+        sh.save(dict(apps=["zcode"],limit=1),self.admin)
+        aid=db.create_account("zcode","mine",{},{"uid":"mine"},applicant=dict(viewer,percent=50,total=100))
+        with self.assertRaises(main.HTTPException):
+            db.create_account("zcode","more",{},{"uid":"more"},applicant=viewer)
+        sh.change(dict(action="approve",ids=[aid]),self.admin)
+        self.assertEqual(client.post("/api/hosting/action",json={"action":"own","allowed":True}).status_code,200)
+        self.assertTrue(sh.candidates([dict(account_id=aid)],uid))
+        with patch.object(main,"api_balance",return_value={"values":{"balance":50}}):
+            with self.assertRaises(gateway_db.SettlementError):
+                sh.probe(aid,"r")
+        platform_db.adjust_user_balance(uid,2)
+        k=gateway_db.create_gateway_key(uid,{"group_id":self.gid,"name":"private"})[0]
+        with patch.object(main,"api_balance",return_value={"values":{"windows":[{"remaining":70}]}}):
+            gateway_db.reserve_charge("self",dict(k,user_id=uid),1,aid,True)
+        gateway_db.record_usage(request_id="self",key_id=k["id"],user_id=uid,group_id=self.gid,account_id=aid,
+            protocol="openai_images",model="image",prompt_tokens=0,completion_tokens=0,cost_od=1)
+        data=client.get("/api/hosting").json()
+        self.assertEqual(data["total"],.95)
+        self.assertFalse({"key_id","endpoint","client_ip","reasoning_effort","price_snapshot"} & data["logs"][0].keys())
+        self.assertEqual(gateway_db.list_usage_logs(user_id=uid,is_superadmin=False)[0]["owner"]["username"],"owner-user")
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT balance_od FROM users WHERE id=?",(uid,)).fetchone()[0],1.95)
+            c.execute("UPDATE users SET enabled=0 WHERE id=?",(uid,))
+        self.assertFalse(sh.candidates([dict(account_id=aid)],self.uid))
+
     def key(self, **limits):
         return gateway_db.create_gateway_key(self.uid, {'group_id': self.gid, 'name': 'demo', **limits})[0]
 

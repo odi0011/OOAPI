@@ -53,7 +53,8 @@ def execute(body, key, path, ip):
             raise GatewayError("生图渠道未启用",status_code=503)
         snapshot.update(pricing.tariff(model,group.get("price_factor",1),image=True))
         pool = []
-        for m in group["members"]:
+        from . import sharing
+        for m in sharing.candidates(group["members"],key["user_id"],True):
             if not m["enabled"] or m["app"] != db.OPENAI_APP:
                 continue
             aid = m["account_id"]
@@ -76,13 +77,18 @@ def execute(body, key, path, ip):
             except chat.ChatError:
                 continue
             if proxy and account["credential"].get("auth_mode") == "chatgpt_oauth":
+                try:
+                    gateway_db.reserve_charge(rid,key,price,aid,True)
+                except gateway_db.SettlementError as exc:
+                    if exc.status_code==503:
+                        continue
+                    raise
                 break
         else:
             raise GatewayError("没有可用的生图代理",status_code=503)
         log.update(account_id=aid,native_app="openai",native_model=native,billing_mode="per_call")
         snapshot["meter"]=dict(known=False,mode=platform_db.get_account_billing(aid)["mode"])
         snapshot.update(mode="per_call",unit_price_od=price,quantity=0,requested_model=native)
-        gateway_db.reserve_charge(rid,key,price)
         account = chat.ensure_official_credential(aid)
         if not account or not chat._official_proxy(account) or not db.official_keys_enabled():
             raise GatewayError("账户代理或授权状态已变更",status_code=503)
