@@ -115,6 +115,13 @@ def settle(c,row,result,state,now):
     due=0
     if result:
         cost,receipt=result
+        if snap.get("version") == 2:
+            meter.update(upstream_units=str(cost))
+            if meter.get("mode") == "balance":
+                cost=(cost*Decimal(str(meter["amount"]))/Decimal(str(meter["units"]))).quantize(STEP)
+                meter["known"]=True
+            else:
+                cost=Decimal(0)
         meter.update(basis='receipt',receipt=receipt,reconciliation='matched',
                      estimated_od=row['upstream_cost_od'],checked_at=now)
     elif row['attempt']<3 and state not in ('http_401','http_403','no_session','unsupported','account_changed'):
@@ -125,6 +132,8 @@ def settle(c,row,result,state,now):
                       (due,row['log_id'],row['attempt']))
     if changed.rowcount and not due:
         profit=(Decimal(str(row['cost_od']))-cost).quantize(STEP)
+        if snap.get("version")==2 and not meter.get("known"):
+            profit=Decimal(0)
         c.execute('UPDATE gateway_usage_logs SET upstream_cost_od=?,profit_od=?,price_snapshot=? WHERE id=?',
                   (float(cost),float(profit),json.dumps(snap),row['log_id']))
 

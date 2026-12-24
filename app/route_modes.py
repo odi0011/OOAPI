@@ -53,8 +53,6 @@ def preview(group_id, prefs, allowed, *, with_routes):
     if not group or not group["enabled"]:
         return []
     stats = samples(group_id) if with_routes else {}
-    billings = platform_db.list_account_billings() if with_routes else {}
-    unified = platform_db.list_group_unified_prices(group_id)
     models = {}
     markets = {}
     for m in group["members"]:
@@ -68,9 +66,11 @@ def preview(group_id, prefs, allowed, *, with_routes):
             row = models.setdefault(mid, dict(model_id=mid, name=mid, icon_app=m["app"], routes={}))
             if not with_routes:
                 continue
-            fixed = unified.get(mid) or {}
-            row["unified"] = bool(fixed.get("enabled"))
-            if m['app'] != 'openai' and mid not in markets:
+            row["unified"] = True
+            if meta.get("kind")=="image":
+                row["unit_price_od"]=pricing.tariff(mid,group.get("price_factor",1),image=True)["unit_price_od"]
+                continue
+            if mid not in markets:
                 markets[mid] = pricing.resolve_model_price(mid)
             for variant in meta.get("_variants") or [meta]:
                 native = variant["_native"]
@@ -78,19 +78,12 @@ def preview(group_id, prefs, allowed, *, with_routes):
                     continue
                 market = markets.get(mid)
                 if m['app'] == 'openai':
-                    market = pricing.official_market_price(native, mid, billings.get(aid) or {})
+                    market = pricing.official_market_price(native, mid, {})
                     if market is None:
                         continue
                 sample = stats.get((aid, mid, native), {})
-                if row["unified"]:
-                    sale = {k:fixed["sale_"+k] for k in
-                            ("input_per_m","output_per_m","cache_read_per_m","cache_write_per_m")}
-                    price = 0
-                else:
-                    q = pricing.compute_account_model_pricing(aid, mid, market=market,
-                        billing=billings.get(aid,platform_db.DEFAULT_ACCOUNT_BILLING),
-                        credit_multiplier=variant.get("multiplier"))
-                    sale, price = q["sale"], q["composite_sale"]
+                sale=pricing.tariff(mid,group.get("price_factor",1),market=market)["sale"]
+                price=0
                 for mode in LABELS:
                     score = rank(mode, sample, price) + (price,)
                     best = row["routes"].get(mode)
@@ -99,7 +92,7 @@ def preview(group_id, prefs, allowed, *, with_routes):
     # Legacy route editors intentionally show configured IDs before a directory is warm.
     # An official-only group cannot infer entitlements from a key preference or a price row.
     enabled_apps = {m["app"] for m in group["members"] if m["enabled"]}
-    configured_ids = set(group["allowed_models"]) | set(unified) | set(prefs)
+    configured_ids = set(group["allowed_models"]) | set(prefs)
     for mid in configured_ids if enabled_apps != {"openai"} else ():
         if "*" not in mid and all(gateway_router.model_matches_rules(mid, r)
                                    for r in (allowed, group["allowed_models"])):

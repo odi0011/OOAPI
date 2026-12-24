@@ -285,48 +285,12 @@ def api_admin_adjust_balance(
 # ---------------------------------------------------------------------------
 
 
-def _build_account_pricing_preview(account_id: int, cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    cmap = pricing._account_cached_models_map(account_id)
-    if not cmap:
-        try:
-            models = chat.fetch_models_for_account(account_id, force=False)
-            cmap = {str(m["id"]): m for m in models if isinstance(m, dict) and m.get("id")}
-        except Exception:
-            cmap = {}
-    rows: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for mid, meta in cmap.items():
-        seen.add(mid)
-        mult = meta.get("multiplier") if isinstance(meta, dict) else None
-        q = pricing.compute_account_model_pricing(account_id, mid, billing=cfg, credit_multiplier=mult)
-        rows.append({**q, "name": str((meta or {}).get("name") or mid)})
-    for mid in (cfg.get("model_overrides") or {}).keys():
-        if mid not in seen:
-            q = pricing.compute_account_model_pricing(account_id, mid, billing=cfg)
-            rows.append({**q, "name": mid})
-    return rows
-
-
 @router.get("/api/accounts/{account_id}/billing")
 def api_get_account_billing(
     account_id: int,
     _admin: dict[str, Any] = Depends(_require_superadmin),
 ) -> dict[str, Any]:
-    cfg = platform_db.get_account_billing(account_id)
-    return {"billing": cfg, "preview": _build_account_pricing_preview(account_id, cfg)}
-
-
-@router.post("/api/accounts/{account_id}/billing/preview")
-def api_preview_account_billing(
-    account_id: int,
-    body: dict[str, Any] = Body(...),
-    _admin: dict[str, Any] = Depends(_require_superadmin),
-) -> dict[str, Any]:
-    try:
-        cfg = platform_db.normalize_account_billing(body)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
-    return {"billing": cfg, "preview": _build_account_pricing_preview(account_id, cfg)}
+    return platform_db.cost_report(account_id)
 
 
 @router.put("/api/accounts/{account_id}/billing")
@@ -347,10 +311,10 @@ def api_save_account_billing(
         action="account_billing_update",
         target_type="account",
         target_id=account_id,
-        summary=f"更新账户 #{account_id} 计费规则（模式={saved['mode']}，成本={saved['account_cost_od']}，初始积分={saved['initial_credits']}）",
+        summary=f"更新账户 #{account_id} 成本配置 {saved}",
         ip=_req_ip(request),
     )
-    return {"billing": saved, "preview": _build_account_pricing_preview(account_id, saved)}
+    return platform_db.cost_report(account_id)
 
 
 # ---------------------------------------------------------------------------
@@ -401,89 +365,10 @@ def api_group_model_pricing(
                 jobs = [pool.submit(chat.fetch_models_for_account, aid) for aid in missing]
                 for job in jobs:
                     job.exception()  # Keep the available models if one provider fails.
-    if key_id is not None or not is_admin or warm:
-        from . import route_modes
-        models = route_modes.preview(group_id, key_prefs, hit.get("allowed_models") if key_id is not None else None,
-                                     with_routes=key_id is not None)
-        return {"group_id":group_id, "models":models}
-    models = pricing.compute_group_model_catalog(
-        group_id, is_superadmin=is_admin, key_prefs=key_prefs
-    )
-    return {"group_id": group_id, "models": models}
-
-
-@router.post("/api/admin/groups/{group_id}/unified-price/preview")
-def api_preview_group_unified_price(
-    group_id: int,
-    body: dict[str, Any] = Body(...),
-    _admin: dict[str, Any] = Depends(_require_superadmin),
-) -> dict[str, Any]:
-    mid = str(body.get("model_id") or "").strip()
-    if not mid:
-        raise HTTPException(status_code=400, detail="请指定模型 ID")
-    try:
-        markup = float(body.get("target_markup_pct") if body.get("target_markup_pct") is not None else 20.0)
-        if not 0 <= markup <= 1000:
-            raise ValueError
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="目标加价率应在 0–1000 之间") from None
-    try:
-        return pricing.compute_optimal_unified_price(group_id, mid, target_markup_pct=markup)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
-
-
-@router.put("/api/admin/groups/{group_id}/unified-price/{model_id:path}")
-def api_upsert_group_unified_price(
-    request: Request,
-    group_id: int,
-    model_id: str,
-    body: dict[str, Any] = Body(...),
-    admin: dict[str, Any] = Depends(_require_superadmin),
-) -> dict[str, Any]:
-    try:
-        if body.get("auto_compute"):
-            calc = pricing.compute_optimal_unified_price(
-                group_id, model_id, target_markup_pct=float(body.get("target_markup_pct") or 20.0)
-            )
-            payload = {**calc, "enabled": bool(body.get("enabled", True)), "auto_computed": True}
-        else:
-            payload = body
-        item = platform_db.upsert_group_unified_price(group_id, model_id, payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
-    platform_db.log_audit(
-        user_id=admin["id"],
-        username=admin["username"],
-        category="mutate",
-        action="group_unified_price",
-        target_type="group",
-        target_id=f"{group_id}:{model_id}",
-        summary=f"设置分组 #{group_id} 模型 {model_id} 统一计价（输入 {item['sale_input_per_m']} / 输出 {item['sale_output_per_m']} OD币/1M）",
-        ip=_req_ip(request),
-    )
-    return {"item": item}
-
-
-@router.delete("/api/admin/groups/{group_id}/unified-price/{model_id:path}")
-def api_delete_group_unified_price(
-    request: Request,
-    group_id: int,
-    model_id: str,
-    admin: dict[str, Any] = Depends(_require_superadmin),
-) -> dict[str, Any]:
-    platform_db.delete_group_unified_price(group_id, model_id)
-    platform_db.log_audit(
-        user_id=admin["id"],
-        username=admin["username"],
-        category="mutate",
-        action="group_unified_price_delete",
-        target_type="group",
-        target_id=f"{group_id}:{model_id}",
-        summary=f"取消分组 #{group_id} 模型 {model_id} 统一计价",
-        ip=_req_ip(request),
-    )
-    return {"ok": True}
+    from . import route_modes
+    models = route_modes.preview(group_id, key_prefs, hit.get("allowed_models") if key_id is not None else None,
+                                 with_routes=key_id is not None)
+    return {"group_id":group_id, "models":models}
 
 
 @router.put("/api/my/keys/{key_id}/price-prefs")

@@ -517,7 +517,7 @@ def build_key_model_specs(key_info: dict[str, Any], *, warm: bool = True) -> dic
     # Collect live member metadata per public model ID (no account names/IDs exposed!)
     by_model: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     image_prices: dict[str, float] = {}
-    billings = platform_db.list_account_billings()
+
 
     for m in group["members"]:
         if not m["enabled"]:
@@ -534,11 +534,7 @@ def build_key_model_specs(key_info: dict[str, Any], *, warm: bool = True) -> dic
                 continue
             by_model.setdefault(mid, []).append((m["app"], meta))
             if meta.get("kind") == "image":
-                cfg = billings.get(aid) or {}
-                if cfg.get("image_mode") == "per_call" and cfg.get("image_per_call"):
-                    p = float(cfg["image_per_call"])
-                    if mid not in image_prices or p < image_prices[mid]:
-                        image_prices[mid] = p
+                image_prices[mid] = pricing.tariff(mid,group.get("price_factor",1),image=True)["unit_price_od"]
 
     preview_rows = route_modes.preview(
         key_info["group_id"],

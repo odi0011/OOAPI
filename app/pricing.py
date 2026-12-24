@@ -210,12 +210,6 @@ def _r8(d: Decimal) -> float:
     return float(d.quantize(Decimal("0.00000001")))
 
 
-def _composite(price: dict[str, Any]) -> float:
-    inp = _dec(price.get("input_per_m"))
-    out = _dec(price.get("output_per_m"))
-    return _r6(inp * Decimal("0.7") + out * Decimal("0.3"))
-
-
 def _calc_tokens_od(
     rates: dict[str, Any],
     *,
@@ -258,128 +252,6 @@ def calculate_cost_od(
         cache_write_tokens=cache_write_tokens,
     )
     return float(total), price
-
-
-def _auto_optimal_sale(
-    cost_rates: dict[str, float],
-    market_rates: dict[str, Any],
-    *,
-    markup_pct: Decimal,
-    cap_market: bool,
-) -> dict[str, float]:
-    """根据成本价自动计算最优对外销售价：
-    - 至少满足 cost * (1 + markup_pct/100) 回本盈利；
-    - 若开启市场参考优化且市场价 > 成本价，则取 min(cost*(1+markup), market*0.95) 且不低于 cost*1.05，
-      同时具备低于市场价的最优竞争力且确保不亏本。
-    """
-    factor = Decimal("1") + max(Decimal("0"), markup_pct) / Decimal("100")
-    min_safe = Decimal("1.05")
-    out: dict[str, float] = {}
-    for field in ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m"):
-        c = max(Decimal("0"), _dec(cost_rates.get(field)))
-        target = c * factor
-        if cap_market and c > 0:
-            m = _dec(market_rates.get(field))
-            if m > c * min_safe:
-                competitive = m * Decimal("0.95")
-                if competitive < target:
-                    target = max(c * min_safe, competitive)
-        out[field] = _r6(target)
-    return out
-
-
-def compute_account_model_pricing(
-    account_id: int,
-    model_id: str,
-    *,
-    billing: dict[str, Any] | None = None,
-    credit_multiplier: float | None = None,
-    price_at: float | None = None,
-    market=None,
-) -> dict[str, Any]:
-    """计算某账户下某模型的【成本价】与【自动最优销售价】（OD币 / 1M tokens）。"""
-    native_id = model_id
-    model_id = registry.canonical(model_id)
-    cfg = billing if billing is not None else platform_db.get_account_billing(account_id)
-    mode = str(cfg.get("mode") or "standard").lower()
-    market = market or resolve_model_price(model_id,price_at)
-    overrides = cfg.get("model_overrides") if isinstance(cfg.get("model_overrides"), dict) else {}
-    ov = overrides.get(model_id) or overrides.get(model_id.lower()) or overrides.get(native_id) or next(
-        (v for k, v in overrides.items() if registry.canonical(k) == model_id), {})
-
-    markup_pct = _dec(ov.get("sale_markup_pct", cfg.get("sale_markup_pct", 20.0)), "20")
-    cap_market = bool(cfg.get("auto_optimal_cap_market", True))
-    unit_credit_cost = Decimal("0")
-    eff_mult: float | None = credit_multiplier
-
-    if mode == "cost":
-        acct_cost = _dec(cfg.get("account_cost_od", 0))
-        init_credits = _dec(cfg.get("initial_credits", 0))
-        tokens_per_credit = max(Decimal("1"), _dec(ov.get("tokens_per_credit", cfg.get("tokens_per_credit", 100000)), "100000"))
-        out_w = max(Decimal("0"), _dec(ov.get("output_weight", cfg.get("output_weight", 3.0)), "3"))
-        cr_w = max(Decimal("0"), _dec(ov.get("cache_read_weight", cfg.get("cache_read_weight", 0.1)), "0.1"))
-        cw_w = max(Decimal("0"), _dec(ov.get("cache_write_weight", cfg.get("cache_write_weight", 1.25)), "1.25"))
-        if ov.get("credit_multiplier") is not None:
-            eff_mult = float(ov["credit_multiplier"])
-        mult_dec = _dec(eff_mult if eff_mult is not None else 1.0, "1")
-
-        if acct_cost > 0 and init_credits > 0:
-            unit_credit_cost = acct_cost / init_credits
-            base_in = (_ONE_MILLION / tokens_per_credit) * mult_dec * unit_credit_cost
-            cost_rates = {
-                "input_per_m": _r6(_dec(ov["cost_input_per_m"]) if "cost_input_per_m" in ov else base_in),
-                "output_per_m": _r6(_dec(ov["cost_output_per_m"]) if "cost_output_per_m" in ov else base_in * out_w),
-                "cache_read_per_m": _r6(_dec(ov["cost_cache_read_per_m"]) if "cost_cache_read_per_m" in ov else base_in * cr_w),
-                "cache_write_per_m": _r6(_dec(ov["cost_cache_write_per_m"]) if "cost_cache_write_per_m" in ov else base_in * cw_w),
-            }
-        else:
-            # 成本参数未填全时回退标准市场价作为成本基准
-            cost_rates = {
-                "input_per_m": _r6(_dec(ov.get("cost_input_per_m", market["input_per_m"]))),
-                "output_per_m": _r6(_dec(ov.get("cost_output_per_m", market["output_per_m"]))),
-                "cache_read_per_m": _r6(_dec(ov.get("cost_cache_read_per_m", market.get("cache_read_per_m", 0)))),
-                "cache_write_per_m": _r6(_dec(ov.get("cost_cache_write_per_m", market.get("cache_write_per_m", 0)))),
-            }
-    else:
-        cost_rates = {
-            "input_per_m": _r6(_dec(ov.get("cost_input_per_m", market["input_per_m"]))),
-            "output_per_m": _r6(_dec(ov.get("cost_output_per_m", market["output_per_m"]))),
-            "cache_read_per_m": _r6(_dec(ov.get("cost_cache_read_per_m", market.get("cache_read_per_m", 0)))),
-            "cache_write_per_m": _r6(_dec(ov.get("cost_cache_write_per_m", market.get("cache_write_per_m", 0)))),
-        }
-
-    auto_sale = _auto_optimal_sale(cost_rates, market, markup_pct=markup_pct, cap_market=cap_market)
-    sale_rates = {
-        "input_per_m": _r6(_dec(ov["sale_input_per_m"])) if "sale_input_per_m" in ov else auto_sale["input_per_m"],
-        "output_per_m": _r6(_dec(ov["sale_output_per_m"])) if "sale_output_per_m" in ov else auto_sale["output_per_m"],
-        "cache_read_per_m": _r6(_dec(ov["sale_cache_read_per_m"])) if "sale_cache_read_per_m" in ov else auto_sale["cache_read_per_m"],
-        "cache_write_per_m": _r6(_dec(ov["sale_cache_write_per_m"])) if "sale_cache_write_per_m" in ov else auto_sale["cache_write_per_m"],
-    }
-
-    comp_cost = _composite(cost_rates)
-    comp_sale = _composite(sale_rates)
-    margin_pct = round(((comp_sale - comp_cost) / comp_sale * 100.0), 2) if comp_sale > 0 else 0.0
-    return {
-        "account_id": account_id,
-        "model_id": model_id,
-        "mode": mode,
-        "credit_multiplier": eff_mult,
-        "unit_credit_cost_od": _r6(unit_credit_cost),
-        "cost": cost_rates,
-        "sale": sale_rates,
-        "market": {
-            "input_per_m": float(market["input_per_m"]),
-            "output_per_m": float(market["output_per_m"]),
-            "cache_read_per_m": float(market.get("cache_read_per_m") or 0),
-            "cache_write_per_m": float(market.get("cache_write_per_m") or 0),
-            "source": market.get("source", "fallback"),
-            "rate_band": market.get("rate_band"),
-            "reference_version": market.get("reference_version"),
-        },
-        "composite_cost": comp_cost,
-        "composite_sale": comp_sale,
-        "margin_pct": margin_pct,
-    }
 
 
 def _account_cached_models_map(account_id: int) -> dict[str, dict[str, Any]]:
@@ -431,11 +303,7 @@ def official_member_catalog(member: dict[str, Any]) -> tuple[str, dict[str, dict
 
 def official_market_price(native: str, public: str, billing: dict[str, Any]) -> dict[str, Any] | None:
     """Freeze a concrete native tariff, never the generic unknown-model or subscription-credit estimate."""
-    if (billing.get('mode') or 'standard') != 'standard':
-        return None
     mid = registry.canonical(public)
-    overrides = billing.get('model_overrides') or {}
-    override = next((v for k, v in overrides.items() if registry.canonical(k).lower() == mid.lower()), {})
     # Match the upstream ID exactly. ODAI aliases here can point to differently priced upstreams.
     market = gateway_db.get_model_price_row(native)
     is_dot = native == dot_bridge.MODEL
@@ -455,20 +323,12 @@ def official_market_price(native: str, public: str, billing: dict[str, Any]) -> 
             'cache_write_per_m': 0.0,
         }
     elif not market or market.get('source') in (None, '', 'unknown', 'fallback'):
-        market = {'model_id': native, 'source': 'account_override', 'cache_write_per_m': 0.0}
-    else:
-        market = dict(market)
-    keys = ('input_per_m', 'output_per_m', 'cache_read_per_m')
-    for k in keys:
-        v = override.get('cost_' + k, market.get(k))
-        if type(v) not in (float, int) or not math.isfinite(v) or v < 0:
+        return None
+    for k in ("input_per_m","output_per_m","cache_read_per_m","cache_write_per_m"):
+        value = market.get(k,0 if k=="cache_write_per_m" else None)
+        if type(value) not in (float,int) or not math.isfinite(value) or value < 0:
             return None
-        market[k] = v
-    # Preserve the per-model quote selected for this attempt through reserve and settlement.
-    market['_billing'] = {'mode': 'standard', 'sale_markup_pct': billing.get('sale_markup_pct', 20),
-                          'auto_optimal_cap_market': billing.get('auto_optimal_cap_market', True),
-                          'model_overrides': {mid: dict(override)}}
-    return market
+    return official_rates.current(dict(market))
 
 
 def member_catalog(member: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -492,323 +352,44 @@ def member_catalog(member: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return registry.catalog(app, list(cached.values()), routes)
 
 
-def compute_optimal_unified_price(
-    group_id: int,
-    model_id: str,
-    *,
-    target_markup_pct: float = 20.0,
-) -> dict[str, Any]:
-    """为分组内某模型自动计算统一计价的最优销售价：
-    结合各成员账户权重计算加权成本，并确保不低于最高成本成员的 1.05× 回本保护底线。
-    """
-    model_id = registry.canonical(model_id)
-    group = gateway_db.get_group(group_id)
-    if not group:
-        raise ValueError("分组不存在")
-    members = [m for m in group["members"] if m["enabled"]]
-    billings = platform_db.list_account_billings()
-    quotes: list[tuple[int, dict[str, Any]]] = []
-    for m in members:
-        aid = int(m["account_id"])
-        cmap = member_catalog(m)
-        if (cmap or m.get("app") == "openai") and model_id not in cmap and model_id.lower() not in {k.lower() for k in cmap}:
-            continue
-        meta = cmap.get(model_id) or next((v for k, v in cmap.items() if k.lower() == model_id.lower()), None)
-        mult = meta.get("multiplier") if isinstance(meta, dict) else None
-        market = None
-        if m.get("app") == "openai":
-            market = official_market_price(meta["_native"], model_id, billings.get(aid) or {})
-            if market is None:
-                continue
-        q = compute_account_model_pricing(aid, model_id, billing=billings.get(aid), credit_multiplier=mult, market=market)
-        quotes.append((max(1, int(m.get("weight") or 100)), q))
-    if not quotes:
-        raise ValueError('该分组没有支持此模型的可用账户')
-
-    total_w = Decimal(sum(w for w, _ in quotes))
-    factor = Decimal("1") + max(Decimal("0"), _dec(target_markup_pct, "20")) / Decimal("100")
-    result: dict[str, float] = {}
-    weighted_rates: dict[str, float] = {}
-    max_rates: dict[str, float] = {}
-    for field in ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m"):
-        weighted_cost = sum(Decimal(w) * _dec(q["cost"][field]) for w, q in quotes) / total_w
-        max_cost = max(_dec(q["cost"][field]) for _, q in quotes)
-        weighted_rates[field] = _r6(weighted_cost)
-        max_rates[field] = _r6(max_cost)
-        # 既按加权成本加价，又守住最高成本节点的 1.05x 回本底线
-        sale = max(weighted_cost * factor, max_cost * Decimal("1.05"))
-        result[f"sale_{field}"] = _r6(sale)
-    return {
-        "group_id": group_id,
-        "model_id": model_id,
-        "member_count": len(quotes),
-        "min_composite_cost": min(q["composite_cost"] for _, q in quotes),
-        "max_composite_cost": max(q["composite_cost"] for _, q in quotes),
-        "weighted_cost": weighted_rates,
-        "max_cost": max_rates,
-        **result,
-    }
+RATE_FIELDS = ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m")
+IMAGE_BASE = 0.05
 
 
-def compute_group_model_catalog(
-    group_id: int,
-    *,
-    is_superadmin: bool = False,
-    key_prefs: dict[str, str] | None = None,
-) -> list[dict[str, Any]]:
-    """聚合分组内全部可用模型及其多账户计价 / 统一计价视图。
-    - 普通用户只能看到销售价、是否统一价、可选销售档位（脱敏）和 Key 首选状态；
-    - 超管可看到真实账户名、成本价、毛利率、计费模式。
-    """
-    from . import gateway_router as router
-
-    group = gateway_db.get_group(group_id)
-    if not group:
-        return []
-    members = [m for m in group["members"] if m["enabled"]]
-    allowed = group.get("allowed_models") or []
-    billings = platform_db.list_account_billings()
-    unified_map = platform_db.list_group_unified_prices(group_id)
-    prefs = key_prefs or {}
-
-    # 汇总分组内每个模型被哪些成员支持
-    model_members: dict[str, list[tuple[dict[str, Any], dict[str, Any] | None]]] = {}
-    for m in members:
-        aid = int(m["account_id"])
-        cmap = member_catalog(m)
-        for mid, meta in cmap.items():
-            if not router.model_matches_rules(mid, allowed):
-                continue
-            model_members.setdefault(mid, []).append((m, meta))
-    # 确保已配置统一计价或显式白名单的模型也在目录中可见
-    for mid in list(unified_map.keys()) + [x for x in allowed if "*" not in x]:
-        if mid not in model_members and router.model_matches_rules(mid, allowed):
-            possible = [(m, None) for m in members if m.get('app') != 'openai'
-                        and (not m.get('model_routes') or mid.lower() in m['model_routes'])]
-            if possible:
-                model_members[mid] = possible
-
-    catalog: list[dict[str, Any]] = []
-    for mid in sorted(model_members.keys(), key=str.lower):
-        pairs = model_members[mid]
-        options: list[dict[str, Any]] = []
-        icon_app = None
-        display_name = mid
-        for m, meta in pairs:
-            aid = int(m["account_id"])
-            if isinstance(meta, dict) and meta.get("name"):
-                display_name = str(meta["name"])
-            mult = meta.get("multiplier") if isinstance(meta, dict) else None
-            market = None
-            if m.get("app") == "openai":
-                market = official_market_price(meta["_native"], mid, billings.get(aid) or {})
-                if market is None:
-                    continue
-            q = compute_account_model_pricing(aid, mid, billing=billings.get(aid), credit_multiplier=mult, market=market)
-            opt: dict[str, Any] = {
-                "option_id": aid,
-                "sale": q["sale"],
-                "composite_sale": q["composite_sale"],
-            }
-            if is_superadmin:
-                opt.update(
-                    {
-                        "account_id": aid,
-                        "account_name": m.get("account_name") or f"#{aid}",
-                        "account_app": m.get("account_app") or "",
-                        "mode": q["mode"],
-                        "credit_multiplier": q["credit_multiplier"],
-                        "cost": q["cost"],
-                        "composite_cost": q["composite_cost"],
-                        "margin_pct": q["margin_pct"],
-                    }
-                )
-            options.append(opt)
-            if icon_app is None:
-                icon_app = m['app']
-
-        if not options:
-            continue
-        options.sort(key=lambda x: (x["composite_sale"], x["option_id"]))
-        for idx, opt in enumerate(options, start=1):
-            opt["label"] = f"通道 {idx}" + ("（最优最低价）" if idx == 1 else "")
-            opt["is_optimal"] = idx == 1
-
-        u_row = unified_map.get(mid)
-        is_unified = bool(u_row and u_row.get("enabled"))
-        if is_unified:
-            effective_sale = {
-                "input_per_m": u_row["sale_input_per_m"],
-                "output_per_m": u_row["sale_output_per_m"],
-                "cache_read_per_m": u_row["sale_cache_read_per_m"],
-                "cache_write_per_m": u_row["sale_cache_write_per_m"],
-            }
-            entry: dict[str, Any] = {
-                "model_id": mid,
-                "name": display_name,
-                "unified": True,
-                "can_select_price": False,
-                "effective_sale": effective_sale,
-                "composite_sale": _composite(effective_sale),
-                "selected_option_id": None,
-                "options": options if is_superadmin else [],
-            }
-        else:
-            pref_aid = prefs.get(mid)
-            chosen = next((o for o in options if o["option_id"] == pref_aid), None) if pref_aid else None
-            default_opt = chosen or (options[0] if options else None)
-            entry = {
-                "model_id": mid,
-                "name": display_name,
-                "unified": False,
-                "can_select_price": len(options) > 1,
-                "effective_sale": default_opt["sale"] if default_opt else {"input_per_m": 0, "output_per_m": 0, "cache_read_per_m": 0, "cache_write_per_m": 0},
-                "composite_sale": default_opt["composite_sale"] if default_opt else 0.0,
-                "selected_option_id": chosen["option_id"] if chosen else None,
-                "options": options,
-            }
-        entry["icon_app"] = icon_app
-        catalog.append(entry)
-    return catalog
+def tariff(mid, factor, *, timestamp=None, market=None, image=False):
+    if image:
+        return dict(version=2, factor=factor, base_per_call=IMAGE_BASE,
+                    unit_price_od=_r8(_dec(IMAGE_BASE)*_dec(factor)))
+    market = market or resolve_model_price(mid, timestamp)
+    rates = {k:float(_dec(market.get(k)) * _dec(factor)) for k in RATE_FIELDS}
+    return dict(version=2, factor=factor, market={k:market.get(k) for k in
+                (*RATE_FIELDS,"model_id","source","rate_band","is_override")}, sale=rates)
 
 
-def _credit_adjustment(account_id, native, rates, unit, prompt, cached, output, band):
-    """Only use comparable measured requests, never prior predictions."""
-    from statistics import median
-    if not prompt or not unit:
-        return None
-    with db.db() as conn:
-        rows = conn.execute("""SELECT prompt_tokens,cache_read_tokens,completion_tokens,price_snapshot
-            FROM gateway_usage_logs WHERE account_id=? AND native_model=? AND status_code=200
-            AND native_app IN ('workbuddy','workbuddy_ai')
-            AND json_extract(price_snapshot,'$.market.rate_band') IS ?
-            AND json_extract(price_snapshot,'$.meter.basis')='credits' AND created_at>=datetime('now','-7 days','+8 hours')
-            ORDER BY id DESC LIMIT 120""",(account_id,native,band)).fetchall()
-    factors=[]
-    for n,hit,out,snapshot in rows:
-        if not n or not snapshot or abs(hit/n-cached/prompt)>.12 or abs(out/n-output/prompt)>.10:
-            continue
-        try:
-            snap=json.loads(snapshot)
-            m=snap['meter']
-            if m.get('basis')!='credits' or snap['cost']!=rates or _dec(m['unit_credit_cost_od'])!=_dec(unit):
-                continue
-            estimated=_dec(m['token_estimate_od'])
-            if estimated>0 and _dec(m['credits'])>=Decimal('0.1'):
-                factors.append(_dec(m['credits'])*_dec(unit)/estimated)
-        except (KeyError,ValueError,TypeError):
-            continue
-    if len(factors)<8:
-        return None
-    factor=median(factors)
-    if not Decimal('0.25') <= factor <= 4 or median(abs(x-factor) for x in factors)>factor*Decimal('.25'):
-        return None
-    return factor.quantize(Decimal('.000001')),len(factors)
+def request_tariff(gid, mid, timestamp, market=None):
+    with db.db() as c:
+        row = c.execute("SELECT price_factor FROM account_groups WHERE id=?", (gid,)).fetchone()
+    if not row:
+        raise gateway_db.SettlementError(503,"分组不存在")
+    return tariff(mid, row[0], timestamp=timestamp, market=market)
 
 
-def calculate_request_billing(
-    group_id: int,
-    account_id: int,
-    model_id: str,
-    *,
-    key_prefs: dict[str, str] | None = None,
-    upstream_credits: float | None = None,
-    upstream_model: str | None = None,
-    price_at: float | None = None,
-    official_market: dict[str, Any] | None = None,
-    prompt_tokens: int = 0,
-    completion_tokens: int = 0,
-    cache_read_tokens: int = 0,
-    cache_write_tokens: int = 0,
-) -> dict[str, Any]:
-    """一次真实网关请求结算：同时精确计算【用户销售扣费】、【上游真实成本】与【毛利】。"""
-    model_id = registry.canonical(model_id)
-    cmap = _account_cached_models_map(account_id)
-    native_id = upstream_model or model_id
-    meta = cmap.get(native_id) or next((v for k, v in cmap.items() if k.lower() == native_id.lower()), None)
-    mult = meta.get("multiplier") if isinstance(meta, dict) else None
-    acct_q = compute_account_model_pricing(account_id, model_id, credit_multiplier=mult, price_at=price_at,
-                                           **({'market': official_market, 'billing': official_market['_billing']}
-                                              if official_market is not None else {}))
-    upstream_cost = _calc_tokens_od(
-        acct_q["cost"],
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        cache_read_tokens=cache_read_tokens,
-        cache_write_tokens=cache_write_tokens,
-    )
-
-    # A positive upstream credit meter already includes the actual model multiplier.
-    # Rounded zero values on short requests still need the amortized estimate.
-    by_credit = official_market is None and acct_q['mode'] == 'cost' and _dec(upstream_credits) > 0 and acct_q['unit_credit_cost_od'] > 0
-    meter = {
-        'credits': None if upstream_credits is None else str(_dec(upstream_credits)),
-        'unit_credit_cost_od': str(acct_q['unit_credit_cost_od']),
-        'basis': 'credits' if by_credit else 'tokens',
-        'token_estimate_od': str(upstream_cost),
-    }
-    if by_credit:
-        upstream_cost = (_dec(upstream_credits) * _dec(acct_q['unit_credit_cost_od'])).quantize(Decimal('0.00000001'))
-
-    elif acct_q['mode']=='cost' and upstream_cost>0 and acct_q['unit_credit_cost_od']>0:
-        correction=_credit_adjustment(account_id,native_id,acct_q['cost'],acct_q['unit_credit_cost_od'],
-                                      prompt_tokens,cache_read_tokens,completion_tokens,acct_q['market'].get('rate_band'))
-        if correction:
-            factor,samples=correction
-            upstream_cost=(upstream_cost*factor).quantize(Decimal('0.00000001'))
-            meter.update(basis='calibrated',factor=str(factor),samples=samples)
-
-    if official_market is not None and '_unified' in official_market:
-        u_row = official_market['_unified']
-    else:
-        unified_map = platform_db.list_group_unified_prices(group_id)
-        u_row = unified_map.get(model_id) or unified_map.get(model_id.lower())
-    if u_row and u_row.get("enabled"):
-        sale_rates = {
-            "input_per_m": u_row["sale_input_per_m"],
-            "output_per_m": u_row["sale_output_per_m"],
-            "cache_read_per_m": u_row["sale_cache_read_per_m"],
-            "cache_write_per_m": u_row["sale_cache_write_per_m"],
-        }
-        pricing_source = "unified"
-    else:
-        sale_rates = acct_q["sale"]
-        pricing_source = "key_preferred" if (key_prefs or {}).get(model_id) in gateway_db.ROUTE_MODES else "optimal"
-
-    sale_cost = _calc_tokens_od(
-        sale_rates,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        cache_read_tokens=cache_read_tokens,
-        cache_write_tokens=cache_write_tokens,
-    )
-    profit = (sale_cost - upstream_cost).quantize(Decimal("0.00000001"))
-    return {
-        "sale_cost_od": float(sale_cost),
-        "upstream_cost_od": float(upstream_cost),
-        "profit_od": float(profit),
-        "pricing_source": pricing_source,
-        "price_snapshot": {"model":model_id, "timestamp":price_at, "market":acct_q["market"],
-                           "meter":meter, "sale":sale_rates, "cost":acct_q["cost"], "source":pricing_source},
-        "billing_mode": acct_q["mode"],
-        "sale_rates": sale_rates,
-        "cost_rates": acct_q["cost"],
-    }
-
-
-def image_quote(config, model, usage):
-    # Standard text-to-image only. https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst
-    if config.get("image_mode") == "per_call":
-        return {"mode": "per_call", "amount_od": config["image_per_call"]}
-    pending = {"mode": "official", "amount_od": None}
-    rates = {"gpt-image-1": (5, 1.25, 40),
-             **{f"gpt-image-{v}-{name}": (5, 1.25, 30)
-                for v in ("2.5", "2.6") for name in ("flare", "sunburst")}}
-    if model not in rates:
-        return pending
-    n, out, cached = (usage.get(k) for k in ("input_tokens", "output_tokens", "cached_tokens"))
-    if any(type(x) is not int or x < 0 for x in (n, out, cached)) or cached > n or not out:
-        return pending
-    text, cache, image = rates[model]
-    return {"mode": "official", "rates_per_m": rates[model],
-            "amount_od": round(((n-cached)*text + cached*cache + out*image)/1e6, 10)}
+def calculate_request_billing(group_id, account_id, model_id, *, key_prefs=None,
+        upstream_credits=None, upstream_model=None, price_at=None, official_market=None,
+        frozen=None, cost_config=None, prompt_tokens=0, completion_tokens=0,
+        cache_read_tokens=0, cache_write_tokens=0):
+    quote = frozen or request_tariff(group_id,model_id,price_at,official_market)
+    sale = _calc_tokens_od(quote["sale"], prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                           cache_read_tokens=cache_read_tokens,cache_write_tokens=cache_write_tokens)
+    cfg = cost_config or platform_db.get_account_billing(account_id)
+    meter = dict(basis="tokens",known=False,mode=cfg["mode"])
+    cost = Decimal(0)
+    if cfg["mode"] == "balance":
+        meter.update(amount=cfg["amount"],units=cfg["units"])
+        if _dec(upstream_credits)>0:
+            cost = (_dec(upstream_credits)*_dec(cfg["amount"])/_dec(cfg["units"])).quantize(Decimal("0.00000001"))
+            meter.update(known=True,basis="credits",credits=str(upstream_credits))
+    return dict(sale_cost_od=float(sale), upstream_cost_od=float(cost),
+                profit_od=float(sale-cost) if meter["known"] else 0,
+                pricing_source="group_factor",billing_mode=cfg["mode"],sale_rates=quote["sale"],
+                price_snapshot=dict(quote,model=registry.canonical(model_id),timestamp=price_at,meter=meter))

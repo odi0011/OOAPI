@@ -51,9 +51,8 @@ def execute(body, key, path, ip):
         group = gateway_db.get_group(key["group_id"])
         if not group or not group["enabled"] or not db.official_keys_enabled():
             raise GatewayError("生图渠道未启用",status_code=503)
-        configs = platform_db.list_account_billings()
+        snapshot.update(pricing.tariff(model,group.get("price_factor",1),image=True))
         pool = []
-        missing = False
         for m in group["members"]:
             if not m["enabled"] or m["app"] != db.OPENAI_APP:
                 continue
@@ -65,14 +64,8 @@ def execute(body, key, path, ip):
             native = meta["_native"]
             if native in m.get("_holds",{}) or (db.get_cooldown(aid) or {}).get("until_ts",0)>time.time():
                 continue
-            cfg = configs.get(aid,{})
-            if cfg.get("image_mode") != "per_call" or not cfg.get("image_per_call"):
-                missing = True
-                continue
-            pool.append((-m["priority"], cfg["image_per_call"], aid, native, catalog[0]))
+            pool.append((-m["priority"], snapshot["unit_price_od"], aid, native, catalog[0]))
         if not pool:
-            if missing:
-                raise GatewayError("当前生图链路无法预核官价，请配置按成功次数计费",status_code=503,code="image_price_missing")
             raise GatewayError("分组没有可用的生图渠道，请检查模型、代理和冷却状态",status_code=503,code="image_unavailable")
         for _, price, aid, native, revision in sorted(pool):
             account = db.get_account_secret(aid)
@@ -87,6 +80,7 @@ def execute(body, key, path, ip):
         else:
             raise GatewayError("没有可用的生图代理",status_code=503)
         log.update(account_id=aid,native_app="openai",native_model=native,billing_mode="per_call")
+        snapshot["meter"]=dict(known=False,mode=platform_db.get_account_billing(aid)["mode"])
         snapshot.update(mode="per_call",unit_price_od=price,quantity=0,requested_model=native)
         gateway_db.reserve_charge(rid,key,price)
         account = chat.ensure_official_credential(aid)

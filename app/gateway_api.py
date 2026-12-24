@@ -572,8 +572,8 @@ def _note_usage_source(bill, usage):
 
 
 def _market_kw(key):
-    market = key.get("_official_market")
-    return {"official_market": market} if market is not None else {}
+    return dict(official_market=key.get("_official_market"), frozen=key.get("_tariff"),
+                cost_config=key.get("_cost_config"))
 
 
 def _failed_usage(req, key, aid, native, usage, credits):
@@ -787,6 +787,12 @@ def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request
             output = min(output, req.max_tokens)
         prompt = _estimate_prompt_tokens(req)
     key.setdefault('_price_time', time.time())
+    if "_tariff" not in key:
+        key["_tariff"] = pricing.request_tariff(key["group_id"], req.model, key["_price_time"], key.get("_official_market"))
+    if key.get("_cost_account") != aid:
+        from . import platform_db
+        key["_cost_config"] = platform_db.get_account_billing(aid)
+        key["_cost_account"] = aid
     quote = pricing.calculate_request_billing(key["group_id"], aid, req.model, key_prefs=key.get("model_price_prefs"),
                                               price_at=key["_price_time"], prompt_tokens=prompt, completion_tokens=output, upstream_model=upstream_model, **_market_kw(key))
     amount = quote["sale_cost_od"]

@@ -440,7 +440,6 @@ def select_candidates(
     missing_directory = False
     unpriced_official = False
     disabled_official = False
-    official_billings = None
     for m in members:
         if m['app'] == 'openai' and not db.official_keys_enabled():
             disabled_official = True
@@ -506,9 +505,7 @@ def select_candidates(
                     if trace is not None:
                         trace.append(dict(account=aid, reason="OpenAI 官方接入仅支持 Chat Completions 和 Responses"))
                     continue
-                if official_billings is None:
-                    official_billings = platform_db.list_account_billings()
-                market = pricing.official_market_price(native_id, raw_model, official_billings.get(aid) or {})
+                market = pricing.official_market_price(native_id, raw_model, {})
                 if market is None:
                     unpriced_official = True
                     if trace is not None:
@@ -689,33 +686,19 @@ def select_candidates(
     if exact:
         pool = exact
 
-    unified_map = platform_db.list_group_unified_prices(group_id) if raw_model else {}
-    u_row = unified_map.get(raw_model) or unified_map.get(target_model)
-    is_unified = bool(u_row and u_row.get("enabled"))
-    for candidate, _ in pool:
-        if '_official_market' in candidate:
-            candidate['_official_market']['_unified'] = dict(u_row) if is_unified else None
     from . import route_modes
     mode = (key_prefs or {}).get(raw_model) or (key_prefs or {}).get(target_model)
     if mode not in gateway_db.ROUTE_MODES:
         mode = None
-    metrics = {}
     ranks = {}
-    if raw_model and (mode or strat not in ("lowest_latency","priority","weighted_rr")):
-        billings = platform_db.list_account_billings()
-        market = pricing.resolve_model_price(raw_model) if any(m['app'] != 'openai' for m, _ in pool) else None
-        samples = route_modes.samples(group_id) if mode else {}
+    if mode and mode != "price" and raw_model:
+        samples = route_modes.samples(group_id)
         for m, h in pool:
             aid = m["account_id"]
             native = m.get("upstream_model")
-            q = pricing.compute_account_model_pricing(aid, raw_model,
-                billing=billings.get(aid, platform_db.DEFAULT_ACCOUNT_BILLING), market=m.get("_official_market") or market,
-                credit_multiplier=m.get('_multiplier'))
-            metrics[(aid, native)] = q["composite_cost" if is_unified else "composite_sale"]
-            if mode:
-                stats = samples.get((aid, raw_model, native or raw_model), {})
-                ranks[(aid,native)] = route_modes.rank(mode, stats, 0 if is_unified else q["composite_sale"])
-        if mode and trace is not None:
+            stats = samples.get((aid,raw_model,native or raw_model), {})
+            ranks[(aid,native)] = route_modes.rank(mode, stats, 0)
+        if trace is not None:
             trace.append(dict(account="—",reason="Key 路线 · " + route_modes.LABELS[mode]))
 
     def _pref_rank(member):
@@ -728,14 +711,13 @@ def select_candidates(
         m, h = pair
         aid = int(m["account_id"])
         native = m.get("upstream_model")
-        price_metric = metrics.get((aid, native), 0.0)
         mult = m.get('_multiplier')
         mult_rank = float(mult) if type(mult) in (int, float) else float('inf')
         score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
         complex_request = scope and len(scope) > 4 and (scope[3] or scope[4])
         unverified = bool(complex_request and not h.success_count)
         return (_pref_rank(m), bool(h.consecutive_errors), unverified, delay(h) > 10000,
-                round(price_metric, 6), mult_rank, m.get('_variant_rank', ()), -score)
+                mult_rank, m.get('_variant_rank', ()), -score)
 
     by_account: dict[int, list[tuple[dict[str, Any], AccountHealth]]] = {}
     for pair in pool:
@@ -764,12 +746,11 @@ def select_candidates(
         def _smart_key(item: tuple[dict[str, Any], AccountHealth, Any]):
             m, h, _ = item
             aid = int(m["account_id"])
-            price_metric = metrics.get((aid, m.get("upstream_model")), 0.0)
             score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
             complex_request = scope and len(scope)>4 and (scope[3] or scope[4])
             unverified = bool(complex_request and not h.success_count)
             return (_pref_rank(m), bool(h.consecutive_errors), unverified, delay(h) > 10000,
-                    round(price_metric, 6), -m["priority"], -score)
+                    -m["priority"], -score)
 
         acct_pool.sort(key=_smart_key)
 

@@ -1029,8 +1029,7 @@ def _run_image_probe(account_id, body, *, trigger):
         _balance_cache.pop(account_id, None)
     import base64
     from . import pricing, platform_db
-    details["image_quote"] = pricing.image_quote(platform_db.get_account_billing(account_id),
-                                                 details.get("image_model"), details.get("image_usage", {}))
+    details["image_quote"] = {"mode":"test","amount_od":0}
     db.insert_run(account_id, "image", trigger, "success", "OK", "已生成图片",
                   details, int((time.monotonic()-start)*1000), image_png=base64.b64decode(encoded))
     if trigger == "schedule": return
@@ -2410,30 +2409,31 @@ def group_cards(user: dict = Depends(auth.require_permission("keys:manage"))):
             FROM gateway_usage_logs WHERE created_at>=? AND created_at<? GROUP BY group_id
         """, (today, today+" 24:00:00"))}
         members = conn.execute("""
-            SELECT g.id, g.allowed_models, m.account_id, a.app, a.profile AS account_profile,
+            SELECT g.id, g.price_factor, g.allowed_models, m.account_id, a.app, a.profile AS account_profile,
                    m.model_routes
             FROM account_groups g LEFT JOIN account_group_members m ON m.group_id=g.id AND m.enabled=1
             LEFT JOIN accounts a ON a.id=m.account_id WHERE g.enabled=1
             ORDER BY g.id,m.priority DESC,m.account_id""").fetchall()
     import json
     cards, rules, catalogs, cold = {}, {}, {}, {}
+    markets = {}
     for r in members:
         gid = r["id"]
         if f"g:{gid}" not in visible:
             continue
         if gid not in cards:
             rules[gid] = gateway_db.normalize_model_list(json.loads(r["allowed_models"]))
-            cards[gid] = dict(usage=usage.get(gid, {}), models={})
+            cards[gid] = dict(usage=usage.get(gid, {}), models={}, prices={})
         if not r["app"]:
             continue
         k = (r["account_id"], r["model_routes"])
         if k not in catalogs:
             profile = json.loads(r["account_profile"]) if r["account_profile"] else {}
-            catalogs[k] = list(pricing.member_catalog(dict(
+            catalogs[k] = pricing.member_catalog(dict(
                 account_id=k[0], app=r["app"],
                 model_routes=model_registry.public_routes(json.loads(k[1])),
                 _dots_enabled=bool(isinstance(profile, dict) and profile.get("dots_enabled") is True),
-            )))
+            ))
         if r["app"] == db.OPENAI_APP:
             needs_directory = db.official_keys_enabled() and not pricing.official_catalog_fresh(k[0])
         else:
@@ -2447,6 +2447,16 @@ def group_cards(user: dict = Depends(auth.require_permission("keys:manage"))):
         for mid in catalogs[k]:
             if gateway_router.model_matches_rules(mid, rules[gid]):
                 cards[gid]["models"].setdefault(mid, r["app"])
+                if mid in cards[gid]["prices"]:
+                    continue
+                meta = catalogs[k][mid]
+                image = meta.get("kind") == "image"
+                native = meta.get("_native",mid) if r["app"] == db.OPENAI_APP else None
+                if not image and (mid,native) not in markets:
+                    markets[mid,native] = pricing.official_market_price(native,mid,{}) if native else pricing.resolve_model_price(mid)
+                market = markets.get((mid,native))
+                if image or market:
+                    cards[gid]["prices"][mid] = pricing.tariff(mid,r["price_factor"],market=market,image=image)
     if cold and not _card_warm_lock.locked():
         threading.Thread(target=_warm_group_catalogs,args=(cold,),daemon=True).start()
     return {"cards":cards}
