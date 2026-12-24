@@ -1,3 +1,4 @@
+import { LockKeyhole } from 'lucide-react';
 import { TestLine } from './TestLine';
 import React from 'react';
 import { Popconfirm, Button, Card, Empty, Flex, Input, Select, Space, Tag, Tooltip, Typography } from 'antd';
@@ -195,11 +196,11 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
       <TestLine {...{account, app, catalog, icons, stream, latestRun}} />
     </Flex>
     {suspectedLocked && <div className="account-locked-mask" role="status"
-      aria-label={`账户疑似封禁已暂停调度。已提供了${totalCalls}次调用，共计${totalTokens} token，晚安！`}>
+      aria-label={`账户疑似封禁，已暂停调度。已提供了${totalCalls}次调用，共计${totalTokens} token，晚安！`}>
       <div className="account-locked-center" aria-hidden="true">
-        <span className="account-locked-icon"><LockFilled /></span>
-        <span className="account-locked-title">账户疑似封禁已暂停调度</span>
-        <p className="account-locked-art"><span className="account-locked-phrase">已提供了<span className="account-locked-number">{formatTokens(totalCalls, true)}</span>次调用，</span><span className="account-locked-phrase">共计<span className="account-locked-number">{formatTokens(totalTokens, true)}</span> <span className="account-locked-latin">token</span>，晚安！</span></p>
+        <LockKeyhole className="account-locked-icon" size={28} strokeWidth={1.6} />
+        <span className="account-locked-title">账户疑似封禁，已暂停调度</span>
+        <p className="account-locked-art"><span className="account-locked-phrase">已提供了<span className="account-locked-number">{formatTokens(totalCalls, true)}</span>次调用，</span><span className="account-locked-phrase">共计<span className="account-locked-number">{formatTokens(totalTokens, true)}</span>Token，晚安！</span></p>
       </div>
     </div>}
   </Card>;
