@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 
 function hexToRgb01(hex, fallback = [0.192, 0.373, 0.871]) {
   if (typeof hex !== 'string') return fallback;
@@ -16,35 +16,35 @@ function hexToRgb01(hex, fallback = [0.192, 0.373, 0.871]) {
 
 const VERT_SRC = `
 attribute vec2 aPos;
-varying vec2 vUv;
 void main() {
-  vUv = aPos * 0.5 + 0.5;
   gl_Position = vec4(aPos, 0.0, 1.0);
 }
 `;
 
-// Smoky light bending around a black hole and its photon ring
+// Faithful Light-Theme Ink-Rendering Black Hole matching React Bits Pro:
+// Pure white void sphere, delicate 1px hairline photon ring that darkens where passing ribbons graze it,
+// and continuous smoky ink ribbons formed by sequentially phased orbiting light beads in gravitational lensing warp.
 const FRAG_SRC = `
 precision highp float;
 
-varying vec2 vUv;
-
 uniform vec2 uRes;
 uniform float uTime;
+uniform float uIntro;
+uniform float uGulp;
 uniform vec2 uMouse;
+uniform vec3 uBgColor;
+uniform vec3 uCoreColor;
 uniform vec3 uEdgeColor;
-uniform vec2 uCenter;
-uniform float uSpeed;
+uniform float uLightMode;
 uniform float uZoom;
-uniform float uPhotonRing;
-uniform float uBloom;
-uniform float uContrast;
-uniform float uGlow;
 uniform float uOrbSize;
+uniform float uGlow;
+uniform float uContrast;
 uniform float uDistanceFade;
 uniform float uMirrorSplits;
 uniform float uWarpEnabled;
-uniform float uCursorIntensity;
+uniform float uBloom;
+uniform float uRingIntensity;
 uniform float uOpacity;
 uniform int uParticleCount;
 
@@ -63,233 +63,204 @@ float hash21(vec2 p) {
   return fract(p.x * p.y);
 }
 
-float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  float a = hash21(i);
-  float b = hash21(i + vec2(1.0, 0.0));
-  float c = hash21(i + vec2(0.0, 1.0));
-  float d = hash21(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
+// Smooth C-infinity gravitational lensing warp (zero branch cut anywhere!)
+vec2 lensWarp(vec2 p, float rH, float mirrorSplits, float warpOn, float t) {
+  float r = length(p);
+  float safeR = max(r, rH * 0.72);
+  // Einstein radial deflection: stretches rays near the horizon into sweeping curved arcs
+  float radial = safeR - (rH * rH * 0.94) / safeR;
+  float ang = atan(p.y, p.x);
 
-float fbm3(vec2 p) {
-  float v = 0.0;
-  float amp = 0.54;
-  mat2 m = mat2(0.80, 0.60, -0.60, 0.80);
-  for (int i = 0; i < 3; i++) {
-    v += amp * noise(p);
-    p = m * p * 2.05 + vec2(11.3, 6.7);
-    amp *= 0.48;
-  }
-  return v;
-}
+  // Integer harmonic fold (mirrorSplits=2 => 2 symmetric lensing wings, 100% periodic across -PI/+PI)
+  float m = max(1.0, floor(mirrorSplits + 0.5));
+  float gravTwist = 0.65 * pow(rH / safeR, 1.25);
 
-// Fast silky domain-warped smoke (3x fbm3 = 9 noise ops, buttery 60fps)
-float smokeField(vec2 p, float t) {
-  vec2 q = vec2(
-    fbm3(p + vec2(t * 0.14, -t * 0.08)),
-    fbm3(p + vec2(-t * 0.10 + 4.7, t * 0.12 + 1.9))
-  );
-  return fbm3(p + 2.15 * q + vec2(t * 0.06, -t * 0.05));
+  // Smooth folded lensing space
+  vec2 folded = vec2(
+    cos(m * ang + gravTwist - 0.35),
+    sin(m * ang + gravTwist - 0.35)
+  ) * pow(max(0.008, radial), 0.72);
+
+  // Blend in gravitational inversion component so ribbons sweep cleanly out to the edges of the viewport
+  vec2 inv = p * (1.0 - (rH * rH) / (safeR * safeR + 0.04));
+  inv = rot2(0.42 * pow(rH / safeR, 1.4) + 0.05 * sin(t * 0.25)) * inv;
+
+  vec2 warped = mix(inv, folded, 0.52);
+  return mix(p, warped, warpOn);
 }
 
 void main() {
   float minDim = min(uRes.x, uRes.y);
-  vec2 frag = (gl_FragCoord.xy - uRes * uCenter) / minDim;
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / minDim;
 
-  vec2 mouseShift = (uMouse - 0.5) * 0.085 * uCursorIntensity;
-  vec2 p = (frag - mouseShift * 0.42) * (uZoom / 1.8);
-
-  float t = uTime * uSpeed;
-  float tilt = -0.26 + mouseShift.y * 0.75;
-  vec2 pt = rot2(tilt) * p;
+  vec2 mOff = (uMouse - 0.5) * 0.05;
+  vec2 p = (uv - mOff * 0.35) * uZoom;
 
   float r = length(p);
-  float ang = atan(p.y, p.x);
+  float rH = 0.44;
+  float px = uZoom / minDim;
 
-  // Event horizon & sharp photon sphere
-  float rH = 0.255;
-  float rPhoton = rH * 1.028;
+  // Compute primary & gentle outer lensing coordinates (both C-infinity seam-free)
+  vec2 q = lensWarp(p, rH, uMirrorSplits, uWarpEnabled, uTime);
+  vec2 qOuter = rot2(-0.34) * (p * (1.0 - uWarpEnabled * (rH * rH * 0.85) / (max(r, rH * 0.8) * max(r, rH * 0.8) + 0.05)));
 
-  // Gravitational deflection warp
-  float safeR = max(r, 0.065);
-  float deflect = uWarpEnabled * (rH * rH * 0.78) / (safeR * safeR + 0.015);
-  vec2 pLensed = p * (1.0 - min(deflect, 0.84));
+  // Gulp contraction + intro spin-in
+  float introSpin = (1.0 - uIntro) * 2.2;
+  float orbScale = (1.0 - 0.30 * uGulp) * (0.72 + 0.28 * uIntro);
 
-  // Mirrored Einstein lensing angle
-  float splitAng = ang;
-  if (uMirrorSplits > 0.5) {
-    float sector = TAU / max(1.0, uMirrorSplits);
-    splitAng = abs(mod(ang + PI, sector) - sector * 0.5);
-  }
+  // Sequentially phased orbiting beads fuse seamlessly into long, continuous, smoky ink ribbons!
+  float acc = 0.0;
+  float bloomAcc = 0.0;
+  float countF = max(1.0, float(uParticleCount));
 
-  // Relativistic Doppler beaming (bright left-upper crescent, deeper cobalt receding rim)
-  float beamDir = 2.38 + mouseShift.x * 1.9;
-  float doppler = 0.46 + 0.68 * pow(0.5 + 0.5 * cos(ang - beamDir), 1.65);
-  float counter = 0.22 * pow(0.5 + 0.5 * cos(ang - beamDir + PI), 2.2);
-  float asym = doppler + counter;
-
-  // Swirling polar smoke + stretched lensing ribbons
-  float logR = log(max(r - rH * 0.58, 0.02));
-  float swirlAng = ang + 1.08 / (r + 0.20) - t * 0.28;
-  vec2 swirlUv = vec2(cos(swirlAng), sin(swirlAng)) * (1.35 + logR * 0.52);
-  float smkA = smokeField(swirlUv * 1.45 + vec2(t * 0.04, -t * 0.03), t * 0.6);
-  float smkB = fbm3(vec2(splitAng * 2.8 - t * 0.24, logR * 3.4 - t * 0.14) + vec2(smkA * 1.45, -smkA * 0.95));
-  float smkStreak = fbm3(rot2(t * 0.06) * pLensed * 3.8 + vec2(smkA * 1.7));
-
-  // 1) Wide sweeping equatorial accretion veil (reaches boldly behind the left glass sidebar!)
-  float diskTightness = 4.6 - 1.75 * smoothstep(0.25, 1.35, abs(pt.x));
-  float planeBand = exp(-pow(pt.y * diskTightness, 2.0));
-  float radialDisk = smoothstep(rH * 0.86, rH * 1.12, r) * exp(-max(0.0, r - rH * 1.05) * (1.28 + uDistanceFade * 1.05));
-  float diskRibbons = pow(max(0.0, smkA * 0.72 + smkStreak * 0.48 - 0.14), 1.35);
-  float diskSmoke = planeBand * radialDisk * (0.30 + 1.55 * diskRibbons);
-
-  // 2) Gravitationally bent top & bottom smoky lensing arches wrapping over the sphere
-  float poleWeight = pow(abs(sin(atan(pt.y, pt.x))), 1.15);
-  float lensedArcDist = abs(r - rH * (1.11 + 0.14 * abs(cos(atan(pt.y, pt.x)))));
-  float archShell = exp(-pow(lensedArcDist / (0.095 + 0.05 * smkA), 2.0));
-  float archSmoke = archShell * (0.38 + 0.85 * poleWeight) * smoothstep(rH * 0.94, rH * 1.02, r) * pow(max(0.0, smkB + 0.15), 1.35);
-
-  // 3) Outer silky smoky corona (deep rich edgeColor wisps, NOT washed-out white fog)
-  float outerEnv = smoothstep(rH * 0.96, rH * 1.24, r) * exp(-max(0.0, r - rH * 1.08) * (1.05 + uDistanceFade * 0.95));
-  float outerWisps = outerEnv * pow(max(0.0, smkA * 0.65 + smkB * 0.55 - 0.24), 1.65) * 1.15;
-
-  float smokeMass = (diskSmoke * 1.18 + archSmoke * 0.82 + outerWisps * 0.72) * asym;
-  smokeMass = pow(max(smokeMass, 0.0), mix(1.0, 1.32, clamp((uContrast - 1.0) / 4.0, 0.0, 1.0)));
-
-  // 4) Razor-thin glowing photon ring (crisp & jewel-like, not blown-out thick donut)
-  float dP = r - rPhoton;
-  float ringRazor = exp(-pow(dP / 0.0046, 2.0)) * (0.85 + 0.40 * smkStreak);
-  float ringEdge = exp(-pow((r - rH * 1.005) / 0.0024, 2.0)) * 0.62;
-  float ringRim = exp(-pow(max(0.0, dP) / 0.026, 1.35)) * smoothstep(rH * 0.97, rPhoton, r) * (0.55 + 0.50 * smkB);
-  float ringAura = exp(-pow(max(0.0, dP) / 0.145, 1.25)) * smoothstep(rH * 0.94, rPhoton * 1.01, r) * 0.42;
-  float photonIntensity = (ringRazor * 1.15 + ringEdge * 0.78 + ringRim * 0.64) * uPhotonRing * (0.62 + 0.58 * asym);
-
-  // 5) Orbiting lensed light embers / streaks
-  float particles = 0.0;
-  for (int i = 0; i < 20; i++) {
+  for (int i = 0; i < 30; i++) {
     if (i >= uParticleCount) break;
     float fi = float(i);
-    float seed = fract(sin(fi * 91.73 + 17.13) * 43758.5453);
-    float seed2 = fract(sin(fi * 37.19 + 53.71) * 29431.2317);
-    float orbitR = rH * (1.07 + uOrbSize * (0.24 + seed * 1.48));
-    float omega = (0.34 + (1.0 - seed) * 0.48) / sqrt(orbitR);
-    float phase = seed * TAU + t * omega * (seed2 > 0.22 ? 1.0 : -0.72);
-    float inc = (seed2 - 0.5) * 0.68;
+    float ratio = fi / countF;
 
-    vec2 orbFlat = vec2(cos(phase) * orbitR, sin(phase) * orbitR * (0.22 + abs(inc) * 0.52));
-    vec2 orbPos = rot2(-tilt + inc * 0.52) * orbFlat;
-    float zDepth = sin(phase);
-    float behindLift = smoothstep(0.0, -0.8, zDepth) * exp(-abs(orbPos.x) * 3.6) * rH * 0.62;
-    orbPos.y += (inc >= 0.0 ? 1.0 : -1.0) * behindLift;
+    // Coherent harmonic stream — neighboring beads overlap smoothly into a continuous smoky ribbon
+    float tHead = uTime * 0.52 + introSpin;
+    float trail = fi * 0.135;
+    float rad = uOrbSize * orbScale * (0.58 + 0.42 * sin(ratio * PI) + 0.14 * cos(tHead * 0.4 + fi * 0.32));
+    float a1 = tHead - trail;
+    float a2 = tHead * 0.72 - trail * 0.88 + 0.9;
 
-    vec2 tangent = normalize(vec2(-sin(phase), cos(phase) * (0.22 + abs(inc) * 0.52)) + vec2(0.001));
-    tangent = rot2(-tilt + inc * 0.52) * tangent;
-    vec2 delta = p - orbPos;
-    float along = dot(delta, tangent);
-    float across = dot(delta, vec2(-tangent.y, tangent.x));
-    float distSq = (along * along) * 0.16 + (across * across) * 3.8;
+    // Sweeping curved trajectory in warped space
+    vec2 orb = vec2(
+      cos(a1) * rad * 1.15 + 0.22 * cos(a2 * 2.0),
+      sin(a2) * rad * 0.86 + 0.16 * sin(a1 * 1.5)
+    );
+    float d = length(q - orb);
 
-    float occ = (zDepth < 0.0 && length(orbPos) < rH * 0.96) ? 0.0 : 1.0;
-    float twinkle = 0.62 + 0.38 * sin(t * 2.0 + fi * 4.9);
-    particles += occ * twinkle * (uGlow * 0.0058) / (distSq + 0.0005);
+    // Secondary graceful long sweeping ribbon extending smoothly across the canvas & behind glass sidebar
+    vec2 orbWide = rot2(0.28 + tHead * 0.12) * vec2(
+      cos(a1 * 0.85 + 1.1) * uOrbSize * orbScale * 1.48,
+      sin(a1 * 0.85 + 1.1) * uOrbSize * orbScale * 0.56 + 0.18 * cos(a2)
+    );
+    float dWide = length(qOuter - orbWide);
+
+    // Smooth taper at head & tail of the ribbon
+    float taper = 0.52 + 0.62 * sin(ratio * PI);
+    float w = uGlow * taper;
+
+    acc += w / (d + 0.082);
+    acc += (w * 0.58) / (dWide + 0.125);
+    bloomAcc += (w * 1.05) / (d * d + 0.095);
+    bloomAcc += (w * 0.68) / (dWide * dWide + 0.16);
   }
-  particles = min(particles, 1.15) * smoothstep(rH * 0.97, rH * 1.05, r);
 
-  // 6) Deep obsidian & vivid ODAI #315fde edgeColor palette
-  vec3 edge = uEdgeColor;
-  vec3 deepVoid = vec3(0.006, 0.010, 0.022);
-  vec3 deepCobalt = edge * 0.26 + vec3(0.008, 0.016, 0.044);
-  vec3 vividEdge = mix(edge, vec3(0.28, 0.52, 1.0), 0.24);
-  vec3 electricRim = mix(edge, vec3(0.70, 0.85, 1.0), 0.48);
-  vec3 hotCore = vec3(0.95, 0.98, 1.0);
+  // Distance gathering + generous pure-white negative space
+  float distAtten = 1.0 / (1.0 + uDistanceFade * r * r * 0.68);
+  float outside = smoothstep(rH - px * 0.6, rH + px * 1.6, r);
 
-  // Luminous smoky blue wing sweeping behind the left glass sidebar so refraction shines!
-  float leftSmokeWing = exp(-length((frag - vec2(-0.62, 0.06)) * vec2(0.78, 1.15)) * 1.55)
-    * pow(max(0.0, smkA * 0.85 + 0.22), 1.35);
-  vec3 col = mix(deepVoid, deepCobalt, smoothstep(1.25, 0.24, r) * 0.42);
-  col += edge * leftSmokeWing * 0.36;
+  // Subtle brightening as ribbons wrap tightly past the photon sphere
+  float graze = 1.0 + 0.42 * exp(-max(0.0, r - rH) * 5.2);
+  float lightVal = acc * distAtten * graze * uIntro;
+  float mistVal = bloomAcc * distAtten * uBloom * uIntro;
 
-  // Smoke color stays rich saturated ODAI blue, only kissing ice-white at highest peaks
-  vec3 smokeCol = mix(edge * 0.62, vividEdge, smoothstep(0.06, 0.55, smokeMass));
-  smokeCol = mix(smokeCol, electricRim, smoothstep(0.62, 1.45, smokeMass));
-  col += smokeCol * smokeMass * (0.92 * uBloom);
-  col += edge * ringAura * (1.24 * uBloom) * (0.65 + 0.45 * asym);
+  // Contrast curve shapes silky, seamless unbroken smoky ink ribbons with crisp white breathing space
+  float ribbon = pow(max(lightVal * 0.40 - 0.56, 0.0), max(0.85, uContrast * 0.58));
+  float mist = pow(max(mistVal * 0.11 - 0.17, 0.0), 1.18);
 
-  // Photon ring: sharp saturated edgeColor glow with razor-thin ice-white caustic filament
-  vec3 ringCol = mix(edge * 1.35, electricRim, smoothstep(0.08, 0.58, photonIntensity));
-  ringCol = mix(ringCol, hotCore, smoothstep(0.68, 1.45, photonIntensity));
-  col += ringCol * photonIntensity * (0.82 + 0.18 * uBloom);
+  // Delicate gossamer 1px photon ring around the white sphere; intensifies smoothly where ribbons pass behind
+  float ringHair = exp(-pow((r - rH) / max(px * 1.05, 0.0014), 2.0));
+  float ringSoft = exp(-pow((r - rH) / max(px * 3.4, 0.0045), 2.0)) * 0.15;
+  float behind = clamp(ribbon * 0.90 + mist * 0.50, 0.0, 1.6);
+  float ringAlpha = clamp((0.14 + 0.58 * smoothstep(0.04, 0.85, behind)) * (ringHair + ringSoft) * uRingIntensity * uIntro, 0.0, 0.82);
 
-  // Orbiting light particles
-  col += mix(electricRim, hotCore, 0.40) * particles * uBloom;
+  vec3 col;
+  if (uLightMode > 0.5) {
+    vec3 paper = uBgColor;
+    vec3 softMist = mix(paper, uEdgeColor, 0.40);
+    vec3 deepInk = mix(uEdgeColor * 0.28, uCoreColor, 0.55);
 
-  // 7) Event-horizon shadow core (pitch black sphere with subtle foreground smoke crossing lower lip)
-  float horizonMask = smoothstep(rH * 0.978, rH * 1.008, r);
-  vec3 shadowCore = vec3(0.003, 0.005, 0.012);
-  float frontLip = exp(-pow((pt.y + rH * 0.19) * 16.0, 2.0))
-    * smoothstep(rH * 1.04, rH * 0.22, abs(pt.x))
-    * (0.28 + 0.72 * smkStreak);
-  col = mix(shadowCore, col, horizonMask);
-  col += mix(edge, electricRim, 0.35) * frontLip * 0.28 * asym * uBloom;
+    col = paper;
+    col = mix(col, softMist, clamp(mist * 0.62 * outside, 0.0, 0.72));
+    col = mix(col, uEdgeColor, clamp(smoothstep(0.02, 0.58, ribbon) * 0.92 * outside, 0.0, 0.94));
+    col = mix(col, deepInk, clamp(smoothstep(0.42, 1.38, ribbon) * 0.90 * outside, 0.0, 0.93));
 
-  // Filmic tone-mapping preserving vivid #315fde saturation
-  col = 1.0 - exp(-col * 1.15);
-  float vig = smoothstep(1.70, 0.34, length(frag * vec2(0.76, 1.0)));
-  col *= (0.72 + 0.28 * vig);
+    // Pure white inner sphere + delicate hairline photon ring
+    col = mix(paper, col, outside);
+    vec3 ringCol = mix(mix(paper, uEdgeColor, 0.52), deepInk, smoothstep(0.08, 0.88, behind));
+    col = mix(col, ringCol, ringAlpha);
+  } else {
+    vec3 darkCol = uBgColor;
+    darkCol += uEdgeColor * mist * 0.58 * outside;
+    darkCol += mix(uEdgeColor, uCoreColor, smoothstep(0.2, 1.25, ribbon)) * ribbon * 0.92 * outside;
+    darkCol = mix(uBgColor, darkCol, outside);
+    darkCol += mix(uEdgeColor, uCoreColor, 0.65) * ringAlpha * 1.1;
+    col = 1.0 - exp(-darkCol * 1.15);
+  }
 
-  // Anti-banding dither
-  float dither = (hash21(gl_FragCoord.xy + fract(uTime) * 37.0) - 0.5) / 255.0;
+  float dither = (hash21(gl_FragCoord.xy + fract(uTime) * 19.0) - 0.5) / 255.0;
   col = clamp(col + dither, 0.0, 1.0);
-
   gl_FragColor = vec4(col, uOpacity);
 }
 `;
 
-export default function BlackHole({
-  edgeColor = '#315fde',
-  speed = 0.85,
-  zoom = 1.82,
+const BlackHole = forwardRef(function BlackHole({
+  width = '100%',
+  height = '100%',
+  speed = 1,
+  zoom = 1.8,
   particleCount = 13,
-  orbSize = 0.78,
-  glow = 0.09,
-  contrast = 2.8,
+  orbSize = 0.75,
+  glow = 0.08,
+  contrast = 3,
   mirrorSplits = 2,
   warpEnabled = true,
-  distanceFade = 0.32,
-  bloom = 1.05,
-  photonRing = 1.08,
+  distanceFade = 0.35,
+  colors = ['#0f1f54', '#315fde'],
+  backgroundColor = '#ffffff',
   opacity = 1,
-  cursorIntensity = 0.75,
-  center = [0.53, 0.54],
+  bloom = 1,
+  ringIntensity = 1,
+  cursorInteraction = true,
+  cursorIntensity = 1,
+  intro = true,
+  paused = false,
+  dpr = 2,
   className = '',
   style,
-}) {
+  children,
+}, ref) {
+  const hostRef = useRef(null);
   const canvasRef = useRef(null);
-  const propsRef = useRef({
-    edgeColor, speed, zoom, particleCount, orbSize, glow, contrast,
-    mirrorSplits, warpEnabled, distanceFade, bloom, photonRing, opacity,
-    cursorIntensity, center,
+  const animStateRef = useRef({
+    introProgress: intro ? 0.35 : 1,
+    gulp: 0,
+    gulpVel: 0,
+    hoverTarget: 0,
+    hoverCur: 0,
   });
+
+  const propsRef = useRef({});
   propsRef.current = {
-    edgeColor, speed, zoom, particleCount, orbSize, glow, contrast,
-    mirrorSplits, warpEnabled, distanceFade, bloom, photonRing, opacity,
-    cursorIntensity, center,
+    speed, zoom, particleCount, orbSize, glow, contrast, mirrorSplits,
+    warpEnabled, distanceFade, colors, backgroundColor, opacity, bloom,
+    ringIntensity, cursorInteraction, cursorIntensity, intro, paused, dpr,
   };
+
+  useImperativeHandle(ref, () => ({
+    gulp(strength = 1) {
+      const st = animStateRef.current;
+      st.gulpVel += Math.max(0.2, Math.min(2.5, Number(strength) || 1)) * 4.4;
+    },
+    replay() {
+      animStateRef.current.introProgress = 0;
+    },
+  }), []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
 
     const gl = canvas.getContext('webgl', {
-      alpha: false,
-      antialias: false,
+      alpha: backgroundColor === 'transparent',
+      antialias: true,
       depth: false,
       stencil: false,
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: false,
     });
     if (!gl) return undefined;
 
@@ -317,7 +288,7 @@ export default function BlackHole({
       gl.attachShader(program, fs);
       gl.linkProgram(program);
       if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-        throw new Error(gl.getProgramInfoLog(program) || 'BlackHole program link failed');
+        throw new Error(gl.getProgramInfoLog(program) || 'BlackHole link failed');
       }
       gl.useProgram(program);
 
@@ -334,20 +305,22 @@ export default function BlackHole({
     const loc = {
       uRes: gl.getUniformLocation(program, 'uRes'),
       uTime: gl.getUniformLocation(program, 'uTime'),
+      uIntro: gl.getUniformLocation(program, 'uIntro'),
+      uGulp: gl.getUniformLocation(program, 'uGulp'),
       uMouse: gl.getUniformLocation(program, 'uMouse'),
+      uBgColor: gl.getUniformLocation(program, 'uBgColor'),
+      uCoreColor: gl.getUniformLocation(program, 'uCoreColor'),
       uEdgeColor: gl.getUniformLocation(program, 'uEdgeColor'),
-      uCenter: gl.getUniformLocation(program, 'uCenter'),
-      uSpeed: gl.getUniformLocation(program, 'uSpeed'),
+      uLightMode: gl.getUniformLocation(program, 'uLightMode'),
       uZoom: gl.getUniformLocation(program, 'uZoom'),
-      uPhotonRing: gl.getUniformLocation(program, 'uPhotonRing'),
-      uBloom: gl.getUniformLocation(program, 'uBloom'),
-      uContrast: gl.getUniformLocation(program, 'uContrast'),
-      uGlow: gl.getUniformLocation(program, 'uGlow'),
       uOrbSize: gl.getUniformLocation(program, 'uOrbSize'),
+      uGlow: gl.getUniformLocation(program, 'uGlow'),
+      uContrast: gl.getUniformLocation(program, 'uContrast'),
       uDistanceFade: gl.getUniformLocation(program, 'uDistanceFade'),
       uMirrorSplits: gl.getUniformLocation(program, 'uMirrorSplits'),
       uWarpEnabled: gl.getUniformLocation(program, 'uWarpEnabled'),
-      uCursorIntensity: gl.getUniformLocation(program, 'uCursorIntensity'),
+      uBloom: gl.getUniformLocation(program, 'uBloom'),
+      uRingIntensity: gl.getUniformLocation(program, 'uRingIntensity'),
       uOpacity: gl.getUniformLocation(program, 'uOpacity'),
       uParticleCount: gl.getUniformLocation(program, 'uParticleCount'),
     };
@@ -357,20 +330,30 @@ export default function BlackHole({
 
     const mouse = { tx: 0.5, ty: 0.5, x: 0.5, y: 0.5 };
     const onPointerMove = (e) => {
-      if (!window.innerWidth || !window.innerHeight) return;
+      if (!propsRef.current.cursorInteraction || !window.innerWidth || !window.innerHeight) return;
       mouse.tx = Math.min(1, Math.max(0, e.clientX / window.innerWidth));
       mouse.ty = Math.min(1, Math.max(0, 1 - e.clientY / window.innerHeight));
+      const dx = mouse.tx - 0.5;
+      const dy = mouse.ty - 0.5;
+      animStateRef.current.hoverTarget = Math.hypot(dx, dy) < 0.36 ? 1 : 0.25;
     };
     const onPointerLeave = () => {
       mouse.tx = 0.5;
       mouse.ty = 0.5;
+      animStateRef.current.hoverTarget = 0;
+    };
+    const onPointerDown = (e) => {
+      if (!propsRef.current.cursorInteraction) return;
+      if (e.target?.closest?.('.app-sider, .ant-drawer, button, a')) return;
+      const intensity = Math.max(0.2, Math.min(3, Number(propsRef.current.cursorIntensity) || 1));
+      animStateRef.current.gulpVel += 4.2 * intensity;
     };
 
     const resize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const cap = Math.min(window.devicePixelRatio || 1, Number(propsRef.current.dpr) || 2, 1.75);
       const rect = canvas.getBoundingClientRect();
-      const w = Math.max(1, Math.round((rect.width || window.innerWidth) * dpr));
-      const h = Math.max(1, Math.round((rect.height || window.innerHeight) * dpr));
+      const w = Math.max(1, Math.round((rect.width || window.innerWidth) * cap));
+      const h = Math.max(1, Math.round((rect.height || window.innerHeight) * cap));
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
@@ -383,44 +366,83 @@ export default function BlackHole({
     if (!reduceMotion) {
       window.addEventListener('pointermove', onPointerMove, { passive: true });
       window.addEventListener('pointerleave', onPointerLeave, { passive: true });
+      window.addEventListener('pointerdown', onPointerDown, { passive: true });
     }
 
     let raf = 0;
     let disposed = false;
     let lastTs = performance.now();
-    let elapsed = 4.2;
+    let simTime = 5.2;
+
+    if (reduceMotion) {
+      animStateRef.current.introProgress = 1;
+    }
 
     const renderFrame = (now) => {
       if (disposed) return;
       const dt = Math.min(0.05, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
-      if (!reduceMotion) {
-        elapsed += dt;
-        const ease = 1 - Math.exp(-dt * 4.5);
-        mouse.x += (mouse.tx - mouse.x) * ease;
-        mouse.y += (mouse.ty - mouse.y) * ease;
+      const p = propsRef.current;
+      const st = animStateRef.current;
+
+      if (!reduceMotion && !p.paused) {
+        const hoverEase = 1 - Math.exp(-dt * 4.0);
+        st.hoverCur += (st.hoverTarget - st.hoverCur) * hoverEase;
+        const ci = p.cursorInteraction ? Number(p.cursorIntensity ?? 1) : 0;
+        const speedBoost = 1 + st.hoverCur * 0.72 * ci;
+        simTime += dt * (Number(p.speed) || 1) * speedBoost;
+
+        if (p.intro && st.introProgress < 1) {
+          st.introProgress = Math.min(1, st.introProgress + Math.max(dt, 0.04) * 1.6);
+        } else if (!p.intro) {
+          st.introProgress = 1;
+        }
+
+        const stiffness = 28.0;
+        const damping = 6.2;
+        const accGulp = -stiffness * st.gulp - damping * st.gulpVel;
+        st.gulpVel += accGulp * dt;
+        st.gulp += st.gulpVel * dt;
+        if (Math.abs(st.gulp) < 1e-4 && Math.abs(st.gulpVel) < 1e-4) {
+          st.gulp = 0;
+          st.gulpVel = 0;
+        }
+
+        const mEase = 1 - Math.exp(-dt * 5.0);
+        mouse.x += (mouse.tx - mouse.x) * mEase;
+        mouse.y += (mouse.ty - mouse.y) * mEase;
       }
 
-      const p = propsRef.current;
-      const rgb = hexToRgb01(p.edgeColor);
+      const bgRgb = p.backgroundColor === 'transparent'
+        ? [1, 1, 1]
+        : hexToRgb01(p.backgroundColor, [1, 1, 1]);
+      const bgLum = 0.2126 * bgRgb[0] + 0.7152 * bgRgb[1] + 0.0722 * bgRgb[2];
+      const lightMode = p.backgroundColor === 'transparent' || bgLum > 0.5 ? 1.0 : 0.0;
+
+      const coreRgb = hexToRgb01(p.colors?.[0], lightMode ? [0.06, 0.12, 0.33] : [1, 1, 1]);
+      const edgeRgb = hexToRgb01(p.colors?.[1], [0.192, 0.373, 0.871]);
+      const introEased = 1 - Math.pow(1 - st.introProgress, 3);
+
       gl.uniform2f(loc.uRes, canvas.width, canvas.height);
-      gl.uniform1f(loc.uTime, elapsed);
+      gl.uniform1f(loc.uTime, simTime);
+      gl.uniform1f(loc.uIntro, introEased);
+      gl.uniform1f(loc.uGulp, Math.max(-0.25, Math.min(1.0, st.gulp)));
       gl.uniform2f(loc.uMouse, mouse.x, mouse.y);
-      gl.uniform3f(loc.uEdgeColor, rgb[0], rgb[1], rgb[2]);
-      gl.uniform2f(loc.uCenter, p.center?.[0] ?? 0.53, p.center?.[1] ?? 0.54);
-      gl.uniform1f(loc.uSpeed, Number(p.speed) || 0.85);
-      gl.uniform1f(loc.uZoom, Number(p.zoom) || 1.82);
-      gl.uniform1f(loc.uPhotonRing, Number(p.photonRing) || 1.08);
-      gl.uniform1f(loc.uBloom, Number(p.bloom) || 1.05);
-      gl.uniform1f(loc.uContrast, Number(p.contrast) || 2.8);
-      gl.uniform1f(loc.uGlow, Number(p.glow) || 0.09);
-      gl.uniform1f(loc.uOrbSize, Number(p.orbSize) || 0.78);
-      gl.uniform1f(loc.uDistanceFade, Number(p.distanceFade) || 0.32);
+      gl.uniform3f(loc.uBgColor, bgRgb[0], bgRgb[1], bgRgb[2]);
+      gl.uniform3f(loc.uCoreColor, coreRgb[0], coreRgb[1], coreRgb[2]);
+      gl.uniform3f(loc.uEdgeColor, edgeRgb[0], edgeRgb[1], edgeRgb[2]);
+      gl.uniform1f(loc.uLightMode, lightMode);
+      gl.uniform1f(loc.uZoom, Number(p.zoom) || 1.8);
+      gl.uniform1f(loc.uOrbSize, Number(p.orbSize) || 0.75);
+      gl.uniform1f(loc.uGlow, Number(p.glow) || 0.08);
+      gl.uniform1f(loc.uContrast, Number(p.contrast) || 3);
+      gl.uniform1f(loc.uDistanceFade, Number(p.distanceFade) || 0.35);
       gl.uniform1f(loc.uMirrorSplits, Number(p.mirrorSplits) || 2);
       gl.uniform1f(loc.uWarpEnabled, p.warpEnabled ? 1.0 : 0.0);
-      gl.uniform1f(loc.uCursorIntensity, Number(p.cursorIntensity) || 0.75);
+      gl.uniform1f(loc.uBloom, Number(p.bloom) || 1);
+      gl.uniform1f(loc.uRingIntensity, Number(p.ringIntensity) || 1);
       gl.uniform1f(loc.uOpacity, Number(p.opacity ?? 1));
-      gl.uniform1i(loc.uParticleCount, Math.max(0, Math.min(20, Math.round(Number(p.particleCount) || 13))));
+      gl.uniform1i(loc.uParticleCount, Math.max(1, Math.min(30, Math.round(Number(p.particleCount) || 13))));
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
@@ -440,7 +462,6 @@ export default function BlackHole({
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
-
     renderFrame(performance.now());
 
     return () => {
@@ -450,6 +471,7 @@ export default function BlackHole({
       window.removeEventListener('resize', resize);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerleave', onPointerLeave);
+      window.removeEventListener('pointerdown', onPointerDown);
       try {
         gl.deleteBuffer(buf);
         gl.deleteProgram(program);
@@ -459,14 +481,18 @@ export default function BlackHole({
         // ignore cleanup errors
       }
     };
-  }, []);
+  }, [backgroundColor]);
 
   return (
-    <canvas
-      ref={canvasRef}
-      aria-hidden="true"
-      className={`black-hole-canvas${className ? ` ${className}` : ''}`}
-      style={style}
-    />
+    <div
+      ref={hostRef}
+      className={`black-hole-root${className ? ` ${className}` : ''}`}
+      style={{ width, height, position: 'relative', overflow: 'hidden', ...style }}
+    >
+      <canvas ref={canvasRef} aria-hidden="true" className="black-hole-canvas" />
+      {children}
+    </div>
   );
-}
+});
+
+export default BlackHole;

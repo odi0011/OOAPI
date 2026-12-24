@@ -742,7 +742,7 @@ export default function ODAIApp() {
       return (
         <ErrorBoundary onReset={() => navigate('accounts')}>
           <Suspense fallback={null}>
-            <StartPage user={user} canManageKeys={canManageKeys} onNavigate={navigate} />
+            <StartPage />
           </Suspense>
         </ErrorBoundary>
       );
@@ -793,20 +793,22 @@ export default function ODAIApp() {
         <div className="start-bg-layer" aria-hidden="true">
           <Suspense fallback={null}>
             <BlackHole
-              edgeColor="#315fde"
-              speed={0.85}
-              zoom={1.82}
+              backgroundColor="#ffffff"
+              colors={['#0f1f54', '#315fde']}
+              speed={1}
+              zoom={1.8}
               particleCount={13}
-              orbSize={0.78}
-              glow={0.09}
-              contrast={2.8}
+              orbSize={0.75}
+              glow={0.08}
+              contrast={3}
               mirrorSplits={2}
               warpEnabled
-              distanceFade={0.32}
-              bloom={1.06}
-              photonRing={1.08}
-              cursorIntensity={0.75}
-              center={desktop ? [0.53, 0.54] : [0.5, 0.58]}
+              distanceFade={0.35}
+              bloom={1}
+              ringIntensity={1}
+              cursorInteraction
+              cursorIntensity={1}
+              intro
             />
           </Suspense>
         </div>
@@ -888,11 +890,7 @@ export default function ODAIApp() {
           </Drawer>
         )}
         <Layout.Content className={`dashboard${isStartPage ? ' dashboard-start' : ''}`} aria-label="ODAI 控制台">
-          {user && !isStartPage
-            ? <h1 ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</h1>
-            : !user
-              ? <h1 className="sr-only">ODAI</h1>
-              : <span ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</span>}
+          {user ? <h1 ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</h1> : <h1 className="sr-only">ODAI</h1>}
           {activePage !== 'community' && renderMainContent()}
           {user && (activePage === 'community' || communityOwner === user.id) && (
             <ErrorBoundary key={user.id} onReset={() => { setCommunityOwner(null); navigate('accounts'); }}>
