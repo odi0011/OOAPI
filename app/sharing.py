@@ -257,7 +257,8 @@ def config(user=Depends(read)):
         cfg=policy(c)
         privileged=user["role"]=="superadmin"
         groups=[dict(r) for r in c.execute("SELECT id,name FROM account_groups WHERE enabled=1") if privileged or r["id"] in cfg["groups"]]
-        return dict(cfg,choices=groups,available=list(providers.APPS) if privileged else cfg["apps"])
+        disabled=[dict(r) for r in c.execute("SELECT id,name FROM account_groups WHERE enabled=0")] if privileged else []
+        return dict(cfg,disabled=disabled,choices=groups,available=list(providers.APPS) if privileged else cfg["apps"])
 
 
 @router.put("/policy")
@@ -387,3 +388,87 @@ def change(body:dict,user=Depends(read)):
         chat.invalidate_models(aid)
         db.prune_test_images(aid)
     return {"ok":True}
+
+
+@router.post("/batch")
+def batch(body:dict,user=Depends(read)):
+    from . import providers,chat,main
+    admin(user)
+    ids=body.get("ids")
+    if not ids or not isinstance(ids,list) or any(type(i)!=int for i in ids):
+        raise HTTPException(422,"请选择账户")
+    ids=set(ids)
+    kind=body.get("kind")
+    mode=body.get("mode")
+    settings=db.load_settings()
+    skipped=[]
+    with db.db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if kind=="proxy":
+            pid=body.get("proxy")
+            node=db.find_proxy(settings,pid) if isinstance(pid,str) else None
+            if not node or not node.get("enabled",True) or not node.get("url"):
+                raise HTTPException(422,"请选择有效代理节点")
+        elif kind=="groups":
+            groups=body.get("groups")
+            if mode not in ("add","remove","replace") or not groups or not isinstance(groups,list) or any(type(g)!=int for g in groups):
+                raise HTTPException(422,"请选择分组和操作")
+            valid={r[0] for r in c.execute("SELECT id FROM account_groups WHERE enabled=1 OR ?",(mode=="remove",))}
+            if set(groups)-valid:
+                raise HTTPException(409,"分组不存在或已停用")
+        elif kind not in ("test","image","checkin") or mode not in ("inherit","custom","enable","disable"):
+            raise HTTPException(422,"不支持的修改操作")
+        for aid in sorted(ids):
+            r=c.execute("SELECT a.*,h.owner FROM accounts a JOIN hosting h ON h.aid=a.id WHERE a.id=?",(aid,)).fetchone()
+            if not r:
+                raise HTTPException(409,f"账户 #{aid} 已删除，请刷新")
+            profile=json.loads(r["profile"])
+            if kind=="proxy":
+                profile.pop("proxy_mode",None)
+                profile.pop("proxy_url",None)
+                profile["proxy_id"]=pid
+                c.execute("UPDATE accounts SET profile=?,updated_at=? WHERE id=?",(json.dumps(profile),db.now_str(),aid))
+            elif kind=="groups":
+                if r["pending_by"] and mode!="remove":
+                    raise HTTPException(409,f"账户 #{aid} 尚未审核，不能分配分组")
+                current={x[0] for x in c.execute("SELECT group_id FROM account_group_members WHERE account_id=?",(aid,))}
+                target=set(groups)
+                remove=current-target if mode=="replace" else current&target if mode=="remove" else set()
+                c.executemany("DELETE FROM account_group_members WHERE account_id=? AND group_id=?",[(aid,g) for g in remove])
+                if mode!="remove":
+                    c.executemany("INSERT INTO account_group_members(account_id,group_id) VALUES(?,?)",[(aid,g) for g in target-current])
+            else:
+                if ((kind=="image" and (r["app"]!=db.OPENAI_APP or profile.get("official_auth_mode")!="chatgpt_oauth"))
+                    or (kind=="checkin" and not providers.relay_has_session(r["app"],json.loads(r["credential"])))):
+                    skipped.append(aid)
+                    continue
+                rules=json.loads(r["rules"] or "{}")
+                if mode=="inherit":
+                    rules.pop(kind,None)
+                else:
+                    rule=rules.get(kind) or (db.image_rule(settings.get("image_rule")) if kind=="image" else db.effective_rule(settings,{},kind))
+                    if mode=="custom":
+                        if not isinstance(body.get("rule"),dict):
+                            raise HTTPException(422,"请填写任务规则")
+                        rule={**rule,**body["rule"]}
+                    else:
+                        rule={**rule,"enabled":mode=="enable"}
+                    try:
+                        rule=db.normalize_account_rules({kind:rule})[kind]
+                    except (TypeError,ValueError) as e:
+                        raise HTTPException(422,str(e)) from None
+                    if kind=="test" and rule["model"].lower().split("/")[-1].startswith("gpt-image-"):
+                        raise HTTPException(422,"对话测试不能使用生图模型")
+                    rules[kind]=rule
+                c.execute("UPDATE accounts SET rules=?,updated_at=? WHERE id=?",(json.dumps(rules),db.now_str(),aid))
+                if kind!="image":
+                    c.execute(f"UPDATE accounts SET enabled_{kind}=? WHERE id=?",(int(rules.get(kind,{}).get("enabled",True)),aid))
+            title={"proxy":"代理","groups":"所属分组","test":"对话测试","checkin":"定时签到","image":"生图测试"}[kind]
+            db.review_log(c,user,"批量修改"+title,aid,r["name"],r["app"],r["owner"])
+    if kind=="proxy":
+        for aid in ids:
+            chat.invalidate_models(aid)
+        with main._balance_lock:
+            for aid in ids:
+                main._balance_cache.pop(aid,None)
+    return dict(updated=len(ids)-len(skipped),skipped=skipped)

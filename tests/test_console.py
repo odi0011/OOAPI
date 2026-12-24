@@ -44,6 +44,35 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(sharing.overview(user=self.admin)["count"],1)
         self.assertFalse(sharing.overview(user={"id":self.uid,"role":"viewer"})["logs"])
 
+    def test_operator_batch(self):
+        from app import sharing
+        b=db.create_account("zcode","more",{}, {})
+        g=gateway_db.create_group({"name":"other","members":[]})["id"]
+        def change(kind,mode,**extra):
+            return sharing.batch(dict(ids=[self.aid,b],kind=kind,mode=mode,**extra),self.admin)
+        with self.assertRaises(main.HTTPException):
+            sharing.batch(dict(ids=[b],kind="test",mode="disable"),dict(role="viewer"))
+        change("groups","add",groups=[g])
+        self.assertEqual(len(gateway_db.get_group(g)["members"]),2)
+        change("groups","replace",groups=[self.gid])
+        self.assertEqual(len(gateway_db.get_group(g)["members"]),0)
+        change("groups","remove",groups=[self.gid])
+        self.assertFalse(gateway_db.get_group(self.gid)["members"])
+        change("test","custom",rule={"mode":"interval","interval":21,"enabled":True,"times":[]})
+        change("checkin","disable")
+        change("test","disable")
+        change("test","enable")
+        self.assertEqual(db.get_account(b)["rules"]["test"]["interval"],21)
+        self.assertFalse(db.get_account(b)["enabled_checkin"])
+        self.assertEqual(change("image","enable")["updated"],0)
+        change("test","inherit")
+        self.assertNotIn("test",db.get_account(b)["rules"])
+        with patch.object(db,"load_settings",return_value={"proxies":[dict(id="node",region="test",url="http://localhost:1234")]}):
+            change("proxy",None,proxy="node")
+            with self.assertRaises(main.HTTPException):
+                sharing.batch(dict(ids=[b,999999],kind="proxy",proxy="node"),self.admin)
+        self.assertEqual(db.get_account_secret(b)["profile"]["proxy_id"],"node")
+
     def test_hosting(self):
         from app import sharing as sh
         owner=auth.register_user("other-owner",self.password)
