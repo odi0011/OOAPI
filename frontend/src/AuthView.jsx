@@ -12,6 +12,17 @@ export function GitHubMark({ size = 16 }) {
   );
 }
 
+export function GiteeMark({ size = 16 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#C71D23"
+        d="M11.984 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.016 0zm6.09 5.333c.328 0 .593.266.592.593v1.482a.594.594 0 0 1-.593.592H9.777c-.982 0-1.778.796-1.778 1.778v5.63c0 .327.266.592.593.592h5.63c.982 0 1.778-.796 1.778-1.778v-.296a.593.593 0 0 0-.592-.593h-4.15a.592.592 0 0 1-.592-.592v-1.482a.593.593 0 0 1 .593-.592h6.815c.327 0 .593.265.593.592v3.408a4 4 0 0 1-4 4H5.926a.593.593 0 0 1-.593-.593V9.778a4.444 4.444 0 0 1 4.445-4.444h8.296Z"
+      />
+    </svg>
+  );
+}
+
 export function GoogleMark({ size = 16 }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
@@ -39,22 +50,31 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
   const { message } = AntApp.useApp();
   const canRegister = !hasUsers || authConfig?.registration_enabled !== false;
   const needEmail = hasUsers && Boolean(authConfig?.require_email_verification);
+  const emailLoginEnabled = hasUsers && Boolean(authConfig?.email_login_enabled);
   const oauthGithub = Boolean(authConfig?.oauth?.github);
+  const oauthGitee = Boolean(authConfig?.oauth?.gitee);
   const oauthGoogle = Boolean(authConfig?.oauth?.google);
-  const hasOAuth = oauthGithub || oauthGoogle;
+  const oauthCount = Number(oauthGithub) + Number(oauthGitee) + Number(oauthGoogle);
+  const hasOAuth = oauthCount > 0;
 
   const [mode, setMode] = useState(hasUsers ? 'login' : 'register');
+  const [loginMethod, setLoginMethod] = useState('password');
   const [loading, setLoading] = useState(false);
   const [oauthBusy, setOauthBusy] = useState('');
   const [oauthError, setOauthError] = useState('');
   const [sendingCode, setSendingCode] = useState(false);
-  const [cooldown, setCooldown] = useState(0);
+  const [regCooldown, setRegCooldown] = useState(0);
+  const [loginCooldown, setLoginCooldown] = useState(0);
   const [form] = Form.useForm();
 
   useEffect(() => {
     if (!canRegister && mode === 'register') setMode('login');
     if (!hasUsers && mode !== 'register') setMode('register');
   }, [canRegister, hasUsers, mode]);
+
+  useEffect(() => {
+    if (!emailLoginEnabled && loginMethod === 'email') setLoginMethod('password');
+  }, [emailLoginEnabled, loginMethod]);
 
   useEffect(() => {
     if (!open) return;
@@ -71,10 +91,16 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
   }, [open]);
 
   useEffect(() => {
-    if (cooldown <= 0) return undefined;
-    const timer = setTimeout(() => setCooldown((prev) => prev - 1), 1000);
+    if (regCooldown <= 0) return undefined;
+    const timer = setTimeout(() => setRegCooldown((prev) => prev - 1), 1000);
     return () => clearTimeout(timer);
-  }, [cooldown]);
+  }, [regCooldown]);
+
+  useEffect(() => {
+    if (loginCooldown <= 0) return undefined;
+    const timer = setTimeout(() => setLoginCooldown((prev) => prev - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [loginCooldown]);
 
   function startOAuth(provider) {
     if (loading || oauthBusy) return;
@@ -89,8 +115,18 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
     form.resetFields(['confirm', 'email_code']);
   }
 
+  function switchLoginMethod(next) {
+    setLoginMethod(next);
+    setOauthError('');
+    form.resetFields(['password', 'email_code']);
+  }
+
+  const isRegister = mode === 'register';
+  const isEmailLogin = !isRegister && loginMethod === 'email' && emailLoginEnabled;
+  const activeCooldown = isRegister ? regCooldown : loginCooldown;
+
   async function sendCode() {
-    if (sendingCode || cooldown > 0) return;
+    if (sendingCode || activeCooldown > 0) return;
     let email;
     try {
       const vals = await form.validateFields(['email']);
@@ -100,9 +136,11 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
     }
     setSendingCode(true);
     try {
-      await api('/api/auth/send-code', { method: 'POST', body: { email } });
+      const endpoint = isRegister ? '/api/auth/send-code' : '/api/auth/login/send-code';
+      await api(endpoint, { method: 'POST', body: { email } });
       message.success('验证码已发送，请查收邮箱');
-      setCooldown(60);
+      if (isRegister) setRegCooldown(60);
+      else setLoginCooldown(60);
     } catch (err) {
       message.error(err.message);
     } finally {
@@ -115,17 +153,24 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
     setLoading(true);
     setOauthError('');
     try {
-      const isRegister = mode === 'register';
-      const path = isRegister ? '/api/auth/register' : '/api/auth/login';
-      const body = isRegister
-        ? {
-            username: values.username,
-            password: values.password,
-            avatar: values.avatar || '',
-            email: values.email || '',
-            email_code: values.email_code || '',
-          }
-        : { username: values.username, password: values.password };
+      let path;
+      let body;
+      if (isRegister) {
+        path = '/api/auth/register';
+        body = {
+          username: values.username,
+          password: values.password,
+          avatar: values.avatar || '',
+          email: values.email || '',
+          email_code: values.email_code || '',
+        };
+      } else if (isEmailLogin) {
+        path = '/api/auth/login/email';
+        body = { email: values.email, code: values.email_code };
+      } else {
+        path = '/api/auth/login';
+        body = { username: values.username, password: values.password };
+      }
       const res = await api(path, { method: 'POST', body });
       message.success(isRegister ? '注册成功' : '登录成功');
       form.resetFields(['password', 'confirm', 'email_code']);
@@ -137,19 +182,19 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
     }
   }
 
-  const isRegister = mode === 'register';
   const busy = loading || Boolean(oauthBusy);
+  const socialGridClass = oauthCount === 3 ? ' is-three' : oauthCount === 2 ? ' is-two' : '';
 
   return (
     <Modal
       open={open}
-      centered
       closable={false}
       maskClosable={false}
       keyboard={false}
       footer={null}
       title={null}
       width={isRegister ? 448 : 408}
+      wrapClassName="auth-modal-wrap"
       className="auth-modal"
       classNames={{ mask: 'auth-modal-mask', content: 'auth-modal-content', body: 'auth-modal-body' }}
       destroyOnHidden
@@ -161,7 +206,13 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
               <img src="/static/icons/odai-logo.png" alt="" />
             </span>
             <h2>{isRegister ? '创建 ODAI 账号' : '登录 ODAI'}</h2>
-            <p>{isRegister ? '填写以下信息开始使用' : '欢迎回来，请登录您的账号'}</p>
+            <p>
+              {isRegister
+                ? '填写以下信息开始使用'
+                : isEmailLogin
+                  ? '输入已绑定邮箱并验证登录'
+                  : '欢迎回来，请登录您的账号'}
+            </p>
           </div>
 
           {!hasUsers && (
@@ -186,7 +237,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
 
           {hasOAuth && (
             <>
-              <div className={`auth-social-grid${oauthGithub && oauthGoogle ? ' is-two' : ''}`}>
+              <div className={`auth-social-grid${socialGridClass}`}>
                 {oauthGithub && (
                   <button
                     type="button"
@@ -195,7 +246,18 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
                     onClick={() => startOAuth('github')}
                   >
                     <GitHubMark size={16} />
-                    <span>{oauthBusy === 'github' ? '正在跳转…' : 'GitHub'}</span>
+                    <span>{oauthBusy === 'github' ? '跳转中…' : 'GitHub'}</span>
+                  </button>
+                )}
+                {oauthGitee && (
+                  <button
+                    type="button"
+                    className="auth-social-btn"
+                    disabled={busy}
+                    onClick={() => startOAuth('gitee')}
+                  >
+                    <GiteeMark size={16} />
+                    <span>{oauthBusy === 'gitee' ? '跳转中…' : 'Gitee'}</span>
                   </button>
                 )}
                 {oauthGoogle && (
@@ -206,7 +268,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
                     onClick={() => startOAuth('google')}
                   >
                     <GoogleMark size={16} />
-                    <span>{oauthBusy === 'google' ? '正在跳转…' : 'Google'}</span>
+                    <span>{oauthBusy === 'google' ? '跳转中…' : 'Google'}</span>
                   </button>
                 )}
               </div>
@@ -233,26 +295,24 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
                 />
               </Form.Item>
             )}
-            <Form.Item
-              name="username"
-              label="用户名"
-              rules={[
-                { required: true, message: '请输入用户名' },
-                { pattern: /^[A-Za-z0-9_.-]{3,32}$/, message: '需为 3–32 位字母、数字或 _ . -' },
-              ]}
-            >
-              <Input
-                prefix={<UserOutlined aria-hidden />}
-                placeholder="请输入用户名"
-                autoComplete="username"
-              />
-            </Form.Item>
 
-            {isRegister && needEmail && (
+            {isEmailLogin ? (
               <>
                 <Form.Item
                   name="email"
-                  label="邮箱"
+                  label={(
+                    <span className="auth-label-row">
+                      <span>邮箱</span>
+                      <button
+                        type="button"
+                        className="auth-inline-link"
+                        disabled={busy}
+                        onClick={() => switchLoginMethod('password')}
+                      >
+                        改用账号密码登录
+                      </button>
+                    </span>
+                  )}
                   rules={[
                     { required: true, message: '请输入邮箱地址' },
                     { type: 'email', message: '请输入有效的邮箱地址' },
@@ -260,7 +320,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
                 >
                   <Input
                     prefix={<MailOutlined aria-hidden />}
-                    placeholder="请输入邮箱地址"
+                    placeholder="请输入已绑定的邮箱"
                     autoComplete="email"
                   />
                 </Form.Item>
@@ -283,54 +343,145 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
                       className="auth-code-btn"
                       onClick={sendCode}
                       loading={sendingCode}
-                      disabled={cooldown > 0 || busy}
+                      disabled={loginCooldown > 0 || busy}
                     >
-                      {cooldown > 0 ? `${cooldown}s` : '发送验证码'}
+                      {loginCooldown > 0 ? `${loginCooldown}s` : '发送验证码'}
                     </Button>
                   </Flex>
                 </Form.Item>
               </>
+            ) : (
+              <>
+                <Form.Item
+                  name="username"
+                  label={
+                    !isRegister && emailLoginEnabled ? (
+                      <span className="auth-label-row">
+                        <span>用户名</span>
+                        <button
+                          type="button"
+                          className="auth-inline-link"
+                          disabled={busy}
+                          onClick={() => switchLoginMethod('email')}
+                        >
+                          改用邮箱验证码登录
+                        </button>
+                      </span>
+                    ) : '用户名'
+                  }
+                  rules={[
+                    { required: true, message: '请输入用户名' },
+                    { pattern: /^[A-Za-z0-9_.-]{3,32}$/, message: '需为 3–32 位字母、数字或 _ . -' },
+                  ]}
+                >
+                  <Input
+                    prefix={<UserOutlined aria-hidden />}
+                    placeholder="请输入用户名"
+                    autoComplete="username"
+                  />
+                </Form.Item>
+
+                {isRegister && needEmail && (
+                  <>
+                    <Form.Item
+                      name="email"
+                      label="邮箱"
+                      rules={[
+                        { required: true, message: '请输入邮箱地址' },
+                        { type: 'email', message: '请输入有效的邮箱地址' },
+                      ]}
+                    >
+                      <Input
+                        prefix={<MailOutlined aria-hidden />}
+                        placeholder="请输入邮箱地址"
+                        autoComplete="email"
+                      />
+                    </Form.Item>
+                    <Form.Item label="邮箱验证码" htmlFor="email_code">
+                      <Flex gap={8}>
+                        <Form.Item
+                          name="email_code"
+                          noStyle
+                          rules={[{ required: true, pattern: /^\d{6}$/, message: '请输入 6 位验证码' }]}
+                        >
+                          <Input
+                            prefix={<SafetyCertificateOutlined aria-hidden />}
+                            placeholder="6 位验证码"
+                            inputMode="numeric"
+                            autoComplete="one-time-code"
+                            maxLength={6}
+                          />
+                        </Form.Item>
+                        <Button
+                          className="auth-code-btn"
+                          onClick={sendCode}
+                          loading={sendingCode}
+                          disabled={regCooldown > 0 || busy}
+                        >
+                          {regCooldown > 0 ? `${regCooldown}s` : '发送验证码'}
+                        </Button>
+                      </Flex>
+                    </Form.Item>
+                  </>
+                )}
+
+                {isRegister ? (
+                  <div className="auth-pw-grid">
+                    <Form.Item
+                      name="password"
+                      label="密码"
+                      rules={[
+                        { required: true, message: '请输入密码' },
+                        { min: 6, max: 128, message: '需为 6–128 位' },
+                      ]}
+                    >
+                      <Input.Password
+                        prefix={<LockOutlined aria-hidden />}
+                        placeholder="请输入密码"
+                        autoComplete="new-password"
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      name="confirm"
+                      label="确认密码"
+                      dependencies={['password']}
+                      rules={[
+                        { required: true, message: '请再次输入密码' },
+                        ({ getFieldValue }) => ({
+                          validator(_, value) {
+                            if (!value || getFieldValue('password') === value) return Promise.resolve();
+                            return Promise.reject(new Error('两次密码不一致'));
+                          },
+                        }),
+                      ]}
+                    >
+                      <Input.Password
+                        prefix={<LockOutlined aria-hidden />}
+                        placeholder="再次输入密码"
+                        autoComplete="new-password"
+                      />
+                    </Form.Item>
+                  </div>
+                ) : (
+                  <Form.Item
+                    name="password"
+                    label="密码"
+                    rules={[
+                      { required: true, message: '请输入密码' },
+                      { min: 6, max: 128, message: '密码长度需为 6–128 位' },
+                    ]}
+                  >
+                    <Input.Password
+                      prefix={<LockOutlined aria-hidden />}
+                      placeholder="请输入密码"
+                      autoComplete="current-password"
+                    />
+                  </Form.Item>
+                )}
+              </>
             )}
 
-            <Form.Item
-              name="password"
-              label="密码"
-              rules={[
-                { required: true, message: '请输入密码' },
-                { min: 6, max: 128, message: '密码长度需为 6–128 位' },
-              ]}
-            >
-              <Input.Password
-                prefix={<LockOutlined aria-hidden />}
-                placeholder="请输入密码"
-                autoComplete={isRegister ? 'new-password' : 'current-password'}
-              />
-            </Form.Item>
-
-            {isRegister && (
-              <Form.Item
-                name="confirm"
-                label="确认密码"
-                dependencies={['password']}
-                rules={[
-                  { required: true, message: '请再次输入密码' },
-                  ({ getFieldValue }) => ({
-                    validator(_, value) {
-                      if (!value || getFieldValue('password') === value) return Promise.resolve();
-                      return Promise.reject(new Error('两次输入的密码不一致'));
-                    },
-                  }),
-                ]}
-              >
-                <Input.Password
-                  prefix={<LockOutlined aria-hidden />}
-                  placeholder="请再次输入密码"
-                  autoComplete="new-password"
-                />
-              </Form.Item>
-            )}
-
-            <Form.Item style={{ marginBottom: 0, marginTop: 18 }}>
+            <Form.Item style={{ marginBottom: 0, marginTop: isRegister ? 12 : 18 }}>
               <Button
                 htmlType="submit"
                 block

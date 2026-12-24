@@ -359,11 +359,13 @@ DEFAULT_OAUTH_PROVIDER: dict[str, Any] = {
 DEFAULT_AUTH_SETTINGS: dict[str, Any] = {
     "registration_enabled": True,
     "require_email_verification": False,
+    "email_login_enabled": True,
     "avatar_choice_count": 6,
     "avatar_library": list(DEFAULT_AVATARS),
     "oauth": {
         "github": dict(DEFAULT_OAUTH_PROVIDER),
         "google": dict(DEFAULT_OAUTH_PROVIDER),
+        "gitee": dict(DEFAULT_OAUTH_PROVIDER),
     },
 }
 
@@ -798,11 +800,13 @@ def _normalize_auth_settings(raw: Any, *, existing: dict[str, Any] | None = None
     return {
         "registration_enabled": bool(data.get("registration_enabled", True)),
         "require_email_verification": bool(data.get("require_email_verification", False)),
+        "email_login_enabled": bool(data.get("email_login_enabled", True)),
         "avatar_choice_count": count_int,
         "avatar_library": library,
         "oauth": {
             "github": _normalize_oauth_provider(raw_oauth.get("github"), existing=prev_oauth.get("github")),
             "google": _normalize_oauth_provider(raw_oauth.get("google"), existing=prev_oauth.get("google")),
+            "gitee": _normalize_oauth_provider(raw_oauth.get("gitee"), existing=prev_oauth.get("gitee")),
         },
     }
 
@@ -936,7 +940,7 @@ def sanitize_settings(settings: dict[str, Any]) -> dict[str, Any]:
         smtp["password"] = ""
     auth_cfg = cleaned.get("auth")
     if isinstance(auth_cfg, dict) and isinstance(auth_cfg.get("oauth"), dict):
-        for prov in ("github", "google"):
+        for prov in ("github", "google", "gitee"):
             p = auth_cfg["oauth"].get(prov)
             if isinstance(p, dict):
                 p["has_client_secret"] = bool(p.get("client_secret"))

@@ -1594,6 +1594,19 @@ button.spec-chip:hover { border-color:#93b4f5; color:#1d4ed8; }
   background:rgba(15,23,42,.24)!important;
   backdrop-filter:blur(8px);
 }
+.auth-modal-wrap {
+  display:flex!important;
+  align-items:safe center;
+  justify-content:center;
+  padding:20px 12px;
+  overflow:auto;
+}
+.auth-modal-wrap .auth-modal {
+  top:0!important;
+  margin:auto!important;
+  padding-bottom:0!important;
+  max-width:calc(100vw - 24px);
+}
 .auth-modal .auth-modal-content {
   padding:0!important; background:transparent!important; box-shadow:none!important; border-radius:18px!important;
 }
@@ -1634,6 +1647,8 @@ button.spec-chip:hover { border-color:#93b4f5; color:#1d4ed8; }
   display:grid; grid-template-columns:1fr; gap:10px;
 }
 .auth-social-grid.is-two { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.auth-social-grid.is-three { grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+.auth-social-grid.is-three .auth-social-btn { padding:0 8px; gap:6px; font-size:13px; }
 .auth-social-btn {
   display:inline-flex; align-items:center; justify-content:center; gap:8px;
   height:38px; padding:0 14px; border-radius:9px;
@@ -1658,8 +1673,21 @@ button.spec-chip:hover { border-color:#93b4f5; color:#1d4ed8; }
 .auth-form .ant-form-item { margin-bottom:14px; }
 .auth-form .ant-form-item-label { padding-bottom:5px!important; }
 .auth-form .ant-form-item-label > label {
-  font-size:13px; font-weight:600; color:#1e293b;
+  width:100%; font-size:13px; font-weight:600; color:#1e293b;
 }
+.auth-form .ant-form-item-label > label::after { display:none!important; }
+.auth-label-row {
+  display:flex; align-items:center; justify-content:space-between; gap:10px; width:100%;
+}
+.auth-inline-link {
+  border:0; background:none; padding:0; cursor:pointer;
+  color:#315fde; font-size:12.5px; font-weight:500; line-height:1.2;
+  transition:opacity .15s ease;
+}
+.auth-inline-link:hover:not(:disabled) { opacity:.76; text-decoration:underline; text-underline-offset:3px; }
+.auth-inline-link:disabled { opacity:.5; cursor:not-allowed; }
+.auth-pw-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+@media(max-width:460px) { .auth-pw-grid { grid-template-columns:1fr; gap:0; } }
 .auth-form .ant-input-affix-wrapper {
   height:38px; padding:0 11px; border-radius:9px; border-color:#dbe2ec; font-size:13.5px; align-items:center;
 }

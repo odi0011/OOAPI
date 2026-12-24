@@ -1,4 +1,4 @@
-"""GitHub & Google OAuth 2.0 (Authorization Code + PKCE + CSRF State) authentication."""
+"""GitHub, Google & Gitee OAuth 2.0 and email verification-code authentication."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 
 from . import auth, db, gateway_router, platform_db
@@ -21,7 +21,8 @@ router = APIRouter()
 
 STATE_COOKIE = "odai_oauth_state"
 STATE_TTL_SEC = 600
-VALID_PROVIDERS = ("github", "google")
+VALID_PROVIDERS = ("github", "google", "gitee")
+PROVIDER_LABELS = {"github": "GitHub", "google": "Google", "gitee": "Gitee"}
 _CLEAN_USER_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -112,7 +113,7 @@ def _error_redirect(code: str, detail: str = "") -> RedirectResponse:
 def _make_unique_username(conn, preferred: str, provider: str, provider_uid: str) -> str:
     base = _CLEAN_USER_RE.sub("", str(preferred or "").strip())
     if len(base) < 3:
-        prefix = "gh" if provider == "github" else "gg"
+        prefix = {"github": "gh", "google": "gg", "gitee": "gt"}.get(provider, "u")
         tail = re.sub(r"[^A-Za-z0-9]", "", str(provider_uid))[-6:] or secrets.token_hex(3)
         base = f"{prefix}_{tail}"
     base = base[:26]
@@ -222,6 +223,73 @@ def _exchange_google(cfg: dict[str, Any], code: str, redirect_uri: str, verifier
             "email": email if email_verified else "",
             "email_verified": email_verified,
             "avatar": str(profile.get("picture") or "").strip(),
+        }
+
+
+def _exchange_gitee(cfg: dict[str, Any], code: str, redirect_uri: str, _verifier: str = "") -> dict[str, Any]:
+    headers = {"Accept": "application/json", "User-Agent": "ODAI-OAuth/1.0"}
+    with httpx.Client(timeout=15.0) as client:
+        tok_resp = client.post(
+            "https://gitee.com/oauth/token",
+            headers=headers,
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "redirect_uri": redirect_uri,
+            },
+        )
+        tok_resp.raise_for_status()
+        tok_data = tok_resp.json()
+        access_token = str(tok_data.get("access_token") or "").strip()
+        if not access_token:
+            raise ValueError(tok_data.get("error_description") or tok_data.get("error") or "Gitee 未返回访问令牌")
+
+        api_headers = {**headers, "Authorization": f"Bearer {access_token}"}
+        u_resp = client.get("https://gitee.com/api/v5/user", headers=api_headers)
+        u_resp.raise_for_status()
+        profile = u_resp.json()
+        uid = str(profile.get("id") or "").strip()
+        if not uid:
+            raise ValueError("Gitee 未返回用户 ID")
+
+        email = ""
+        email_verified = False
+        try:
+            e_resp = client.get("https://gitee.com/api/v5/emails", headers=api_headers)
+            if e_resp.status_code == 200:
+                emails = e_resp.json()
+                if isinstance(emails, list):
+                    confirmed = [
+                        e for e in emails
+                        if isinstance(e, dict)
+                        and e.get("email")
+                        and (str(e.get("state") or "").lower() == "confirmed" or e.get("verified") is True)
+                    ]
+                    real = [e for e in confirmed if not str(e["email"]).strip().lower().endswith(".noreply.gitee.com")]
+                    pool = real or confirmed
+                    primary = next(
+                        (
+                            e for e in pool
+                            if e.get("primary") is True
+                            or (isinstance(e.get("scope"), list) and "primary" in e["scope"])
+                        ),
+                        None,
+                    )
+                    chosen = primary or (pool[0] if pool else None)
+                    if chosen and chosen.get("email"):
+                        email = str(chosen["email"]).strip().lower()
+                        email_verified = True
+        except Exception:
+            pass
+
+        return {
+            "provider_user_id": uid,
+            "username": str(profile.get("login") or profile.get("name") or "").strip(),
+            "email": email,
+            "email_verified": email_verified,
+            "avatar": str(profile.get("avatar_url") or "").strip(),
         }
 
 
@@ -354,7 +422,7 @@ def api_oauth_start(provider: str, request: Request):
             "code_challenge": challenge,
             "code_challenge_method": "S256",
         })
-    else:
+    elif prov == "google":
         auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
             "client_id": cfg["client_id"],
             "redirect_uri": redirect_uri,
@@ -364,6 +432,14 @@ def api_oauth_start(provider: str, request: Request):
             "code_challenge": challenge,
             "code_challenge_method": "S256",
             "prompt": "select_account",
+        })
+    else:
+        auth_url = "https://gitee.com/oauth/authorize?" + urlencode({
+            "client_id": cfg["client_id"],
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": "user_info emails",
+            "state": state,
         })
 
     resp = RedirectResponse(url=auth_url, status_code=302)
@@ -420,11 +496,12 @@ def api_oauth_callback(
 
     redirect_uri = _callback_url(request, settings, prov)
     try:
-        identity = (
-            _exchange_github(cfg, code, redirect_uri, verifier)
-            if prov == "github"
-            else _exchange_google(cfg, code, redirect_uri, verifier)
-        )
+        if prov == "github":
+            identity = _exchange_github(cfg, code, redirect_uri, verifier)
+        elif prov == "google":
+            identity = _exchange_google(cfg, code, redirect_uri, verifier)
+        else:
+            identity = _exchange_gitee(cfg, code, redirect_uri, verifier)
     except Exception as exc:
         return _error_redirect("exchange_failed", str(exc))
 
@@ -438,7 +515,7 @@ def api_oauth_callback(
     resp.delete_cookie(key=STATE_COOKIE, path="/", samesite="lax")
     auth.set_session_cookie(resp, token, secure=_request_secure(request))
 
-    label = "GitHub" if prov == "github" else "Google"
+    label = PROVIDER_LABELS.get(prov, prov)
     ip = gateway_router.extract_client_ip(request.headers, request.client.host if request.client else "")
     platform_db.log_audit(
         user_id=user["id"],
@@ -451,3 +528,48 @@ def api_oauth_callback(
         ip=ip,
     )
     return resp
+
+
+# ---------------------------------------------------------------------------
+# 邮箱验证码登录
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/auth/login/send-code")
+def api_auth_send_login_code(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    email = str(body.get("email") or "").strip()
+    auth.limit_attempts(request, "send-code", email)
+    try:
+        auth.send_login_code(email)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"ok": True}
+
+
+@router.post("/api/auth/login/email")
+def api_auth_login_email(
+    request: Request,
+    response: Response,
+    body: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    email = str(body.get("email") or "").strip()
+    code = str(body.get("code") or "").strip()
+    auth.limit_attempts(request, "login", email)
+    try:
+        user = auth.authenticate_email_code(email, code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    token = auth.create_session(user["id"])
+    auth.set_session_cookie(response, token, secure=_request_secure(request))
+    ip = gateway_router.extract_client_ip(request.headers, request.client.host if request.client else "")
+    platform_db.log_audit(
+        user_id=user["id"],
+        username=user["username"],
+        category="auth",
+        action="email_login",
+        target_type="user",
+        target_id=user["id"],
+        summary=f"用户 {user['username']} 通过邮箱验证码登录系统",
+        ip=ip,
+    )
+    return {"user": user}

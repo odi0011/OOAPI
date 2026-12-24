@@ -4,7 +4,7 @@ import {
 } from 'antd';
 import { CopyOutlined, DeleteOutlined, PlusOutlined, SendOutlined, UndoOutlined, UploadOutlined } from '@ant-design/icons';
 import { api } from './api';
-import { GitHubMark, GoogleMark } from './AuthView';
+import { GitHubMark, GiteeMark, GoogleMark } from './AuthView';
 
 const DEFAULT_AVATARS = Array.from({ length: 24 }, (_, idx) => `/static/avatars/lorelei-${String(idx + 1).padStart(2, '0')}.svg`);
 const VALID_AVATAR_RE = /^(\/static\/|https?:\/\/|data:image\/)/i;
@@ -103,7 +103,7 @@ function AvatarLibraryField({ value = [], onChange }) {
   );
 }
 
-function OAuthProviderBlock({ provider, title, icon, hasSecret, callbackUrl }) {
+function OAuthProviderBlock({ provider, title, icon, hasSecret, callbackUrl, hint }) {
   const { message } = AntApp.useApp();
   const form = Form.useFormInstance();
   const enabled = Form.useWatch(['auth', 'oauth', provider, 'enabled'], form);
@@ -124,6 +124,7 @@ function OAuthProviderBlock({ provider, title, icon, hasSecret, callbackUrl }) {
         <Flex align="center" gap={8}>
           {icon}
           <Typography.Text strong>{title}</Typography.Text>
+          {hint && <Typography.Text type="secondary" style={{ fontSize: 12 }}>{hint}</Typography.Text>}
         </Flex>
         <Form.Item name={['auth', 'oauth', provider, 'enabled']} valuePropName="checked" noStyle>
           <Switch aria-label={`启用 ${title}`} />
@@ -159,10 +160,12 @@ function OAuthProviderBlock({ provider, title, icon, hasSecret, callbackUrl }) {
 
 export function RegistrationSettings({ oauthStatus, publicBaseUrl = '' }) {
   const form = Form.useFormInstance();
-  const requireEmail = Form.useWatch(['auth', 'require_email_verification'], form);
-  const smtpEnabled = Form.useWatch(['smtp', 'enabled'], form);
-  const smtpHost = Form.useWatch(['smtp', 'host'], form);
-  const smtpMissing = Boolean(requireEmail) && (!smtpEnabled || !String(smtpHost || '').trim());
+  const requireEmail = Form.useWatch(['auth', 'require_email_verification'], { form, preserve: true });
+  const emailLogin = Form.useWatch(['auth', 'email_login_enabled'], { form, preserve: true });
+  const smtpEnabled = Form.useWatch(['smtp', 'enabled'], { form, preserve: true });
+  const smtpHost = Form.useWatch(['smtp', 'host'], { form, preserve: true });
+  const smtpReady = Boolean(smtpEnabled && String(smtpHost || '').trim());
+  const smtpMissing = (Boolean(requireEmail) || Boolean(emailLogin)) && !smtpReady;
   const origin = (publicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/$/, '');
 
   return (
@@ -178,8 +181,16 @@ export function RegistrationSettings({ oauthStatus, publicBaseUrl = '' }) {
       >
         <Switch />
       </Form.Item>
+      <Form.Item
+        name={['auth', 'email_login_enabled']}
+        label="允许邮箱验证码登录"
+        valuePropName="checked"
+        extra="启用且已配置 SMTP 后，登录框支持切换为邮箱 + 6 位验证码登录"
+      >
+        <Switch />
+      </Form.Item>
       {smtpMissing && (
-        <Alert type="warning" showIcon message="已开启注册邮箱验证，但尚未在「SMTP 邮件」中启用或填写服务器地址" />
+        <Alert type="warning" showIcon message="已开启邮箱验证相关开关，需先在「SMTP 邮件」中启用并填写服务器地址后才会生效" />
       )}
       <Divider style={{ margin: '4px 0' }} />
       <Flex vertical gap={10}>
@@ -192,8 +203,17 @@ export function RegistrationSettings({ oauthStatus, publicBaseUrl = '' }) {
           callbackUrl={`${origin}/api/auth/oauth/github/callback`}
         />
         <OAuthProviderBlock
+          provider="gitee"
+          title="Gitee 登录"
+          hint="权限勾选 user_info、emails"
+          icon={<GiteeMark size={18} />}
+          hasSecret={Boolean(oauthStatus?.gitee?.has_client_secret)}
+          callbackUrl={`${origin}/api/auth/oauth/gitee/callback`}
+        />
+        <OAuthProviderBlock
           provider="google"
           title="Google 登录"
+          hint="免费，无需开通计费"
           icon={<GoogleMark size={18} />}
           hasSecret={Boolean(oauthStatus?.google?.has_client_secret)}
           callbackUrl={`${origin}/api/auth/oauth/google/callback`}

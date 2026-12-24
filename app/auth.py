@@ -135,17 +135,21 @@ def public_auth_config(settings: dict[str, Any] | None = None) -> dict[str, Any]
     oauth_cfg = auth_cfg.get("oauth") if isinstance(auth_cfg.get("oauth"), dict) else {}
     gh = oauth_cfg.get("github") if isinstance(oauth_cfg.get("github"), dict) else {}
     gg = oauth_cfg.get("google") if isinstance(oauth_cfg.get("google"), dict) else {}
+    gt = oauth_cfg.get("gitee") if isinstance(oauth_cfg.get("gitee"), dict) else {}
+    smtp_ready = bool(smtp_cfg.get("enabled") and smtp_cfg.get("host"))
     library = list(auth_cfg.get("avatar_library") or db.DEFAULT_AVATARS)
     count = int(auth_cfg.get("avatar_choice_count") or 6)
     return {
         "registration_enabled": bool(auth_cfg.get("registration_enabled", True)),
         "require_email_verification": bool(auth_cfg.get("require_email_verification", False)),
-        "smtp_enabled": bool(smtp_cfg.get("enabled") and smtp_cfg.get("host")),
+        "email_login_enabled": bool(auth_cfg.get("email_login_enabled", True) and smtp_ready),
+        "smtp_enabled": smtp_ready,
         "avatar_choice_count": count,
         "avatar_library": library,
         "oauth": {
             "github": bool(gh.get("enabled") and gh.get("client_id") and gh.get("client_secret")),
             "google": bool(gg.get("enabled") and gg.get("client_id") and gg.get("client_secret")),
+            "gitee": bool(gt.get("enabled") and gt.get("client_id") and gt.get("client_secret")),
         },
     }
 
@@ -261,6 +265,92 @@ def send_register_code(email: str) -> None:
             """,
             (addr, hash_password(code), now_ts + 600, db.now_str()),
         )
+
+
+def send_login_code(email: str) -> None:
+    addr = email.strip().lower()
+    if not EMAIL_RE.fullmatch(addr) or len(addr) > 200:
+        raise ValueError("请输入有效的邮箱地址")
+    settings = db.load_settings()
+    auth_cfg = settings["auth"]
+    smtp_cfg = settings["smtp"]
+    if not auth_cfg.get("email_login_enabled", True):
+        raise ValueError("管理员已关闭邮箱验证码登录")
+    if not smtp_cfg.get("enabled") or not smtp_cfg.get("host"):
+        raise ValueError("尚未启用或配置 SMTP 邮件服务")
+
+    now_ts = int(time.time())
+    with db.db() as conn:
+        user_row = conn.execute(
+            "SELECT id, enabled FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1",
+            (addr,),
+        ).fetchone()
+        if not user_row:
+            raise ValueError("该邮箱尚未绑定任何账号")
+        if not user_row["enabled"]:
+            raise ValueError("该账号已被禁用")
+        recent = conn.execute(
+            "SELECT expires_at FROM email_codes WHERE email = ? AND purpose = 'login' ORDER BY id DESC LIMIT 1",
+            (addr,),
+        ).fetchone()
+        if recent and int(recent["expires_at"]) - 540 > now_ts:
+            raise ValueError("发送过于频繁，请 60 秒后再试")
+    code = f"{secrets.randbelow(1000000):06d}"
+    send_smtp_email(
+        smtp_cfg,
+        addr,
+        "ODAI 登录验证码",
+        f"您的登录验证码为：{code}\n\n验证码 10 分钟内有效，如非本人操作请忽略。",
+    )
+    with db.db() as conn:
+        conn.execute("DELETE FROM email_codes WHERE expires_at < ?", (now_ts,))
+        conn.execute(
+            """
+            INSERT INTO email_codes (email, code, purpose, expires_at, used, created_at)
+            VALUES (?, ?, 'login', ?, 0, ?)
+            """,
+            (addr, hash_password(code), now_ts + 600, db.now_str()),
+        )
+
+
+def authenticate_email_code(email: str, code: str) -> dict[str, Any]:
+    addr = email.strip().lower()
+    code_clean = code.strip()
+    if not EMAIL_RE.fullmatch(addr) or len(addr) > 200:
+        raise ValueError("请输入有效的邮箱地址")
+    if not re.fullmatch(r"\d{6}", code_clean):
+        raise ValueError("请输入 6 位数字验证码")
+    settings = db.load_settings()
+    auth_cfg = settings["auth"]
+    smtp_cfg = settings["smtp"]
+    if not auth_cfg.get("email_login_enabled", True):
+        raise ValueError("管理员已关闭邮箱验证码登录")
+    if not smtp_cfg.get("enabled") or not smtp_cfg.get("host"):
+        raise ValueError("尚未启用或配置 SMTP 邮件服务")
+
+    now_ts = int(time.time())
+    with db.db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        code_row = conn.execute(
+            """
+            SELECT id, code, expires_at FROM email_codes
+            WHERE email = ? AND purpose = 'login' AND used = 0
+            ORDER BY id DESC LIMIT 1
+            """,
+            (addr,),
+        ).fetchone()
+        if not code_row or int(code_row["expires_at"]) < now_ts or not verify_password(code_clean, code_row["code"]):
+            raise ValueError("邮箱验证码无效或已过期")
+        user_row = conn.execute(
+            "SELECT * FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1",
+            (addr,),
+        ).fetchone()
+        if not user_row:
+            raise ValueError("该邮箱尚未绑定任何账号")
+        if not user_row["enabled"]:
+            raise ValueError("该账号已被禁用")
+        conn.execute("UPDATE email_codes SET used = 1 WHERE id = ?", (code_row["id"],))
+        return _row_to_user(user_row)
 
 
 def test_smtp(to_email: str, smtp_override: dict[str, Any] | None = None) -> None:
