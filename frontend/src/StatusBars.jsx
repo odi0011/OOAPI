@@ -102,7 +102,7 @@ export function DailyUsage({ usage = {}, showDetails = true }) {
 
 const periodColors = { '5h': '#ea870f', '1d': '#1684e8', '7d': '#8754db', '30d': '#009d81' };
 
-function QuotaRing({ period }) {
+export function QuotaRing({ period }) {
   const { seconds, remaining, reset_at } = period;
   const label = seconds % 86400 === 0 ? seconds / 86400 + 'd'
     : seconds % 3600 === 0 ? seconds / 3600 + 'h'

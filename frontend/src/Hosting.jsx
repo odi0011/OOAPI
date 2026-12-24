@@ -53,7 +53,7 @@ export function Invite({uid,go}){
   </Modal>
 }
 const state=r=>r.pending_by?'待审核':r.stopped?'管理停用':r.paused?'已暂停':r.suspended?'探测恢复中':!r.groups?.some(g=>!g.endsWith('（停用）'))?'未分配':'已启用'
-export default function Hosting({setSubset,manage,settings,catalogs,apps,accounts,add,openAccount,refresh,run}){
+export default function Hosting({load:loadModels,today,setSubset,manage,settings,catalogs,apps,accounts,add,openAccount,refresh,run}){
   const [batch,setBatch]=useState(false)
   const [origin,O]=useState(),[group,H]=useState()
   const [c,,message]=usePolicy()
@@ -107,11 +107,11 @@ export default function Hosting({setSubset,manage,settings,catalogs,apps,account
         }}))}}><Button type="primary">批量操作 ({ids.length}) ▾</Button></Dropdown>}
       </Space>
       {batch&&manage&&<AccountBatch {...{ids,accounts,settings,catalogs}} config={c} onClose={()=>setBatch(false)} onDone={()=>{setBatch(false);I([]);load();refresh(true)}}/>}
-      <OwnerCards {...{rows,accounts,apps,admin,manage,ids,I,state,actions,amount,who,aid,selectAccount,compact,page,P,totalRows:d.totalRows,open:r=>{P(1);D(r.aid);const a=accounts.find(a=>a.id===r.aid);if(admin&&a)openAccount(a,'overview');else F(r)}}}/>
+      <OwnerCards {...{load:loadModels,today,openAccount,catalogs,settings,rows,accounts,apps,admin,manage,ids,I,state,actions,amount,who,aid,selectAccount,compact,page,P,totalRows:d.totalRows,open:r=>{P(1);D(r.aid);const a=accounts.find(a=>a.id===r.aid);if(admin&&a)openAccount(a,'overview');else F(r)}}}/>
       {!manage&&d.decisions.map((r,i)=><div key={i}>{r.created_at} · {r.name} · {r.reason}</div>)}
     </Card>
-    {!manage&&<Card size="small" title={<Space>使用记录{aid>0&&<Tag closable color="blue" onClose={()=>selectAccount(0)}>{d.accounts.find(a=>a.aid===aid)?.name||'#'+aid}</Tag>}</Space>} extra={<b>{admin?'累计调用收入':'累计收益'} {amount(d.total)} OD 币</b>}>
-      <Table size="small" className="usage-table" scroll={{x:1400,y:'max(240px,calc(100dvh - 478px))'}} rowKey="log_id" dataSource={d.logs} pagination={{pageSize:25,current:page,total:d.count,onChange:P,showSizeChanger:false}} columns={recordColumns(who,admin,amount,pair)}/>
+    {!manage&&<Card size="small" title={<Space>使用记录{aid>0&&<Tag closable color="blue" onClose={()=>selectAccount(0)}>{d.accounts.find(a=>a.aid===aid)?.name||'#'+aid}</Tag>}</Space>} extra={<b>{admin?'累计扣费':'累计收益'} {amount(d.total)} OD 币</b>}>
+      <Table size="small" className="usage-table" scroll={{x:1500,y:'max(240px,calc(100dvh - 478px))'}} rowKey="log_id" dataSource={d.logs} pagination={{pageSize:25,current:page,total:d.count,onChange:P,showSizeChanger:false}} columns={recordColumns(who,admin,amount,pair)}/>
     </Card>}
     {focus&&<OwnerDetail key={focus.aid} account={{profile:{},rules:{},...accounts.find(a=>a.id===focus.aid),id:focus.aid,name:focus.name,app:focus.app}}
       app={apps.find(a=>a.id===focus.app)||{id:focus.app,short:focus.app}} settings={settings} catalog={catalogs[focus.aid]}

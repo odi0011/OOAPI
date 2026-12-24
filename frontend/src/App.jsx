@@ -759,7 +759,7 @@ export default function ODAIApp() {
               onLogout={logout}
             />
           )}
-          {data&&canRead&&(activePage==='hosting'||activePage==='admin-accounts'&&isSuperadmin)&&<Hosting setSubset={setSubset} settings={data.settings} catalogs={catalogs} key={activePage} manage={activePage==='admin-accounts'} {...{apps,accounts,add,openAccount,refresh,run}}/>}
+          {data&&canRead&&(activePage==='hosting'||activePage==='admin-accounts'&&isSuperadmin)&&<Hosting load={load} today={data.today} setSubset={setSubset} settings={data.settings} catalogs={catalogs} key={activePage} manage={activePage==='admin-accounts'} {...{apps,accounts,add,openAccount,refresh,run}}/>}
           {activePage === 'keys' && canManageKeys && <KeysPage icons={data?.settings?.model_icons} isSuperadmin={isSuperadmin} />}
           {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
           {activePage === 'redeem' && <RedeemPage onBalanceChanged={updateBalance} />}

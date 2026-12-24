@@ -53,3 +53,10 @@
 .oc-groups.fade-left{--left:20px}
 .oc-groups.fade-right{--right:20px}
 .oc-groups .oc-group{flex-shrink:0}
+
+.oc-strip,.oc-groups{overscroll-behavior:contain;scroll-behavior:auto}
+.oc-strip{--l:0px;--r:0px;mask-image:linear-gradient(90deg,transparent,#000 var(--l),#000 calc(100% - var(--r)),transparent)}
+.oc-strip.fade-left{--l:16px}
+.oc-strip.fade-right{--r:16px}
+.oc-strip .oc-item{align-content:start}
+.oc-strip .oc-item>.ant-space{min-height:21px;font-size:11px}

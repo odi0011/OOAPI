@@ -47,7 +47,7 @@ export function Tools({ data, selected, onFilter, query, onQuery, onRefresh, ref
   </Flex>;
 }
 
-function CheckinTag({ account, today, stream }) {
+export function CheckinTag({ account, today, stream }) {
   const last = account.latest_checkin;
   const cooling = account.cooldown_until * 1000 > Date.now();
   let [color, label] = runState(last);
