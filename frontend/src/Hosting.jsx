@@ -1,6 +1,7 @@
 import {Dropdown} from 'antd'
 import {GroupIcon} from './GroupIcon'
 import OwnerCards,{recordColumns} from './OwnerCards'
+const OwnerDetail=React.lazy(()=>import('./AccountDetail'))
 import AccountBatch from './AccountBatch'
 import React,{useEffect,useState} from 'react'
 import {App,Card,Space,Button,Select,Input,InputNumber,Modal,Table,Switch,Tag,Flex,Avatar,Skeleton,Checkbox} from 'antd'
@@ -106,18 +107,16 @@ export default function Hosting({setSubset,manage,settings,catalogs,apps,account
         }}))}}><Button type="primary">批量操作 ({ids.length}) ▾</Button></Dropdown>}
       </Space>
       {batch&&manage&&<AccountBatch {...{ids,accounts,settings,catalogs}} config={c} onClose={()=>setBatch(false)} onDone={()=>{setBatch(false);I([]);load();refresh(true)}}/>}
-      <OwnerCards {...{rows,accounts,apps,admin,manage,ids,I,state,actions,amount,who,aid,selectAccount,compact,page,P,totalRows:d.totalRows,open:r=>F(r)}}/>
+      <OwnerCards {...{rows,accounts,apps,admin,manage,ids,I,state,actions,amount,who,aid,selectAccount,compact,page,P,totalRows:d.totalRows,open:r=>{P(1);D(r.aid);const a=accounts.find(a=>a.id===r.aid);if(admin&&a)openAccount(a,'overview');else F(r)}}}/>
       {!manage&&d.decisions.map((r,i)=><div key={i}>{r.created_at} · {r.name} · {r.reason}</div>)}
     </Card>
     {!manage&&<Card size="small" title={<Space>使用记录{aid>0&&<Tag closable color="blue" onClose={()=>selectAccount(0)}>{d.accounts.find(a=>a.aid===aid)?.name||'#'+aid}</Tag>}</Space>} extra={<b>{admin?'累计调用收入':'累计收益'} {amount(d.total)} OD 币</b>}>
       <Table size="small" className="usage-table" scroll={{x:1400,y:'max(240px,calc(100dvh - 478px))'}} rowKey="log_id" dataSource={d.logs} pagination={{pageSize:25,current:page,total:d.count,onChange:P,showSizeChanger:false}} columns={recordColumns(who,admin,amount,pair)}/>
     </Card>}
-    <Modal title={focus?.name} open={!!focus} onCancel={()=>F(null)} footer={null} width={420}>
-      {focus&&<Flex vertical gap={14}><Space>{focus.groups.join(' · ')||'未分组'}<Tag>{state(focus)}</Tag></Space>
-        <span>{focus.calls} 次 · {compact(focus.tokens)} Token · {amount(admin?focus.revenue:focus.earned)} OD</span>
-        <Button type="primary" onClick={()=>{selectAccount(focus.aid);F(null)}}>{aid===focus.aid?'查看全部记录':'查看该账户记录'}</Button>
-        <div onClick={e=>{if(e.target.closest('button'))F(null)}}>{actions(focus)}</div></Flex>}
-    </Modal>
+    {focus&&<OwnerDetail key={focus.aid} account={{profile:{},rules:{},...accounts.find(a=>a.id===focus.aid),id:focus.aid,name:focus.name,app:focus.app}}
+      app={apps.find(a=>a.id===focus.app)||{id:focus.app,short:focus.app}} settings={settings} catalog={catalogs[focus.aid]}
+      onReload={()=>refresh(true)} onClose={()=>F(null)} canUpdate={false} canExecute={false} canDelete={false}
+      ownerActions={<div onClick={e=>{if(e.target.closest('button'))F(null)}}>{actions(focus)}</div>}/>}
     <Modal title="提交托管" open={upload} onCancel={()=>U(false)} okText="选择应用" okButtonProps={{disabled:!agree||percent==null}} onOk={()=>{U(false);B(false);add({apps:c.apps,gid,percent,total})}}>
       <Select style={{width:'100%',marginBlock:16}} allowClear placeholder="申请分组（可由管理员分配）" options={groupOptions(c)} onChange={G}/>
       <Flex vertical gap={12} style={{marginBottom:16}}>

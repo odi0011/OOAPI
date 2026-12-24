@@ -141,7 +141,7 @@ export default function AccountDetail(props) {
     if (tab !== 'history') return;
     const controller = new AbortController();
     setError('');
-    api(path, { signal: controller.signal }).then((result) => setRuns(result.runs))
+    api(props.ownerActions?"/api/hosting/"+account.id+"/runs":path, { signal: controller.signal }).then((result) => setRuns(props.ownerActions?result:result.runs))
       .catch((err) => { if (!controller.signal.aborted) setError(err.message); });
     return () => controller.abort();
   }, [tab, path, retry, account.latest_checkin?.id, account.latest_test?.id, account.latest_chat?.id]);
@@ -178,6 +178,7 @@ export default function AccountDetail(props) {
   }
 
   const overview = <Flex vertical gap={18}>
+    {props.ownerActions}
     <AccountFacts detailed {...{ account, app, catalog }} />
     {account.app === 'openai' && account.profile?.official_auth_mode === 'chatgpt_oauth' && canUpdate && <OpenAIDotPanel account={account} onRefresh={onRefresh} disabled={saving || !!stream} />}
     {canUpdate && app.login_mode === 'relay' && <RelayKeyManager {...{ account, app, onRefresh, onReload, stream }} />}
