@@ -463,7 +463,7 @@ class ConsoleTest(unittest.TestCase):
             await anext(first)
             second = (await gateway_api._execute_stream(request, key, '')).body_iterator
             error = ''.join([chunk async for chunk in second])
-            self.assertIn('额度', error)
+            self.assertIn('"code": "rate_limit_exceeded"', error)
             self.assertEqual(calls, [self.aid])
             await first.aclose()
             response = await gateway_api._execute_nonstream(request, key, '')
