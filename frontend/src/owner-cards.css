@@ -37,7 +37,7 @@
 .oc-strip{scroll-snap-type:none;overscroll-behavior-x:contain}
 .oc-strip .oc-item{flex-basis:clamp(335px,23%,370px);cursor:pointer}
 .oc-strip .oc-stats.daily-usage{justify-content:flex-start;gap:10px;white-space:nowrap;font-size:11.5px}
-.oc-money{font-weight:600;color:#087d74;overflow:hidden;text-overflow:ellipsis}
+.oc-money{font-weight:600;color:#087d74;flex:none}
 .oc-top .oc-host{min-width:0}
 .oc-top .oc-item:focus-within{outline:2px solid #4367fa;outline-offset:-2px}
 .oc-admin .oc-filters{margin-bottom:12px}
@@ -45,10 +45,10 @@
 
 .oc-filters .ant-select-selection-item .ant-space{display:flex;align-items:center}.oc-filters .ant-space-item{min-width:0}.oc-strip .oc-stats.oc-stats{gap:7px;justify-content:flex-start}.oc-strip .oc-money{font-size:11px}
 
-.oc-strip .oc-item{flex:0 0 284px;padding:9px 10px}
+.oc-strip .oc-item{flex:0 0 auto;width:max-content;min-width:min(284px,100%);grid-template-columns:auto;padding:9px 10px}
 .oc-strip .oc-stats.oc-stats{gap:6px;font-size:11px;flex-wrap:nowrap;letter-spacing:-.15px}
 .oc-strip .oc-stats>span{gap:2px}
-.oc-strip .oc-money{margin-left:auto;font-size:11px}
+.oc-strip .oc-money{margin-left:0;font-size:11px}
 .oc-groups{--left:0px;--right:0px;mask-image:linear-gradient(to right,transparent,#000 var(--left),#000 calc(100% - var(--right)),transparent);overscroll-behavior-x:contain}
 .oc-groups.fade-left{--left:20px}
 .oc-groups.fade-right{--right:20px}
@@ -59,4 +59,10 @@
 .oc-strip.fade-left{--l:16px}
 .oc-strip.fade-right{--r:16px}
 .oc-strip .oc-item{align-content:start}
-.oc-strip .oc-item>.ant-space{min-height:21px;font-size:11px}
+.oc-strip .oc-item>:not(.oc-stats){contain:inline-size;min-width:0}
+.oc-strip .oc-stats{width:max-content;justify-self:start}
+.oc-strip .oc-stats>span{flex:none}
+.oc-quota,.oc-quota .quota-period{display:flex;align-items:center;gap:4px;line-height:16px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums}
+.oc-quota{gap:8px;min-height:21px;flex-wrap:wrap}
+.oc-quota .image-quota{color:#4f6b8a}
+.oc-quota svg{display:block;flex:none}

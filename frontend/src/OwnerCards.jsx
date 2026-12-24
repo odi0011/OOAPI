@@ -1,6 +1,6 @@
 import {useRef,useState,useEffect} from 'react'
 import {Select,Table,Button,Checkbox,Empty,Tag,Pagination,Space} from 'antd'
-import {Activity,Layers,Database,ChevronLeft,ChevronRight} from 'lucide-react'
+import {Image as ImageIcon,Activity,Layers,Database,ChevronLeft,ChevronRight} from 'lucide-react'
 import {GroupFactor,GroupIcon,GroupAccessBadge} from './GroupIcon'
 import LoadingIcon from './LoadingIcon'
 import CacheRing from './CacheRing'
@@ -24,23 +24,28 @@ function Balance({a,c,app}){
   if(!a)return null
   const [label,value]=accountBalance(a,app?.login_mode==='relay',c?.balance)
   const v=c?.balance?.values||{}
-  return <Space size={4} wrap>
+  return <div className="oc-quota">
     {(!v.windows?.length||label==='点数')&&<Tag bordered={false} color="cyan">{label} {value}</Tag>}
     {v.windows?.map((w,i)=><QuotaRing key={i} period={w}/>)}
-    {Number.isInteger(v.image_gen_remaining)&&v.image_gen_remaining>=0&&<small>生图 {v.image_gen_remaining}次</small>}
-  </Space>
+    {Number.isInteger(v.image_gen_remaining)&&v.image_gen_remaining>=0&&<span className="quota-period image-quota" aria-label={`生图剩余${v.image_gen_remaining}次`}><ImageIcon size={14}/>{v.image_gen_remaining}次</span>}
+  </div>
 }
 function wheel(e){
   const el=e.currentTarget
   if(e.ctrlKey)return
   const delta=Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:e.deltaY
   const max=el.scrollWidth-el.clientWidth
+  const group=el.classList.contains('oc-groups')
   if(!delta||max<=0)return
+  if(group&&!e.shiftKey&&!e.deltaX){
+    const strip=el.closest('.oc-strip')
+    if(strip&&strip.scrollWidth>strip.clientWidth)return
+  }
   const target=Math.min(max,Math.max(0,el.scrollLeft+delta*(e.deltaMode===1?32:e.deltaMode===2?el.clientWidth:1)))
   if(el.classList.contains('oc-groups')&&Math.abs(target-el.scrollLeft)<1)return
   e.preventDefault()
   e.stopPropagation()
-  el.scrollLeft=target
+  el.scrollLeft=target<2?0:max-target<2?max:target
 }
 function Rail({className,children}){
   const ref=useRef()
@@ -68,7 +73,12 @@ export default function OwnerCards({load,today,openAccount,catalogs,settings,row
   const current=Math.min(page,Math.ceil(rows.length/24)||1)
   const shown=manage?list.slice((current-1)*24,current*24):list
   const lookup=new Map(accounts.map(a=>[a.id,a]))
-  const move=n=>{const el=rail.current.querySelector('.oc-strip');el.scrollBy({left:n*(el.firstElementChild.offsetWidth+12),behavior:'smooth'})}
+  const move=n=>{
+    const el=rail.current.querySelector('.oc-strip')
+    const edges=Array.from(el.children,item=>item.offsetLeft-el.firstElementChild.offsetLeft)
+    const left=n>0?edges.find(x=>x>el.scrollLeft+1):edges.reverse().find(x=>x<el.scrollLeft-1)
+    el.scrollTo({left:left??(n>0?el.scrollWidth:0),behavior:'smooth'})
+  }
   const all=rows.length>0&&rows.every(r=>ids.includes(r.aid))
   const details=r=>{const a=lookup.get(r.aid);if(a)openAccount(a,'overview')}
   const fact=(title,width,render)=>({title,width,render:(_,r)=>{
@@ -131,7 +141,7 @@ export default function OwnerCards({load,today,openAccount,catalogs,settings,row
           <span><Layers size={13}/>{compact(r.tokens)}</span>
           <span><Database size={13}/>{compact(r.cached)}</span>
           <span data-tone={rate==null?undefined:rate<30?'bad':rate<80?'warn':'good'}><CacheRing ratio={rate}/>{rate==null?'—':rate.toFixed(1)+'%'}</span>
-          <span className="oc-money" title={(admin?'今日共计':'累计收益')+' · OD币 '+amount(admin?r.revenue:r.earned)}>OD币 {Number(amount(admin?r.revenue:r.earned).toPrecision(3))}</span>
+          <span className="oc-money" title={(admin?'今日共计':'累计收益')+' · OD币 '+amount(admin?r.revenue:r.earned)}>OD币 {amount(admin?r.revenue:r.earned)}</span>
 
         </div>
       </article>
