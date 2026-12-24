@@ -944,7 +944,7 @@ def create_gateway_key(user_id: int, payload: dict[str, Any], *, is_superadmin: 
             ),
         )
         conn.execute("UPDATE gateway_keys SET sealed_key=?, smart_adapt=? WHERE id=?",
-                     (_vault(create=True).encrypt(raw_key.encode()), _smart_adapt(payload), cur.lastrowid))
+                     (_vault(create=True).encrypt(raw_key.encode()), _smart_adapt(payload, default=True), cur.lastrowid))
         row = conn.execute(
             """
             SELECT k.*, g.name AS group_name, u.username AS username

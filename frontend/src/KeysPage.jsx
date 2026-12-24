@@ -403,7 +403,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
       >
         <Form form={form} layout="vertical" onFinish={handleCreate} clearOnDestroy
           initialValues={editing ? { ...editing, quota_limit_od:editing.quota_limit_od ?? 0, rpm_limit:editing.rpm_limit ?? 0 }
-            : { smart_adapt:false, group_id: railGroup?.id ?? groups[0]?.id, allowed_models:[], quota_limit_od: 0, rpm_limit: 0 }}>
+            : { smart_adapt:true, group_id: railGroup?.id ?? groups[0]?.id, allowed_models:[], quota_limit_od: 0, rpm_limit: 0 }}>
           <Form.Item label="Key 名称" name="name" rules={[{ required: true, whitespace: true, message: '请输入名称' }]}>
             <Input placeholder="例如：开发机 / Cursor" maxLength={60} />
           </Form.Item>

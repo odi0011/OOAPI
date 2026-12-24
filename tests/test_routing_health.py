@@ -344,7 +344,10 @@ class InAccountVariantFailoverTest(unittest.TestCase):
                     self.assertEqual(row['native_multiplier'], 0.11)
 
 
-                self.assertFalse(key['smart_adapt'])
+                self.assertTrue(key['smart_adapt'])
+                gateway_db.update_gateway_key(key['id'], {'smart_adapt': False}, user_id=uid)
+                gateway_db.update_gateway_key(key['id'], {'name':'off'}, user_id=uid)
+                self.assertFalse(gateway_db.lookup_gateway_key(raw)['smart_adapt'])
                 gateway_db.update_gateway_key(key['id'], {'smart_adapt': True}, user_id=uid)
                 gateway_db.update_gateway_key(key['id'], {'name': 'updated'}, user_id=uid)
                 self.assertTrue(gateway_db.lookup_gateway_key(raw)['smart_adapt'])
