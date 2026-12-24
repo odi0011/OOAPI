@@ -403,6 +403,23 @@ def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> pr
     plan = member.get("_output_plan")
     if plan and plan["effective"] < plan["requested"]:
         upstream = replace(upstream, max_tokens=plan["effective"])
+    if "_effort_options" in member:
+        opts = member["_effort_options"]
+        level = opts.get("reasoning_effort")
+        body = dict(upstream.native_input or {})
+        if upstream.protocol == "openai_responses":
+            reasoning = dict(body.get("reasoning") or {})
+            reasoning.pop("effort", None)
+            if level:
+                reasoning["effort"] = level
+            body.pop("reasoning", None)
+            if reasoning:
+                body["reasoning"] = reasoning
+        elif upstream.protocol == "openai":
+            body.pop("reasoning_effort", None)
+            if level:
+                body["reasoning_effort"] = level
+        upstream = replace(upstream, extra=opts, native_input=body, reasoning_effort=level or "")
     if "_wb_options" in member:
         upstream = replace(upstream, extra=member["_wb_options"])
     return upstream
@@ -410,6 +427,8 @@ def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> pr
 
 def _attempt_step(aid, native, app, member):
     step = _attempt(aid, native, app)
+    if member.get("_effort_plan"):
+        step["effort_plan"] = member["_effort_plan"]
     plan = member.get("_output_plan")
     if plan:
         step["output_plan"] = plan

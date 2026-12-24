@@ -1049,7 +1049,7 @@ class SubscriptionGateway(unittest.TestCase):
             self.assertEqual((request.method, str(request.url).split("?")[0]),
                              ("GET", "https://chatgpt.com/backend-api/codex/models"))
             self.assertEqual(request.headers["chatgpt-account-id"], "acct_fixture")
-            return httpx.Response(200, json={"models": [{"slug": "gpt-5.4", "display_name": "GPT-5.4"}]})
+            return httpx.Response(200, json={"models": [{"slug": "gpt-5.4", "display_name": "GPT-5.4", "supported_reasoning_levels":[{"effort":"medium"},{"effort":"max"}],"default_reasoning_level":"medium"}]})
 
         def generate(request):
             self.wire.append((request.method, str(request.url), dict(request.headers), json.loads(request.content)))
@@ -1163,6 +1163,29 @@ class SubscriptionGateway(unittest.TestCase):
         self.assertEqual(done["type"], "done")
         self.assertEqual(done["run"]["status"], "success")
         self.assertEqual(done["chat"]["response"], "pong")
+
+    def test_smart_effort(self):
+        from app import key_test
+        created = self.client.post("/api/accounts", json={"app":"openai","name":"effort","credential":access_token(offset=7200)})
+        aid = created.json()["account"]["id"]
+        platform_db.save_account_billing(aid, {"mode":"standard","sale_markup_pct":0.0})
+        gateway_db.upsert_model_price_override("gpt-5.4", {"input_per_m":10.0,"output_per_m":20.0,"cache_read_per_m":2.0})
+        self.client.get(f"/api/accounts/{aid}/models?refresh=true")
+        gid = gateway_db.create_group({"name":"effort","members":[{"account_id":aid}]})["id"]
+        platform_db.adjust_user_balance(self.user["id"],10.0)
+        rows = chat.official_gateway_catalog(aid)[1]
+        spec = key_test._merge_model_spec("gpt-5.4",[("openai",rows[0])],None,None,"/v1")
+        self.assertEqual(spec["reasoning"]["levels"],["medium","max"])
+        for smart, requested, expected, stream in [(True,"ultra","medium",True),(True,"max","max",False),(False,"ultra","ultra",False)]:
+            key,raw = gateway_db.create_gateway_key(self.user["id"],{"group_id":gid,"name":requested+str(smart),"smart_adapt":smart})
+            resp = self.client.post("/v1/responses",headers={"Authorization":"Bearer "+raw},
+                json={"model":"gpt-5.4","input":"hi","reasoning":{"effort":requested},"stream":stream})
+            self.assertEqual(resp.status_code,200,resp.text[:160])
+            self.assertEqual(self.wire[-1][-1]["reasoning"]["effort"],expected)
+            for admin in (True,False):
+                log = gateway_db.list_usage_logs(user_id=self.user["id"],is_superadmin=admin)[0]
+                self.assertEqual(log["reasoning_effort"],requested)
+                self.assertEqual(log.get("effective_effort"),expected if requested!=expected else None)
 
     def test_oauth_gateway_chat_bills_and_refreshes_before_request(self):
         at = access_token(offset=7200)

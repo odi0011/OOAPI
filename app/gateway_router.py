@@ -517,6 +517,24 @@ def select_candidates(
                 cand["_official_market"] = market
                 cand["_official_revision"] = revision
                 cand["_dot_model"] = is_dot_variant
+            cap = variant.get("reasoning_cap") or variant.get("wb_reasoning") or {}
+            levels = cap.get("levels") or []
+            requested = (options or {}).get("reasoning_effort")
+            effective_options = options
+            if requested and levels:
+                selected = requested_effort if requested_effort in levels else requested
+                if selected not in levels and smart_adapt:
+                    selected = cap.get("default")
+                    if selected not in levels:
+                        selected = None
+                    cand["_effort_plan"] = {"requested": requested_effort or requested,
+                                             "effective": selected or "default"}
+                if selected != requested:
+                    effective_options = dict(options)
+                    effective_options.pop("reasoning_effort", None)
+                    if selected:
+                        effective_options["reasoning_effort"] = selected
+                    cand["_effort_options"] = effective_options
             if m["app"] in chat.WB_APPS and options is not None:
                 current = chat.wb_cached_meta(aid, native_id)
                 try:
@@ -524,7 +542,7 @@ def select_candidates(
                         raise ValueError("该上游模型不支持工具调用")
                     if scope and len(scope)>6 and scope[6] and current.get("supports_images") is False:
                         raise ValueError("该上游模型不支持图片")
-                    cand["_wb_options"] = chat.wb_options(options, current, requested_effort)
+                    cand["_wb_options"] = chat.wb_options(effective_options, current, requested_effort)
                 except ValueError as exc:
                     incompatible.append(str(exc))
                     if trace is not None:
@@ -667,7 +685,7 @@ def select_candidates(
 
     # Freeze the eligible tier before attempting any request. Runtime errors
     # must never cause a second pass with a relaxed output budget.
-    exact = [pair for pair in pool if pair[0].get("_output_plan", {}).get("effective", output_limit) == output_limit]
+    exact = [pair for pair in pool if not pair[0].get("_effort_plan") and pair[0].get("_output_plan", {}).get("effective", output_limit) == output_limit]
     if exact:
         pool = exact
 

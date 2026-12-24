@@ -1827,7 +1827,13 @@ def list_usage_logs(
     for r in rows:
         item = dict(r)
         snapshot = item.pop("price_snapshot",None)
-        parsed = json.loads(snapshot) if snapshot and (is_superadmin or item["status_code"] >= 400) else {}
+        parsed = json.loads(snapshot) if snapshot else {}
+        for step in reversed((parsed.get("route") or {}).get("steps") or []):
+            if step.get("account") == item["account_id"] and ("model" in step and step.get("reason","").startswith("调用") or "effort_plan" in step):
+                actual = (step.get("effort_plan") or {}).get("effective")
+                if actual and actual != item["reasoning_effort"]:
+                    item["effective_effort"] = actual
+                break
         if is_superadmin and snapshot:
             item["price_snapshot"] = parsed
         if item["status_code"] >= 400:
