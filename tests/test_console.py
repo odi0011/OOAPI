@@ -399,6 +399,11 @@ class ConsoleTest(unittest.TestCase):
             reconciliation.settle(c,row,(Decimal("0.75"),{}),None,100)
         self.assertEqual(platform_db.get_user_balance(self.uid),9)
         self.assertEqual(platform_db.cost_report(self.aid)["total"]["profit"],.4)
+        row = gateway_db.list_usage_logs(user_id=self.uid,is_superadmin=False)[0]
+        self.assertEqual(row["group_factor"],.5)
+        self.assertNotIn("price_snapshot",row)
+        self.charge(key,0)
+        self.assertEqual(gateway_db.list_usage_logs(user_id=self.uid)[0]["group_factor"],0)
         platform_db.save_account_billing(self.aid,dict(mode="subscription",start=db.today_str(),end=db.today_str(),amount=.3))
         self.assertEqual(platform_db.cost_report(self.aid)["periods"][0]["profit"],.7)
         self.assertEqual(platform_db.get_user_balance(self.uid),9)
@@ -410,7 +415,7 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(preview["sale"]["output_per_m"], 2.5)
         self.assertEqual(preview["sale"]["input_per_m"], 1)
         group, = gateway_db.list_groups(user_id=self.uid, is_superadmin=False)
-        self.assertEqual(set(group), {'id', 'name', 'description', 'member_count', 'visibility'})
+        self.assertEqual(set(group), {'id', 'name', 'description', 'member_count', 'visibility', 'price_factor'})
         self.assertEqual(group['visibility'], 'public')
         self.assertEqual(group['member_count'], 1)
 
@@ -426,7 +431,7 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual([g['name'] for g in payload['previews']], ['not assigned'])
         self.assertTrue(payload['previews'][0]['preview'])
         for g in payload['groups']:
-            self.assertEqual(set(g), {'id', 'name', 'description', 'member_count', 'visibility'})
+            self.assertEqual(set(g), {'id', 'name', 'description', 'member_count', 'visibility', 'price_factor'})
 
     def test_lifetime_totals(self):
         codes = platform_db.create_redeem_codes({'count': 25, 'amount_od': 1}, created_by=self.admin['id'])

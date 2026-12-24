@@ -2476,7 +2476,7 @@ def api_my_groups(
     previews = {}
     with db.db() as conn:
         if not is_admin:
-            for row in conn.execute("SELECT id,name,description,visibility FROM account_groups WHERE enabled=1 AND visibility='exclusive' ORDER BY id"):
+            for row in conn.execute("SELECT id,name,description,visibility,price_factor FROM account_groups WHERE enabled=1 AND visibility='exclusive' ORDER BY id"):
                 if row["id"] not in group_apps:
                     previews[row["id"]] = dict(row, preview=True, apps=[])
         for gid, app_id in conn.execute("""

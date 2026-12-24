@@ -610,7 +610,7 @@ def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> li
         else:
             rows = conn.execute(
                 """
-                SELECT g.id, g.name, g.description, g.visibility,
+                SELECT g.id, g.name, g.description, g.visibility, g.price_factor,
                        (SELECT COUNT(*) FROM account_group_members m
                         WHERE m.group_id = g.id AND m.enabled = 1) AS member_count
                 FROM account_groups g
@@ -1503,6 +1503,10 @@ def record_usage(
                     cost_val, profit_val = 0.0, -up_cost_val
                     status_code, error = exc.status_code, str(exc)
         archive = history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured,client=client)
+        if group_id and (price_snapshot or {}).get("factor") is None:
+            row = conn.execute("SELECT price_factor FROM account_groups WHERE id=?", (group_id,)).fetchone()
+            if row:
+                archive["group_factor"] = row[0]
         if type(native_multiplier) in (int,float) and 0 <= native_multiplier < float("inf"):
             archive["native_multiplier"] = native_multiplier
         cur = conn.execute(
@@ -1921,6 +1925,8 @@ def list_usage_logs(
         if item["status_code"] >= 400:
             item["status_label"], item["status_hint"] = _status_summary(item, parsed)
         item.update(json.loads(item.pop("archive_json") or "{}"))
+        if parsed.get("version") == 2 and parsed.get("factor") is not None:
+            item["group_factor"] = parsed["factor"]
         raw_client = client_detect.enrich_client_view(item.pop("client", None))
         if raw_client:
             item["client_id"] = raw_client.get("id") or ""
