@@ -632,7 +632,7 @@ def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str)
     if not email or not password:
         raise BrowserAuthError("账户缺少邮箱或密码，无法自动重新登录", status_code=400, code="browser_login_unavailable")
     cdp.navigate("https://chatgpt.com/")
-    _wait_chatgpt_ready(cdp, 45)
+    _wait_chatgpt_ready(cdp, 60)
     if _has_session_cookie(cdp) and not cdp.has_text_button(r"^Log in$"):
         if _session_email(cdp) == str(email).strip().lower():
             return
@@ -642,7 +642,7 @@ def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str)
         except BrowserAuthError:
             pass
         cdp.navigate("https://chatgpt.com/")
-        _wait_chatgpt_ready(cdp, 45)
+        _wait_chatgpt_ready(cdp, 60)
     clicked = cdp.click_text(r"^Log in$")
     if not clicked:
         for _ in range(4):
@@ -665,7 +665,7 @@ def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str)
             return True
         return False
 
-    cdp.wait_for(login_entry_ready, 30, "ChatGPT 登录页")
+    cdp.wait_for(login_entry_ready, 45, "ChatGPT 登录页")
     if _visible(cdp, "input[type=email]") and not _visible(cdp, "input[type=password]"):
         if not cdp.fill("input[type=email]", email):
             raise BrowserAuthError("无法填写 ChatGPT 登录邮箱", status_code=502, code="browser_login_failed")
@@ -698,7 +698,7 @@ def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str)
             return True
         return False
 
-    cdp.wait_for(password_step_ready, 45, "OpenAI 登录密码页")
+    cdp.wait_for(password_step_ready, 60, "OpenAI 登录密码页")
     if login_error:
         raise login_error[0]
     if cdp.host_path()[0] == "chatgpt.com" and _has_session_cookie(cdp):
@@ -733,7 +733,7 @@ def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str)
             return True
         return False
 
-    cdp.wait_for(next_step, 40, "ChatGPT 登录下一步")
+    cdp.wait_for(next_step, 60, "ChatGPT 登录下一步")
     if mfa_error:
         raise mfa_error[0]
     if cdp.host_path()[0] == "chatgpt.com" and _has_session_cookie(cdp):
@@ -748,13 +748,13 @@ def _login_with_password(cdp: _CDP, email: str, password: str, totp_secret: str)
     if not cdp.fill("input[name=code]", _totp(totp_secret)):
         raise BrowserAuthError("无法填写 ChatGPT 双重验证码", status_code=502, code="browser_login_failed")
     cdp.press_enter()
-    cdp.wait_for(lambda: cdp.host_path()[0] == "chatgpt.com" and _has_session_cookie(cdp), 45, "ChatGPT 登录完成")
+    cdp.wait_for(lambda: cdp.host_path()[0] == "chatgpt.com" and _has_session_cookie(cdp), 80, "ChatGPT 登录完成")
     cdp.poll(1.2)
     if not _verify_session_email(cdp, email):
         raise BrowserAuthError("ChatGPT 登录得到非预期账号，已拒绝保存", status_code=409, code="account_mismatch")
 
 
-def _complete_oauth_via_browser(cdp: _CDP, proxy: str | None, *, timeout: float = 70.0) -> dict[str, Any]:
+def _complete_oauth_via_browser(cdp: _CDP, proxy: str | None, *, timeout: float = 90.0) -> dict[str, Any]:
     authorize_url, pending = openai_subscription.start_auth()
     verifier = pending["verifier"]
     state = pending["state"]
