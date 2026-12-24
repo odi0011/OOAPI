@@ -1,3 +1,4 @@
+import AccountBatch from './AccountBatch'
 import React,{useEffect,useState} from 'react'
 import {App,Card,Space,Button,Select,Input,InputNumber,Modal,Table,Switch,Tag,Flex,Avatar,Skeleton,Checkbox} from 'antd'
 import {CloudUploadOutlined,TeamOutlined} from '@ant-design/icons'
@@ -47,7 +48,8 @@ export function Invite({uid,go}){
   </Modal>
 }
 const state=r=>r.pending_by?'待审核':r.stopped?'管理停用':r.paused?'已暂停':r.suspended?'探测恢复中':!r.groups?.some(g=>!g.endsWith('（停用）'))?'未分配':'已启用'
-export default function Hosting({manage,apps,accounts,add,openAccount,refresh,run}){
+export default function Hosting({manage,settings,catalogs,apps,accounts,add,openAccount,refresh,run}){
+  const [batch,setBatch]=useState(false)
   const [origin,O]=useState(),[group,H]=useState()
   const [c,,message]=usePolicy()
   const [percent,setPercent]=useState(100),[total,setTotal]=useState(0)
@@ -71,6 +73,7 @@ export default function Hosting({manage,apps,accounts,add,openAccount,refresh,ru
   const columns=[
     col('账户','name',(v,r)=><Space><LoadingIcon size={24} src={apps.find(a=>a.id===r.app)?.icon} fallback={r.app}/><span>{v}<br/><small>{r.app} · #{r.aid}</small></span></Space>),
     ...(manage?[{title:'所有者',width:142,render:(_,r)=>pair(who(r),r.shared?'用户托管 · '+r.percent+'%':'平台自营')}]:[]),
+    ...(manage?[{title:'代理节点',width:150,render:(_,r)=>accounts.find(a=>a.id===r.aid)?.proxy_route||'—'}]:[]),
     {title:'所属分组',width:175,render:(_,r)=>r.pending_by?'申请 · '+(r.requested_name||'待分配'):r.groups?.length?r.groups.map(g=><Tag key={g} style={{marginBlock:2,whiteSpace:'normal'}}>{g}</Tag>):'—'},
     {title:'调度状态',width:114,render:(_,r)=><Tag color={r.pending_by?'orange':r.suspended?'red':state(r)==='已启用'?'green':'default'}>{state(r)}</Tag>},
     {title:'最近对话测试',width:135,render:(_,r)=>r.test?pair(<span style={{color:r.test.status==='failed'?'#cc3c49':'#078761'}}>{r.test.status==='failed'?'失败':['success','already'].includes(r.test.status)?'成功':r.test.status}</span>,r.test.created_at.slice(5,16)):'—'},
@@ -90,22 +93,22 @@ export default function Hosting({manage,apps,accounts,add,openAccount,refresh,ru
   return <Flex vertical gap={16}>
     <Card title={manage?'全部账户 · '+d.accounts.length:'我的账户 · '+d.accounts.length+(!admin&&c.limit?' / '+c.limit:'')} extra={<Button type="primary" disabled={!admin&&(!c.apps.length||!!c.limit&&d.accounts.length>=c.limit)} onClick={()=>admin?add():U(true)}>{admin?'添加账户':'提交托管'}</Button>}>
       <Space wrap style={{marginBottom:14}}>
-        <Input.Search allowClear placeholder="名称、编号、所有者、来源" onChange={e=>Q(e.target.value)}/>
-        <Select allowClear placeholder="全部应用" style={{width:150}} options={options([...new Set(d.accounts.map(r=>r.app))])} onChange={A}/>
-        <Select allowClear placeholder="全部状态" style={{width:128}} options={options(['待审核','已启用','未分配','管理停用','已暂停','探测恢复中'])} onChange={S}/>
-        <Select allowClear placeholder="全部分组" style={{width:158}} options={options([...new Set(d.accounts.flatMap(a=>a.groups||[]))])} onChange={H}/>
-        {manage&&<Select allowClear placeholder="全部来源" style={{width:120}} options={options(['自营','托管'])} onChange={O}/>}
+        <Input.Search allowClear placeholder="名称、编号、所有者、来源" onChange={e=>{I([]);Q(e.target.value)}}/>
+        <Select allowClear placeholder="全部应用" style={{width:150}} options={options([...new Set(d.accounts.map(r=>r.app))])} onChange={v=>{I([]);A(v)}}/>
+        <Select allowClear placeholder="全部状态" style={{width:128}} options={options(['待审核','已启用','未分配','管理停用','已暂停','探测恢复中'])} onChange={v=>{I([]);S(v)}}/>
+        <Select allowClear placeholder="全部分组" style={{width:158}} options={options([...new Set(d.accounts.flatMap(a=>a.groups||[]))])} onChange={v=>{I([]);H(v)}}/>
+        {manage&&<Select allowClear placeholder="全部来源" style={{width:120}} options={options(['自营','托管'])} onChange={v=>{I([]);O(v)}}/>}
         <Button onClick={()=>{load();refresh(true)}}>刷新</Button>
         {!admin&&<>允许调用自己的账户 <Switch checked={d.own} onChange={allowed=>act('own',[],{allowed})}/> 自用也收取 {c.fee}% 手续费</>}
       </Space>
       {manage&&ids.length>0&&<div style={{marginBottom:12}}><Space wrap>
         已选 {ids.length}
+        <Button type="primary" onClick={()=>setBatch(true)}>批量修改</Button>
         {Object.entries({approve:'通过',reject:'驳回',pause:'停用',resume:'恢复',delete:'删除'}).map(([k,v])=><Button key={k} onClick={()=>confirm(v,k)}>{v}</Button>)}
-        <Select placeholder="分组" style={{width:165}} options={groupOptions(c)} onChange={G}/>
-        <Button disabled={!gid} onClick={()=>act('group')}>加入分组</Button>
         <Button onClick={async()=>{for(const a of accounts.filter(a=>ids.includes(a.id)))await run(a,'test',{auto:true})}}>批量测试</Button>
       </Space></div>}
-      <Table size="small" scroll={{x:manage?1410:1270}} rowSelection={manage?{selectedRowKeys:ids,onChange:I}:undefined} rowKey="aid" columns={columns} dataSource={rows}/>
+      {batch&&manage&&<AccountBatch {...{ids,accounts,settings,catalogs}} config={c} onClose={()=>setBatch(false)} onDone={()=>{setBatch(false);I([]);load();refresh(true)}}/>}
+      <Table size="small" scroll={{x:manage?1570:1270}} rowSelection={manage?{selectedRowKeys:ids,onChange:I}:undefined} rowKey="aid" columns={columns} dataSource={rows}/>
       {!manage&&d.decisions.map((r,i)=><div key={i}>{r.created_at} · {r.name} · {r.reason}</div>)}
     </Card>
     {!manage&&<Card title="使用记录" extra={<b>{admin?'累计调用收入':'累计收益'} {amount(d.total)} OD 币</b>}>
