@@ -1,0 +1,453 @@
+"""GitHub & Google OAuth 2.0 (Authorization Code + PKCE + CSRF State) authentication."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import secrets
+import time
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import RedirectResponse
+
+from . import auth, db, gateway_router, platform_db
+
+router = APIRouter()
+
+STATE_COOKIE = "odai_oauth_state"
+STATE_TTL_SEC = 600
+VALID_PROVIDERS = ("github", "google")
+_CLEAN_USER_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _ensure_oauth_tables(conn) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_oauth_identities (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            provider TEXT NOT NULL,
+            provider_user_id TEXT NOT NULL,
+            provider_username TEXT NOT NULL DEFAULT '',
+            provider_email TEXT NOT NULL DEFAULT '',
+            provider_avatar TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(provider, provider_user_id)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_oauth_identities_user ON user_oauth_identities(user_id)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS oauth_states (
+            state_hash TEXT PRIMARY KEY,
+            provider TEXT NOT NULL,
+            code_verifier TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
+        )
+        """
+    )
+
+
+def _state_hash(state: str) -> str:
+    return hashlib.sha256(state.encode("utf-8")).hexdigest()
+
+
+def _pkce_challenge(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _request_secure(request: Request) -> bool:
+    xf = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return xf == "https" or request.url.scheme == "https"
+
+
+def _public_origin(request: Request, settings: dict[str, Any]) -> str:
+    configured = str((settings.get("gateway") or {}).get("public_base_url") or "").strip().rstrip("/")
+    if configured.startswith(("http://", "https://")):
+        return configured
+    scheme = "https" if _request_secure(request) else "http"
+    host = (
+        (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        or request.headers.get("host")
+        or request.url.netloc
+    )
+    return f"{scheme}://{host}".rstrip("/")
+
+
+def _callback_url(request: Request, settings: dict[str, Any], provider: str) -> str:
+    return f"{_public_origin(request, settings)}/api/auth/oauth/{provider}/callback"
+
+
+def _provider_config(settings: dict[str, Any], provider: str) -> dict[str, Any] | None:
+    if provider not in VALID_PROVIDERS:
+        return None
+    oauth_cfg = (settings.get("auth") or {}).get("oauth") or {}
+    cfg = oauth_cfg.get(provider)
+    if not isinstance(cfg, dict):
+        return None
+    if not cfg.get("enabled") or not cfg.get("client_id") or not cfg.get("client_secret"):
+        return None
+    return cfg
+
+
+def _error_redirect(code: str, detail: str = "") -> RedirectResponse:
+    params = {"auth_error": code}
+    if detail:
+        params["auth_detail"] = detail[:160]
+    resp = RedirectResponse(url="/?" + urlencode(params), status_code=302)
+    resp.delete_cookie(key=STATE_COOKIE, path="/", samesite="lax")
+    return resp
+
+
+def _make_unique_username(conn, preferred: str, provider: str, provider_uid: str) -> str:
+    base = _CLEAN_USER_RE.sub("", str(preferred or "").strip())
+    if len(base) < 3:
+        prefix = "gh" if provider == "github" else "gg"
+        tail = re.sub(r"[^A-Za-z0-9]", "", str(provider_uid))[-6:] or secrets.token_hex(3)
+        base = f"{prefix}_{tail}"
+    base = base[:26]
+    if not auth.USERNAME_RE.fullmatch(base):
+        base = f"user_{secrets.token_hex(3)}"
+    candidate = base
+    for n in range(1, 200):
+        row = conn.execute("SELECT id FROM users WHERE username = ? LIMIT 1", (candidate,)).fetchone()
+        if not row:
+            return candidate
+        suffix = f"_{n + 1}" if n < 20 else f"_{secrets.token_hex(2)}"
+        candidate = f"{base[: 32 - len(suffix)]}{suffix}"
+    return f"u_{secrets.token_hex(6)}"
+
+
+def _exchange_github(cfg: dict[str, Any], code: str, redirect_uri: str, verifier: str) -> dict[str, Any]:
+    with httpx.Client(timeout=15.0) as client:
+        tok_resp = client.post(
+            "https://github.com/login/oauth/access_token",
+            headers={"Accept": "application/json"},
+            data={
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+        )
+        tok_resp.raise_for_status()
+        tok_data = tok_resp.json()
+        access_token = str(tok_data.get("access_token") or "").strip()
+        if not access_token:
+            raise ValueError(tok_data.get("error_description") or tok_data.get("error") or "GitHub 未返回访问令牌")
+
+        api_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "ODAI-OAuth/1.0",
+        }
+        u_resp = client.get("https://api.github.com/user", headers=api_headers)
+        u_resp.raise_for_status()
+        profile = u_resp.json()
+        uid = str(profile.get("id") or "").strip()
+        if not uid:
+            raise ValueError("GitHub 未返回用户 ID")
+
+        email = ""
+        email_verified = False
+        try:
+            e_resp = client.get("https://api.github.com/user/emails", headers=api_headers)
+            if e_resp.status_code == 200:
+                emails = e_resp.json()
+                if isinstance(emails, list):
+                    primary = next((e for e in emails if isinstance(e, dict) and e.get("primary") and e.get("verified")), None)
+                    any_ver = next((e for e in emails if isinstance(e, dict) and e.get("verified")), None)
+                    chosen = primary or any_ver
+                    if chosen and chosen.get("email"):
+                        email = str(chosen["email"]).strip().lower()
+                        email_verified = True
+        except Exception:
+            pass
+
+        return {
+            "provider_user_id": uid,
+            "username": str(profile.get("login") or "").strip(),
+            "email": email,
+            "email_verified": email_verified,
+            "avatar": str(profile.get("avatar_url") or "").strip(),
+        }
+
+
+def _exchange_google(cfg: dict[str, Any], code: str, redirect_uri: str, verifier: str) -> dict[str, Any]:
+    with httpx.Client(timeout=15.0) as client:
+        tok_resp = client.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+                "code_verifier": verifier,
+            },
+        )
+        tok_resp.raise_for_status()
+        tok_data = tok_resp.json()
+        access_token = str(tok_data.get("access_token") or "").strip()
+        if not access_token:
+            raise ValueError(tok_data.get("error_description") or tok_data.get("error") or "Google 未返回访问令牌")
+
+        u_resp = client.get(
+            "https://openidconnect.googleapis.com/v1/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        u_resp.raise_for_status()
+        profile = u_resp.json()
+        uid = str(profile.get("sub") or "").strip()
+        if not uid:
+            raise ValueError("Google 未返回用户标识")
+
+        email = str(profile.get("email") or "").strip().lower()
+        email_verified = bool(profile.get("email_verified") is True and email)
+        preferred = (email.split("@", 1)[0] if email else "") or str(profile.get("name") or "")
+        return {
+            "provider_user_id": uid,
+            "username": preferred,
+            "email": email if email_verified else "",
+            "email_verified": email_verified,
+            "avatar": str(profile.get("picture") or "").strip(),
+        }
+
+
+def resolve_or_create_oauth_user(
+    provider: str,
+    identity: dict[str, Any],
+    *,
+    settings: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Find linked user, link verified-email existing user, or register a new user.
+
+    Returns (user_dict, is_new_user).
+    Raises ValueError with an error code string ('account_disabled' | 'registration_closed').
+    """
+    cfg = settings or db.load_settings()
+    auth_cfg = cfg.get("auth") or db.DEFAULT_AUTH_SETTINGS
+    p_uid = str(identity["provider_user_id"]).strip()
+    p_user = str(identity.get("username") or "").strip()[:80]
+    p_email = str(identity.get("email") or "").strip().lower()[:200]
+    p_verified = bool(identity.get("email_verified")) and bool(p_email)
+    p_avatar = str(identity.get("avatar") or "").strip()[:500]
+    now = db.now_str()
+
+    with db.db() as conn:
+        _ensure_oauth_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+
+        linked = conn.execute(
+            """
+            SELECT u.* FROM user_oauth_identities oi
+            JOIN users u ON u.id = oi.user_id
+            WHERE oi.provider = ? AND oi.provider_user_id = ?
+            LIMIT 1
+            """,
+            (provider, p_uid),
+        ).fetchone()
+        if linked:
+            if not linked["enabled"]:
+                raise ValueError("account_disabled")
+            conn.execute(
+                """
+                UPDATE user_oauth_identities
+                SET provider_username = ?, provider_email = ?, provider_avatar = ?, updated_at = ?
+                WHERE provider = ? AND provider_user_id = ?
+                """,
+                (p_user, p_email, p_avatar, now, provider, p_uid),
+            )
+            return auth._row_to_user(linked), False
+
+        # Safe auto-link only when provider verified the email address
+        if p_verified:
+            by_email = conn.execute(
+                "SELECT * FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1",
+                (p_email,),
+            ).fetchone()
+            if by_email:
+                if not by_email["enabled"]:
+                    raise ValueError("account_disabled")
+                conn.execute(
+                    """
+                    INSERT INTO user_oauth_identities
+                        (user_id, provider, provider_user_id, provider_username, provider_email, provider_avatar, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (by_email["id"], provider, p_uid, p_user, p_email, p_avatar, now, now),
+                )
+                return auth._row_to_user(by_email), False
+
+        # New user registration via OAuth
+        existing_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
+        if existing_cnt > 0 and not auth_cfg.get("registration_enabled", True):
+            raise ValueError("registration_closed")
+
+        role = "superadmin" if existing_cnt == 0 else "viewer"
+        perms = auth.ROLE_DEFAULT_PERMISSIONS[role]
+        username = _make_unique_username(conn, p_user, provider, p_uid)
+        library = list(auth_cfg.get("avatar_library") or db.DEFAULT_AVATARS)
+        chosen_avatar = secrets.choice(library) if library else db.DEFAULT_AVATARS[0]
+        random_pw = auth.hash_password(secrets.token_urlsafe(32))
+
+        cur = conn.execute(
+            """
+            INSERT INTO users (username, password_hash, role, permissions, avatar, email, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (username, random_pw, role, json.dumps(perms), chosen_avatar, p_email if p_verified else "", now, now),
+        )
+        new_uid = int(cur.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO user_oauth_identities
+                (user_id, provider, provider_user_id, provider_username, provider_email, provider_avatar, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (new_uid, provider, p_uid, p_user, p_email, p_avatar, now, now),
+        )
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (new_uid,)).fetchone()
+        return auth._row_to_user(row), True
+
+
+@router.get("/api/auth/oauth/{provider}/start")
+def api_oauth_start(provider: str, request: Request):
+    prov = provider.strip().lower()
+    if prov not in VALID_PROVIDERS:
+        raise HTTPException(404, "不支持的第三方登录渠道")
+    settings = db.load_settings()
+    cfg = _provider_config(settings, prov)
+    if not cfg:
+        return _error_redirect("provider_disabled")
+
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(48)
+    challenge = _pkce_challenge(verifier)
+    now_ts = int(time.time())
+    with db.db() as conn:
+        _ensure_oauth_tables(conn)
+        conn.execute("DELETE FROM oauth_states WHERE expires_at < ?", (now_ts,))
+        conn.execute(
+            "INSERT INTO oauth_states (state_hash, provider, code_verifier, expires_at) VALUES (?, ?, ?, ?)",
+            (_state_hash(state), prov, verifier, now_ts + STATE_TTL_SEC),
+        )
+
+    redirect_uri = _callback_url(request, settings, prov)
+    if prov == "github":
+        auth_url = "https://github.com/login/oauth/authorize?" + urlencode({
+            "client_id": cfg["client_id"],
+            "redirect_uri": redirect_uri,
+            "scope": "read:user user:email",
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        })
+    else:
+        auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+            "client_id": cfg["client_id"],
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": "openid email profile",
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "prompt": "select_account",
+        })
+
+    resp = RedirectResponse(url=auth_url, status_code=302)
+    resp.set_cookie(
+        key=STATE_COOKIE,
+        value=state,
+        max_age=STATE_TTL_SEC,
+        httponly=True,
+        secure=_request_secure(request),
+        samesite="lax",
+        path="/",
+    )
+    return resp
+
+
+@router.get("/api/auth/oauth/{provider}/callback")
+def api_oauth_callback(
+    provider: str,
+    request: Request,
+    code: str = "",
+    state: str = "",
+    error: str = "",
+):
+    prov = provider.strip().lower()
+    if prov not in VALID_PROVIDERS:
+        return _error_redirect("invalid_provider")
+    if error:
+        return _error_redirect("cancelled" if error == "access_denied" else "oauth_failed")
+    if not code or not state:
+        return _error_redirect("invalid_callback")
+
+    cookie_state = request.cookies.get(STATE_COOKIE) or ""
+    if not cookie_state or not secrets.compare_digest(cookie_state, state):
+        return _error_redirect("state_mismatch")
+
+    now_ts = int(time.time())
+    verifier = ""
+    with db.db() as conn:
+        _ensure_oauth_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT provider, code_verifier, expires_at FROM oauth_states WHERE state_hash = ?",
+            (_state_hash(state),),
+        ).fetchone()
+        conn.execute("DELETE FROM oauth_states WHERE state_hash = ? OR expires_at < ?", (_state_hash(state), now_ts))
+        if not row or row["provider"] != prov or int(row["expires_at"]) < now_ts:
+            return _error_redirect("state_expired")
+        verifier = str(row["code_verifier"])
+
+    settings = db.load_settings()
+    cfg = _provider_config(settings, prov)
+    if not cfg:
+        return _error_redirect("provider_disabled")
+
+    redirect_uri = _callback_url(request, settings, prov)
+    try:
+        identity = (
+            _exchange_github(cfg, code, redirect_uri, verifier)
+            if prov == "github"
+            else _exchange_google(cfg, code, redirect_uri, verifier)
+        )
+    except Exception as exc:
+        return _error_redirect("exchange_failed", str(exc))
+
+    try:
+        user, is_new = resolve_or_create_oauth_user(prov, identity, settings=settings)
+    except ValueError as exc:
+        return _error_redirect(str(exc))
+
+    token = auth.create_session(user["id"])
+    resp = RedirectResponse(url="/", status_code=302)
+    resp.delete_cookie(key=STATE_COOKIE, path="/", samesite="lax")
+    auth.set_session_cookie(resp, token, secure=_request_secure(request))
+
+    label = "GitHub" if prov == "github" else "Google"
+    ip = gateway_router.extract_client_ip(request.headers, request.client.host if request.client else "")
+    platform_db.log_audit(
+        user_id=user["id"],
+        username=user["username"],
+        category="auth",
+        action="oauth_register" if is_new else "oauth_login",
+        target_type="user",
+        target_id=user["id"],
+        summary=f"用户 {user['username']} 通过 {label} {'注册并登录' if is_new else '登录系统'}",
+        ip=ip,
+    )
+    return resp

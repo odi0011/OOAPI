@@ -2,8 +2,9 @@ import React, { useState } from 'react';
 import {
   Alert, App as AntApp, Avatar, Button, Divider, Flex, Form, Input, InputNumber, Popconfirm, Select, Switch, Typography, Upload,
 } from 'antd';
-import { DeleteOutlined, PlusOutlined, SendOutlined, UndoOutlined, UploadOutlined } from '@ant-design/icons';
+import { CopyOutlined, DeleteOutlined, PlusOutlined, SendOutlined, UndoOutlined, UploadOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { GitHubMark, GoogleMark } from './AuthView';
 
 const DEFAULT_AVATARS = Array.from({ length: 24 }, (_, idx) => `/static/avatars/lorelei-${String(idx + 1).padStart(2, '0')}.svg`);
 const VALID_AVATAR_RE = /^(\/static\/|https?:\/\/|data:image\/)/i;
@@ -102,12 +103,67 @@ function AvatarLibraryField({ value = [], onChange }) {
   );
 }
 
-export function RegistrationSettings() {
+function OAuthProviderBlock({ provider, title, icon, hasSecret, callbackUrl }) {
+  const { message } = AntApp.useApp();
+  const form = Form.useFormInstance();
+  const enabled = Form.useWatch(['auth', 'oauth', provider, 'enabled'], form);
+  const clientId = Form.useWatch(['auth', 'oauth', provider, 'client_id'], form);
+  const clientSecret = Form.useWatch(['auth', 'oauth', provider, 'client_secret'], form);
+  const missingCreds = Boolean(enabled) && (!String(clientId || '').trim() || (!hasSecret && !String(clientSecret || '').trim()));
+
+  const copyCallback = () => {
+    navigator.clipboard?.writeText(callbackUrl).then(
+      () => message.success('已复制回调地址'),
+      () => message.error('复制失败'),
+    );
+  };
+
+  return (
+    <div className="oauth-cfg-card">
+      <Flex align="center" justify="space-between" gap={10} className="oauth-cfg-head">
+        <Flex align="center" gap={8}>
+          {icon}
+          <Typography.Text strong>{title}</Typography.Text>
+        </Flex>
+        <Form.Item name={['auth', 'oauth', provider, 'enabled']} valuePropName="checked" noStyle>
+          <Switch aria-label={`启用 ${title}`} />
+        </Form.Item>
+      </Flex>
+      {missingCreds && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 10 }}
+          message={`已开启 ${title}，需同时填写 Client ID 与 Client Secret 后才会在登录框显示`}
+        />
+      )}
+      <Flex gap={12} wrap>
+        <Form.Item name={['auth', 'oauth', provider, 'client_id']} label="Client ID" style={{ flex: 1, minWidth: 200, marginBottom: 10 }}>
+          <Input placeholder={`输入 ${title} Client ID`} autoComplete="off" />
+        </Form.Item>
+        <Form.Item name={['auth', 'oauth', provider, 'client_secret']} label="Client Secret" style={{ flex: 1, minWidth: 200, marginBottom: 10 }}>
+          <Input.Password
+            placeholder={hasSecret ? '已保存密钥，留空保持不变' : `输入 ${title} Client Secret`}
+            autoComplete="new-password"
+          />
+        </Form.Item>
+      </Flex>
+      <Flex align="center" gap={8} className="oauth-cfg-callback">
+        <Typography.Text type="secondary" style={{ flex: 'none', fontSize: 12 }}>回调地址</Typography.Text>
+        <code title={callbackUrl}>{callbackUrl}</code>
+        <Button size="small" type="text" icon={<CopyOutlined aria-hidden />} onClick={copyCallback}>复制</Button>
+      </Flex>
+    </div>
+  );
+}
+
+export function RegistrationSettings({ oauthStatus, publicBaseUrl = '' }) {
   const form = Form.useFormInstance();
   const requireEmail = Form.useWatch(['auth', 'require_email_verification'], form);
   const smtpEnabled = Form.useWatch(['smtp', 'enabled'], form);
   const smtpHost = Form.useWatch(['smtp', 'host'], form);
   const smtpMissing = Boolean(requireEmail) && (!smtpEnabled || !String(smtpHost || '').trim());
+  const origin = (publicBaseUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/$/, '');
 
   return (
     <Flex vertical gap={12}>
@@ -125,6 +181,25 @@ export function RegistrationSettings() {
       {smtpMissing && (
         <Alert type="warning" showIcon message="已开启注册邮箱验证，但尚未在「SMTP 邮件」中启用或填写服务器地址" />
       )}
+      <Divider style={{ margin: '4px 0' }} />
+      <Flex vertical gap={10}>
+        <Typography.Text strong>第三方登录（OAuth 2.0）</Typography.Text>
+        <OAuthProviderBlock
+          provider="github"
+          title="GitHub 登录"
+          icon={<GitHubMark size={18} />}
+          hasSecret={Boolean(oauthStatus?.github?.has_client_secret)}
+          callbackUrl={`${origin}/api/auth/oauth/github/callback`}
+        />
+        <OAuthProviderBlock
+          provider="google"
+          title="Google 登录"
+          icon={<GoogleMark size={18} />}
+          hasSecret={Boolean(oauthStatus?.google?.has_client_secret)}
+          callbackUrl={`${origin}/api/auth/oauth/google/callback`}
+        />
+      </Flex>
+      <Divider style={{ margin: '4px 0' }} />
       <Form.Item
         name={['auth', 'avatar_choice_count']}
         label="注册/修改时展示头像数量"
@@ -132,7 +207,6 @@ export function RegistrationSettings() {
       >
         <InputNumber min={1} max={24} precision={0} />
       </Form.Item>
-      <Divider style={{ margin: '4px 0' }} />
       <Form.Item name={['auth', 'avatar_library']} label="头像库配置">
         <AvatarLibraryField />
       </Form.Item>

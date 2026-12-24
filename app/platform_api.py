@@ -520,3 +520,6 @@ def api_update_key_price_prefs(
 from . import key_test as _key_test  # noqa: E402
 
 router.include_router(_key_test.router)
+from . import oauth as _oauth  # noqa: E402
+
+router.include_router(_oauth.router)

@@ -132,6 +132,9 @@ def public_auth_config(settings: dict[str, Any] | None = None) -> dict[str, Any]
     cfg = settings or db.load_settings()
     auth_cfg = cfg.get("auth") or db.DEFAULT_AUTH_SETTINGS
     smtp_cfg = cfg.get("smtp") or db.DEFAULT_SMTP_SETTINGS
+    oauth_cfg = auth_cfg.get("oauth") if isinstance(auth_cfg.get("oauth"), dict) else {}
+    gh = oauth_cfg.get("github") if isinstance(oauth_cfg.get("github"), dict) else {}
+    gg = oauth_cfg.get("google") if isinstance(oauth_cfg.get("google"), dict) else {}
     library = list(auth_cfg.get("avatar_library") or db.DEFAULT_AVATARS)
     count = int(auth_cfg.get("avatar_choice_count") or 6)
     return {
@@ -140,6 +143,10 @@ def public_auth_config(settings: dict[str, Any] | None = None) -> dict[str, Any]
         "smtp_enabled": bool(smtp_cfg.get("enabled") and smtp_cfg.get("host")),
         "avatar_choice_count": count,
         "avatar_library": library,
+        "oauth": {
+            "github": bool(gh.get("enabled") and gh.get("client_id") and gh.get("client_secret")),
+            "google": bool(gg.get("enabled") and gg.get("client_id") and gg.get("client_secret")),
+        },
     }
 
 

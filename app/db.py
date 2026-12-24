@@ -350,11 +350,21 @@ DEFAULT_AVATARS: list[str] = [
     f"/static/avatars/lorelei-{index:02d}.svg" for index in range(1, 25)
 ]
 
+DEFAULT_OAUTH_PROVIDER: dict[str, Any] = {
+    "enabled": False,
+    "client_id": "",
+    "client_secret": "",
+}
+
 DEFAULT_AUTH_SETTINGS: dict[str, Any] = {
     "registration_enabled": True,
     "require_email_verification": False,
     "avatar_choice_count": 6,
     "avatar_library": list(DEFAULT_AVATARS),
+    "oauth": {
+        "github": dict(DEFAULT_OAUTH_PROVIDER),
+        "google": dict(DEFAULT_OAUTH_PROVIDER),
+    },
 }
 
 DEFAULT_SMTP_SETTINGS: dict[str, Any] = {
@@ -716,7 +726,10 @@ def normalize_settings(
             if normalized:
                 app_risk[app_key] = normalized
     out["app_risk"] = app_risk
-    out["auth"] = _normalize_auth_settings(merged.get("auth"))
+    out["auth"] = _normalize_auth_settings(
+        merged.get("auth"),
+        existing=(base or {}).get("auth") if isinstance(base, dict) else None,
+    )
     out["smtp"] = _normalize_smtp_settings(
         merged.get("smtp"),
         existing=(base or {}).get("smtp") if isinstance(base, dict) else None,
@@ -739,8 +752,29 @@ def _valid_avatar_src(src: str) -> bool:
     return bool(_AVATAR_DATA_RE.fullmatch(src))
 
 
-def _normalize_auth_settings(raw: Any) -> dict[str, Any]:
+def _normalize_oauth_provider(raw: Any, *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
     data = raw if isinstance(raw, dict) else {}
+    prev = existing if isinstance(existing, dict) else {}
+    clear_secret = bool(data.get("clear_client_secret"))
+    raw_secret = data.get("client_secret")
+    if clear_secret:
+        secret = ""
+    elif raw_secret is not None and str(raw_secret).strip() != "":
+        secret = str(raw_secret).strip()[:300]
+    else:
+        secret = str(prev.get("client_secret") or "").strip()[:300]
+    return {
+        "enabled": bool(data.get("enabled", False)),
+        "client_id": str(data.get("client_id") or "").strip()[:300],
+        "client_secret": secret,
+    }
+
+
+def _normalize_auth_settings(raw: Any, *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    prev = existing if isinstance(existing, dict) else {}
+    prev_oauth = prev.get("oauth") if isinstance(prev.get("oauth"), dict) else {}
+    raw_oauth = data.get("oauth") if isinstance(data.get("oauth"), dict) else {}
     count = data.get("avatar_choice_count", DEFAULT_AUTH_SETTINGS["avatar_choice_count"])
     if isinstance(count, bool):
         raise ValueError("头像展示数量必须是整数")
@@ -766,6 +800,10 @@ def _normalize_auth_settings(raw: Any) -> dict[str, Any]:
         "require_email_verification": bool(data.get("require_email_verification", False)),
         "avatar_choice_count": count_int,
         "avatar_library": library,
+        "oauth": {
+            "github": _normalize_oauth_provider(raw_oauth.get("github"), existing=prev_oauth.get("github")),
+            "google": _normalize_oauth_provider(raw_oauth.get("google"), existing=prev_oauth.get("google")),
+        },
     }
 
 
@@ -896,6 +934,13 @@ def sanitize_settings(settings: dict[str, Any]) -> dict[str, Any]:
     if isinstance(smtp, dict):
         smtp["has_password"] = bool(smtp.get("password"))
         smtp["password"] = ""
+    auth_cfg = cleaned.get("auth")
+    if isinstance(auth_cfg, dict) and isinstance(auth_cfg.get("oauth"), dict):
+        for prov in ("github", "google"):
+            p = auth_cfg["oauth"].get(prov)
+            if isinstance(p, dict):
+                p["has_client_secret"] = bool(p.get("client_secret"))
+                p["client_secret"] = ""
     return cleaned
 
 

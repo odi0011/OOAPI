@@ -234,7 +234,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
       <ProxyPool />
     </Form.Item> },
     { key: 'risk', label: '风控设置', icon: <SafetyOutlined aria-hidden />, children: <Risk apps={apps} /> },
-    { key: 'auth', label: '登录与注册', icon: <UserAddOutlined aria-hidden />, children: <RegistrationSettings /> },
+    { key: 'auth', label: '登录与注册', icon: <UserAddOutlined aria-hidden />, children: <RegistrationSettings oauthStatus={settings.auth?.oauth} publicBaseUrl={settings.gateway?.public_base_url} /> },
     { key: 'smtp', label: 'SMTP 邮件', icon: <MailOutlined aria-hidden />, children: <SmtpSettings hasPassword={Boolean(settings.smtp?.has_password)} /> },
     { key: 'tools', label: '筛选与批量操作', icon: <ToolOutlined aria-hidden />, children: tools },
     ...(!embedded ? [
