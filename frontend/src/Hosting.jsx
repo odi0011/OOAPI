@@ -1,3 +1,4 @@
+import OwnerCards,{recordColumns} from './OwnerCards'
 import AccountBatch from './AccountBatch'
 import React,{useEffect,useState} from 'react'
 import {App,Card,Space,Button,Select,Input,InputNumber,Modal,Table,Switch,Tag,Flex,Avatar,Skeleton,Checkbox} from 'antd'
@@ -55,9 +56,11 @@ export default function Hosting({manage,settings,catalogs,apps,accounts,add,open
   const [percent,setPercent]=useState(100),[total,setTotal]=useState(0)
   const {modal}=App.useApp()
   const [d,set]=useState(),[page,P]=useState(1),[ids,I]=useState([]),[q,Q]=useState(''),[status,S]=useState(),[app,A]=useState(),[gid,G]=useState(),[limit,L]=useState(),[upload,U]=useState(false),[agree,B]=useState(false),[runs,R]=useState()
-  const load=()=>api(url+'?manage='+manage+'&page='+page).then(set).catch(e=>message.error(e.message))
+  const [aid,D]=useState(0)
+  const selectAccount=id=>{P(1);D(id===aid?0:id)}
+  const load=()=>api(url+'?manage='+manage+'&page='+page+'&account='+aid).then(set).catch(e=>message.error(e.message))
   const revision=accounts.map(a=>a.id+':'+a.name+':'+a.pending).join(',')
-  useEffect(()=>{let current=true;api(url+'?manage='+manage+'&page='+page).then(res=>{if(current)set(res)}).catch(e=>message.error(e.message));return()=>{current=false}},[page,manage,revision])
+  useEffect(()=>{let current=true;api(url+'?manage='+manage+'&page='+page+'&account='+aid).then(res=>{if(current)set(res)}).catch(e=>message.error(e.message));return()=>{current=false}},[page,manage,revision,aid])
   if(!c||!d)return <Skeleton active/>
   const act=async(action,list=ids,params={})=>{
     try{
@@ -70,17 +73,7 @@ export default function Hosting({manage,settings,catalogs,apps,accounts,add,open
   const compact=n=>Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:2}).format(n||0)
   const pair=(v,s)=><div>{v}<div style={{fontSize:11,color:'#697995',marginTop:3}}>{s}</div></div>
   const rows=d.accounts.filter(r=>(!origin||origin===(r.shared?'托管':'自营'))&&(!group||r.groups?.includes(group))&&(!status||state(r)===status)&&(!app||r.app===app)&&[r.username,r.name,r.requested_name,...(r.groups||[]),String(r.aid),r.shared?'托管':'自营'].some(x=>x?.toLowerCase().includes(q.trim().toLowerCase())))
-  const columns=[
-    col('账户','name',(v,r)=><Space><LoadingIcon size={24} src={apps.find(a=>a.id===r.app)?.icon} fallback={r.app}/><span>{v}<br/><small>{r.app} · #{r.aid}</small></span></Space>),
-    ...(manage?[{title:'所有者',width:142,render:(_,r)=>pair(who(r),r.shared?'用户托管 · '+r.percent+'%':'平台自营')}]:[]),
-    ...(manage?[{title:'代理节点',width:150,render:(_,r)=>accounts.find(a=>a.id===r.aid)?.proxy_route||'—'}]:[]),
-    {title:'所属分组',width:175,render:(_,r)=>r.pending_by?'申请 · '+(r.requested_name||'待分配'):r.groups?.length?r.groups.map(g=><Tag key={g} style={{marginBlock:2,whiteSpace:'normal'}}>{g}</Tag>):'—'},
-    {title:'调度状态',width:114,render:(_,r)=><Tag color={r.pending_by?'orange':r.suspended?'red':state(r)==='已启用'?'green':'default'}>{state(r)}</Tag>},
-    {title:'最近对话测试',width:135,render:(_,r)=>r.test?pair(<span style={{color:r.test.status==='failed'?'#cc3c49':'#078761'}}>{r.test.status==='failed'?'失败':['success','already'].includes(r.test.status)?'成功':r.test.status}</span>,r.test.created_at.slice(5,16)):'—'},
-    {title:'今日调用',width:125,sorter:(a,b)=>a.calls-b.calls,render:(_,r)=>pair(r.calls+' 次',compact(r.tokens)+' Token')},
-    {title:'缓存读取',width:114,sorter:(a,b)=>a.cached-b.cached,render:(_,r)=>compact(r.cached)},
-    ...(admin?[{title:'今日收入 · OD',width:150,sorter:(a,b)=>a.revenue-b.revenue,render:(_,r)=>pair(amount(r.revenue),r.shared?'手续费 '+amount(r.commission):'自营流水')}]:[col('共享上限','percent',v=>v+'%'),col('累计收益','earned',amount)]),
-    {title:'操作',fixed:'right',width:245,render:(_,r)=>{
+  const actions=r=>{
       const a=accounts.find(a=>a.id===r.aid),one=[r.aid],paused=admin?r.stopped:r.paused
       return <Space size={2}>
         {admin&&a&&<><Button size="small" type="link" onClick={()=>openAccount(a,'overview')}>管理</Button><Button size="small" type="link" onClick={()=>openAccount(a,'test')}>测试</Button></>}
@@ -88,11 +81,10 @@ export default function Hosting({manage,settings,catalogs,apps,accounts,add,open
         {admin&&r.pending_by?<Button size="small" type="link" onClick={()=>act('approve',one)}>通过</Button>:<Button size="small" type="link" onClick={()=>act(paused?'resume':'pause',one)}>{paused?'恢复':'暂停'}</Button>}
         <Button danger type="link" size="small" onClick={()=>confirm(admin?r.pending_by?'驳回':'删除':'撤回',admin?r.pending_by?'reject':'delete':'withdraw',one)}>{admin?r.pending_by?'驳回':'删除':'撤回'}</Button>
       </Space>
-    }}
-  ]
-  return <Flex vertical gap={16}>
-    <Card title={manage?'全部账户 · '+d.accounts.length:'我的账户 · '+d.accounts.length+(!admin&&c.limit?' / '+c.limit:'')} extra={<Button type="primary" disabled={!admin&&(!c.apps.length||!!c.limit&&d.accounts.length>=c.limit)} onClick={()=>admin?add():U(true)}>{admin?'添加账户':'提交托管'}</Button>}>
-      <Space wrap style={{marginBottom:14}}>
+    }
+  return <Flex vertical gap={12} className="oc-page">
+    <Card size="small" className={manage?"oc-admin":"oc-top"} title={manage?'全部账户 · '+d.accounts.length:'我的账户 · '+d.accounts.length+(!admin&&c.limit?' / '+c.limit:'')} extra={<Button type="primary" disabled={!admin&&(!c.apps.length||!!c.limit&&d.accounts.length>=c.limit)} onClick={()=>admin?add():U(true)}>{admin?'添加账户':'提交托管'}</Button>}>
+      <Space wrap size={6} className="oc-filters">
         <Input.Search allowClear placeholder="名称、编号、所有者、来源" onChange={e=>{I([]);Q(e.target.value)}}/>
         <Select allowClear placeholder="全部应用" style={{width:150}} options={options([...new Set(d.accounts.map(r=>r.app))])} onChange={v=>{I([]);A(v)}}/>
         <Select allowClear placeholder="全部状态" style={{width:128}} options={options(['待审核','已启用','未分配','管理停用','已暂停','探测恢复中'])} onChange={v=>{I([]);S(v)}}/>
@@ -108,15 +100,11 @@ export default function Hosting({manage,settings,catalogs,apps,accounts,add,open
         <Button onClick={async()=>{for(const a of accounts.filter(a=>ids.includes(a.id)))await run(a,'test',{auto:true})}}>批量测试</Button>
       </Space></div>}
       {batch&&manage&&<AccountBatch {...{ids,accounts,settings,catalogs}} config={c} onClose={()=>setBatch(false)} onDone={()=>{setBatch(false);I([]);load();refresh(true)}}/>}
-      <Table size="small" scroll={{x:manage?1570:1270}} rowSelection={manage?{selectedRowKeys:ids,onChange:I}:undefined} rowKey="aid" columns={columns} dataSource={rows}/>
+      <OwnerCards {...{rows,accounts,apps,admin,manage,ids,I,state,actions,amount,who,aid,selectAccount}}/>
       {!manage&&d.decisions.map((r,i)=><div key={i}>{r.created_at} · {r.name} · {r.reason}</div>)}
     </Card>
-    {!manage&&<Card title="使用记录" extra={<b>{admin?'累计调用收入':'累计收益'} {amount(d.total)} OD 币</b>}>
-      <Table size="small" scroll={{x:1100}} rowKey="log_id" dataSource={d.logs} pagination={{pageSize:25,current:page,total:d.count,onChange:P,showSizeChanger:false}}
-        columns={[col('时间','created_at'),col('调用用户','username',(_,r)=>who(r)),col('账户','account_name',(v,r)=>v||'#'+r.aid),col('分组','group_name'),
-        col('模型','model',(v,r)=><><b>{v}</b>{r.native_model&&r.native_model!==v&&<div>↳ {r.native_model}</div>}</>),
-        col('输入 / 输出','prompt_tokens',(v,r)=>v+' / '+r.completion_tokens),col('缓存读取','cache_read_tokens'),col('耗时','latency_ms',v=>v+' ms'),col('状态','status_code'),
-        admin?{title:'扣费（OD 币）',width:165,render:(_,r)=>pair(amount(r.charge),r.profit==null?'毛利未核实':'毛利 '+amount(r.profit))}:{title:'收益（OD 币）',width:225,render:(_,r)=><><strong style={{color:'#078761'}}>{amount(r.income)}</strong><div>原扣费 {amount(r.charge)} · 手续费 {amount(r.commission)}</div></>}]}/>
+    {!manage&&<Card size="small" title={<Space>使用记录{aid>0&&<Tag closable color="blue" onClose={()=>selectAccount(0)}>{d.accounts.find(a=>a.aid===aid)?.name||'#'+aid}</Tag>}</Space>} extra={<b>{admin?'累计调用收入':'累计收益'} {amount(d.total)} OD 币</b>}>
+      <Table size="small" className="usage-table" scroll={{x:1400,y:'max(240px,calc(100dvh - 478px))'}} rowKey="log_id" dataSource={d.logs} pagination={{pageSize:25,current:page,total:d.count,onChange:P,showSizeChanger:false}} columns={recordColumns(who,admin,amount,pair)}/>
     </Card>}
     <Modal title="提交托管" open={upload} onCancel={()=>U(false)} okText="选择应用" okButtonProps={{disabled:!agree||percent==null}} onOk={()=>{U(false);B(false);add({apps:c.apps,gid,percent,total})}}>
       <Select style={{width:'100%',marginBlock:16}} allowClear placeholder="申请分组（可由管理员分配）" options={groupOptions(c)} onChange={G}/>
