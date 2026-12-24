@@ -91,6 +91,7 @@ class SubscriptionAPI(unittest.TestCase):
         self.assertFalse(run("chat","failed"))
         self.assertFalse(run("image","failed"))
         self.assertFalse(run("chat","failed"))
+        self.assertFalse(run("chat","failed"))
         self.assertTrue(run("chat","failed"))
         self.assertTrue(run("image","success"))
         with self.assertRaises(gateway_router.GatewayError) as err:

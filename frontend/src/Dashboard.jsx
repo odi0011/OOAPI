@@ -137,7 +137,7 @@ function AccountGroups({ groups, onGroup }) {
 export function AccountCard({ onResume, onReview, onGroup, groups = [], account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
   const latestRun = row?.runs?.findLast(r => r.kind !== 'image');
   const failedPulse = !stream && latestRun?.status === 'failed';
-  const suspectedLocked = row?.dispatch_paused ?? (consecutiveFailureCount(row?.runs || []) >= 3);
+  const suspectedLocked = row?.dispatch_paused ?? (consecutiveFailureCount(row?.runs || []) >= 4);
   const totalCalls = Math.max(0, Number(account.total_usage?.calls) || 0);
   const totalTokens = Math.max(0, Number(account.total_usage?.tokens) || 0);
   const windows = account.app === 'openai' ? catalog?.balance?.values?.windows || [] : [];
@@ -196,10 +196,10 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
       <TestLine {...{account, app, catalog, icons, stream, latestRun}} />
     </Flex>
     {suspectedLocked && <div className="account-locked-mask" role="status"
-      aria-label={`连续三次对话测试失败，已暂停调度。已提供了${totalCalls}次调用，共计${totalTokens} token，晚安！`}>
+      aria-label={`连续四次对话测试失败，已暂停对话调度。已提供了${totalCalls}次调用，共计${totalTokens} token，晚安！`}>
       <div className="account-locked-center" aria-hidden="true">
         <LockKeyhole className="account-locked-icon" size={28} strokeWidth={1.6} />
-        <span className="account-locked-title">连续三次对话测试失败，已暂停调度</span>
+        <span className="account-locked-title">连续四次对话测试失败，已暂停对话调度</span>
         <p className="account-locked-art"><span className="account-locked-phrase">已提供了<span className="account-locked-number">{formatTokens(totalCalls, true)}</span>次调用，</span><span className="account-locked-phrase">共计<span className="account-locked-number">{formatTokens(totalTokens, true)}</span>Token，晚安！</span></p>
       </div>
     </div>}

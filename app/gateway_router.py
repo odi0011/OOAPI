@@ -429,7 +429,7 @@ def select_candidates(
     enabled = [m for m in group['members'] if m['enabled']]
     members = [dict(m) for m in enabled if not m.get("_paused")]
     if enabled and not members:
-        raise GatewayError("分组账户连续三次对话测试失败，调度已暂停，等待对话测试成功",
+        raise GatewayError("分组账户连续四次对话测试失败，对话调度已暂停，等待对话测试成功",
                            status_code=503, code="account_suspended")
     if not members:
         raise GatewayError("该分组尚未绑定任何可用上游账户", status_code=503, code="no_group_members")
