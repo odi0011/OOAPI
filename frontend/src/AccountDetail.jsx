@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Alert, App as AntApp, Button, Collapse, Flex, Form, Modal, Popconfirm, Segmented, Skeleton, Space, Tabs, Tooltip, Typography,
+  Alert, Input, InputNumber, Switch, Select, App as AntApp, Button, Collapse, Flex, Form, Modal, Popconfirm, Segmented, Skeleton, Space, Tabs, Tooltip, Typography,
 } from 'antd';
 import { CheckCircleOutlined, DeleteOutlined, DollarOutlined, EditOutlined, SyncOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { AccountBillingModal } from './AccountBillingModal';
@@ -104,7 +104,8 @@ function AccountRule({ kind, account, app, settings, catalog }) {
 }
 
 function initialRules(account, settings) {
-  const values = { follow: {} };
+  const values = { follow: {}, image: { enabled:true, interval:300, model:'gpt-image-2',
+    prompt:'一座蓝色小屋，极简水彩画，白色背景', ...account.rules?.image } };
   for (const kind of kinds) {
     const custom = account.rules?.[kind];
     const previouslyOff = account[`enabled_${kind}`] === false;
@@ -122,6 +123,7 @@ export default function AccountDetail(props) {
   const { message } = AntApp.useApp();
   const [form] = Form.useForm();
   const availableKinds = canUpdate ? (account.checkin_supported === false ? ['test'] : kinds) : [];
+  const imageConfig = canUpdate && account.app === 'openai' && account.profile?.official_auth_mode === 'chatgpt_oauth';
   const [initial] = useState(() => canUpdate ? initialRules(account, settings) : {});
   const [tab, setTab] = useState(() => (account.checkin_supported === false && initialTab === 'checkin'
     ? 'overview' : initialTab || 'overview'));
@@ -147,6 +149,13 @@ export default function AccountDetail(props) {
     const body = { rules: {} };
     if (action === 'save') {
       const values = form.getFieldsValue(true);
+      if (imageConfig) {
+        const rule = values.image;
+        if (!Number.isInteger(rule.interval) || rule.interval < 1 || rule.interval > 10080 || !rule.prompt?.trim()) {
+          setTab('image'); message.error('请输入提示词和 1 至 10080 分钟的执行间隔'); return;
+        }
+        body.rules.image = rule;
+      }
       for (const kind of availableKinds) {
         if (values.follow[kind] !== 'custom') continue;
         const problem = ruleError(values[kind]);
@@ -206,7 +215,7 @@ export default function AccountDetail(props) {
       )}
     </Flex>}
     footer={<Flex gap={8} justify="end" wrap>
-      {canUpdate && (dirty || availableKinds.includes(tab)) ? <>
+      {canUpdate && (dirty || tab === 'image' || availableKinds.includes(tab)) ? <>
         <Button onClick={onClose}>取消</Button>
         <Button type="primary" loading={saving} onClick={() => update('save')}>保存配置</Button>
       </> : (canExecute || (canUpdate && (account.app.startsWith('trae') || account.cooldown_until))) ? <>
@@ -228,6 +237,18 @@ export default function AccountDetail(props) {
       <Tabs activeKey={tab} onChange={setTab} tabBarGutter={20} items={[
         { key: 'overview', label: '账户详情', children: overview },
         ...availableKinds.map((kind) => ({ key: kind, label: titles[kind], children: <AccountRule {...{ kind, account, app, settings, catalog }} /> })),
+        ...(imageConfig ? [{key:'image',label:'生图测试',children:<>
+          <Form.Item label="定时生图" name={['image','enabled']} valuePropName="checked"><Switch /></Form.Item>
+          <Form.Item label="间隔（分钟）" name={['image','interval']}>
+            <InputNumber min={1} max={10080} precision={0} style={{width:'100%'}} />
+          </Form.Item>
+          <Form.Item label="生图模型" name={['image','model']}>
+            <Select loading={catalog?.loading} options={(catalog?.imageModels || []).map(m=>({
+              value:m.id,label:<Space><ModelIcon app={app} model={m} icons={settings.model_icons}/>{m.name || m.id}</Space>
+            }))}/>
+          </Form.Item>
+          <Form.Item label="图片描述" name={['image','prompt']}><Input.TextArea rows={4} maxLength={1000}/></Form.Item>
+        </>}] : []),
         { key: 'history', label: '运行记录', children: error ? <Alert type="error" message={error} action={<Button onClick={() => setRetry(retry + 1)}>重试</Button>} /> :
           runs ? <RunHistory runs={runs} /> : <Skeleton title={false} active /> },
       ]} />
