@@ -18,6 +18,7 @@ import time
 from datetime import timedelta
 from typing import Any
 
+from .gateway_errors import redact_log
 from . import client_detect, history
 from . import db, model_registry as registry
 
@@ -1165,7 +1166,7 @@ def get_usage_log_summary(log_id: int, *, user_id: int) -> dict[str, Any] | None
             """,
             (int(log_id), int(user_id)),
         ).fetchone()
-        return dict(row) if row else None
+        return redact_log(dict(row)) if row else None
 
 
 # ---------------------------------------------------------------------------
@@ -1855,6 +1856,7 @@ def list_usage_logs(
         for field in ("key_name","key_prefix","group_name","account_name","username","icon_app"):
             item.setdefault(field,None)
         if not is_superadmin:
+            redact_log(item)
             for secret_k in ("avatar","icon_app", "account_name", "native_multiplier", "upstream_cost_od", "profit_od", "billing_mode", "client_ip", "client_ua"):
                 if secret_k not in ("client_ip", "client_ua") or user_id is None:
                     item.pop(secret_k, None)

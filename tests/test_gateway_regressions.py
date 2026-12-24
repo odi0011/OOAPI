@@ -458,6 +458,48 @@ class CorsAuthAndProtocols(Base):
         self.addCleanup(client.close)
         return client
 
+    def test_exhausted_auth_is_public_503(self):
+        client = self._client()
+        for stream in (False, True):
+            accounts = [self.make_account(name=f"auth-{stream}-{i}") for i in range(2)]
+            _, _, raw, _ = self.make_group_key(accounts[0])
+            candidates = [dict(account_id=aid,app="workbuddy_ai") for aid in accounts]
+            visited = []
+            async def source(account_id, req):
+                visited.append(account_id)
+                raise router.GatewayError("private-token_revoked", status_code=401,code="upstream_auth")
+                yield
+            with patch.object(gateway_api,"_stream_ide_bridge",source), patch.object(
+                    gateway_api,"_candidates",AsyncMock(return_value=candidates)):
+                result = client.post("/v1/responses",headers={"Authorization":"Bearer "+raw},
+                    json={"model":"deepseek-flash","input":"hi","stream":stream})
+            self.assertEqual(result.status_code,503,result.text)
+            self.assertEqual(visited,accounts)
+            self.assertIn("暂无可用账户",result.text)
+            self.assertNotIn("private",result.text)
+
+    def test_public_failure_boundary(self):
+        client = self._client()
+        for stream, partial in [(False,False),(True,False),(True,True)]:
+            aid = self.make_account(name=f"private-{stream}-{partial}")
+            _, key, raw, _ = self.make_group_key(aid)
+            async def source(*args, **kwargs):
+                if partial:
+                    yield {"type":"delta","text":"hello"}
+                raise router.GatewayError("ChatGPT token_revoked private-login",status_code=401,code="subscription_reauth_required")
+            with patch.object(gateway_api,"_stream_ide_bridge",source):
+                res = client.post("/v1/chat/completions", headers={"Authorization":"Bearer "+raw},
+                    json={"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}],"stream":stream})
+            self.assertEqual(res.status_code,200 if partial else 503,res.text[:300])
+            self.assertIn("service_unavailable",res.text)
+            self.assertNotIn("private-login",res.text)
+            admin = gateway_db.list_usage_logs(key_id=key["id"])[0]
+            self.assertEqual(admin["status_code"],401)
+            self.assertIn("private-login",admin["error"])
+            mine = gateway_db.list_usage_logs(key_id=key["id"],user_id=self.uid,is_superadmin=False)[0]
+            self.assertEqual(mine["status_code"],503)
+            self.assertNotIn("private-login",str(mine))
+
     def test_auth_happens_before_json_parsing_and_cors_preflight_works(self):
         client = self._client()
         bad = client.post("/v1/chat/completions", content=b"{not json",

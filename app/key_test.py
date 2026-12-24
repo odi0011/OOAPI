@@ -29,6 +29,8 @@ from . import (
     route_modes,
 )
 
+from .gateway_errors import public_error
+
 router = APIRouter()
 
 _EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -741,7 +743,7 @@ async def api_key_test_chat(
                                 if delta.get("content"):
                                     yield f"data: {json.dumps({'type': 'delta', 'text': str(delta['content'])}, ensure_ascii=False)}\n\n"
             except Exception as exc:
-                stream_err = str(exc) or "流式读取中断"
+                stream_err = "流式读取中断"
                 yield f"data: {json.dumps({'type': 'error', 'message': stream_err}, ensure_ascii=False)}\n\n"
 
             log_row = (
@@ -772,7 +774,8 @@ async def api_key_test_chat(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
     except router_mod.GatewayError as exc:
-        raise HTTPException(exc.status_code, exc.message) from None
+        status, _, message = public_error(exc.status_code, exc.code)
+        raise HTTPException(status, message) from None
 
 
 @router.post("/api/keys/{key_id}/test/image")
@@ -835,4 +838,5 @@ async def api_key_test_image(
             "balance_od": bal_after,
         }
     except router_mod.GatewayError as exc:
-        raise HTTPException(exc.status_code, exc.message) from None
+        status, _, message = public_error(exc.status_code, exc.code)
+        raise HTTPException(status, message) from None
