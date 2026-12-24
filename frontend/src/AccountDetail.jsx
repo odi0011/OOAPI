@@ -1,3 +1,4 @@
+import { DEFAULT_IMAGE_PROMPT } from './imagePrompt';
 import React, { useEffect, useState } from 'react';
 import {
   Alert, Input, InputNumber, Switch, Select, App as AntApp, Button, Collapse, Flex, Form, Modal, Popconfirm, Segmented, Skeleton, Space, Tabs, Tooltip, Typography,
@@ -105,7 +106,7 @@ function AccountRule({ kind, account, app, settings, catalog }) {
 
 function initialRules(account, settings) {
   const values = { follow: {}, image: { enabled:true, interval:300, model:'gpt-image-2',
-    prompt:'一座蓝色小屋，极简水彩画，白色背景', ...account.rules?.image } };
+    prompt:DEFAULT_IMAGE_PROMPT, ...account.rules?.image } };
   for (const kind of kinds) {
     const custom = account.rules?.[kind];
     const previouslyOff = account[`enabled_${kind}`] === false;

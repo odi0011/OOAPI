@@ -543,7 +543,7 @@ def dispatch_paused(conn, aid):
 def image_rule(raw=None):
     from .openai_provider import IMAGE_TEST_MODELS
     rule = {"enabled": True, "interval": 300, "model": "gpt-image-2",
-            "prompt": "一座蓝色小屋，极简水彩画，白色背景"}
+            "prompt": "Cinematic shot of [百年孤独], deep midnight blue matte, glowing vibrant orange rim lighting, warm orange gradient background, minimalist composition, surreal atmosphere, high contrast duotone, soft shadows, smooth texture, subsurface scattering effect"}
     if raw is not None:
         if not isinstance(raw, dict):
             raise ValueError("生图配置无效")

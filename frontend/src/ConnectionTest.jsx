@@ -1,3 +1,4 @@
+import { DEFAULT_IMAGE_PROMPT } from './imagePrompt';
 import GridReveal from './GridReveal';
 import { PictureOutlined } from '@ant-design/icons';
 import React, { useState, useEffect } from 'react';
@@ -51,7 +52,7 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
   const [quality,setQuality] = useState('low');
   const free = account.profile?.plan_type?.toLowerCase() === 'free';
   const [aspect,setAspect] = useState(null);
-  const [imagePrompt, setImagePrompt] = useState('Cinematic shot of [百年孤独], deep midnight blue matte, glowing vibrant orange rim lighting, warm orange gradient background, minimalist composition, surreal atmosphere, high contrast duotone, soft shadows, smooth texture, subsurface scattering effect');
+  const [imagePrompt, setImagePrompt] = useState(DEFAULT_IMAGE_PROMPT);
   const [composition, setComposition] = useState('自动');
   const [style, setStyle] = useState('自动');
   const [attempt, setAttempt] = useState(0);
