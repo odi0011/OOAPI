@@ -40,9 +40,9 @@ export default function LogDetail({row:r, clientIcons = {}, onClose}) {
     ['用户',<><LoadingIcon className="trace-user" size={22} src={r.avatar} fallback={r.username}/>{r.username}</>],
     ['分组',<>{!!r.group_apps?.length && <GroupIcon apps={r.group_apps} size={23}/>}{r.group_name || '—'}</>],
     ['上游账户',<><LoadingIcon size={20} src={r.native_icon} fallback={r.native_label || r.native_app}/>{r.account_name || r.native_label || '—'}</>],['KEY',[r.key_name,r.key_prefix].filter(Boolean).join(' · ') || '历史未留存'],
-    ['模型',<><ModelIcon app={{id:r.native_app,icon:r.native_icon}} model={{id:r.model || ''}} icons={r.model_icons}/>{r.model}</>],
+    ['模型',<><ModelIcon app={{id:r.native_app,icon:r.native_icon}} model={{id:r.model || ''}} icons={r.model_icons}/>{r.model}{r.native_model&&r.native_model!==r.model&&<div><NativeModel row={r}/></div>}</>],
     ...(r.error ? [['失败原因',r.status_hint || r.error]] : []),
-    ['上游模型 ID',r.native_model ? <NativeModel row={r}/> : '—'],
+    ['账户拥有者',r.owner?.username?<><LoadingIcon size={22} src={r.owner.avatar} fallback={r.owner.username}/>{r.owner.username}</>:'—'],
   ];
   const tabs = [
     ['meta','调用信息',<div className="trace-grid">{[

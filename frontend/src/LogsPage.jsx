@@ -356,6 +356,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     col('时间',time,99,'left'),
     ...(isAdminView ? [col('用户 / IP',user,163)] : []),
     col('模型 / 上游 ID',model,224),
+    col('账户所有',r=>r.owner?.username?<span><LoadingIcon size={22} src={r.owner.avatar} fallback={r.owner.username}/> {r.owner.username}</span>:'—',130),
     col('KEY',key,168),
     col(showSensitive?'分组 / 上游':'分组',group,145),
     col('用量',r=>r.protocol==='openai_images'?<span>{r.status_code===200?1:0} 张</span>:<Tokens row={r}/>,188),

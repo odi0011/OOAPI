@@ -16,6 +16,7 @@ function Raw({data,label='原始 JSON'}) {
 
 export function Billing({r}) {
   const s=r.price_snapshot, m=s?.meter, rates=s?.cost;
+  if(s?.sharing)return <div>托管收益 {num(s.sharing.income)} OD 币 · 平台毛利 {num(s.sharing.fee)} OD 币（手续费 {s.sharing.rate}%）</div>;
   if(s?.version===2) {
     const a=s.sale, n=Math.max(0,r.prompt_tokens), cr=Math.min(n,r.cache_read_tokens||0);
     const cw=a?.cache_write_per_m?Math.min(n-cr,r.cache_write_tokens||0):0;
