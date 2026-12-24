@@ -3,7 +3,7 @@ import { TestLine } from './TestLine';
 import React from 'react';
 import { Popconfirm, Button, Card, Empty, Flex, Input, Select, Space, Tag, Tooltip, Typography } from 'antd';
 import {
-  LockFilled, AppstoreOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled, EllipsisOutlined,
+  LockFilled, AppstoreOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled,
   InfoCircleFilled, ReloadOutlined, SearchOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
 import { AppIcon, AppLabel, fmtClock, fmtTime, runState } from './shared';
@@ -179,10 +179,7 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
         )}
         {account.pending && <Tag bordered={false} color="gold">待审核</Tag>}
         {!account.pending && account.checkin_supported !== false && <CheckinTag {...{ account, today, stream }} />}
-        {canManageAccount && (
-          <Button type="text" className="card-more" icon={<EllipsisOutlined aria-hidden />} aria-haspopup="dialog"
-            aria-label={`${account.name} 账户详情`} onClick={() => onOpen('overview')} />
-        )}
+
       </Flex>
       {account.pending ? <Flex className="pending-actions" align="center" justify="center" gap={10}>
         {onReview ? <>
