@@ -616,6 +616,23 @@ def normalize_client_icons(icons: Any) -> dict[str, str]:
     return out
 
 
+def prompt_pool(values, default):
+    if values is None:
+        return [default]
+    if not isinstance(values, list) or not values or any(
+            not isinstance(v, str) or not v.strip() or len(v) > 1000 for v in values):
+        raise ValueError("请至少填写一条提示词，每条不超过 1000 字")
+    return list(dict.fromkeys(v.strip() for v in values))
+
+
+def pick_prompt(settings, kind):
+    import random
+    pool = settings.get(kind + "_prompts")
+    if pool:
+        return random.choice(pool)
+    return settings["chat_prompt"] if kind == "chat" else settings["image_rule"]["prompt"]
+
+
 def normalize_settings(
     raw: dict[str, Any] | None = None, *, base: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -641,6 +658,13 @@ def normalize_settings(
     out["test_description"] = str(merged.get("test_description") or "").strip()[:200]
     out["image_rule"] = image_rule(merged.get("image_rule"))
     out["chat_prompt"] = str(merged.get("chat_prompt") or "").strip()[:1000] or DEFAULT_PROMPT
+    for kind, default in (("chat", out["chat_prompt"]), ("image", out["image_rule"]["prompt"])):
+        field = kind + "_prompts"
+        legacy = "chat_prompt" in (raw or {}) if kind == "chat" else "prompt" in ((raw or {}).get("image_rule") or {})
+        values = None if legacy and field not in raw else merged.get(field)
+        out[field] = prompt_pool(values, default)
+    out["chat_prompt"] = out["chat_prompts"][0]
+    out["image_rule"]["prompt"] = out["image_prompts"][0]
     out["auto_test_after_add"] = bool(merged.get("auto_test_after_add", True))
 
     descriptions: dict[str, str] = {}

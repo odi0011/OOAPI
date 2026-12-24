@@ -81,6 +81,19 @@ class SubscriptionAPI(unittest.TestCase):
         usage = dict(input_tokens=100, cached_tokens=20, output_tokens=1000)
         self.assertEqual(image_quote({}, "gpt-image-2.6-flare", usage)["amount_od"], 0.030425)
 
+    def test_random_prompts(self):
+        saved = db.save_settings({"chat_prompts":["one","two"],"image_prompts":["a","b"]})
+        settings = db.load_settings()
+        with patch("random.choice", side_effect=lambda pool:pool[-1]):
+            self.assertEqual(db.pick_prompt(settings,"chat"), "two")
+            self.assertEqual(db.pick_prompt(settings,"image"), "b")
+        self.assertEqual(saved["image_rule"]["prompt"],"a")
+        self.assertEqual(db.save_settings({"chat_prompt":"old"})["chat_prompts"],["old"])
+        self.assertEqual(db.load_settings()["image_prompts"],["a","b"])
+        for bad in ([], [" "], ["x"*1001]):
+            with self.assertRaises(ValueError):
+                db.save_settings({"chat_prompts":bad})
+
     def test_global_image_rule(self):
         from app import scheduler
         self.assertIn("[百年孤独]", db.load_settings()["image_rule"]["prompt"])

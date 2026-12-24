@@ -104,6 +104,8 @@ def _image_slot(account, now, settings=None):
         if aid in _image_running or not db.claim_schedule_mark(aid, "image", now.strftime("%Y-%m-%d"), now.strftime("%H:%M")):
             return
         _image_running.add(aid)
+    if not account["rules"].get("image") and settings and settings.get("image_prompts"):
+        rule["prompt"] = db.pick_prompt(settings, "image")
     threading.Thread(target=_image_worker, args=(aid, rule), daemon=True).start()
 
 

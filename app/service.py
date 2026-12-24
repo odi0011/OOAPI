@@ -150,7 +150,7 @@ def _emit_chunks(progress: Any, message: str) -> None:
 
 def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str, Any], metrics: dict[str, Any], progress=None) -> dict[str, Any]:
     account_id = secret["id"]
-    prompt = rule.get("prompt") or settings["chat_prompt"]
+    prompt = rule.get("prompt") or db.pick_prompt(settings, "chat")
     model = rule.get("model") or secret["profile"].get("selected_model")
     if model and model.lower().split("/")[-1].startswith("gpt-image-"):
         model = None

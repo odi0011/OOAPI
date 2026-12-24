@@ -596,7 +596,8 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
                 {k: node.get(k) for k in ("id", "region", "port", "note")} for node in settings.get("proxies", [])
             ]
         if can_edit_accounts or (user and auth.has_permission(user, "accounts:execute")):
-            exposed_settings["image_rule"] = settings.get("image_rule")
+            for field in ("image_rule", "chat_prompts", "image_prompts"):
+                exposed_settings[field] = settings.get(field)
         if can_edit_accounts:
             for field in ("risk", "app_risk", "checkin_rule", "test_rule", "checkin_enabled", "test_enabled",
                           "checkin_times", "test_times"):
@@ -1047,7 +1048,7 @@ def _chat_sse(account_id: int, body: ChatBody):
         messages = cleaned or None
     if not messages:
         if not prompt:
-            prompt = secret["rules"].get("test", {}).get("prompt") or db.load_settings()["chat_prompt"]
+            prompt = secret["rules"].get("test", {}).get("prompt") or db.pick_prompt(db.load_settings(), "chat")
         messages = [{"role": "user", "content": prompt}]
     elif not prompt:
         for item in reversed(messages):
