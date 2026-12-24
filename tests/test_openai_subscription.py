@@ -1164,6 +1164,26 @@ class SubscriptionGateway(unittest.TestCase):
         self.assertEqual(done["run"]["status"], "success")
         self.assertEqual(done["chat"]["response"], "pong")
 
+    def test_panel_session_isolation(self):
+        aid = self.client.post("/api/accounts", json={"app":"openai","name":"session-test",
+            "credential":access_token(plan="free",offset=7200)}).json()["account"]["id"]
+        path = f"/api/accounts/{aid}/images/generations"
+        body = {"model":"gpt-image-2","prompt":"test"}
+        with patch.dict(main.app.dependency_overrides, {}, clear=True):
+            invalid = self.client.post(path,json=body)
+            self.assertEqual(invalid.status_code,401)
+            self.assertEqual(invalid.headers.get("X-ODAI-Session"),"invalid")
+            self.client.cookies.set(auth.COOKIE_NAME,auth.create_session(self.admin["id"]))
+            with patch.object(chat,"_official_proxy",return_value="http://localhost:1234"), patch.object(
+                    chat,"ensure_official_credential",side_effect=chat.ChatError("token_revoked",details={"status_code":401})):
+                rejected = self.client.post(path,json=body)
+            self.assertEqual(rejected.status_code,502,rejected.text)
+            self.assertEqual(rejected.headers.get("X-ODAI-Upstream-Status"),"401")
+            self.assertNotIn("X-ODAI-Session",rejected.headers)
+            self.assertIn("token_revoked",rejected.text)
+            self.assertEqual(db.list_runs(aid,10)[0]["details"]["status_code"],401)
+            self.assertTrue(self.client.get("/api/auth/me").json()["authenticated"])
+
     def test_smart_effort(self):
         from app import key_test
         created = self.client.post("/api/accounts", json={"app":"openai","name":"effort","credential":access_token(offset=7200)})

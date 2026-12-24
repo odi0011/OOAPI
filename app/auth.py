@@ -557,7 +557,8 @@ def get_current_user_optional(request: Request) -> dict[str, Any] | None:
 def get_current_user(request: Request) -> dict[str, Any]:
     user = get_current_user_optional(request)
     if not user:
-        raise HTTPException(status_code=401, detail="请先登录")
+        raise HTTPException(status_code=401, detail="请先登录",
+                            headers={"X-ODAI-Session": "invalid", "Cache-Control": "no-store"})
     return user
 
 

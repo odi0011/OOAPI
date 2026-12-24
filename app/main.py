@@ -101,7 +101,17 @@ app.include_router(notices.router)
 async def check_console_origin(request: Request, call_next):
     if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/") and _cross_origin(request):
         return JSONResponse({"detail": "请从当前控制台发起操作"}, status_code=403)
-    return await call_next(request)
+    response = await call_next(request)
+    # Provider credentials are independent of the panel cookie. Keep the original
+    # status in run history and preserve API key / MCP authentication contracts.
+    if (response.status_code == 401 and response.headers.get("X-ODAI-Session") != "invalid"
+            and (request.url.path == "/api/accounts" or request.url.path.startswith(("/api/accounts/", "/api/login/")))):
+        response.status_code = 502
+        response.headers["X-ODAI-Upstream-Status"] = "401"
+        response.headers["Cache-Control"] = "no-store"
+        if "www-authenticate" in response.headers:
+            del response.headers["www-authenticate"]
+    return response
 
 
 class AccountCreate(BaseModel):
