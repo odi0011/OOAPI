@@ -8,6 +8,7 @@ import { GroupIcon } from './GroupIcon';
 import { CLIENT_CATALOG, clientIcon, clients as clientCatalogMap } from './clientIcons';
 import { GitHubActivity } from '@/components/ui/github-activity';
 import { SubscriptionCalendar } from '@/components/ui/subscription-calendar';
+import TokenMilestoneCard from './TokenMilestoneCard';
 import UsageTrend from './UsageTrend';
 import { buildDailyContributions, buildGroupActivity, buildModelActivity, formatTokens } from './logAnalytics';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -193,6 +194,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   const [clientIcons, setClientIcons] = useState({});
   const [overviewLogs, setOverviewLogs] = useState([]);
   const [todayUsage, setTodayUsage] = useState(null);
+  const [milestone, setMilestone] = useState(null);
   const [overviewLoading, setOverviewLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('usage');
 
@@ -224,12 +226,14 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     setOverviewLoading(true);
     try {
       const endpoint = isAdminView ? '/api/admin/logs' : '/api/logs/my';
-      const [ov, today] = await Promise.all([
+      const [ov, today, ms] = await Promise.all([
         api(`${endpoint}?category=usage&limit=300`).catch(() => ({ usage_logs: [] })),
         api(`/api/logs/today?global_view=${isAdminView}`).catch(() => null),
+        isAdminView ? Promise.resolve(null) : api('/api/logs/milestone').catch(() => null),
       ]);
       setOverviewLogs(ov?.usage_logs || []);
       setTodayUsage(today);
+      setMilestone(ms);
     } finally {
       setOverviewLoading(false);
     }
@@ -384,14 +388,18 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
             showMonths months={8}
             accent="#39d353"
           />
-          <div className="logs-widget sub-cal-shell">
-            <SubscriptionCalendar
-              subscriptions={calendarSubscriptions}
-              showNavigation
-              summaryLabel="分组"
-              summaryValue={groupActivity.length}
-            />
-          </div>
+          {isAdminView ? (
+            <div className="logs-widget sub-cal-shell">
+              <SubscriptionCalendar
+                subscriptions={calendarSubscriptions}
+                showNavigation
+                summaryLabel="分组"
+                summaryValue={groupActivity.length}
+              />
+            </div>
+          ) : (
+            <TokenMilestoneCard data={milestone} />
+          )}
           <UsageTrend data={todayUsage} />
         </div>
       )}

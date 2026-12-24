@@ -75,6 +75,11 @@ def log_today_usage(global_view: bool = False, user: dict = Depends(auth.get_cur
     return gateway_db.today_usage_summary(None if global_view else user["id"])
 
 
+@router.get("/api/logs/milestone")
+def log_token_milestone(user: dict = Depends(auth.get_current_user)):
+    return gateway_db.user_token_milestone(user["id"])
+
+
 def _log_filters(request: Request):
     return {k[2:]: v for k,v in request.query_params.items() if k.startswith("f_")}
 

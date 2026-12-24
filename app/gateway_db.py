@@ -1797,6 +1797,72 @@ def today_usage_summary(uid: int | None) -> dict[str, Any]:
     }
 
 
+def user_token_milestone(user_id: int) -> dict[str, Any]:
+    """Compute lifetime token total and privacy-safe user ranking/avatars for a single user."""
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        rows = conn.execute(
+            """
+            SELECT u.id, u.avatar,
+                   COALESCE(SUM(l.prompt_tokens + l.completion_tokens), 0) AS total_tokens,
+                   COUNT(l.id) AS total_requests
+            FROM users u
+            LEFT JOIN gateway_usage_logs l ON l.user_id = u.id
+            WHERE u.enabled = 1
+            GROUP BY u.id
+            ORDER BY total_tokens DESC, u.id ASC
+            """
+        ).fetchall()
+
+    my_tokens = 0
+    my_requests = 0
+    rank = 1
+    total_users = len(rows)
+    others: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows, start=1):
+        uid = int(r["id"])
+        tok = int(r["total_tokens"] or 0)
+        if uid == int(user_id):
+            my_tokens = tok
+            my_requests = int(r["total_requests"] or 0)
+            rank = idx
+        else:
+            others.append({"avatar": str(r["avatar"] or "").strip(), "tokens": tok})
+
+    surpassed = [o for o in others if o["tokens"] < my_tokens]
+    beat_count = len(surpassed)
+    other_count = len(others)
+    if other_count == 0:
+        beat_pct = 100.0 if my_tokens > 0 else 0.0
+    else:
+        beat_pct = round((beat_count / other_count) * 100.0, 1)
+
+    avatars: list[str] = []
+    for o in surpassed:
+        av = o["avatar"]
+        if av and av not in avatars:
+            avatars.append(av)
+        if len(avatars) >= 4:
+            break
+    target_avatars = min(beat_count, 4)
+    if len(avatars) < target_avatars:
+        for fallback in db.DEFAULT_AVATARS:
+            if fallback not in avatars:
+                avatars.append(fallback)
+            if len(avatars) >= target_avatars:
+                break
+
+    return {
+        "total_tokens": my_tokens,
+        "total_requests": my_requests,
+        "rank": rank,
+        "total_users": total_users,
+        "beat_count": beat_count,
+        "beat_pct": beat_pct,
+        "peer_avatars": avatars,
+    }
+
+
 def list_usage_logs(
     *,
     user_id: int | None = None,

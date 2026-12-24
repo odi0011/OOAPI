@@ -277,6 +277,52 @@ class ClientCaptureAndLogsIntegrationTest(unittest.TestCase):
         admin_res = platform_api.log_today_usage(global_view=True, user=self.admin)
         self.assertEqual(admin_res["summary"]["requests"], 1)
 
+    def test_user_token_milestone_aggregates_all_time_and_ranks_users(self):
+        # Register a third user with 0 tokens; viewer gets 5000 tokens across 2 days; admin gets 1000
+        u3 = auth.register_user("cl-third", "secret123", avatar="/static/avatars/lorelei-03.svg")
+        admin_key, _ = gateway_db.create_gateway_key(self.admin["id"], {"group_id": self.gid, "name": "admin-k"})
+        old_id = gateway_db.record_usage(
+            user_id=self.viewer["id"], key_id=self.key["id"], group_id=self.gid, account_id=self.aid,
+            model="deepseek-flash", protocol="openai", endpoint="/v1/chat/completions",
+            prompt_tokens=3000, completion_tokens=500, cost_od=0.05, status_code=200,
+        )
+        gateway_db.record_usage(
+            user_id=self.viewer["id"], key_id=self.key["id"], group_id=self.gid, account_id=self.aid,
+            model="deepseek-flash", protocol="openai", endpoint="/v1/chat/completions",
+            prompt_tokens=1000, completion_tokens=500, cost_od=0.02, status_code=200,
+        )
+        gateway_db.record_usage(
+            user_id=self.admin["id"], key_id=admin_key["id"], group_id=self.gid, account_id=self.aid,
+            model="deepseek-flash", protocol="openai", endpoint="/v1/chat/completions",
+            prompt_tokens=800, completion_tokens=200, cost_od=0.0, status_code=200,
+        )
+        with db.db() as conn:
+            conn.execute("UPDATE gateway_usage_logs SET created_at = '2020-01-01 08:00:00' WHERE id = ?", (old_id,))
+            conn.commit()
+
+        # Viewer beats both admin (1000) and u3 (0) -> 100% of other users
+        m_viewer = platform_api.log_token_milestone(user=self.viewer)
+        self.assertEqual(m_viewer["total_tokens"], 5000)
+        self.assertEqual(m_viewer["total_requests"], 2)
+        self.assertEqual(m_viewer["rank"], 1)
+        self.assertEqual(m_viewer["total_users"], 3)
+        self.assertEqual(m_viewer["beat_count"], 2)
+        self.assertAlmostEqual(m_viewer["beat_pct"], 100.0, places=1)
+        self.assertEqual(len(m_viewer["peer_avatars"]), 2)
+        self.assertIn("/static/avatars/lorelei-03.svg", m_viewer["peer_avatars"])
+
+        # Admin (1000) beats u3 (0) only -> 50%
+        m_admin = platform_api.log_token_milestone(user=self.admin)
+        self.assertEqual(m_admin["total_tokens"], 1000)
+        self.assertEqual(m_admin["beat_count"], 1)
+        self.assertAlmostEqual(m_admin["beat_pct"], 50.0, places=1)
+
+        # u3 (0) beats nobody
+        m_u3 = platform_api.log_token_milestone(user=u3)
+        self.assertEqual(m_u3["total_tokens"], 0)
+        self.assertEqual(m_u3["beat_count"], 0)
+        self.assertEqual(m_u3["peer_avatars"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
