@@ -1251,7 +1251,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE accounts ADD COLUMN rules TEXT NOT NULL DEFAULT '{}'")
         if "pending_by" not in {r["name"] for r in conn.execute("PRAGMA table_info(accounts)")}:
             conn.execute("ALTER TABLE accounts ADD COLUMN pending_by INTEGER")
-        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_pending_account ON accounts(pending_by) WHERE pending_by IS NOT NULL")
+        from . import sharing
+        sharing.init(conn)
         user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
         if "content_audit" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN content_audit TEXT NOT NULL DEFAULT 'off'")
@@ -1516,7 +1517,7 @@ def review_log(conn, actor, action, aid, name, app, owner):
     from . import history
     frozen = history.audit(conn, actor["id"], "account", aid)
     frozen["target_name"] = name
-    label = {"submit":"提交", "approve":"通过", "reject":"驳回"}[action]
+    label = {"submit":"提交", "approve":"通过", "reject":"驳回"}.get(action,action)
     conn.execute("""INSERT INTO audit_logs(user_id,username,category,action,target_type,target_id,
         summary,details_json,ip,created_at,archive_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
         (actor["id"],actor["username"],"mutate","account."+action,"account",str(aid),
@@ -1531,6 +1532,8 @@ def review_account(aid, actor, approve):
         row = conn.execute("SELECT * FROM accounts WHERE id=? AND pending_by IS NOT NULL",(aid,)).fetchone()
         if not row:
             return False
+        from . import sharing
+        sharing.decision(conn,row,approve)
         review_log(conn,actor,"approve" if approve else "reject",aid,row["name"],row["app"],row["pending_by"])
         conn.execute("UPDATE accounts SET pending_by=NULL WHERE id=?" if approve else "DELETE FROM accounts WHERE id=?", (aid,))
         return True
@@ -1555,6 +1558,8 @@ def create_account(
                 int(app != OPENAI_APP), 1,
             ),
         )
+        from . import sharing
+        sharing.admit(conn,cur.lastrowid,app,credential,profile,applicant)
         if applicant:
             review_log(conn,applicant,"submit",cur.lastrowid,name,app,applicant["id"])
         return int(cur.lastrowid)
@@ -1599,6 +1604,8 @@ def update_account(
             row = conn.execute("SELECT app, profile FROM accounts WHERE id=?", (account_id,)).fetchone()
             if not row:
                 return
+            from . import sharing
+            sharing.index_identity(conn,account_id,row["app"],credential,profile or json.loads(row["profile"]))
             fields.append("credential = ?")
             values.append(_stored_credentials(row["app"], credential))
             if profile is None and row["app"] == OPENAI_APP:
@@ -1713,14 +1720,14 @@ def account_ids_for_kind(kind: str) -> list[int]:
     column = "enabled_checkin" if kind == "checkin" else "enabled_test"
     with db() as conn:
         rows = conn.execute(
-            f"SELECT id FROM accounts WHERE pending_by IS NULL AND {column} = 1 ORDER BY id ASC"
+            f"SELECT id FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped OR paused) AND {column} = 1 ORDER BY id ASC"
         ).fetchall()
         return [int(row["id"]) for row in rows]
 
 
 def scheduling_accounts() -> list[dict[str, Any]]:
     with db() as conn:
-        rows = conn.execute("SELECT id, app, credential, profile, enabled_test, enabled_checkin, rules FROM accounts WHERE pending_by IS NULL ORDER BY id")
+        rows = conn.execute("SELECT id, app, credential, profile, enabled_test, enabled_checkin, rules FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped OR paused) ORDER BY id")
         out = []
         for row in rows:
             item = dict(row)
@@ -1746,7 +1753,7 @@ def recent_runs(account_ids: list[int], limit: int = 60) -> dict[int, list[dict[
 
 def all_account_ids() -> list[int]:
     with db() as conn:
-        rows = conn.execute("SELECT id FROM accounts WHERE pending_by IS NULL ORDER BY id ASC").fetchall()
+        rows = conn.execute("SELECT id FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped OR paused) ORDER BY id ASC").fetchall()
         return [int(row["id"]) for row in rows]
 
 

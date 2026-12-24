@@ -550,6 +550,14 @@ def _mask_account(account, user):
 
 def _overview(user: dict[str, Any] | None = None, request: Request | None = None) -> dict[str, Any]:
     accounts = db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"), applicant=user and user["id"])
+    with db.db() as c:
+        hosts={h["aid"]:h for h in c.execute("SELECT * FROM hosting")}
+    for a in accounts:
+        h=hosts.get(a["id"])
+        a["shared"]=bool(h and h["shared"])
+        a["host_stopped"]=bool(h and (h["stopped"] or h["paused"]))
+    if not user or user["role"]!="superadmin":
+        accounts=[a for a in accounts if not a["host_stopped"] and not a["pending"]]
     settings = db.load_settings()
     today = db.today_str()
     usage_today = gateway_db.account_usage_today(today)
@@ -1188,12 +1196,23 @@ async def _submission_user(request: Request, user=Depends(auth.require_permissio
         if not session or session.get("owner") != user["id"]:
             raise HTTPException(404, "登录会话不存在")
     viewer = user["role"] != "superadmin"
-    if viewer and not owner:
-        def pending():
-            with db.db() as conn:
-                return conn.execute("SELECT 1 FROM accounts WHERE pending_by=?", (user["id"],)).fetchone()
-        if await asyncio.to_thread(pending):
-            raise HTTPException(409, "已有待审核的账户")
+    if viewer:
+        gid=request.headers.get("x-hosting-group","")
+        if gid and not gid.isdecimal():
+            raise HTTPException(422,"分组无效")
+        try:
+            percent=int(request.headers.get("x-hosting-percent","100"))
+            total=float(request.headers.get("x-hosting-total","0"))
+            if not 0<=percent<=100 or not 0<=total<=1e15:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(422,"共享限额无效")
+        user=dict(user,requested=int(gid) if gid else None,percent=percent,total=total)
+        if not owner:
+            if request.headers.get("x-hosting-consent")!="1":
+                raise HTTPException(403,"请先确认托管授权")
+            with db.db() as c:
+                sharing.validate(c,user["id"],(await request.json()).get("app"),user["requested"])
     token = login.applicant.set(user if viewer else None)
     scope = login.login_owner.set(user["id"])
     try:
@@ -1771,6 +1790,8 @@ def api_login_start(
             raise _input_error("所选代理不存在，请先在「设置 → 代理设置」中添加", "proxy_id")
         account_id = body.account_id
         if account_id is not None:
+            if _user["role"]!="superadmin":
+                raise HTTPException(403,"托管申请不能覆盖已有账户")
             existing = db.get_account_secret(account_id)
             if (not existing or existing["app"] != db.OPENAI_APP
                     or existing.get("credential", {}).get("auth_mode") != "chatgpt_oauth"):
@@ -2583,7 +2604,9 @@ def index() -> FileResponse:
     )
 
 
-SPA_ROUTES = frozenset({
+from . import sharing
+app.include_router(sharing.router)
+SPA_ROUTES = frozenset({"/hosting","/admin/accounts",
     "/accounts",
     "/profile",
     "/keys",

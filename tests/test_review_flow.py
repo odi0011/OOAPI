@@ -14,7 +14,12 @@ class ReviewFlow(unittest.TestCase):
             platform_db.ensure_tables()
             user = dict(id=42, username='viewer',role='viewer',permissions=['accounts:read'])
             client = TestClient(main.app)
-            with patch.dict(main.app.dependency_overrides,{auth.get_current_user:lambda:user}), patch.object(main.providers,'parse_credential',return_value=({},{})):
+            from app import sharing
+            with db.db() as c:
+                c.execute("INSERT INTO users(id,username,password_hash,created_at,updated_at) VALUES(?, 'fixture','x','','')",(42,))
+            sharing.save(dict(apps=['workbuddy', 'workbuddy_ai']),dict(role="superadmin"))
+            client.headers["x-hosting-consent"]="1"
+            with patch.dict(main.app.dependency_overrides,{auth.get_current_user:lambda:user}), patch.object(main.providers,'parse_credential',side_effect=[({},{'uid':'a'}),({},{'uid':'a'}),({},{'uid':'b'})]):
                 payload = dict(app='workbuddy',name='review',credential='dummy')
                 self.assertEqual(client.post('/api/accounts',json=dict(payload,app='workbuddy_ai')).status_code,400)
                 res = client.post('/api/accounts',json=payload)
@@ -25,7 +30,7 @@ class ReviewFlow(unittest.TestCase):
                 self.assertFalse(db.list_accounts(applicant=43))
                 self.assertFalse(db.scheduling_accounts())
                 self.assertEqual(len(db.list_accounts(applicant=42)),1)
-                self.assertEqual(client.post('/api/accounts',json=payload).status_code,409)
+                self.assertEqual(client.post('/api/accounts',json=dict(payload,name='duplicate')).status_code,409)
                 url=f'/api/accounts/{aid}/approve'
                 self.assertEqual(client.post(url).status_code,403)
                 user['role']='superadmin'

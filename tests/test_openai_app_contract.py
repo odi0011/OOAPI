@@ -166,6 +166,11 @@ class OfficialAccountAPI(unittest.TestCase):
 
     def test_viewer_can_submit_official_key_for_review_like_other_apps(self):
         self.user.update(role="viewer", permissions=["accounts:read"])
+        from app import sharing
+        with db.db() as c:
+            c.execute("INSERT INTO users(id,username,password_hash,created_at,updated_at) VALUES(?, 'fixture','x','','')",(10,))
+        sharing.save(dict(apps=['openai']),dict(role="superadmin"))
+        self.secure.headers["x-hosting-consent"]="1"
         result = self.create()
         self.assertEqual(result.status_code, 200, result.text)
         self.assertNotIn(KEY_A, result.text)

@@ -306,6 +306,7 @@ class SubscriptionAPI(unittest.TestCase):
         self.assertFalse(account["profile"]["has_refresh_token"])
         self.assertEqual(db.get_account_secret(account["id"])["credential"]["access_token"], at)
 
+        db.delete_account(account["id"])
         auth_json = {
             "OPENAI_API_KEY": None,
             "last_refresh": "2026-12-22T00:00:00Z",
@@ -325,6 +326,7 @@ class SubscriptionAPI(unittest.TestCase):
         self.assertEqual(secret["refresh_token"], "rt_json_secret")
         self.assertEqual(db.get_account(aid)["profile"]["email"], "json@example.invalid")
 
+        db.delete_account(aid)
         exported = {"accounts": [{
             "platform": "openai", "type": "oauth",
             "credentials": {
@@ -377,7 +379,7 @@ class SubscriptionAPI(unittest.TestCase):
 
         self.assertEqual(self.secure.post("/api/accounts", json={
             "app": "openai", "name": "plain", "credential": access_token(),
-        }, headers={}).status_code, 200)
+        }, headers={}).status_code, 409)
         self.assertEqual(self.plain.post("/api/accounts", json={
             "app": "openai", "name": "plain-http", "credential": access_token(),
         }).status_code, 403)

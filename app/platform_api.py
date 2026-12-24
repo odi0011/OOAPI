@@ -306,6 +306,10 @@ def api_save_account_billing(
     admin: dict[str, Any] = Depends(_require_superadmin),
 ) -> dict[str, Any]:
     try:
+        from . import db as store
+        with store.db() as conn:
+            if conn.execute("SELECT 1 FROM hosting WHERE aid=? AND shared=1",(account_id,)).fetchone():
+                raise HTTPException(409,"托管账户按手续费结算")
         saved = platform_db.save_account_billing(account_id, body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None

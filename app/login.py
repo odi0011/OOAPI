@@ -239,7 +239,7 @@ def _store_account(
     try:
         account_id = db.create_account(app, name, credential, profile, applicant=applicant.get())
     except sqlite3.IntegrityError:
-        raise LoginError("已有待审核申请或账户重名",status_code=409) from None
+        raise LoginError("账户重名",status_code=409) from None
     return db.get_account(account_id), True
 
 
