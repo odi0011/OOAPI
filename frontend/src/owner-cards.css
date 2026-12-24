@@ -33,3 +33,14 @@
 .oc-page .oc-host{position:relative}
 @media(min-width:1420px){.oc-top .oc-toolbar{position:absolute;right:0;top:-39px}.oc-top .oc-filters{max-width:calc(100% - 195px)}}
 @media(max-width:680px){.oc-page .oc-filters .ant-space-item:first-child{width:100%}.oc-page .ant-card-head-title{font-size:12px}.oc-page .ant-card-extra{font-size:11px}}
+
+.oc-strip{scroll-snap-type:none;overscroll-behavior-x:contain}
+.oc-strip .oc-item{flex-basis:clamp(335px,23%,370px);cursor:pointer}
+.oc-strip .oc-stats.daily-usage{justify-content:flex-start;gap:10px;white-space:nowrap;font-size:11.5px}
+.oc-money{font-weight:600;color:#087d74;overflow:hidden;text-overflow:ellipsis}
+.oc-top .oc-host{min-width:0}
+.oc-top .oc-item:focus-within{outline:2px solid #4367fa;outline-offset:-2px}
+.oc-admin .oc-filters{margin-bottom:12px}
+.oc-admin .log-identity+.log-identity{margin-top:6px}
+
+.oc-filters .ant-select-selection-item .ant-space{display:flex;align-items:center}.oc-filters .ant-space-item{min-width:0}.oc-strip .oc-stats.oc-stats{gap:7px;justify-content:flex-start}.oc-strip .oc-money{font-size:11px}

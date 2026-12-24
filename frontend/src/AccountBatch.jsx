@@ -1,3 +1,4 @@
+import {GroupIcon} from './GroupIcon'
 import React,{useState} from 'react'
 import {App,Button,Flex,Form,Input,InputNumber,Modal,Select,Switch,Typography} from 'antd'
 import TaskRule,{systemRule} from './TaskRule'
@@ -52,7 +53,7 @@ export default function AccountBatch({ids,accounts,settings,catalogs,config,onCl
           onChange={v=>{M(v);form.resetFields(['groups'])}}/>}
       </Flex>
       {kind==='groups'&&<Form.Item label="目标分组" name="groups" rules={[{required:true,message:'请选择分组'}]}>
-        <Select mode="multiple" optionFilterProp="label" options={groups.map(g=>({value:g.id,label:g.name}))}/>
+        <Select mode="multiple" optionFilterProp="keywords" options={groups.map(g=>({value:g.id,keywords:g.name,label:<span><GroupIcon apps={g.apps||[]} size={20}/> {g.name}</span>}))}/>
       </Form.Item>}
       {kind==='proxy'&&<Form.Item label="切换至" name="proxy" rules={[{required:true,message:'请选择代理节点'}]}>
         <Select showSearch optionFilterProp="label" options={(settings.proxies||[]).filter(p=>p.enabled!==false).map(p=>({value:p.id,label:[p.name,p.region,p.port].filter(Boolean).join(' · ')||p.id}))}/>

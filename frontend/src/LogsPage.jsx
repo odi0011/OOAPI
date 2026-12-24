@@ -1,3 +1,4 @@
+import {LogGroup} from './UsageCells'
 import LogDetail, { NativeModel } from './LogDetail';
 import LoadingIcon from './LoadingIcon';
 import {Tokens,Timing} from './UsageCells';
@@ -268,23 +269,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       <div className="log-pair"><b title={r.model}>{r.model || '—'}</b>
         {r.native_model ? !sameOpenAIModel && <NativeModel row={r} showRate={showSensitive}/> : <small title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}>{pathFor(r)}</small>}</div></div>;
   };
-  const group = r => {
-    const sub = showSensitive
-      ? (r.account_name || (r.account_id != null ? `#${r.account_id}` : '—'))
-      : (r.account_id != null ? `#${r.account_id}` : null);
-    const subTitle = showSensitive
-      ? [r.account_name, r.account_id != null && `#${r.account_id}`].filter(Boolean).join(' · ')
-      : (r.account_id != null ? `账户 #${r.account_id}` : undefined);
-    return <div className="log-identity">
-      {!!r.group_apps?.length && <GroupIcon size={25} apps={r.group_apps}/>}
-      <div className="log-pair">
-        <b title={r.group_name}>{r.group_name || '历史未留存'}</b>
-        {(sub || r.group_factor!=null) && <small className="log-group-meta" title={subTitle}>
-          <GroupFactor value={r.group_factor}/><span className="log-account-id">{sub}</span>
-        </small>}
-      </div>
-    </div>;
-  };
+  const group=r=><LogGroup row={r} showSensitive={showSensitive}/>
   const key = r => <div className="log-pair"><b title={r.backfilled ? '旧记录，按迁移时可查信息补录' : r.key_name}>{r.key_name || '历史未留存'}</b>
     <small title={r.key_prefix} className="log-prefix">{r.key_prefix || '—'}</small></div>;
   const fee = r => {

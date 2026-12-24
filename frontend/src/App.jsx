@@ -250,7 +250,7 @@ function hasPermission(user, perm) {
   return Array.isArray(user.permissions) && user.permissions.includes(perm);
 }
 
-function useDashboard(enabled, active) {
+function useDashboard(enabled, active, scope) {
   const [data, setData] = useState(null);
   const [status, setStatus] = useState(null);
   const [error, setError] = useState('');
@@ -267,7 +267,7 @@ function useDashboard(enabled, active) {
     if (manual) setRefreshing(true);
     const timeout = setTimeout(() => controller.abort(), 15000);
     const [overview, history] = await Promise.allSettled([
-      api('/api/overview', { signal }), api('/api/status', { signal }),
+      api('/api/overview'+(scope===null?'':'?subset='+scope), { signal }), scope===null?api('/api/status', { signal }):Promise.resolve({accounts:[]}),
     ]);
     clearTimeout(timeout);
     if (controller !== current.current) return;
@@ -278,7 +278,7 @@ function useDashboard(enabled, active) {
     if (overview.status === 'fulfilled') setData(overview.value);
     if (history.status === 'fulfilled') setStatus(history.value);
     setError(reason?.name === 'AbortError' ? '请求超时' : reason?.message || '');
-  }, [enabled]);
+  }, [enabled,scope]);
 
   useEffect(() => {
     if (!enabled) {
@@ -384,7 +384,8 @@ export default function ODAIApp() {
     ? { ...prev, user: { ...prev.user, balance_od: bal } } : prev), []);
   const walletLive = useWalletLive(user?.id, updateBalance, handleUnauthorized);
   const dashboardActive = ['accounts','hosting','admin-accounts', 'admin-settings', 'admin-groups'].includes(activePage);
-  const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead), dashboardActive);
+  const [subset,setSubset]=useState('')
+  const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead), dashboardActive,activePage==='admin-accounts'?subset:null);
   const canCreate = canRead;
   const [group, setGroup] = useState('all');
   const [filter, setFilter] = useState('all');
@@ -760,7 +761,7 @@ export default function ODAIApp() {
               onLogout={logout}
             />
           )}
-          {data&&canRead&&(activePage==='hosting'||activePage==='admin-accounts'&&isSuperadmin)&&<Hosting settings={data.settings} catalogs={catalogs} key={activePage} manage={activePage==='admin-accounts'} {...{apps,accounts,add,openAccount,refresh,run}}/>}
+          {data&&canRead&&(activePage==='hosting'||activePage==='admin-accounts'&&isSuperadmin)&&<Hosting setSubset={setSubset} settings={data.settings} catalogs={catalogs} key={activePage} manage={activePage==='admin-accounts'} {...{apps,accounts,add,openAccount,refresh,run}}/>}
           {activePage === 'keys' && canManageKeys && <KeysPage icons={data?.settings?.model_icons} isSuperadmin={isSuperadmin} />}
           {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
           {activePage === 'redeem' && <RedeemPage onBalanceChanged={updateBalance} />}

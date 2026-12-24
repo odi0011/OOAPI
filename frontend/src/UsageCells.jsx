@@ -1,3 +1,4 @@
+import {GroupIcon,GroupFactor} from './GroupIcon'
 import { ArrowDownOutlined, ArrowUpOutlined } from '@ant-design/icons';
 import { Database } from 'lucide-react';
 import CacheRing from './CacheRing';
@@ -42,3 +43,21 @@ export function Timing({row:r}) {
     <span>输出</span><b>{rate == null ? '—' : rate.toFixed(1)+' tok/s'}</b>
   </div>;
 }
+
+export function LogGroup({row:r,showSensitive}) {
+    const sub = showSensitive
+      ? (r.account_name || (r.account_id != null ? `#${r.account_id}` : '—'))
+      : (r.account_id != null ? `#${r.account_id}` : null);
+    const subTitle = showSensitive
+      ? [r.account_name, r.account_id != null && `#${r.account_id}`].filter(Boolean).join(' · ')
+      : (r.account_id != null ? `账户 #${r.account_id}` : undefined);
+    return <div className="log-identity">
+      {!!r.group_apps?.length && <GroupIcon size={25} apps={r.group_apps}/>}
+      <div className="log-pair">
+        <b title={r.group_name}>{r.group_name || '历史未留存'}</b>
+        {(sub || r.group_factor!=null) && <small className="log-group-meta" title={subTitle}>
+          <GroupFactor value={r.group_factor}/><span className="log-account-id">{sub}</span>
+        </small>}
+      </div>
+    </div>;
+  };
