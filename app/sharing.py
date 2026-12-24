@@ -258,6 +258,11 @@ def config(user=Depends(read)):
         privileged=user["role"]=="superadmin"
         groups=[dict(r) for r in c.execute("SELECT id,name FROM account_groups WHERE enabled=1") if privileged or r["id"] in cfg["groups"]]
         disabled=[dict(r) for r in c.execute("SELECT id,name FROM account_groups WHERE enabled=0")] if privileged else []
+        icons={}
+        for gid,app in c.execute("SELECT m.group_id,a.app FROM account_group_members m JOIN accounts a ON a.id=m.account_id WHERE m.enabled=1 ORDER BY m.priority DESC,m.weight DESC,a.id"):
+            icons.setdefault(gid,{})[app]=history.app_info(app)
+        for g in groups+disabled:
+            g["apps"]=list(icons.get(g["id"],{}).values())
         return dict(cfg,disabled=disabled,choices=groups,available=list(providers.APPS) if privileged else cfg["apps"])
 
 
@@ -276,31 +281,56 @@ def save(body:dict,user=Depends(read)):
 
 
 @router.get("")
-def overview(manage:bool=False,page:int=1,user=Depends(read),account:int=0):
+def overview(manage:bool=False,page:int=1,user=Depends(read),account:int=0,q:str="",app:str="",origin:str="",group:str="",status:str=""):
     uid=user["id"]
     if manage:
         admin(user)
     with db.db() as c:
         own=c.execute("SELECT allowed FROM hosting_self WHERE uid=?",(uid,)).fetchone()
+        source=""" FROM hosting h JOIN accounts a ON a.id=h.aid LEFT JOIN users u ON u.id=h.owner
+           LEFT JOIN account_groups g ON g.id=h.requested """
+        conditions=["1"] if manage else ["h.owner=? AND (h.shared=1 OR ?)"]
+        args=[] if manage else [uid,user["role"]=="superadmin"]
+        if manage:
+            if app:
+                conditions.append("a.app=?")
+                args.append(app)
+            if origin:
+                conditions.append("h.shared=?")
+                args.append(int(origin=="托管"))
+            if q.strip():
+                conditions.append("instr(lower(a.name||' '||a.id||' '||coalesce(u.username,'')),lower(?))>0")
+                args.append(q.strip())
+            if group:
+                conditions.append("EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND t.name=?)")
+                args.append(group)
+            if status:
+                conditions.append("""CASE WHEN a.pending_by IS NOT NULL THEN '待审核' WHEN h.stopped THEN '管理停用'
+                 WHEN h.paused THEN '已暂停' WHEN (SELECT sum(status='failed') FROM (SELECT status FROM runs WHERE account_id=a.id AND kind='chat' AND status IN ('success','already','failed') ORDER BY id DESC LIMIT 4))=4 THEN '探测恢复中'
+                 WHEN EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND m.enabled AND t.enabled) THEN '已启用' ELSE '未分配' END=?""")
+                args.append(status)
+        source+=" WHERE "+" AND ".join(conditions)
+        if manage:
+            total=c.execute("SELECT count(*)"+source,args).fetchone()[0]
         accounts=[dict(r) for r in c.execute("""SELECT h.*,a.app,a.name,a.pending_by,a.created_at,u.username,u.avatar,g.name requested_name,
-           (SELECT coalesce(round(sum(income),8),0) FROM hosting_requests x WHERE x.aid=h.aid AND x.owner=h.owner) earned
-           FROM hosting h JOIN accounts a ON a.id=h.aid LEFT JOIN users u ON u.id=h.owner
-           LEFT JOIN account_groups g ON g.id=h.requested WHERE ? OR (h.owner=? AND (h.shared=1 OR ?))
-           ORDER BY a.pending_by IS NULL,a.id DESC""",(manage,uid,user["role"]=="superadmin"))]
+           (SELECT coalesce(round(sum(income),8),0) FROM hosting_requests x WHERE x.aid=h.aid AND x.owner=h.owner) earned"""
+           +source+" ORDER BY a.id DESC"+(" LIMIT 25 OFFSET ?" if manage else ""),args+([max(0,page-1)*25] if manage else []))]
         visible={a["aid"]:a for a in accounts}
         for a in accounts:
             a.update(groups=[],calls=0,tokens=0,cached=0,revenue=0,commission=0,
                      suspended=db.dispatch_paused(c,a["aid"]))
             last=c.execute("SELECT status,created_at FROM runs WHERE account_id=? AND kind='chat' ORDER BY id DESC LIMIT 1",(a["aid"],)).fetchone()
             a["test"]=dict(last) if last else None
+        c.execute("CREATE TEMP TABLE host_page(id INTEGER PRIMARY KEY)")
+        c.executemany("INSERT INTO host_page VALUES(?)",[(i,) for i in visible])
         for aid,name,enabled in c.execute("""SELECT m.account_id,g.name,g.enabled AND m.enabled
-                FROM account_group_members m JOIN account_groups g ON g.id=m.group_id ORDER BY g.name"""):
+                FROM account_group_members m JOIN account_groups g ON g.id=m.group_id WHERE m.account_id IN host_page ORDER BY g.name"""):
             if aid in visible:
                 visible[aid]["groups"].append(name if enabled else name+"（停用）")
         badges={}
         for gid,name,visibility,factor,app in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
                 FROM account_groups g JOIN account_group_members m ON m.group_id=g.id
-                JOIN accounts a ON a.id=m.account_id WHERE m.enabled=1 ORDER BY m.priority DESC,m.weight DESC,a.id"""):
+                JOIN accounts a ON a.id=m.account_id WHERE m.enabled=1 AND g.id IN (SELECT group_id FROM account_group_members WHERE account_id IN host_page) ORDER BY m.priority DESC,m.weight DESC,a.id"""):
             badge=badges.setdefault(name,dict(visibility=visibility,factor=factor,apps={}))
             badge["apps"][app]=history.app_info(app)
         for a in accounts:
@@ -309,16 +339,16 @@ def overview(manage:bool=False,page:int=1,user=Depends(read),account:int=0):
                 b=badges.get(label.removesuffix("（停用）"))
                 if b:
                     a["badges"][label]=dict(b,apps=list(b["apps"].values()))
-        for r in c.execute("""SELECT account_id,count(*) calls,sum(prompt_tokens+completion_tokens) tokens,sum(prompt_tokens) inputs,
+        for r in c.execute("""SELECT account_id,count(*) calls,sum(prompt_tokens+completion_tokens) tokens,sum(prompt_tokens) inputs,sum(cache_write_tokens) writes,
                 sum(cache_read_tokens) cached,round(sum(cost_od),8) revenue,round(sum(profit_od),8) commission
-                FROM gateway_usage_logs WHERE created_at>=? GROUP BY account_id""",(db.today_str(),)):
+                FROM gateway_usage_logs WHERE created_at>=? AND account_id IN host_page GROUP BY account_id""",(db.today_str(),)):
             if r[0] in visible:
                 visible[r[0]].update(dict(r))
         if user["role"]!="superadmin":
             for a in accounts:
                 a.pop("commission",None)
         if manage:
-            return dict(accounts=accounts,admin=True)
+            return dict(accounts=accounts,admin=True,totalRows=total)
         if user["role"]=="superadmin":
             source=""" FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id WHERE p.owner=? AND (?=0 OR p.aid=?)"""
             count,total=c.execute("SELECT count(*),coalesce(round(sum(cost_od),8),0)"+source,(uid,account,account)).fetchone()

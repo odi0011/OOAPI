@@ -549,9 +549,14 @@ def _mask_account(account, user):
 
 
 def _overview(user: dict[str, Any] | None = None, request: Request | None = None) -> dict[str, Any]:
-    accounts = db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"), applicant=user and user["id"])
+    subset=request.query_params.get("subset") if request and user and user["role"]=="superadmin" else None
+    if subset is not None:
+        ids=[int(i) for i in subset.split(",") if i.isdecimal() and len(i)<18][:25]
+        accounts=[a for i in ids if (a:=db.get_account(i))]
+    else:
+        accounts=db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"),applicant=user and user["id"])
     with db.db() as c:
-        hosts={h["aid"]:h for h in c.execute("SELECT * FROM hosting")}
+        hosts={h["aid"]:h for h in c.execute("SELECT * FROM hosting"+(" WHERE aid IN ("+",".join("?" for _ in ids)+")" if subset is not None else ""),ids if subset is not None else [])}
     for a in accounts:
         h=hosts.get(a["id"])
         a["shared"]=bool(h and h["shared"])
