@@ -276,7 +276,7 @@ def save(body:dict,user=Depends(read)):
 
 
 @router.get("")
-def overview(manage:bool=False,page:int=1,user=Depends(read)):
+def overview(manage:bool=False,page:int=1,user=Depends(read),account:int=0):
     uid=user["id"]
     if manage:
         admin(user)
@@ -297,7 +297,19 @@ def overview(manage:bool=False,page:int=1,user=Depends(read)):
                 FROM account_group_members m JOIN account_groups g ON g.id=m.group_id ORDER BY g.name"""):
             if aid in visible:
                 visible[aid]["groups"].append(name if enabled else name+"（停用）")
-        for r in c.execute("""SELECT account_id,count(*) calls,sum(prompt_tokens+completion_tokens) tokens,
+        badges={}
+        for gid,name,visibility,factor,app in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
+                FROM account_groups g JOIN account_group_members m ON m.group_id=g.id
+                JOIN accounts a ON a.id=m.account_id WHERE m.enabled=1 ORDER BY m.priority DESC,m.weight DESC,a.id"""):
+            badge=badges.setdefault(name,dict(visibility=visibility,factor=factor,apps={}))
+            badge["apps"][app]=history.app_info(app)
+        for a in accounts:
+            a["badges"]={}
+            for label in a["groups"]:
+                b=badges.get(label.removesuffix("（停用）"))
+                if b:
+                    a["badges"][label]=dict(b,apps=list(b["apps"].values()))
+        for r in c.execute("""SELECT account_id,count(*) calls,sum(prompt_tokens+completion_tokens) tokens,sum(prompt_tokens) inputs,
                 sum(cache_read_tokens) cached,round(sum(cost_od),8) revenue,round(sum(profit_od),8) commission
                 FROM gateway_usage_logs WHERE created_at>=? GROUP BY account_id""",(db.today_str(),)):
             if r[0] in visible:
@@ -308,26 +320,32 @@ def overview(manage:bool=False,page:int=1,user=Depends(read)):
         if manage:
             return dict(accounts=accounts,admin=True)
         if user["role"]=="superadmin":
-            source=""" FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id WHERE p.owner=?"""
-            count,total=c.execute("SELECT count(*),coalesce(round(sum(cost_od),8),0)"+source,(uid,)).fetchone()
+            source=""" FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id WHERE p.owner=? AND (?=0 OR p.aid=?)"""
+            count,total=c.execute("SELECT count(*),coalesce(round(sum(cost_od),8),0)"+source,(uid,account,account)).fetchone()
             logs=[]
             for r in c.execute("""SELECT l.id log_id,account_id aid,l.created_at,cost_od charge,model,native_model,
-                    prompt_tokens,completion_tokens,status_code,latency_ms,cache_read_tokens,archive_json,
+                    prompt_tokens,completion_tokens,status_code,latency_ms,cache_read_tokens,cache_write_tokens,ttft_ms,protocol,native_app,archive_json,json_extract(price_snapshot,'$.factor') factor,
                     CASE WHEN json_extract(price_snapshot,'$.meter.known')=1 THEN profit_od END profit"""
-                    +source+" ORDER BY l.id DESC LIMIT 25 OFFSET ?",(uid,max(0,page-1)*25)):
+                    +source+" ORDER BY l.id DESC LIMIT 25 OFFSET ?",(uid,account,account,max(0,page-1)*25)):
                 item=dict(r)
                 archive=json.loads(item.pop("archive_json") or "{}")
-                item.update({k:archive.get(k) for k in ("username","avatar","group_name","account_name")})
+                item.update({k:archive.get(k) for k in ("username","avatar","group_name","account_name","native_icon","group_apps","group_visibility","group_factor","model_icons","native_multiplier")})
+                item["group_factor"]=item.pop("factor") or item.get("group_factor")
                 logs.append(item)
             return dict(accounts=accounts,admin=True,logs=logs,count=count,total=total,decisions=[])
-        count,total=c.execute("SELECT count(*),coalesce(round(sum(income),8),0) FROM hosting_requests WHERE owner=? AND log_id IS NOT NULL",(uid,)).fetchone()
+        count,total=c.execute("SELECT count(*),coalesce(round(sum(income),8),0) FROM hosting_requests WHERE owner=? AND log_id IS NOT NULL AND (?=0 OR aid=?)",(uid,account,account)).fetchone()
         logs=[]
         for r in c.execute("""SELECT x.log_id,x.aid,x.created_at,x.charge,x.commission,x.income,x.detail,l.model,l.native_model,
-            l.prompt_tokens,l.completion_tokens,l.status_code,l.latency_ms,l.cache_read_tokens
-            FROM hosting_requests x LEFT JOIN gateway_usage_logs l ON l.id=x.log_id WHERE x.owner=? AND x.log_id IS NOT NULL
-            ORDER BY x.log_id DESC LIMIT 25 OFFSET ?""",(uid,max(0,page-1)*25)):
+            l.prompt_tokens,l.completion_tokens,l.status_code,l.latency_ms,l.cache_read_tokens,l.ttft_ms,l.cache_write_tokens,l.protocol,l.native_app,
+            l.archive_json,json_extract(l.price_snapshot,'$.factor') factor
+            FROM hosting_requests x LEFT JOIN gateway_usage_logs l ON l.id=x.log_id WHERE x.owner=? AND x.log_id IS NOT NULL AND (?=0 OR x.aid=?)
+            ORDER BY x.log_id DESC LIMIT 25 OFFSET ?""",(uid,account,account,max(0,page-1)*25)):
             item=dict(r)
             item.update(json.loads(item.pop("detail")))
+            snapshot=json.loads(item.pop("archive_json") or "{}")
+            for name in ("group_apps","group_visibility","model_icons","group_factor"):
+                item[name]=snapshot.get(name)
+            item["group_factor"]=item.pop("factor") or item.get("group_factor")
             logs.append(item)
         decisions=[dict(r) for r in c.execute("SELECT * FROM hosting_decisions WHERE uid=? ORDER BY rowid DESC LIMIT 10",(uid,))]
         return dict(accounts=accounts,own=bool(own and own[0]),logs=logs,count=count,total=total,decisions=decisions)
