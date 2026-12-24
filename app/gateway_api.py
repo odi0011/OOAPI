@@ -17,6 +17,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import usage as usage_meter, openai_provider, dot_bridge
+from .gateway_errors import public_error
 from . import client_detect, native_stream, trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
 
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
@@ -55,6 +56,12 @@ def _app_wide_terminal(exc: Exception) -> bool:
         "policy_denied", "invalid_tools",
         "unsupported_request", "unsupported_options",
     )
+
+
+def _public_response(protocol, status, code="", headers=None):
+    status, code, message = public_error(status, code)
+    return JSONResponse(proto.format_protocol_error(protocol, message, status_code=status, code=code),
+                        status_code=status, headers=headers)
 
 
 def _retry_headers(error: Exception) -> dict[str, str]:
@@ -1086,8 +1093,7 @@ async def _execute_nonstream(
                 last_route.update(prompt_tokens=0, completion_tokens=0)
                 key_info["_route"]["steps"].append(_rejection_step(aid, last_err, model=native.model))
                 break
-            return JSONResponse(proto.format_protocol_error(req.protocol, str(exc), status_code=exc.status_code),
-                                status_code=exc.status_code)
+            return _public_response(req.protocol, exc.status_code)
         except (router.GatewayError, httpx.HTTPError) as exc:
             last_err = exc
             last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
@@ -1142,8 +1148,7 @@ async def _execute_nonstream(
     )
     code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
     headers = _retry_headers(last_err) if last_err is not None else {}
-    return JSONResponse(proto.format_protocol_error(req.protocol, msg, status_code=status, code=code),
-                        status_code=status, headers=headers)
+    return _public_response(req.protocol, status, headers=headers)
 
 
 def _settle_stream(
@@ -1226,11 +1231,11 @@ async def _execute_stream(
     req_id = proto.new_req_id()
 
     def _sse_err(err_msg: str, status_code: int, code: str = "gateway_error") -> str:
-        metering_failure = code in ("official_usage_unavailable", "official_budget_mismatch")
+        status_code, code, err_msg = public_error(status_code)
         if req.protocol == "openai_responses":
-            return proto.response_failure(req_id, req.model, err_msg, code=code if metering_failure else "server_error")
+            return proto.response_failure(req_id, req.model, err_msg, code=code)
         payload = proto.format_protocol_error(req.protocol, err_msg, status_code=status_code,
-                                              code=code if metering_failure else "gateway_error")
+                                              code=code)
         return proto.sse_event("error", payload) if req.protocol == "claude" else proto.sse_data(payload)
 
     early_error = None
@@ -1673,10 +1678,7 @@ async def _execute_stream(
             status_code=status, error=msg, client_ip=client_ip,
         )
         code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
-        early_error = JSONResponse(
-            proto.format_protocol_error(req.protocol, msg, status_code=status, code=code),
-            status_code=status, headers=_retry_headers(last_err) if last_err is not None else {},
-        )
+        early_error = _public_response(req.protocol, status, headers=_retry_headers(last_err) if last_err else {})
         yield _sse_err(msg, status, code)
 
     events = _gen()
@@ -1787,10 +1789,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             return await _handle_models(key_info)
 
         if method != "POST":
-            return JSONResponse(
-                proto.format_protocol_error(protocol_hint, f"不支持的网关方法或路径：{method} {subpath}", status_code=404),
-                status_code=404,
-            )
+            return _public_response(protocol_hint, 404, "not_found")
 
         # Authenticate and verify quota/IP before reading or parsing a request body.
         key_info = await asyncio.to_thread(
@@ -1846,10 +1845,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             else:
                 gm = _GEMINI_PATH_RE.match(subpath)
                 if not gm:
-                    return JSONResponse(
-                        proto.format_protocol_error(protocol_hint, f"未知网关端点：{subpath}", status_code=404),
-                        status_code=404,
-                    )
+                    return _public_response(protocol_hint, 404, "not_found")
                 canonical = proto.parse_gemini_generate(gm.group(1), body, stream=(gm.group(2) == "streamGenerateContent"))
             canonical.native_input = native_stream.safe_fields(canonical.protocol,body)
             if canonical.protocol == "openai_responses" and body.get("include") == ["reasoning.encrypted_content"]:
@@ -1896,7 +1892,4 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         response = await execute(canonical, key_info, client_ip)
         return trace_store.attach(response, key_info, body, request)
     except router.GatewayError as exc:
-        return JSONResponse(
-            proto.format_protocol_error(protocol_hint, exc.message, status_code=exc.status_code, code=exc.code),
-            status_code=exc.status_code, headers=_retry_headers(exc),
-        )
+        return _public_response(protocol_hint, exc.status_code, exc.code, _retry_headers(exc))
