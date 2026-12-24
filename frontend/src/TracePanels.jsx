@@ -16,6 +16,18 @@ function Raw({data,label='原始 JSON'}) {
 
 export function Billing({r}) {
   const s=r.price_snapshot, m=s?.meter, rates=s?.cost;
+  if(s?.version===2) {
+    const a=s.sale, n=Math.max(0,r.prompt_tokens), cr=Math.min(n,r.cache_read_tokens||0);
+    const cw=a?.cache_write_per_m?Math.min(n-cr,r.cache_write_tokens||0):0;
+    return <><div className="od-bill">
+      <div><small>扣费 · OD</small><strong>{num(r.cost_od)}</strong></div>
+      <div><small>成本 · OD</small><strong>{m?.known?num(r.upstream_cost_od):m?.mode==='subscription'?'按周期核算':'—'}</strong></div>
+      <div><small>毛利 · OD</small><strong>{m?.known?num(r.profit_od):'—'}</strong></div>
+    </div><div className="od-math"><b>分组倍率 {s.factor}× · {s.market?.source==='fallback'?'兜底定价':a?'折后单价 / 百万 Token':'按成功次数'}</b>
+      <p>{a?'(输入 '+(n-cr-cw)+' × '+a.input_per_m+' + 读 '+cr+' × '+a.cache_read_per_m+' + 写 '+cw+' × '+a.cache_write_per_m+' + 输出 '+r.completion_tokens+' × '+a.output_per_m+') ÷ 1,000,000':(s.quantity||0)+' × '+s.base_per_call+' × '+s.factor}</p>
+      {m?.known&&<p>上游扣除 {m.upstream_units??m.credits} × {m.amount} ÷ {m.units} = {num(r.upstream_cost_od)} OD</p>}
+    </div><Raw data={s}/></>
+  }
   if(r.protocol==='openai_images') return <>
     <div className="od-bill">
       <div><small>成功出图</small><strong>{r.status_code===200?1:0} 张</strong></div>

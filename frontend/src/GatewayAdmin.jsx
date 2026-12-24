@@ -71,7 +71,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       strategy: group.strategy,
       daily_limit_od: group.daily_limit_od,
       weekly_limit_od: group.weekly_limit_od,
-      rpm_limit: group.rpm_limit,
+      price_factor: group.price_factor ?? 1, rpm_limit: group.rpm_limit,
       allowed_models: group.allowed_models || [],
       account_ids: (group.members || []).map((m) => m.account_id),
       allowed_user_ids: group.allowed_user_ids || [],
@@ -83,7 +83,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       strategy: 'smart',
       daily_limit_od: null,
       weekly_limit_od: null,
-      rpm_limit: null,
+      price_factor: 1, rpm_limit: null,
       allowed_models: [],
       account_ids: quick ? [quick.accountId] : [],
       allowed_user_ids: [],
@@ -102,7 +102,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
         strategy: vals.strategy,
         daily_limit_od: vals.daily_limit_od ?? null,
         weekly_limit_od: vals.weekly_limit_od ?? null,
-        rpm_limit: vals.rpm_limit ?? null,
+        price_factor: vals.price_factor, rpm_limit: vals.rpm_limit ?? null,
         allowed_models: (vals.allowed_models || []).join('\n'),
         members: (vals.account_ids || []).map((id) => {
           const member = editing?.members?.find((item) => item.account_id === id);
@@ -170,6 +170,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
               </Space>
             ),
           },
+          { title: '计价倍率', render: (_,g) => (g.price_factor??1)+'×' },
           { title: '成员账户', render: (_, g) => `${(g.members || []).length} 个` },
           {
             title: '日/周限额 (OD币)',
@@ -255,6 +256,9 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
               <InputNumber min={1} precision={0} style={{ width: '100%' }} placeholder="留空不限" />
             </Form.Item>
           </Flex>
+          <Form.Item name="price_factor" label="分组倍率" rules={[{required:true}]}>
+            <InputNumber min={0} max={1000} precision={6} step={0.1} suffix="×" style={{width:'100%'}}/>
+          </Form.Item>
           <Form.Item name="allowed_models" label="允许模型">
             <GroupModels ids={ids} members={editing?.members || []} {...{apps, catalogs, icons}} />
           </Form.Item>

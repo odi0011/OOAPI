@@ -19,7 +19,7 @@ import { fmtOD } from './shared';
 import PixelPromptButton from './PixelButton';
 
 const { Text } = Typography;
-const routes = [['balanced','综合推荐'],['cache','缓存优先'],['price','价格优先'],['speed','速度优先'],['stable','稳定优先']];
+const routes = [['balanced','综合推荐'],['cache','缓存优先'],['speed','速度优先'],['stable','稳定优先']];
 const percent = n => n == null ? '—' : (n*100).toFixed(1)+'%';
 const routeSummary = x => x ? `入 ${x.sale.input_per_m} · 出 ${x.sale.output_per_m}` : '暂无可用报价';
 
@@ -194,7 +194,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
     setModelQuery('');
     setCatalog([]);
     setPrefKey(record);
-    setDraftPrefs({ ...(record.model_price_prefs || {}) });
+    setDraftPrefs(Object.fromEntries(Object.entries(record.model_price_prefs||{}).filter(([,v])=>v!=='price')));
     setCatalogLoading(true);
     try {
       const res = await api(`/api/groups/${record.group_id}/model-pricing?key_id=${record.id}`);
@@ -327,6 +327,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
           </Space>
         }
       >
+        <Prices groups={railGroup?[railGroup]:groups} cards={groupCards} apps={groupApps} icons={icons}/>
         <Table
           size="small"
           rowKey="id"
@@ -480,10 +481,11 @@ export function KeysPage({ icons, isSuperadmin = false }) {
                 const x=r.routes?.[value];
                 const hint={cache:'命中 '+percent(x?.hit),price:routeSummary(x),
                   speed:x?.ms ? '首字 '+Math.round(x.ms)+' ms':'暂无测速',
-                  stable:'成功 '+percent(x?.success),balanced:'兼顾稳定、速度、价格和缓存',default:'使用分组调度规则'};
+                  stable:'成功 '+percent(x?.success),balanced:'兼顾稳定、速度和缓存',default:'使用分组调度规则'};
                 return <Flex justify="space-between" align="center">{label}<Text type="secondary" style={{fontSize:11}}>{hint[value]}</Text></Flex>;
               }}/>},
-            {title:'参考单价',width:204,render:(_,r)=>{
+            {title:'分组单价',width:204,render:(_,r)=>{
+              if(r.unit_price_od!=null)return r.unit_price_od+' OD / 次';
               const x=r.routes?.[draftPrefs[r.model_id] || 'price'];
               return <div className="route-pair"><b>{routeSummary(x)}</b>
                 {x && <small>读 {x.sale.cache_read_per_m} · 写 {x.sale.cache_write_per_m}</small>}
@@ -495,7 +497,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
                 <small>{x?.n ? `${x.n} 次 · ${x.ms ? Math.round(x.ms)+' ms':'—'}`:'暂无样本'}</small></div>;
             }},
           ]}/>
-        <Text type="secondary" style={{fontSize:12}}>跟随分组时展示最低参考价。实际按可用路线结算，分组统一价不变。</Text>
+        <Text type="secondary" style={{fontSize:12}}></Text>
       </Modal>
       {testingKey && <KeyTestModal
         apiKey={testingKey}
@@ -507,4 +509,43 @@ export function KeysPage({ icons, isSuperadmin = false }) {
       />}
     </Space>
   );
+}
+
+function Prices({groups,cards,apps,icons}){
+  const rail=useRef(null);
+  useEffect(()=>{
+    const el=rail.current;
+    if(!el)return;
+    function wheel(e){
+      if(e.ctrlKey||Math.abs(e.deltaX)>=Math.abs(e.deltaY))return;
+      const before=el.scrollLeft;
+      el.scrollLeft+=e.deltaY;
+      if(el.scrollLeft!==before)e.preventDefault();
+    }
+    el.addEventListener('wheel',wheel,{passive:false});
+    return ()=>el.removeEventListener('wheel',wheel);
+  },[cards,groups.length]);
+  const byId=new Map();
+  for(const g of groups){
+    const c=cards?.[g.id];
+    for(const [id,quote] of Object.entries(c?.prices||{})){
+      if(!byId.has(id))byId.set(id,[]);
+      byId.get(id).push({...quote,group:g.name,app:apps[g.id]?.find(a=>a.id===c.models[id])||{id:c.models[id]}});
+    }
+  }
+  const line=q=>q.unit_price_od!=null?q.unit_price_od+' OD / 次':'入 '+q.sale.input_per_m+' · 出 '+q.sale.output_per_m;
+  if(!byId.size)return null;
+  return <div ref={rail} className="key-prices" tabIndex={0} aria-label="分组报价，每百万 Token 或每次，单位 OD 币">
+    {[...byId].map(([id,list])=>{
+      list.sort((a,b)=>(a.unit_price_od??a.sale.input_per_m)-(b.unit_price_od??b.sale.input_per_m));
+      const q=list[0],mixed=list.some(x=>line(x)!==line(q)||JSON.stringify(x.sale)!==JSON.stringify(q.sale));
+      return <Tooltip key={id} trigger={['hover','focus','click']} title={<div style={{maxHeight:300,overflowY:'auto'}}>
+        {list.map(x=><div key={x.group}><b>{x.group} · {x.factor}×</b><div>{line(x)}</div>
+          {x.sale&&<small>缓存读 {x.sale.cache_read_per_m} · 写 {x.sale.cache_write_per_m||x.sale.input_per_m} OD / 百万</small>}</div>)}
+      </div>}>
+        <button type="button" className="key-price"><b><ModelIcon app={q.app} model={{id,name:id}} icons={icons} size={17}/>{id}</b>
+          <span>{line(q)+(q.sale?' OD / 百万':'')+(mixed?' 起':'')}{q.market?.source==='fallback'?' · 兜底':''}</span></button>
+      </Tooltip>
+    })}
+  </div>
 }

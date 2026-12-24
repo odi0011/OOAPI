@@ -196,9 +196,9 @@ export default function AccountDetail(props) {
       <Typography.Text type="secondary" ellipsis>{app.short}</Typography.Text>
       <Region app={app} />
       {canBill && (
-        <Tooltip title="计费规则（成本/销售价）">
+        <Tooltip title="成本与毛利">
           <Button shape="circle" size="small" onClick={() => setBillingOpen(true)} disabled={saving || !!stream}
-            aria-label="计费规则" icon={<DollarOutlined aria-hidden />} />
+            aria-label="成本与毛利" icon={<DollarOutlined aria-hidden />} />
         </Tooltip>
       )}
       {canUpdate && (

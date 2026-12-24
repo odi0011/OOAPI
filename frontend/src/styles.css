@@ -1763,3 +1763,13 @@ button.spec-chip:hover { border-color:#93b4f5; color:#1d4ed8; }
 .rail-card[data-exclusive=true]:not([data-selected=true]) { background:#f6f3ff; border-color:#e7dfff; }
 .rail-card[data-exclusive=true] .rail-title { color:#55429b; }
 .rail-card .rail-head:disabled { cursor:default; opacity:1; }
+
+.key-prices{display:flex;gap:8px;overflow-x:auto;scrollbar-width:none;padding:2px 0 14px;max-width:100%}
+.key-price{flex:none;background:#f7f9fd;border:1px solid #e4eaf4;border-radius:10px;padding:9px 12px;text-align:left;color:#233552;font:inherit;cursor:help}
+.key-price b{display:flex;align-items:center;gap:6px;font-size:13px}
+.key-price span{font-size:11px;color:#526887;font-variant-numeric:tabular-nums}
+.key-price:hover,.key-price:focus-visible{border-color:#99b2ff;background:#f2f6ff}
+.cost-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 10px;padding:16px;margin:14px 0;border-radius:12px;background:#f6f8fc}
+.cost-summary strong{display:block;font-size:15px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.cost-summary small{color:#586884}
+.od-period{height:36px;border:1px solid #dce3ee;border-radius:8px;padding:4px;color:inherit}
