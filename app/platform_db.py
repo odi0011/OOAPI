@@ -18,19 +18,7 @@ _EIGHT = Decimal("0.00000001")
 VALID_AUDIT_CATEGORIES = ("auth", "usage", "access", "redeem", "mutate")
 VALID_BILLING_MODES = ("standard", "cost")
 
-DEFAULT_ACCOUNT_BILLING: dict[str, Any] = {
-    "mode": "standard",  # "standard" | "cost"
-    "account_cost_od": 0.0,
-    "initial_credits": 0.0,
-    "tokens_per_credit": 100000.0,
-    "output_weight": 3.0,
-    "cache_read_weight": 0.1,
-    "cache_write_weight": 1.25,
-    "sale_markup_pct": 20.0,
-    "image_mode": "official", "image_per_call": 0.0,
-    "auto_optimal_cap_market": True,
-    "model_overrides": {},
-}
+DEFAULT_ACCOUNT_BILLING = {"mode": "unconfigured"}
 
 
 def _d(val: Any, default: str = "0") -> Decimal:
@@ -109,6 +97,12 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
             mode         TEXT    NOT NULL DEFAULT 'standard',
             config_json  TEXT    NOT NULL DEFAULT '{}',
             updated_at   TEXT    NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS cost_periods (
+            account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            start TEXT NOT NULL, end TEXT NOT NULL, amount REAL NOT NULL,
+            PRIMARY KEY(account_id,start)
         );
 
         CREATE TABLE IF NOT EXISTS group_unified_prices (
@@ -574,213 +568,81 @@ def list_redeem_logs(*, user_id: int | None = None, limit: int = 100) -> list[di
 
 
 # ---------------------------------------------------------------------------
-# 账户级计费配置（普通计费 / 成本计费）
-# ---------------------------------------------------------------------------
-
-
-def normalize_account_billing(raw: dict[str, Any] | None) -> dict[str, Any]:
-    data = raw if isinstance(raw, dict) else {}
-    mode = str(data.get("mode") or "standard").strip().lower()
-    if mode not in VALID_BILLING_MODES:
-        raise ValueError("计费模式只能是 standard（普通计费）或 cost（成本计费）")
-
-    def _num(key: str, default: float, *, low: float = 0.0, high: float = 1e9) -> float:
-        val = data.get(key, default)
-        if val is None or val == "":
-            return default
-        if isinstance(val, bool):
-            raise ValueError(f"参数 {key} 必须是数字")
+def normalize_account_billing(raw):
+    from datetime import date
+    mode = raw.get("mode")
+    if mode not in ("balance", "subscription"):
+        raise ValueError("请选择成本类型")
+    def number(k):
+        v = raw.get(k)
+        if type(v) not in (int,float) or not 0 <= v <= 1e9:
+            raise ValueError("请填写有效的金额及额度")
+        return v
+    cfg = dict(mode=mode, amount=number("amount"))
+    if mode == "balance":
+        cfg["units"] = number("units")
+        if cfg["units"] < 0.000001:
+            raise ValueError("到账额度必须大于零")
+    else:
         try:
-            num = float(val)
-        except (TypeError, ValueError):
-            raise ValueError(f"参数 {key} 必须是数字") from None
-        if num != num or num < low or num > high:
-            raise ValueError(f"参数 {key} 超出允许范围（{low:g}–{high:g}）")
-        return round(num, 6)
-
-    overrides_raw = data.get("model_overrides") if isinstance(data.get("model_overrides"), dict) else {}
-    overrides: dict[str, dict[str, Any]] = {}
-    for mid, item in overrides_raw.items():
-        mkey = str(mid or "").strip()[:160]
-        if not mkey or not isinstance(item, dict):
-            continue
-        ov: dict[str, Any] = {}
-        for f in (
-            "credit_multiplier",
-            "tokens_per_credit",
-            "output_weight",
-            "cache_read_weight",
-            "cache_write_weight",
-            "cost_input_per_m",
-            "cost_output_per_m",
-            "cost_cache_read_per_m",
-            "cost_cache_write_per_m",
-            "sale_input_per_m",
-            "sale_output_per_m",
-            "sale_cache_read_per_m",
-            "sale_cache_write_per_m",
-            "sale_markup_pct",
-        ):
-            v = item.get(f)
-            if v is not None and v != "" and not isinstance(v, bool):
-                try:
-                    fv = float(v)
-                    if fv == fv and 0 <= fv <= 1e9:
-                        ov[f] = round(fv, 6)
-                except (TypeError, ValueError):
-                    pass
-        if ov:
-            overrides[mkey] = ov
-
-    image_mode = data.get("image_mode", "official")
-    if image_mode not in ("official", "per_call"):
-        raise ValueError("无效的生图计价方式")
-    image_price = _num("image_per_call", 0)
-    if image_mode == "per_call" and image_price <= 0:
-        raise ValueError("请填写单次生图价格")
-    return {
-        "image_mode": image_mode, "image_per_call": image_price,
-        "mode": mode,
-        "account_cost_od": _num("account_cost_od", 0.0, low=0.0, high=1e7),
-        "initial_credits": _num("initial_credits", 0.0, low=0.0, high=1e9),
-        "tokens_per_credit": _num("tokens_per_credit", 100000.0, low=1.0, high=1e9),
-        "output_weight": _num("output_weight", 3.0, low=0.0, high=100.0),
-        "cache_read_weight": _num("cache_read_weight", 0.1, low=0.0, high=10.0),
-        "cache_write_weight": _num("cache_write_weight", 1.25, low=0.0, high=20.0),
-        "sale_markup_pct": _num("sale_markup_pct", 20.0, low=0.0, high=1000.0),
-        "auto_optimal_cap_market": bool(data.get("auto_optimal_cap_market", True)),
-        "model_overrides": overrides,
-    }
+            start,end = (date.fromisoformat(raw[k]) for k in ("start","end"))
+        except (KeyError,TypeError,ValueError):
+            raise ValueError("请填写订阅周期") from None
+        if start > end:
+            raise ValueError("结束日期早于开始日期")
+        cfg.update(start=start.isoformat(),end=end.isoformat())
+    return cfg
 
 
-def get_account_billing(account_id: int) -> dict[str, Any]:
-    with db.db() as conn:
-        init_platform_tables(conn)
-        row = conn.execute(
-            "SELECT mode, config_json, updated_at FROM account_billing_configs WHERE account_id = ?",
-            (account_id,),
-        ).fetchone()
-    if not row:
-        return {**DEFAULT_ACCOUNT_BILLING, "account_id": account_id, "updated_at": None}
-    try:
-        parsed = json.loads(row["config_json"] or "{}")
-    except ValueError:
-        parsed = {}
-    cfg = normalize_account_billing({**parsed, "mode": row["mode"]})
-    return {**cfg, "account_id": account_id, "updated_at": row["updated_at"]}
+def get_account_billing(account_id):
+    with db.db() as c:
+        row = c.execute("SELECT config_json FROM account_billing_configs WHERE account_id=?", (account_id,)).fetchone()
+    cfg = json.loads(row[0]) if row else {}
+    return cfg if cfg.get("mode") in ("balance","subscription") else DEFAULT_ACCOUNT_BILLING.copy()
 
 
-def list_account_billings() -> dict[int, dict[str, Any]]:
-    with db.db() as conn:
-        init_platform_tables(conn)
-        rows = conn.execute("SELECT account_id, mode, config_json, updated_at FROM account_billing_configs").fetchall()
-    out: dict[int, dict[str, Any]] = {}
-    for row in rows:
-        try:
-            parsed = json.loads(row["config_json"] or "{}")
-        except ValueError:
-            parsed = {}
-        cfg = normalize_account_billing({**parsed, "mode": row["mode"]})
-        out[int(row["account_id"])] = {**cfg, "account_id": int(row["account_id"]), "updated_at": row["updated_at"]}
-    return out
-
-
-def save_account_billing(account_id: int, raw: dict[str, Any]) -> dict[str, Any]:
+def save_account_billing(account_id, raw):
     cfg = normalize_account_billing(raw)
-    now = db.now_str()
-    with db.db() as conn:
-        init_platform_tables(conn)
-        conn.execute(
-            """
-            INSERT INTO account_billing_configs(account_id, mode, config_json, updated_at)
-            VALUES(?,?,?,?)
-            ON CONFLICT(account_id) DO UPDATE SET
-                mode=excluded.mode,
-                config_json=excluded.config_json,
-                updated_at=excluded.updated_at
-            """,
-            (account_id, cfg["mode"], json.dumps(cfg, ensure_ascii=False), now),
-        )
-    return {**cfg, "account_id": account_id, "updated_at": now}
+    with db.db() as c:
+        init_platform_tables(c)
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("SELECT 1 FROM accounts WHERE id=?", (account_id,)).fetchone():
+            raise ValueError("账户不存在")
+        if cfg["mode"] == "subscription":
+            if c.execute("SELECT 1 FROM cost_periods WHERE account_id=? AND start<>? AND start<=? AND end>=?",
+                         (account_id,cfg["start"],cfg["end"],cfg["start"])).fetchone():
+                raise ValueError("订阅周期不能重叠")
+            c.execute("INSERT INTO cost_periods VALUES(?,?,?,?) ON CONFLICT(account_id,start) DO UPDATE SET end=excluded.end,amount=excluded.amount",
+                      (account_id,cfg["start"],cfg["end"],cfg["amount"]))
+        c.execute("""INSERT INTO account_billing_configs VALUES(?,?,?,?)
+                     ON CONFLICT(account_id) DO UPDATE SET mode=excluded.mode,
+                     config_json=excluded.config_json,updated_at=excluded.updated_at""",
+                  (account_id,cfg["mode"],json.dumps(cfg),db.now_str()))
+    return cfg
 
 
-# ---------------------------------------------------------------------------
-# 分组模型统一计价
-# ---------------------------------------------------------------------------
-
-
-def list_group_unified_prices(group_id: int) -> dict[str, dict[str, Any]]:
-    with db.db() as conn:
-        init_platform_tables(conn)
-        rows = conn.execute(
-            "SELECT * FROM group_unified_prices WHERE group_id = ? ORDER BY updated_at, rowid",
-            (group_id,),
-        ).fetchall()
-    return {
-        registry.canonical(r["model_id"]): {
-            "group_id": int(r["group_id"]),
-            "model_id": registry.canonical(r["model_id"]),
-            "enabled": bool(r["enabled"]),
-            "sale_input_per_m": _r6(_d(r["sale_input_per_m"])),
-            "sale_output_per_m": _r6(_d(r["sale_output_per_m"])),
-            "sale_cache_read_per_m": _r6(_d(r["sale_cache_read_per_m"])),
-            "sale_cache_write_per_m": _r6(_d(r["sale_cache_write_per_m"])),
-            "auto_computed": bool(r["auto_computed"]),
-            "updated_at": r["updated_at"],
-        }
-        for r in rows
-    }
-
-
-def upsert_group_unified_price(group_id: int, model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    mid = registry.canonical(str(model_id or ''))[:160]
-    if not mid:
-        raise ValueError("模型 ID 不能为空")
-    enabled = int(bool(payload.get("enabled", True)))
-    auto_computed = int(bool(payload.get("auto_computed", False)))
-    inp = _r6(max(Decimal("0"), _d(payload.get("sale_input_per_m"))))
-    out = _r6(max(Decimal("0"), _d(payload.get("sale_output_per_m"))))
-    cr = _r6(max(Decimal("0"), _d(payload.get("sale_cache_read_per_m"))))
-    cw = _r6(max(Decimal("0"), _d(payload.get("sale_cache_write_per_m"))))
-    now = db.now_str()
-    with db.db() as conn:
-        init_platform_tables(conn)
-        conn.execute(
-            """
-            INSERT INTO group_unified_prices(
-                group_id, model_id, enabled, sale_input_per_m, sale_output_per_m,
-                sale_cache_read_per_m, sale_cache_write_per_m, auto_computed, updated_at
-            ) VALUES(?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(group_id, model_id) DO UPDATE SET
-                enabled=excluded.enabled,
-                sale_input_per_m=excluded.sale_input_per_m,
-                sale_output_per_m=excluded.sale_output_per_m,
-                sale_cache_read_per_m=excluded.sale_cache_read_per_m,
-                sale_cache_write_per_m=excluded.sale_cache_write_per_m,
-                auto_computed=excluded.auto_computed,
-                updated_at=excluded.updated_at
-            """,
-            (group_id, mid, enabled, inp, out, cr, cw, auto_computed, now),
-        )
-    return {
-        "group_id": group_id,
-        "model_id": mid,
-        "enabled": bool(enabled),
-        "sale_input_per_m": inp,
-        "sale_output_per_m": out,
-        "sale_cache_read_per_m": cr,
-        "sale_cache_write_per_m": cw,
-        "auto_computed": bool(auto_computed),
-        "updated_at": now,
-    }
-
-
-def delete_group_unified_price(group_id: int, model_id: str) -> bool:
-    with db.db() as conn:
-        init_platform_tables(conn)
-        conn.create_function('canonical_model', 1, registry.canonical)
-        cur = conn.execute(
-            "DELETE FROM group_unified_prices WHERE group_id = ? AND canonical_model(model_id) = ?",
-            (group_id, registry.canonical(model_id)),
-        )
-        return cur.rowcount > 0
+def cost_report(aid):
+    cfg = get_account_billing(aid)
+    with db.db() as c:
+        periods = [dict(row) for row in c.execute("SELECT start,end,amount FROM cost_periods WHERE account_id=? ORDER BY start DESC",(aid,))]
+        def summary(period=None):
+            args = [aid]
+            where = "account_id=?"
+            if period:
+                where += " AND created_at>=? AND created_at<?"
+                args += [period["start"],period["end"]+" 24:00:00"]
+            row = dict(c.execute("""SELECT count(*) calls, coalesce(sum(prompt_tokens+completion_tokens),0) tokens,
+               coalesce(sum(protocol='openai_images' AND status_code=200),0) images,
+               coalesce(sum(cost_od),0) income,
+               coalesce(sum(CASE WHEN json_extract(price_snapshot,'$.meter.known')=1 THEN upstream_cost_od ELSE 0 END),0) verified,
+               coalesce(sum(CASE WHEN json_extract(price_snapshot,'$.meter.known')=1 THEN cost_od ELSE 0 END),0) verified_income,
+               coalesce(sum(CASE WHEN coalesce(json_extract(price_snapshot,'$.meter.known'),0)=0 AND cost_od>0 THEN 1 ELSE 0 END),0) missing
+               FROM gateway_usage_logs WHERE """+where,args).fetchone())
+            row["income"]=round(row["income"],8)
+            row["verified_profit"]=round(row["verified_income"]-row["verified"],8)
+            cost = period["amount"] if period else (round(row["verified"],8) if cfg["mode"]=="balance" and not row["missing"] else None)
+            row.update(cost=cost,profit=round(row["income"]-cost,8) if cost is not None else None)
+            return row
+        for p in periods:
+            p.update(summary(p))
+        return dict(billing=cfg, periods=periods, total=summary(), today=db.today_str())

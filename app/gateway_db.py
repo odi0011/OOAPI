@@ -162,6 +162,8 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
     )
     if 'model_routes' not in {r['name'] for r in conn.execute('PRAGMA table_info(account_group_members)')}:
         conn.execute("ALTER TABLE account_group_members ADD COLUMN model_routes TEXT NOT NULL DEFAULT '{}'")
+    if "price_factor" not in {r["name"] for r in conn.execute("PRAGMA table_info(account_groups)")}:
+        conn.execute("ALTER TABLE account_groups ADD COLUMN price_factor REAL NOT NULL DEFAULT 1")
     key_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_keys)")}
     conn.execute("CREATE TABLE IF NOT EXISTS test_traces(log_id INTEGER PRIMARY KEY REFERENCES gateway_usage_logs(id) ON DELETE CASCADE, owner INTEGER, expires INTEGER, payload BLOB)")
     if "sealed_key" not in key_cols:
@@ -581,6 +583,7 @@ def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
     ]
     spend = get_group_spend(conn, gid)
     return {
+        "price_factor": row["price_factor"],
         "id": gid,
         "name": row["name"],
         "description": row["description"],
@@ -744,6 +747,14 @@ def _replace_group_relations(
             )
 
 
+def _set_factor(conn, gid, payload):
+    if "price_factor" in payload:
+        factor = payload["price_factor"]
+        if type(factor) not in (float, int) or not 0 <= factor <= 1000 or round(factor, 6) != factor:
+            raise ValueError("分组倍率应为 0 到 1000，最多六位小数")
+        conn.execute("UPDATE account_groups SET price_factor=? WHERE id=?", (factor, gid))
+
+
 def create_group(payload: dict[str, Any]) -> dict[str, Any]:
     name = str(payload.get("name") or "").strip()[:64]
     if not name:
@@ -786,6 +797,7 @@ def create_group(payload: dict[str, Any]) -> dict[str, Any]:
         except sqlite3.IntegrityError:
             raise ValueError(f"分组名称“{name}”已存在") from None
         gid = int(cur.lastrowid)
+        _set_factor(conn, gid, payload)
         _replace_group_relations(conn, gid, payload.get("members"), payload.get("allowed_user_ids"))
         row = conn.execute("SELECT * FROM account_groups WHERE id = ?", (gid,)).fetchone()
         return _serialize_group(conn, row)
@@ -828,6 +840,7 @@ def update_group(group_id: int, payload: dict[str, Any]) -> dict[str, Any] | Non
             )
         except sqlite3.IntegrityError:
             raise ValueError(f"分组名称“{name}”已存在") from None
+        _set_factor(conn, group_id, payload)
         _replace_group_relations(conn, group_id, payload.get("members"), payload.get("allowed_user_ids"))
         row = conn.execute("SELECT * FROM account_groups WHERE id = ?", (group_id,)).fetchone()
         return _serialize_group(conn, row)
@@ -1837,6 +1850,8 @@ def list_usage_logs(
                 break
         if is_superadmin and snapshot:
             item["price_snapshot"] = parsed
+            if parsed.get("version") == 2 and not parsed.get("meter", {}).get("known"):
+                item["profit_od"] = item["upstream_cost_od"] = None
         if item["status_code"] >= 400:
             item["status_label"], item["status_hint"] = _status_summary(item, parsed)
         item.update(json.loads(item.pop("archive_json") or "{}"))
