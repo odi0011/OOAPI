@@ -2463,15 +2463,25 @@ def api_my_groups(
         g.pop("members", None)
         g.pop("allowed_user_ids", None)
     group_apps = {g["id"]: [] for g in groups}
+    previews = {}
     with db.db() as conn:
+        if not is_admin:
+            for row in conn.execute("SELECT id,name,description,visibility FROM account_groups WHERE enabled=1 AND visibility='exclusive' ORDER BY id"):
+                if row["id"] not in group_apps:
+                    previews[row["id"]] = dict(row, preview=True, apps=[])
         for gid, app_id in conn.execute("""
             SELECT m.group_id, a.app FROM account_group_members m JOIN accounts a ON a.id=m.account_id
             WHERE m.enabled=1 ORDER BY m.priority DESC, m.weight DESC, m.account_id
         """):
+            if gid in previews and app_id in providers.APPS:
+                apps = previews[gid]["apps"]
+                if not any(a["id"] == app_id for a in apps):
+                    apps.append({k: providers.APPS[app_id].get(k) for k in ("id","short","icon")})
             if gid in group_apps and app_id not in group_apps[gid]:
                 group_apps[gid].append(app_id)
     return {
         "groups": groups,
+        "previews": list(previews.values()),
         "group_apps": {gid: [{k: providers.APPS[a].get(k) for k in ("id", "short", "icon")}
                              for a in ids if a in providers.APPS] for gid, ids in group_apps.items()},
         "gateway": {

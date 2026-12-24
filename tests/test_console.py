@@ -394,6 +394,8 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual({g['id']: g['visibility'] for g in payload['groups']},
                          {self.gid: 'public', assigned: 'exclusive'})
         self.assertEqual(set(payload['group_apps']), {self.gid, assigned})
+        self.assertEqual([g['name'] for g in payload['previews']], ['not assigned'])
+        self.assertTrue(payload['previews'][0]['preview'])
         for g in payload['groups']:
             self.assertEqual(set(g), {'id', 'name', 'description', 'member_count', 'visibility'})
 

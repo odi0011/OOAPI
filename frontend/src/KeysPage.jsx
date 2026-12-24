@@ -52,6 +52,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
   const { message } = App.useApp();
   const [keys, setKeys] = useState([]);
   const [selected,setSelected] = useState(null);
+  const [previews,setPreviews] = useState([]);
   const [groups, setGroups] = useState([]);
   const [gwInfo, setGwInfo] = useState({});
   const [loading, setLoading] = useState(true);
@@ -104,7 +105,9 @@ export function KeysPage({ icons, isSuperadmin = false }) {
     try {
       const [kRes, gRes] = await Promise.all([api('/api/my/keys'), api('/api/my/groups')]);
       setKeys(kRes.keys || []);
-      setGroupApps(gRes.group_apps || {});
+      const extra = gRes.previews || [];
+      setPreviews(extra);
+      setGroupApps({...gRes.group_apps,...Object.fromEntries(extra.map(g=>[g.id,g.apps]))});
       setGroups((gRes.groups || []).filter((group) => group.enabled !== false));
       setGwInfo(gRes.gateway || {});
     } catch (err) {
@@ -303,7 +306,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
       {!loading && !groups.length && <Alert type="info" showIcon
         message={isSuperadmin ? '请先在「分组管理」创建并启用分组，再创建 API Key。' : '暂无可用分组，请联系管理员分配分组。'} />}
       <div className="key-layout">
-      <GroupRail {...{groups,groupApps,icons,loading,selected,setSelected,cards:groupCards}}/>
+      <GroupRail groups={[...groups,...previews]} {...{groupApps,icons,loading,selected,setSelected,cards:groupCards}}/>
       <Card
         size="small"
         className="key-panel"

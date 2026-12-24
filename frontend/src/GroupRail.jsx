@@ -27,8 +27,8 @@ function Tags({models,apps,icons,max=2}) {
 function RailCard({g,card,cardsReady,apps,icons,selected,onSelect}) {
   const live=useLiveFaces('g:'+g.id);
   const hasModels=Boolean(card && Object.keys(card.models || {}).length);
-  return <article className="rail-card" data-selected={selected}>
-    <button type="button" className="rail-head" aria-pressed={selected} onClick={onSelect}>
+  return <article className="rail-card" data-exclusive={g.visibility==="exclusive"} data-selected={selected}>
+    <button type="button" className="rail-head" disabled={g.preview} aria-pressed={selected} onClick={onSelect}>
       <GroupIcon apps={apps} size={30}/>
       <span className="rail-info">
         <span className="rail-title"><b title={g.name}>{g.name}</b><GroupAccessBadge visibility={g.visibility}/></span>
@@ -36,7 +36,7 @@ function RailCard({g,card,cardsReady,apps,icons,selected,onSelect}) {
       </span>
       {selected && <CheckOutlined className="rail-checked" aria-hidden="true"/>}
     </button>
-    <div className="rail-foot">
+    {!g.preview && <div className="rail-foot">
       {live && <Faces id={'g:'+g.id}/>}
       {!cardsReady ? (
         <span className="model-placeholders rail-foot-sk" aria-label="加载模型"><i/><i/></span>
@@ -49,7 +49,7 @@ function RailCard({g,card,cardsReady,apps,icons,selected,onSelect}) {
       ) : (
         <small>{card.failed ? '模型加载失败' : '无匹配模型'}</small>
       )}
-    </div>
+    </div>}
   </article>;
 }
 
@@ -84,9 +84,9 @@ export function GroupRail({groups,groupApps,icons,loading,selected,setSelected,c
     return ()=>{disposed=true;clearTimeout(timer);document.removeEventListener('visibilitychange',refresh);};
   },[groups,managed]);
   if(!groups.length && !loading) return null;
-  return <aside className="group-rail" aria-label="可用分组">
+  return <aside className="group-rail" aria-label="分组列表">
     <header className="rail-caption">
-      <h2>可用分组 <span>{groups.length || '–'}</span></h2>
+      <h2>分组列表 <span>{groups.length || '–'}</span></h2>
       {groups.some(g=>g.id===selected)
         ? <button type="button" onClick={()=>setSelected(null)}>清除筛选</button>
         : <span>筛选 Key</span>}
