@@ -2064,8 +2064,10 @@ def api_status(
             _mask_account(row, _user)
         return data
     recent = db.recent_runs(db.all_account_ids())
+    with db.db() as conn:
+        paused = {aid: db.dispatch_paused(conn, aid) for aid in recent}
     return {"scope": "chat", "limit": 60, "accounts": [
-        {"id": aid, "runs": [_status_entry(run) for run in runs]} for aid, runs in recent.items()
+        {"id": aid, "dispatch_paused": paused[aid], "runs": [_status_entry(run) for run in runs]} for aid, runs in recent.items()
     ]}
 
 

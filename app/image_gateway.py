@@ -8,7 +8,7 @@ from .gateway_router import GatewayError
 
 
 def needs_warmup(member):
-    if member["app"] != "openai" or not member["enabled"]:
+    if member["app"] != "openai" or not member["enabled"] or member.get("_paused"):
         return False
     aid = member["account_id"]
     if pricing.official_catalog_fresh(aid):
@@ -51,11 +51,13 @@ def execute(body, key, path, ip):
         group = gateway_db.get_group(key["group_id"])
         if not group or not group["enabled"] or not db.official_keys_enabled():
             raise GatewayError("生图渠道未启用",status_code=503)
+        if not any(m["enabled"] and not m.get("_paused") for m in group["members"]):
+            raise GatewayError("分组无可调度账户，请检查账户暂停状态", status_code=503, code="account_suspended")
         configs = platform_db.list_account_billings()
         pool = []
         missing = False
         for m in group["members"]:
-            if not m["enabled"] or m["app"] != db.OPENAI_APP:
+            if not m["enabled"] or m.get("_paused") or m["app"] != db.OPENAI_APP:
                 continue
             aid = m["account_id"]
             catalog = pricing.official_member_catalog(m)

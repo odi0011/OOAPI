@@ -81,6 +81,23 @@ class SubscriptionAPI(unittest.TestCase):
         usage = dict(input_tokens=100, cached_tokens=20, output_tokens=1000)
         self.assertEqual(image_quote({}, "gpt-image-2.6-flare", usage)["amount_od"], 0.030425)
 
+    def test_chat_pause_recovery(self):
+        from app import gateway_router
+        aid = db.create_account("workbuddy", "probe", {}, {})
+        gid = gateway_db.create_group(dict(name="pause", members=[dict(account_id=aid)]))["id"]
+        def run(kind,status):
+            db.insert_run(aid,kind,"schedule",status,"test","test",{},1)
+            return gateway_db.get_group(gid)["members"][0]["_paused"]
+        self.assertFalse(run("chat","failed"))
+        self.assertFalse(run("image","failed"))
+        self.assertFalse(run("chat","failed"))
+        self.assertTrue(run("chat","failed"))
+        self.assertTrue(run("image","success"))
+        with self.assertRaises(gateway_router.GatewayError) as err:
+            gateway_router.select_candidates(gid,model="auto")
+        self.assertEqual(err.exception.code,"account_suspended")
+        self.assertFalse(run("chat","success"))
+
     def test_preview_window(self):
         aid = db.create_account("workbuddy", "sample", {}, {})
         def insert(kind):

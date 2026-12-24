@@ -631,6 +631,8 @@ def get_group(group_id: int) -> dict[str, Any] | None:
             return None
         group = _serialize_group(conn, row)
         by_id = {m["account_id"]: m for m in group["members"]}
+        for aid, member in by_id.items():
+            member["_paused"] = db.dispatch_paused(conn, aid)
         for hold in conn.execute("""SELECT b.account_id,b.model,b.until_ts,b.result
             FROM model_variant_backoff b JOIN account_group_members m ON b.account_id=m.account_id
             WHERE m.group_id=? AND b.until_ts>strftime('%s','now')""", (group_id,)):

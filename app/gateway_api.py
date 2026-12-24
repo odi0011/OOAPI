@@ -674,7 +674,7 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
         allowed = advanced if allowed else advanced | {'trae','trae_global'}
     missing, official_ids = [], []
     for m in group['members']:
-        if not m['enabled'] or (allowed and m['app'] not in allowed):
+        if not m['enabled'] or m.get('_paused') or (allowed and m['app'] not in allowed):
             continue
         aid = m['account_id']
         if m["app"] == "openai":

@@ -533,6 +533,13 @@ def normalize_rule(kind: str, raw: dict[str, Any], *, account: bool = False) -> 
     return result
 
 
+def dispatch_paused(conn, aid):
+    # A non-diagnostic run must never clear or cause a chat suspension.
+    rows = conn.execute("SELECT status FROM runs WHERE account_id=? AND kind='chat' "
+                        "AND status IN ('success','already','failed') ORDER BY id DESC LIMIT 3", (aid,))
+    return [r[0] for r in rows] == ["failed"] * 3
+
+
 def normalize_account_rules(raw: dict[str, Any]) -> dict[str, Any]:
     return {kind: normalize_rule(kind, raw[kind], account=True) for kind in ("checkin", "test")
             if raw.get(kind) is not None}
