@@ -1,6 +1,12 @@
 import { LockOutlined } from '@ant-design/icons';
 import LoadingIcon from './LoadingIcon';
 import React from 'react';
+import {factorClass,fmtFactor} from './shared';
+
+export function GroupFactor({value}) {
+  if(value==null)return null;
+  return <span className={'group-factor factor-text '+factorClass(value)} aria-label={'分组倍率 '+fmtFactor(value)}>{fmtFactor(value)}</span>;
+}
 
 
 export function GroupAccessBadge({ visibility }) {

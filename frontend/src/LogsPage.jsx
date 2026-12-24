@@ -4,7 +4,7 @@ import { ArrowDownOutlined, ArrowUpOutlined } from '@ant-design/icons';
 import { Database } from 'lucide-react';
 import CacheRing from './CacheRing';
 import { ModelIcon } from './Models';
-import { GroupIcon } from './GroupIcon';
+import { GroupFactor, GroupIcon } from './GroupIcon';
 import { CLIENT_CATALOG, clientIcon, clients as clientCatalogMap } from './clientIcons';
 import { GitHubActivity } from '@/components/ui/github-activity';
 import { SubscriptionCalendar } from '@/components/ui/subscription-calendar';
@@ -320,7 +320,9 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       {!!r.group_apps?.length && <GroupIcon size={25} apps={r.group_apps}/>}
       <div className="log-pair">
         <b title={r.group_name}>{r.group_name || '历史未留存'}</b>
-        {sub && <small className={!showSensitive ? 'log-account-id' : undefined} title={subTitle}>{sub}</small>}
+        {(sub || r.group_factor!=null) && <small className="log-group-meta" title={subTitle}>
+          <GroupFactor value={r.group_factor}/><span className="log-account-id">{sub}</span>
+        </small>}
       </div>
     </div>;
   };

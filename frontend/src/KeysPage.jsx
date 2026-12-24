@@ -2,7 +2,7 @@ import { Image as ImageGlyph } from 'lucide-react';
 import { GroupRail } from './GroupRail';
 import { KeyCopy } from './KeyCopy';
 import KeyTestModal from './KeyTestModal';
-import { GroupIcon, GroupAccessBadge } from './GroupIcon';
+import { GroupFactor, GroupIcon, GroupAccessBadge } from './GroupIcon';
 import { ModelIcon, ModelTag } from './Models';
 import { EditOutlined } from '@ant-design/icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -91,7 +91,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
     return {value:m.model_id, keywords:[m.name,m.model_id].join(' '),
       label:<Space size={6}><ModelIcon app={app} model={model} icons={icons} />{m.model_id}{m.model_id.startsWith('gpt-image-') && <ImageGlyph size={13} color="#8055d9" aria-label="生图"/>}</Space>};
   });
-  const groupLabel = g => <span className="key-group"><GroupIcon size={26} apps={groupApps[g.id] || []} /><span className="key-group-name" title={g.name}>{g.name}</span><GroupAccessBadge visibility={g.visibility}/></span>;
+  const groupLabel = g => <span className="key-group"><GroupIcon size={26} apps={groupApps[g.id] || []} /><span className="key-group-name" title={g.name}>{g.name}</span><GroupFactor value={g.price_factor}/><GroupAccessBadge visibility={g.visibility}/></span>;
 
   const [modelQuery,setModelQuery] = useState('');
   const [prefKey, setPrefKey] = useState(null);
@@ -309,7 +309,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
       <GroupRail groups={[...groups,...previews]} {...{groupApps,icons,loading,selected,setSelected,cards:groupCards}}/>
       <Card
         size="small"
-        className="key-panel"
+        className="key-panel" styles={{body:{paddingInline:0}}}
         title={<div className="key-heading"><span>我的 API Key</span><KeyCopy address={baseUrl} /></div>}
         extra={
           <Space wrap>
@@ -327,8 +327,8 @@ export function KeysPage({ icons, isSuperadmin = false }) {
           </Space>
         }
       >
-        <Prices groups={railGroup?[railGroup]:groups} cards={groupCards} apps={groupApps} icons={icons}/>
-        <Table
+        <Prices key={railGroup?.id??'all'} groups={railGroup?[railGroup]:groups} cards={groupCards} apps={groupApps} icons={icons}/>
+        <Table style={{marginInline:16}}
           size="small"
           rowKey="id"
           loading={loading}
@@ -523,8 +523,20 @@ function Prices({groups,cards,apps,icons}){
       if(el.scrollLeft!==before)e.preventDefault();
     }
     el.addEventListener('wheel',wheel,{passive:false});
-    return ()=>el.removeEventListener('wheel',wheel);
-  },[cards,groups.length]);
+    const reduce=matchMedia('(prefers-reduced-motion: reduce)');
+    let direction=1, pauseUntil=performance.now()+1400;
+    const timer=setInterval(()=>{
+      if(document.hidden||reduce.matches||el.matches(':hover,:focus-within,:active')||performance.now()<pauseUntil)return;
+      const max=el.scrollWidth-el.clientWidth;
+      if(max<1)return;
+      el.scrollLeft+=direction;
+      if(el.scrollLeft>=max-0.5||el.scrollLeft<=0.5){
+        direction=el.scrollLeft>0.5?-1:1;
+        pauseUntil=performance.now()+1400;
+      }
+    },40);
+    return ()=>{clearInterval(timer);el.removeEventListener('wheel',wheel)};
+  },[Boolean(cards),groups.length,Object.values(cards||{}).some(c=>Object.keys(c.prices||{}).length)]);
   const byId=new Map();
   for(const g of groups){
     const c=cards?.[g.id];
@@ -540,7 +552,7 @@ function Prices({groups,cards,apps,icons}){
       list.sort((a,b)=>(a.unit_price_od??a.sale.input_per_m)-(b.unit_price_od??b.sale.input_per_m));
       const q=list[0],mixed=list.some(x=>line(x)!==line(q)||JSON.stringify(x.sale)!==JSON.stringify(q.sale));
       return <Tooltip key={id} trigger={['hover','focus','click']} title={<div style={{maxHeight:300,overflowY:'auto'}}>
-        {list.map(x=><div key={x.group}><b>{x.group} · {x.factor}×</b><div>{line(x)}</div>
+        {list.map(x=><div key={x.group}><b>{x.group} <GroupFactor value={x.factor}/></b><div>{line(x)}</div>
           {x.sale&&<small>缓存读 {x.sale.cache_read_per_m} · 写 {x.sale.cache_write_per_m||x.sale.input_per_m} OD / 百万</small>}</div>)}
       </div>}>
         <button type="button" className="key-price"><b><ModelIcon app={q.app} model={{id,name:id}} icons={icons} size={17}/>{id}</b>

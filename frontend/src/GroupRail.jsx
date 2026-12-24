@@ -1,7 +1,7 @@
 import {useState,useEffect} from 'react';
 import {Popover, Skeleton} from 'antd';
 import {CheckOutlined} from '@ant-design/icons';
-import {GroupIcon, GroupAccessBadge} from './GroupIcon';
+import {GroupFactor,GroupIcon, GroupAccessBadge} from './GroupIcon';
 import {ModelList, ModelTag} from './Models';
 import {Faces, useLiveFaces} from './TestLine';
 import {watchGroups} from './wallet';
@@ -31,7 +31,7 @@ function RailCard({g,card,cardsReady,apps,icons,selected,onSelect}) {
     <button type="button" className="rail-head" disabled={g.preview} aria-pressed={selected} onClick={onSelect}>
       <GroupIcon apps={apps} size={30}/>
       <span className="rail-info">
-        <span className="rail-title"><b title={g.name}>{g.name}</b><GroupAccessBadge visibility={g.visibility}/></span>
+        <span className="rail-title"><b title={g.name}>{g.name}</b><GroupFactor value={g.price_factor}/><GroupAccessBadge visibility={g.visibility}/></span>
         {g.description && <small title={g.description}>{g.description}</small>}
       </span>
       {selected && <CheckOutlined className="rail-checked" aria-hidden="true"/>}
