@@ -4,6 +4,7 @@ import { LockOutlined, MailOutlined, SafetyCertificateOutlined, UserOutlined } f
 import { api } from './api';
 import AvatarPicker from './AvatarPicker';
 import AuthLogoParticles from './AuthLogoParticles';
+import AuthGlyphStream from './AuthGlyphStream';
 
 export function GitHubMark({ size = 16 }) {
   return (
@@ -187,19 +188,21 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
   const socialGridClass = oauthCount === 3 ? ' is-three' : oauthCount === 2 ? ' is-two' : '';
 
   return (
-    <Modal
-      open={open}
-      closable={false}
-      maskClosable={false}
-      keyboard={false}
-      footer={null}
-      title={null}
-      width={isRegister ? 448 : 408}
-      wrapClassName="auth-modal-wrap"
-      className="auth-modal"
-      classNames={{ mask: 'auth-modal-mask', content: 'auth-modal-content', body: 'auth-modal-body' }}
-      destroyOnHidden
-    >
+    <>
+      <AuthGlyphStream active={open} />
+      <Modal
+        open={open}
+        closable={false}
+        maskClosable={false}
+        keyboard={false}
+        footer={null}
+        title={null}
+        width={isRegister ? 448 : 408}
+        wrapClassName="auth-modal-wrap"
+        className="auth-modal"
+        classNames={{ mask: 'auth-modal-mask', content: 'auth-modal-content', body: 'auth-modal-body' }}
+        destroyOnHidden
+      >
       <div className={`auth-shell${isRegister ? ' is-register' : ''}`}>
         <div className="auth-card">
           <div className="auth-head">
@@ -509,5 +512,6 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
         )}
       </div>
     </Modal>
+    </>
   );
 }

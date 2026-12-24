@@ -1589,10 +1589,17 @@ button.spec-chip:hover { border-color:#93b4f5; color:#1d4ed8; }
   .model-spec-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
 
-/* Clerk-inspired dual-tier Auth modal & Superadmin OAuth settings */
+/* Clerk-inspired dual-tier Auth modal & Glyph Stream interactive backdrop */
+.auth-glyph-backdrop {
+  position:fixed; inset:0; z-index:999; pointer-events:none; overflow:hidden;
+  background:radial-gradient(ellipse 80% 70% at 50% 42%, #ffffff 0%, #f7f9fe 58%, #eef2fa 100%);
+}
+.auth-glyph-canvas {
+  position:absolute; inset:0; width:100%; height:100%; display:block;
+}
 .auth-modal-mask {
-  background:rgba(15,23,42,.24)!important;
-  backdrop-filter:blur(8px);
+  background:transparent!important;
+  backdrop-filter:none!important;
 }
 .auth-modal-wrap {
   display:flex!important;
@@ -1615,7 +1622,7 @@ button.spec-chip:hover { border-color:#93b4f5; color:#1d4ed8; }
   border-radius:18px; overflow:hidden;
   background:#f5f6f9;
   border:1px solid rgba(15,23,42,.08);
-  box-shadow:0 24px 60px -16px rgba(15,23,42,.24), 0 4px 14px -2px rgba(15,23,42,.07);
+  box-shadow:0 24px 60px -18px rgba(15,23,42,.16), 0 6px 20px -4px rgba(49,95,222,.08);
 }
 .auth-card {
   background:#fff;
