@@ -213,7 +213,9 @@ def settle(c,rid,aid,uid,charge,snap,archive,now):
         if not c.execute("UPDATE users SET balance_od=round(balance_od+?,8) WHERE id=?",(income,row["owner"])).rowcount:
             raise ValueError("收益账户不存在")
     snap["sharing"]=dict(rate=row["fee"],fee=float(fee),income=income)
-    snap["meter"]=dict(mode="shared",known=True,basis="shared")
+    previous=snap.get("meter") or {}
+    snap["meter"]=dict(mode="shared",known=True,basis="shared",
+                       credits=previous.get("credits"),receipt=previous.get("receipt"))
     return row["owner"],income,float(fee)
 
 
@@ -355,6 +357,9 @@ def overview(manage:bool=False,page:int=1,user=Depends(read),account:int=0,q:str
             logs=[]
             for r in c.execute("""SELECT l.id log_id,account_id aid,l.created_at,cost_od charge,model,native_model,
                     prompt_tokens,completion_tokens,status_code,latency_ms,cache_read_tokens,cache_write_tokens,ttft_ms,protocol,native_app,archive_json,json_extract(price_snapshot,'$.factor') factor,
+                    json_extract(price_snapshot,'$.meter.receipt.raw') debit_raw,
+                    json_extract(price_snapshot,'$.meter.receipt.unit') debit_unit,
+                    json_extract(price_snapshot,'$.meter.credits') debit_credits,
                     CASE WHEN json_extract(price_snapshot,'$.meter.known')=1 THEN profit_od END profit"""
                     +source+" ORDER BY l.id DESC LIMIT 25 OFFSET ?",(uid,account,account,max(0,page-1)*25)):
                 item=dict(r)
@@ -367,7 +372,10 @@ def overview(manage:bool=False,page:int=1,user=Depends(read),account:int=0,q:str
         logs=[]
         for r in c.execute("""SELECT x.log_id,x.aid,x.created_at,x.charge,x.commission,x.income,x.detail,l.model,l.native_model,
             l.prompt_tokens,l.completion_tokens,l.status_code,l.latency_ms,l.cache_read_tokens,l.ttft_ms,l.cache_write_tokens,l.protocol,l.native_app,
-            l.archive_json,json_extract(l.price_snapshot,'$.factor') factor
+            l.archive_json,json_extract(l.price_snapshot,'$.factor') factor,
+                    json_extract(l.price_snapshot,'$.meter.receipt.raw') debit_raw,
+                    json_extract(l.price_snapshot,'$.meter.receipt.unit') debit_unit,
+                    json_extract(l.price_snapshot,'$.meter.credits') debit_credits
             FROM hosting_requests x LEFT JOIN gateway_usage_logs l ON l.id=x.log_id WHERE x.owner=? AND x.log_id IS NOT NULL AND (?=0 OR x.aid=?)
             ORDER BY x.log_id DESC LIMIT 25 OFFSET ?""",(uid,account,account,max(0,page-1)*25)):
             item=dict(r)
