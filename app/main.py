@@ -720,17 +720,16 @@ def api_balance(
         try:
             if account["app"] == db.OPENAI_APP and account["credential"].get("auth_mode") == "chatgpt_oauth":
                 from . import openai_provider
-                fresh = chat.ensure_official_credential(account_id)
-                proxy = chat._official_proxy(fresh)
+                # Dashboard polling must never start an interactive OAuth flow.
+                if account["profile"].get("official_reauth_required"):
+                    return {"values": {}, "warning": "等待重新授权", "updated_at": db.now_str()}
+                proxy = chat._official_proxy(account)
                 try:
-                    values = openai_provider.subscription_usage(fresh["credential"], proxy)
+                    values = openai_provider.subscription_usage(account["credential"], proxy)
                 except openai_provider.OpenAIError as exc:
                     if exc.status_code != 401:
                         raise
-                    fresh = chat.recover_official_credential(account_id, exc.upstream_code, proxy=proxy)
-                    values = openai_provider.subscription_usage(
-                        fresh["credential"], chat._official_proxy(fresh)
-                    )
+                    warning = "授权待验证"
             else:
                 values = providers.read_balance(account, proxies[0] if proxies else None)
         except providers.ProviderError as exc:

@@ -199,6 +199,12 @@ def claim_official_oauth_refresh(account_id: int, owner: str, ttl: float = 60.0)
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM official_oauth_refresh_locks WHERE expires_at<=?", (now,))
+        previous = conn.execute("SELECT owner FROM official_oauth_refresh_locks WHERE account_id=?", (account_id,)).fetchone()
+        if previous and os.path.isdir("/proc/self"):
+            match = re.fullmatch(r"browser:([1-9][0-9]*):[0-9]+", previous[0])
+            if match and not os.path.exists("/proc/" + match[1]):
+                conn.execute("DELETE FROM official_oauth_refresh_locks WHERE account_id=? AND owner=?",
+                             (account_id, previous[0]))
         cur = conn.execute(
             "INSERT OR IGNORE INTO official_oauth_refresh_locks(account_id, owner, expires_at) VALUES(?,?,?)",
             (account_id, owner, now + max(5.0, float(ttl))),
@@ -323,11 +329,14 @@ def set_official_reauth_state(account_id: int, required: bool, *, reason: str = 
             if reason and re.fullmatch(r"[a-z][a-z0-9_.-]{0,62}", reason):
                 profile["official_reauth_reason"] = reason
             if failed_at:
+                count = int(profile.get("official_reauth_failures", 0)) if profile.get("official_reauth_failed_at") else 0
+                profile["official_reauth_failures"] = min(count + 1, 5)
                 profile["official_reauth_failed_at"] = int(failed_at)
         else:
             profile.pop("official_reauth_required", None)
             profile.pop("official_reauth_reason", None)
             profile.pop("official_reauth_failed_at", None)
+            profile.pop("official_reauth_failures", None)
         conn.execute("UPDATE accounts SET profile=? WHERE id=?",
                      (json.dumps(profile, ensure_ascii=False), account_id))
 

@@ -1990,6 +1990,13 @@ def official_gateway_catalog(account_id):
 
 
 _OFFICIAL_REAUTH_COOLDOWN = 300.0
+
+
+def _reauth_delay(profile):
+    count = profile.get("official_reauth_failures", 1)
+    return min(3600, _OFFICIAL_REAUTH_COOLDOWN * 2 ** max(0, min(5, int(count)) - 1))
+
+
 _OFFICIAL_REVOKED_CODES = frozenset({
     "token_revoked", "refresh_token_invalidated", "refresh_token_reused", "refresh_token_expired",
 })
@@ -2012,6 +2019,8 @@ def adopt_official_secret(secret: dict[str, Any], fresh: dict[str, Any]) -> None
 def _browser_reauth_official(account_id: int, *, proxy: str | None, reason: str) -> dict[str, Any]:
     from . import openai_browser
 
+    import logging
+    logger = logging.getLogger("signin_panel.reauth")
     safe_reason = _safe_upstream_code(reason) or "token_revoked"
     secret = db.get_account_secret(account_id)
     if not secret or secret["app"] != db.OPENAI_APP:
@@ -2023,12 +2032,14 @@ def _browser_reauth_official(account_id: int, *, proxy: str | None, reason: str)
     profile = secret.get("profile") or {}
     failed_at = profile.get("official_reauth_failed_at")
     if profile.get("official_reauth_required") and isinstance(failed_at, (int, float)) and not isinstance(failed_at, bool):
-        if 0 <= time.time() - failed_at < _OFFICIAL_REAUTH_COOLDOWN:
+        if 0 <= time.time() - failed_at < _reauth_delay(profile):
             raise ChatError(
                 "ChatGPT 订阅授权已失效，需要重新登录；自动重登冷却中，请稍后重试或补充登录凭据",
                 details={"status_code": 401, "code": "subscription_reauth_required",
                          "upstream_code": safe_reason},
             )
+    if db.proxy_required(db.OPENAI_APP, profile):
+        proxy = _official_proxy(secret)
     # Mark before launching the browser so a crash cannot repeatedly consume refresh tokens.
     db.set_official_reauth_state(account_id, True, reason=safe_reason)
     if not (str(credential.get("login_email") or credential.get("email") or "").strip()
@@ -2045,10 +2056,12 @@ def _browser_reauth_official(account_id: int, *, proxy: str | None, reason: str)
                      "upstream_code": safe_reason, "browser_code": "browser_unavailable"},
         )
     try:
+        logger.info("reauth start account=%s", account_id)
         fresh = openai_browser.reauthenticate_account(account_id, proxy=proxy)
     except openai_browser.BrowserAuthError as exc:
+        logger.warning("reauth account=%s result=%s", account_id, _safe_upstream_code(exc.code))
         if exc.code == "credential_refresh_pending":
-            deadline = time.monotonic() + 45.0
+            deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 time.sleep(0.5)
                 current = db.get_account_secret(account_id)
@@ -2059,16 +2072,14 @@ def _browser_reauth_official(account_id: int, *, proxy: str | None, reason: str)
                     return current
                 failed = current_profile.get("official_reauth_failed_at")
                 if isinstance(failed, (int, float)) and not isinstance(failed, bool):
-                    if 0 <= time.time() - failed < _OFFICIAL_REAUTH_COOLDOWN:
+                    if 0 <= time.time() - failed < _reauth_delay(current_profile):
                         break
         retryable_setup = exc.code in (
             "browser_login_unavailable", "browser_unavailable", "proxy_unavailable",
             "credential_refresh_pending", "browser_auth_busy", "browser_busy",
         )
-        db.set_official_reauth_state(
-            account_id, True, reason=safe_reason,
-            failed_at=None if retryable_setup else time.time(),
-        )
+        if not retryable_setup:
+            db.set_official_reauth_state(account_id, True, reason=safe_reason, failed_at=time.time())
         message = "ChatGPT 订阅授权已失效，自动重新登录失败"
         if exc.code == "browser_login_unavailable":
             message = "ChatGPT 订阅授权已失效，且账户未配置完整的自动登录凭据，请补充登录邮箱、密码与 TOTP 或重新授权"
@@ -2088,6 +2099,7 @@ def _browser_reauth_official(account_id: int, *, proxy: str | None, reason: str)
             details={"status_code": 401, "code": "subscription_reauth_required",
                      "upstream_code": safe_reason, "browser_code": "browser_auth_failed"},
         ) from None
+    logger.info("reauth success account=%s", account_id)
     db.set_official_reauth_state(account_id, False)
     fresh = db.get_account_secret(account_id) or fresh
     return fresh
@@ -2113,10 +2125,7 @@ def recover_official_credential(account_id: int, upstream_code: str = "", *, pro
         ))
     resolved_proxy = proxy
     if resolved_proxy is None:
-        try:
-            resolved_proxy = _official_proxy(secret)
-        except ChatError:
-            resolved_proxy = None
+        resolved_proxy = _official_proxy(secret)
     try:
         fresh = openai_subscription.ensure_fresh_credential(
             account_id, force=True, proxy=resolved_proxy, reason="unauthorized_recovery"
@@ -2146,7 +2155,7 @@ def ensure_official_credential(account_id: int, *, force: bool = False) -> dict[
         failed_at = profile.get("official_reauth_failed_at")
         proxy = _official_proxy(secret)
         if isinstance(failed_at, (int, float)) and not isinstance(failed_at, bool):
-            if 0 <= time.time() - failed_at < _OFFICIAL_REAUTH_COOLDOWN:
+            if 0 <= time.time() - failed_at < _reauth_delay(profile):
                 raise ChatError(
                     "ChatGPT 订阅授权已失效，需要重新登录；自动重登冷却中，请稍后重试或补充登录凭据",
                     details={"status_code": 401, "code": "subscription_reauth_required",
@@ -2159,10 +2168,7 @@ def ensure_official_credential(account_id: int, *, force: bool = False) -> dict[
         )
     except openai_subscription.SubscriptionError as exc:
         if exc.code == "subscription_reauth_required":
-            try:
-                proxy = _official_proxy(secret)
-            except ChatError:
-                proxy = None
+            proxy = _official_proxy(secret)
             return _browser_reauth_official(account_id, proxy=proxy,
                                             reason=exc.upstream_code or "refresh_invalidated")
         raise ChatError(
