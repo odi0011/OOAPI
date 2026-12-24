@@ -22,6 +22,8 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -103,6 +105,37 @@ def profile_dir(account_id: int) -> Path:
     return profile_root() / str(int(account_id))
 
 
+def _spawn_owned(args, **kwargs):
+    # Do not use preexec_fn in a multithreaded ASGI process. The child installs
+    # the Linux parent death signal before exec and closes the fork/exec race.
+    if sys.platform.startswith("linux"):
+        bootstrap = (
+            "import ctypes,os,signal,sys;"
+            "rc=ctypes.CDLL(None).prctl(1,signal.SIGTERM,0,0,0);"
+            "rc==0 and os.getppid()==int(sys.argv[1]) or sys.exit(125);"
+            "os.execv(sys.argv[2],sys.argv[2:])"
+        )
+        args = [sys.executable, "-I", "-c", bootstrap, str(os.getpid()), *args]
+    return subprocess.Popen(args, **kwargs)
+
+
+@contextmanager
+def _profile_lease(profile):
+    import fcntl
+    with (profile / ".odai-owner").open("a+b") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BrowserAuthError("账户浏览器正在使用", status_code=409, code="browser_auth_busy") from None
+        # Legacy workers have no lease. Never remove Chrome's singleton files.
+        lock = profile / "SingletonLock"
+        if lock.is_symlink():
+            pid = os.readlink(lock).rsplit("-", 1)[-1]
+            if pid.isdigit() and Path("/proc", pid).exists():
+                raise BrowserAuthError("账户浏览器仍在运行", status_code=409, code="browser_auth_busy")
+        yield
+
+
 def _profile_lock(profile: Path) -> threading.Lock:
     key = str(profile.resolve())
     with _PROFILE_LOCKS_GUARD:
@@ -130,7 +163,8 @@ def _exclusive_profile(profile: Path):
     if not lock.acquire(timeout=180):
         raise BrowserAuthError("ChatGPT 登录会话正在维护，请稍后重试", status_code=409, code="browser_auth_busy")
     try:
-        yield profile
+        with _profile_lease(profile):
+            yield profile
     finally:
         lock.release()
 
@@ -450,16 +484,16 @@ class _Browser:
         try:
             self._start(startup_timeout, proxy_flag)
         except Exception:
-            _release_display(self.display)
+            self.close()
             raise
 
     def _start(self, startup_timeout: float, proxy_flag: str | None) -> None:
-        self.xvfb_proc = subprocess.Popen(
+        self.xvfb_proc = _spawn_owned(
             [self.xvfb_bin, self.display, "-screen", "0", "1440x1000x24", "-nolisten", "tcp"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
         env = dict(os.environ, DISPLAY=self.display)
-        for stale in ("DevToolsActivePort", "SingletonLock", "SingletonCookie", "SingletonSocket"):
+        for stale in ("DevToolsActivePort",):
             try:
                 (self.profile / stale).unlink()
             except OSError:
@@ -475,7 +509,7 @@ class _Browser:
         if proxy_flag:
             args.append(f"--proxy-server={proxy_flag}")
         args.append("about:blank")
-        self.chrome_proc = subprocess.Popen(
+        self.chrome_proc = _spawn_owned(
             args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
         port = 0
@@ -546,6 +580,7 @@ class _Browser:
                 except Exception:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=2)
                     except Exception:
                         pass
         self.chrome_proc = None
@@ -769,6 +804,7 @@ def _complete_oauth_via_browser(cdp: _CDP, proxy: str | None, *, timeout: float 
         cdp.navigate(authorize_url)
         deadline = time.monotonic() + timeout
         last_click = 0.0
+        login_since = None
         while time.monotonic() < deadline and not cdp.callback_url:
             cdp.poll(0.35)
             if cdp.callback_url:
@@ -778,6 +814,12 @@ def _complete_oauth_via_browser(cdp: _CDP, proxy: str | None, *, timeout: float 
             if "Just a moment" in body or "Performing security verification" in body:
                 time.sleep(0.8)
                 continue
+            if host == "auth.openai.com" and path.rstrip("/") == "/log-in" and _visible(cdp, "input[type=email]"):
+                login_since = login_since or time.monotonic()
+                if time.monotonic() - login_since >= 5:
+                    raise BrowserAuthError("OAuth 要求重新登录", status_code=401, code="oauth_login_required")
+                continue
+            login_since = None
             if host == "auth.openai.com" and ("choose-an-account" in path or "Welcome back" in body):
                 if time.monotonic() - last_click > 2.5:
                     if cdp.click_text(r"Select account"):
@@ -827,9 +869,20 @@ def browser_oauth_bundle(
         raise BrowserAuthError("其他账户正在维护 ChatGPT 登录态，请稍后重试", status_code=503, code="browser_busy")
     try:
         with _exclusive_profile(profile):
-            with _Browser(profile, proxy) as cdp:
-                _login_with_password(cdp, email, password, totp_secret)
-                return _complete_oauth_via_browser(cdp, proxy)
+            def authorize(directory):
+                with _Browser(directory, proxy) as cdp:
+                    _login_with_password(cdp, email, password, totp_secret)
+                    return _complete_oauth_via_browser(cdp, proxy)
+
+            try:
+                return authorize(profile)
+            except BrowserAuthError as exc:
+                if exc.code != "oauth_login_required" or not proxy:
+                    raise
+            # A valid web session does not imply a valid OAuth session. Leave
+            # the persistent profile untouched and use one clean grant flow.
+            with tempfile.TemporaryDirectory(prefix=".grant-", dir=profile.parent) as tmp:
+                return authorize(Path(tmp))
     finally:
         _BROWSER_SLOT.release()
 
