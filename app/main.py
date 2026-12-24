@@ -595,6 +595,8 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
             exposed_settings["proxies"] = [
                 {k: node.get(k) for k in ("id", "region", "port", "note")} for node in settings.get("proxies", [])
             ]
+        if can_edit_accounts or (user and auth.has_permission(user, "accounts:execute")):
+            exposed_settings["image_rule"] = settings.get("image_rule")
         if can_edit_accounts:
             for field in ("risk", "app_risk", "checkin_rule", "test_rule", "checkin_enabled", "test_enabled",
                           "checkin_times", "test_times"):
@@ -962,7 +964,7 @@ def _run_image_probe(account_id, body, *, trigger):
     account = db.get_account_secret(account_id)
     if not account:
         raise HTTPException(404, "账户不存在")
-    if trigger == "schedule" and (account.get("pending_by") or not db.image_rule((account.get("rules") or {}).get("image"))["enabled"]):
+    if trigger == "schedule" and (account.get("pending_by") or not db.image_rule((account.get("rules") or {}).get("image") or db.load_settings().get("image_rule"))["enabled"]):
         return
     if (account["app"] != db.OPENAI_APP or account["credential"].get("auth_mode") != "chatgpt_oauth"
             or body.model not in provider.IMAGE_TEST_MODELS or not body.prompt.strip()):

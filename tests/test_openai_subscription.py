@@ -81,6 +81,25 @@ class SubscriptionAPI(unittest.TestCase):
         usage = dict(input_tokens=100, cached_tokens=20, output_tokens=1000)
         self.assertEqual(image_quote({}, "gpt-image-2.6-flare", usage)["amount_od"], 0.030425)
 
+    def test_global_image_rule(self):
+        from app import scheduler
+        self.assertIn("[百年孤独]", db.load_settings()["image_rule"]["prompt"])
+        saved = db.save_settings({"image_rule":{"enabled":False,"interval":90,"prompt":"test image"}})
+        self.assertEqual(saved["image_rule"], db.load_settings()["image_rule"])
+        self.assertIn("gpt-image-2", db.sanitize_settings(saved)["image_models"])
+        with self.assertRaises(ValueError):
+            db.save_settings({"image_rule":{"interval":0}})
+        aid = db.create_account("workbuddy", "clock", {}, {})
+        account = dict(id=aid, app=db.OPENAI_APP, profile=dict(official_auth_mode="chatgpt_oauth"), rules={})
+        now = scheduler.datetime.fromtimestamp((30000000+aid*37)*60, db.TZ)
+        with patch.object(db, "official_keys_enabled", return_value=True), patch.object(scheduler.threading, "Thread") as thread:
+            scheduler._image_slot(account, now, saved)
+            thread.assert_not_called()
+            account["rules"]["image"] = db.image_rule({"prompt":"own"})
+            scheduler._image_slot(account, now, saved)
+            self.assertEqual(thread.call_args.kwargs["args"][1]["prompt"], "own")
+            scheduler._image_running.discard(aid)
+
     def test_image_schedule(self):
         from app import scheduler
         from datetime import datetime, timedelta

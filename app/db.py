@@ -639,6 +639,7 @@ def normalize_settings(
     out["model_icons"] = normalize_icons(merged["model_icons"])
     out["client_icons"] = normalize_client_icons(merged.get("client_icons") or {})
     out["test_description"] = str(merged.get("test_description") or "").strip()[:200]
+    out["image_rule"] = image_rule(merged.get("image_rule"))
     out["chat_prompt"] = str(merged.get("chat_prompt") or "").strip()[:1000] or DEFAULT_PROMPT
     out["auto_test_after_add"] = bool(merged.get("auto_test_after_add", True))
 
@@ -855,7 +856,9 @@ def _normalize_proxy_pool(raw: Any) -> list[dict[str, Any]]:
 
 
 def sanitize_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    from .openai_provider import IMAGE_TEST_MODELS
     cleaned = copy.deepcopy(settings)
+    cleaned["image_models"] = dict(IMAGE_TEST_MODELS)
     smtp = cleaned.get("smtp")
     if isinstance(smtp, dict):
         smtp["has_password"] = bool(smtp.get("password"))

@@ -90,11 +90,11 @@ def _image_worker(aid, rule):
             _image_running.discard(aid)
 
 
-def _image_slot(account, now):
+def _image_slot(account, now, settings=None):
     if account["app"] != db.OPENAI_APP or account["profile"].get("official_auth_mode") != "chatgpt_oauth":
         return
     aid = account["id"]
-    rule = db.image_rule(account["rules"].get("image"))
+    rule = db.image_rule(account["rules"].get("image") or (settings or {}).get("image_rule"))
     # Continuous intervals across midnight, staggered by account.
     if not rule["enabled"] or (int(now.timestamp() // 60) - aid * 37) % rule["interval"]:
         return
@@ -113,7 +113,7 @@ def _run_slots(settings: dict[str, Any], now: datetime) -> None:
     accounts = db.scheduling_accounts()
     for account in accounts:
         try:
-            _image_slot(account, now)
+            _image_slot(account, now, settings)
         except Exception as exc:
             log.warning("定时生图调度异常 %s", type(exc).__name__)
     for kind in ("checkin", "test"):
