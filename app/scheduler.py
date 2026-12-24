@@ -75,10 +75,47 @@ def next_run_info(settings: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
+_image_running = set()
+_image_lock = threading.Lock()
+
+
+def _image_worker(aid, rule):
+    try:
+        from .main import ImageProbe, _run_image_probe
+        _run_image_probe(aid, ImageProbe(model=rule["model"], prompt=rule["prompt"]), trigger="schedule")
+    except Exception as exc:
+        log.warning("定时生图账户 %s: %s", aid, getattr(exc, "status_code", type(exc).__name__))
+    finally:
+        with _image_lock:
+            _image_running.discard(aid)
+
+
+def _image_slot(account, now):
+    if account["app"] != db.OPENAI_APP or account["profile"].get("official_auth_mode") != "chatgpt_oauth":
+        return
+    aid = account["id"]
+    rule = db.image_rule(account["rules"].get("image"))
+    # Continuous intervals across midnight, staggered by account.
+    if not rule["enabled"] or (int(now.timestamp() // 60) - aid * 37) % rule["interval"]:
+        return
+    if not db.official_keys_enabled():
+        return
+    with _image_lock:
+        if aid in _image_running or not db.claim_schedule_mark(aid, "image", now.strftime("%Y-%m-%d"), now.strftime("%H:%M")):
+            return
+        _image_running.add(aid)
+    threading.Thread(target=_image_worker, args=(aid, rule), daemon=True).start()
+
+
 def _run_slots(settings: dict[str, Any], now: datetime) -> None:
     day = now.strftime("%Y-%m-%d")
     slot = now.strftime("%H:%M")
     accounts = db.scheduling_accounts()
+    for account in accounts:
+        try:
+            _image_slot(account, now)
+        except Exception as exc:
+            log.warning("定时生图调度异常 %s", type(exc).__name__)
     for kind in ("checkin", "test"):
         pending: list[int] = []
         for account in accounts:

@@ -81,6 +81,22 @@ class SubscriptionAPI(unittest.TestCase):
         usage = dict(input_tokens=100, cached_tokens=20, output_tokens=1000)
         self.assertEqual(image_quote({}, "gpt-image-2.6-flare", usage)["amount_od"], 0.030425)
 
+    def test_image_schedule(self):
+        from app import scheduler
+        from datetime import datetime, timedelta
+        aid = db.create_account("workbuddy", "clock", {}, {})
+        account = dict(id=aid, app=db.OPENAI_APP, profile=dict(official_auth_mode="chatgpt_oauth"),
+                       rules={"test":{"enabled":False}})
+        start = datetime(2026, 12, 1, 19, tzinfo=db.TZ)
+        start += timedelta(minutes=(aid*37-int(start.timestamp()//60))%300)
+        with patch.object(db, "official_keys_enabled", return_value=True), patch.object(scheduler.threading, "Thread") as thread:
+            for minute in (0,0,299,300):
+                scheduler._image_slot(account, start+timedelta(minutes=minute))
+                scheduler._image_running.discard(aid)
+            account["rules"] = db.normalize_account_rules({"image":{"enabled":False}})
+            scheduler._image_slot(account, start+timedelta(minutes=600))
+            self.assertEqual(thread.call_count,2)
+
     def test_chat_pause_recovery(self):
         from app import gateway_router
         aid = db.create_account("workbuddy", "probe", {}, {})
@@ -1320,6 +1336,9 @@ class SubscriptionGateway(unittest.TestCase):
             response = self.client.post(f"/api/accounts/{aid}/images/generations", json={
                 "model": "gpt-image-2", "prompt": "draw a blue circle",
             })
+            from app import main
+            main._run_image_probe(aid, main.ImageProbe(model="gpt-image-2", prompt="test"), trigger="schedule")
+            self.assertEqual(db.list_runs(aid, 10)[0]["trigger"], "schedule")
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["b64_json"], sample)
         self.assertEqual(seen["plan_type"], "free")

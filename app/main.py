@@ -954,10 +954,16 @@ class ImageProbe(BaseModel):
 @app.post("/api/accounts/{account_id}/images/generations", dependencies=[Depends(_account_access)])
 def api_image_probe(account_id: int, body: ImageProbe,
                     _user=Depends(auth.require_permission("accounts:execute"))):
+    return _run_image_probe(account_id, body, trigger="manual")
+
+
+def _run_image_probe(account_id, body, *, trigger):
     from . import openai_provider as provider
     account = db.get_account_secret(account_id)
     if not account:
         raise HTTPException(404, "账户不存在")
+    if trigger == "schedule" and (account.get("pending_by") or not db.image_rule((account.get("rules") or {}).get("image"))["enabled"]):
+        return
     if (account["app"] != db.OPENAI_APP or account["credential"].get("auth_mode") != "chatgpt_oauth"
             or body.model not in provider.IMAGE_TEST_MODELS or not body.prompt.strip()):
         raise HTTPException(400, "生图账户、模型或提示词无效")
@@ -986,6 +992,8 @@ def api_image_probe(account_id: int, body: ImageProbe,
                 or (fresh.get("credential") or {}).get("plan_type") or plan_type
             ).strip().lower()
             try:
+                if not proxy:
+                    raise provider.OpenAIError("代理节点不可用", 503)
                 encoded = provider.generate_test_image(
                     fresh["credential"], body.prompt.strip(), proxy,
                     model=body.model, diagnostics=details, plan_type=plan_type, size=body.size, quality=body.quality,
@@ -1002,7 +1010,7 @@ def api_image_probe(account_id: int, body: ImageProbe,
     except (provider.OpenAIError, chat.ChatError) as exc:
         db.cool_on_error(account_id, body.model, exc)
         code = getattr(exc, "status_code", None) or getattr(exc, "details", {}).get("status_code", 502)
-        db.insert_run(account_id, "image", "manual", "failed", "IMAGE_ERROR", str(exc),
+        db.insert_run(account_id, "image", trigger, "failed", "IMAGE_ERROR", str(exc),
                       dict(details, status_code=code), int((time.monotonic()-start)*1000))
         raise HTTPException(code, str(exc)) from None
     with _balance_lock:
@@ -1011,8 +1019,9 @@ def api_image_probe(account_id: int, body: ImageProbe,
     from . import pricing, platform_db
     details["image_quote"] = pricing.image_quote(platform_db.get_account_billing(account_id),
                                                  details.get("image_model"), details.get("image_usage", {}))
-    db.insert_run(account_id, "image", "manual", "success", "OK", "已生成图片",
+    db.insert_run(account_id, "image", trigger, "success", "OK", "已生成图片",
                   details, int((time.monotonic()-start)*1000), image_png=base64.b64decode(encoded))
+    if trigger == "schedule": return
     return JSONResponse({"b64_json": encoded, "quote": details["image_quote"]}, headers={"Cache-Control": "no-store"})
 
 
@@ -1548,7 +1557,7 @@ def api_update_account(
             if "test" in rules:
                 enabled_test = bool(rules["test"].get("enabled", True))
                 if app_id == db.OPENAI_APP and rules["test"]["model"].lower().startswith("gpt-image-"):
-                    raise _input_error("生图模型请使用独立的手动测试", "rules")
+                    raise _input_error("生图模型请使用独立的生图测试", "rules")
             elif enabled_test is None:
                 enabled_test = True  # Removed override: inherit the global switch.
         if not checkin_supported:

@@ -540,9 +540,28 @@ def dispatch_paused(conn, aid):
     return [r[0] for r in rows] == ["failed"] * 4
 
 
+def image_rule(raw=None):
+    from .openai_provider import IMAGE_TEST_MODELS
+    rule = {"enabled": True, "interval": 300, "model": "gpt-image-2",
+            "prompt": "一座蓝色小屋，极简水彩画，白色背景"}
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError("生图配置无效")
+        rule.update({k:raw[k] for k in rule if k in raw})
+    if (type(rule["enabled"]) is not bool or type(rule["interval"]) is not int
+            or not 1 <= rule["interval"] <= 10080 or not isinstance(rule["model"], str)
+            or rule["model"] not in IMAGE_TEST_MODELS or not isinstance(rule["prompt"], str)
+            or not rule["prompt"].strip() or len(rule["prompt"]) > 1000):
+        raise ValueError("生图配置无效")
+    return rule
+
+
 def normalize_account_rules(raw: dict[str, Any]) -> dict[str, Any]:
-    return {kind: normalize_rule(kind, raw[kind], account=True) for kind in ("checkin", "test")
+    rules = {kind: normalize_rule(kind, raw[kind], account=True) for kind in ("checkin", "test")
             if raw.get(kind) is not None}
+    if raw.get("image") is not None:
+        rules["image"] = image_rule(raw["image"])
+    return rules
 
 
 def effective_rule(settings: dict[str, Any], account: dict[str, Any], kind: str) -> dict[str, Any]:
@@ -1399,6 +1418,7 @@ def get_account_secret(account_id: int) -> dict[str, Any] | None:
             "app": row["app"],
             "name": row["name"],
             "credential": credential,
+            "pending_by": row["pending_by"],
             "profile": profile,
             "rules": _json_loads(row["rules"], {}),
             "enabled_checkin": bool(row["enabled_checkin"]),
@@ -1622,7 +1642,8 @@ def scheduling_accounts() -> list[dict[str, Any]]:
             credential = _json_loads(item.pop("credential"), {})
             out.append({
                 **item,
-                "profile": {"selected_model": _json_loads(item["profile"], {}).get("selected_model")},
+                "profile": {k:v for k,v in _json_loads(item["profile"], {}).items()
+                            if k in ("selected_model", "official_auth_mode")},
                 "rules": _json_loads(item["rules"], {}),
                 "checkin_supported": relay_has_session(item["app"], credential),
             })
