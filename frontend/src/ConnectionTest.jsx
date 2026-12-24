@@ -45,14 +45,14 @@ function ProbeResult({ running, test, compact, error, loading, path }) {
   </Flex>;
 }
 
-export default function ConnectionTest({ account, app, prompt, stream, outcome, onReset, onStart, onClose,
+export default function ConnectionTest({ imageRule, account, app, prompt, stream, outcome, onReset, onStart, onClose,
   catalog, onImageDone, initialModel, onReload, onManageKeys, icons }) {
   const { models: regular = [], hiddenModels = [], imageModels = [], loading = !catalog, error, selected } = catalog || {};
   const [size,setSize] = useState('1024x1024');
   const [quality,setQuality] = useState('low');
   const free = account.profile?.plan_type?.toLowerCase() === 'free';
   const [aspect,setAspect] = useState(null);
-  const [imagePrompt, setImagePrompt] = useState(DEFAULT_IMAGE_PROMPT);
+  const [imagePrompt, setImagePrompt] = useState(imageRule?.prompt || DEFAULT_IMAGE_PROMPT);
   const [composition, setComposition] = useState('自动');
   const [style, setStyle] = useState('自动');
   const [attempt, setAttempt] = useState(0);
@@ -78,7 +78,7 @@ export default function ConnectionTest({ account, app, prompt, stream, outcome, 
   const unsupported = false;
   const isImage = mode === 'image';
   const models = isImage ? imageModels : [...regular,...hiddenModels].filter(m=>m.kind !== 'image' && !/(^|\/)gpt-image-/i.test(m.id));
-  const model = models.some((m) => m.id === choice) ? choice : models.find(m=>m.id===selected)?.id || models[0]?.id;
+  const model = models.some((m) => m.id === choice) ? choice : models.find(m=>m.id===(isImage ? imageRule?.model : selected))?.id || models[0]?.id;
   const busy = !!stream || generating;
   const generate = async () => {
     if (busy || submittedPrompt.length > 1000 || !imagePrompt.trim()) return;

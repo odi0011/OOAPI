@@ -1,0 +1,1 @@
+const t="Cinematic shot of [百年孤独], deep midnight blue matte, glowing vibrant orange rim lighting, warm orange gradient background, minimalist composition, surreal atmosphere, high contrast duotone, soft shadows, smooth texture, subsurface scattering effect";export{t as D};

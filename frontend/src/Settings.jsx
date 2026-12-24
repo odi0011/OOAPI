@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { App as AntApp, AutoComplete, Button, Card, Empty, Flex, Form, Grid, Input, Modal, Select, Tabs, Typography } from 'antd';
+import { App as AntApp, AutoComplete, Button, Card, Empty, Flex, Form, Grid, InputNumber, Input, Modal, Select, Tabs, Typography } from 'antd';
 import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, LaptopOutlined, MailOutlined, PictureOutlined, PlusOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { appOptions, DEFAULT_PROMPT } from './shared';
@@ -177,6 +177,11 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
       const problem = ruleError(systemRule(values, kind));
       if (problem) { setTab(kind); message.error(problem); return; }
     }
+    const image = values.image_rule;
+    if (!image?.prompt?.trim() || !Number.isInteger(image.interval) || image.interval < 1 || image.interval > 10080 || !image.model) {
+      setTab('image'); message.error('请检查生图模型、间隔和提示词'); return;
+    }
+    delete values.image_models;
     setSaving(true);
     try {
       await api('/api/settings', { method: 'PUT', body: values });
@@ -188,8 +193,21 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
   const sections = [
     ...(user?.role === 'superadmin' ? [{ key: 'game', label: '游戏设置', icon: <AppstoreOutlined aria-hidden />, children: <CommunitySettings key={user.id} actorId={user.id} /> }] : []),
     { key: 'checkin', label: '定时签到', icon: <CalendarOutlined aria-hidden />, children: <TaskRule kind="checkin" /> },
-    { key: 'test', label: '定时测试', icon: <ClockCircleOutlined aria-hidden />, children: <TaskRule kind="test" /> },
-    { key: 'general', label: '测试设置', icon: <ThunderboltOutlined aria-hidden />, children: <Testing apps={apps} /> },
+    { key: 'test', label: '对话测试', icon: <ClockCircleOutlined aria-hidden />, children: <Flex vertical gap={16}><TaskRule kind="test" /><Testing apps={apps} /></Flex> },
+    { key: 'image', label: '生图测试', icon: <PictureOutlined aria-hidden />, children: <Flex vertical gap={16}>
+      <Toggle name={['image_rule','enabled']} label="定时生图" />
+      <Flex gap={16} wrap>
+        <Form.Item label="间隔（分钟）" name={['image_rule','interval']}>
+          <InputNumber min={1} max={10080} precision={0} style={{width:150}}/>
+        </Form.Item>
+        <Form.Item label="生图模型" name={['image_rule','model']} style={{flex:'1 1 200px'}}>
+          <Select options={Object.entries(settings.image_models || {}).map(([value,label])=>({value,label}))}/>
+        </Form.Item>
+      </Flex>
+      <Form.Item label="默认生图提示词" name={['image_rule','prompt']}>
+        <Input.TextArea maxLength={1000} rows={5} showCount/>
+      </Form.Item>
+    </Flex> },
     { key: 'icons', label: '模型图标', icon: <PictureOutlined aria-hidden />, children: <Form.Item name="model_icons" noStyle>
       <IconSettings {...{ accounts, apps, catalogs }} />
     </Form.Item> },

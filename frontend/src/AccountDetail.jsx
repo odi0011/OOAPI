@@ -105,8 +105,8 @@ function AccountRule({ kind, account, app, settings, catalog }) {
 }
 
 function initialRules(account, settings) {
-  const values = { follow: {}, image: { enabled:true, interval:300, model:'gpt-image-2',
-    prompt:DEFAULT_IMAGE_PROMPT, ...account.rules?.image } };
+  const values = { follow: { image: account.rules?.image ? 'custom' : 'inherit' }, image: { enabled:true, interval:300, model:'gpt-image-2',
+    prompt:DEFAULT_IMAGE_PROMPT, ...settings.image_rule, ...account.rules?.image } };
   for (const kind of kinds) {
     const custom = account.rules?.[kind];
     const previouslyOff = account[`enabled_${kind}`] === false;
@@ -124,6 +124,7 @@ export default function AccountDetail(props) {
   const { message } = AntApp.useApp();
   const [form] = Form.useForm();
   const availableKinds = canUpdate ? (account.checkin_supported === false ? ['test'] : kinds) : [];
+  const ownImage = Form.useWatch(['follow','image'], form) === 'custom';
   const imageConfig = canUpdate && account.app === 'openai' && account.profile?.official_auth_mode === 'chatgpt_oauth';
   const [initial] = useState(() => canUpdate ? initialRules(account, settings) : {});
   const [tab, setTab] = useState(() => (account.checkin_supported === false && initialTab === 'checkin'
@@ -150,7 +151,7 @@ export default function AccountDetail(props) {
     const body = { rules: {} };
     if (action === 'save') {
       const values = form.getFieldsValue(true);
-      if (imageConfig) {
+      if (imageConfig && values.follow.image === 'custom') {
         const rule = values.image;
         if (!Number.isInteger(rule.interval) || rule.interval < 1 || rule.interval > 10080 || !rule.prompt?.trim()) {
           setTab('image'); message.error('请输入提示词和 1 至 10080 分钟的执行间隔'); return;
@@ -239,6 +240,13 @@ export default function AccountDetail(props) {
         { key: 'overview', label: '账户详情', children: overview },
         ...availableKinds.map((kind) => ({ key: kind, label: titles[kind], children: <AccountRule {...{ kind, account, app, settings, catalog }} /> })),
         ...(imageConfig ? [{key:'image',label:'生图测试',children:<>
+          <Form.Item name={['follow','image']}>
+            <Segmented block options={[{label:'跟随系统',value:'inherit'},{label:'单独设置',value:'custom'}]}/>
+          </Form.Item>
+          {!ownImage ? <Flex vertical gap={10}>
+            <Typography.Text>{settings.image_rule?.enabled ? '每 '+settings.image_rule.interval+' 分钟' : '未启用'} · {settings.image_rule?.model}</Typography.Text>
+            <Typography.Text type="secondary">{settings.image_rule?.prompt}</Typography.Text>
+          </Flex> : <>
           <Form.Item label="定时生图" name={['image','enabled']} valuePropName="checked"><Switch /></Form.Item>
           <Form.Item label="间隔（分钟）" name={['image','interval']}>
             <InputNumber min={1} max={10080} precision={0} style={{width:'100%'}} />
@@ -248,7 +256,7 @@ export default function AccountDetail(props) {
               value:m.id,label:<Space><ModelIcon app={app} model={m} icons={settings.model_icons}/>{m.name || m.id}</Space>
             }))}/>
           </Form.Item>
-          <Form.Item label="图片描述" name={['image','prompt']}><Input.TextArea rows={4} maxLength={1000}/></Form.Item>
+          <Form.Item label="图片描述" name={['image','prompt']}><Input.TextArea rows={4} maxLength={1000}/></Form.Item></>}
         </>}] : []),
         { key: 'history', label: '运行记录', children: error ? <Alert type="error" message={error} action={<Button onClick={() => setRetry(retry + 1)}>重试</Button>} /> :
           runs ? <RunHistory runs={runs} /> : <Skeleton title={false} active /> },
