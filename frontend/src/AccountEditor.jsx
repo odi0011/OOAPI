@@ -10,7 +10,7 @@ import OpenAIOfficialFields from './OpenAIOfficialFields';
 import { canEnterOpenAIKey, isLegacyRelay, isOfficialOpenAI, officialAccountPayload, pickerApps } from './openaiAccount.mjs';
 import { batchCredentialName, credentialButtonLabel, parseCredentialEntries } from './credentialBatch.mjs';
 import { ProxySelect } from './proxyTags';
-import { api } from './api';
+import { api as rawApi } from './api';
 
 const required = (message) => [{ required: true, whitespace: true, message }];
 const defaultAccountName = (app) => String(app?.short || app?.name || '账户').trim().slice(0, 60) || '账户';
@@ -176,7 +176,8 @@ function defaultModeForApp(item) {
   return 'login';
 }
 
-export default function AccountEditor({ apps, account, initialApp, proxies = [], onBack, onClose, onSaved }) {
+export default function AccountEditor({ host, apps, account, initialApp, proxies = [], onBack, onClose, onSaved }) {
+  const api=(path,opts={})=>rawApi(path,host?{...opts,headers:{...opts.headers,'x-hosting-consent':'1','x-hosting-percent':String(host.percent),'x-hosting-total':String(host.total||0),'x-hosting-group':String(host.gid||'')}}:opts);
   const { message, modal } = AntApp.useApp();
   const startingApp = apps.find((item) => item.id === (account?.app || (initialApp === 'all' ? apps[0]?.id : initialApp))) || apps[0];
   const [step, setStep] = useState(() => (account ? 'configure' : 'pick'));

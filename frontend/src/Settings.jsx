@@ -4,6 +4,7 @@ import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, D
 import { api } from './api';
 import { appOptions } from './shared';
 import TaskRule, { RiskFields, ruleError, systemRule, Toggle } from './TaskRule';
+import {Policy} from './Hosting';
 import CommunitySettings from './CommunitySettings';
 import IconSettings from './IconSettings';
 import ClientIconSettings from './ClientIconSettings';
@@ -184,7 +185,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
   const [saving, setSaving] = useState(false);
   const { md } = Grid.useBreakpoint();
   async function save() {
-    if (saving || tab === 'game') return;
+    if (saving || ['game','hosting'].includes(tab)) return;
     const values = form.getFieldsValue(true);
     for (const kind of ['checkin', 'test']) {
       const problem = ruleError(systemRule(values, kind));
@@ -210,6 +211,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
   }
   const sections = [
     ...(user?.role === 'superadmin' ? [{ key: 'game', label: '游戏设置', icon: <AppstoreOutlined aria-hidden />, children: <CommunitySettings key={user.id} actorId={user.id} /> }] : []),
+    {key:'hosting',label:'托管设置',icon:<AppstoreOutlined/>,children:<Policy apps={data.apps}/>},
     { key: 'checkin', label: '定时签到', icon: <CalendarOutlined aria-hidden />, children: <TaskRule kind="checkin" /> },
     { key: 'test', label: '对话测试', icon: <ClockCircleOutlined aria-hidden />, children: <Flex vertical gap={16}><TaskRule kind="test" /><Testing apps={apps} /></Flex> },
     { key: 'image', label: '生图测试', icon: <PictureOutlined aria-hidden />, children: <Flex vertical gap={16}>
@@ -260,7 +262,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
         extra={
           <Flex align="center" gap={12}>
             <Typography.Text type="secondary">{scheduler.alive ? '调度运行中' : '调度已停止'}</Typography.Text>
-            <Button type="primary" hidden={tab === 'game'} onClick={save} loading={saving}>保存设置</Button>
+            <Button type="primary" hidden={['game','hosting'].includes(tab)} onClick={save} loading={saving}>保存设置</Button>
           </Flex>
         }
       >
@@ -273,7 +275,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
       <Flex align="center" gap={10}>
         <Typography.Text type="secondary" ellipsis className="scheduler-state">{scheduler.alive ? '调度运行中' : '调度已停止'}</Typography.Text>
         <Button onClick={onClose} disabled={saving}>取消</Button>
-        <Button type="primary" hidden={tab === 'game'} onClick={save} loading={saving}>保存设置</Button>
+        <Button type="primary" hidden={['game','hosting'].includes(tab)} onClick={save} loading={saving}>保存设置</Button>
       </Flex>
     }>
     {body}

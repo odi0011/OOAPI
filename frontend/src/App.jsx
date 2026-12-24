@@ -130,8 +130,10 @@ const navIcons = {
   ),
 };
 
+import Hosting,{Invite} from './Hosting';
 const pages = [
   { key: 'accounts', icon: navIcons.accounts, label: '可用账户' },
+  { key: 'hosting', icon: navIcons['admin-groups'], label: '我的托管' },
   { key: 'profile', icon: navIcons.profile, label: '个人中心' },
   { key: 'keys', icon: navIcons.keys, label: 'KEY 管理' },
   { key: 'logs', icon: navIcons.logs, label: '日志记录' },
@@ -139,6 +141,7 @@ const pages = [
   { key: 'redeem', icon: navIcons.redeem, label: '兑换' },
 ];
 const adminPages = [
+  {key:'admin-accounts',icon:navIcons.accounts,label:'账户管理'},
   { key: 'admin-settings', icon: navIcons['admin-settings'], label: '系统设置' },
   { key: 'admin-groups', icon: navIcons['admin-groups'], label: '分组管理' },
   { key: 'admin-users', icon: navIcons['admin-users'], label: '用户管理' },
@@ -146,6 +149,7 @@ const adminPages = [
   { key: 'admin-redeem', icon: navIcons['admin-redeem'], label: '兑换码' },
 ];
 const PAGE_PATHS = {
+  hosting:'/hosting','admin-accounts':'/admin/accounts',
   accounts: '/accounts',
   profile: '/profile',
   keys: '/keys',
@@ -367,9 +371,9 @@ export default function ODAIApp() {
   const updateBalance = useCallback((bal) => setAuth((prev) => prev.user && prev.user.balance_od !== bal
     ? { ...prev, user: { ...prev.user, balance_od: bal } } : prev), []);
   const walletLive = useWalletLive(user?.id, updateBalance, handleUnauthorized);
-  const dashboardActive = ['accounts', 'admin-settings', 'admin-groups'].includes(activePage);
+  const dashboardActive = ['accounts','hosting','admin-accounts', 'admin-settings', 'admin-groups'].includes(activePage);
   const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead), dashboardActive);
-  const canCreate = canRead && (isSuperadmin || !data?.accounts?.some(a=>a.pending));
+  const canCreate = canRead;
   const [group, setGroup] = useState('all');
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
@@ -403,6 +407,7 @@ export default function ODAIApp() {
   const [fine, setFine] = useState({});
 
   const scoped = accounts.filter((account) => {
+    if(account.host_stopped || account.pending)return false;
     if (activeGroup !== 'all' && appGroup(account.app) !== activeGroup) return false;
     if (selected !== 'all' && account.app !== selected) return false;
     const app = appById.get(account.app);
@@ -446,7 +451,7 @@ export default function ODAIApp() {
   });
   const shown = filtered.map(row => row.account);
   const close = () => setPanel(null);
-  const add = () => { if (canCreate) setPanel({ type: 'editor' }); };
+  const add = host => { if (canCreate) setPanel({ type: 'editor',host }); };
   const clearFilters = () => { setFine({}); setGroup('all'); setFilter('all'); setQuery(''); };
   const openAccount = (account, tab, model) => {
     if (tab === 'test') {
@@ -705,9 +710,7 @@ export default function ODAIApp() {
               canManageAccount={canManageAccount && (!account.pending || isSuperadmin)} canExecute={canExecute && (!account.pending || isSuperadmin)}
               onOpen={(tab, model) => openAccount(account, tab, model)} />
           ))}
-          {canCreate && (
-            <Button type="dashed" className="add-account" aria-label="添加账户" onClick={add} icon={<PlusOutlined aria-hidden />} />
-          )}
+          {!isSuperadmin&&canRead&&<Invite uid={user.id} go={navigate}/>}
         </div>
       </Flex>
     );
@@ -729,6 +732,7 @@ export default function ODAIApp() {
               onLogout={logout}
             />
           )}
+          {data&&canRead&&(activePage==='hosting'||activePage==='admin-accounts'&&isSuperadmin)&&<Hosting key={activePage} manage={activePage==='admin-accounts'} {...{apps,accounts,add,openAccount,refresh,run}}/>}
           {activePage === 'keys' && canManageKeys && <KeysPage icons={data?.settings?.model_icons} isSuperadmin={isSuperadmin} />}
           {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
           {activePage === 'redeem' && <RedeemPage onBalanceChanged={updateBalance} />}
@@ -826,14 +830,14 @@ export default function ODAIApp() {
 
       <ErrorBoundary modal onReset={close}>
         <Suspense fallback={<Spin fullscreen delay={150} />}>
-          {panel?.type === 'editor' && (panel.id ? canUpdate : canCreate) && <AccountEditor apps={apps} account={detail} initialApp={selected}
+          {panel?.type === 'editor' && (panel.id ? canUpdate : canCreate) && <AccountEditor host={panel.host} apps={panel.host?apps.filter(a=>panel.host.apps.includes(a.id)):apps} account={detail} initialApp={panel.host?"all":selected}
             proxies={data?.settings?.proxies || []}
             onBack={panel.fromDetail && detail ? () => openAccount(detail, 'overview') : null}
             onClose={close} onSaved={saved} />}
           {panel?.type === 'detail' && detail && appById.get(detail.app) && data?.settings && canManageAccount && <AccountDetail key={detail.id} account={detail}
             app={appById.get(detail.app)} initialTab={panel.tab} stream={streams[detail.id]} settings={data.settings}
             catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
-            canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute} canBill={isSuperadmin}
+            canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute} canBill={isSuperadmin&&!detail.shared}
             onClose={close} onEdit={() => setPanel({ type: 'editor', id: detail.id, fromDetail: true })} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
           {panel?.type === 'test' && detail && appById.get(detail.app) && data?.settings && canExecute && <ConnectionTest chatPool={detail.rules?.test?.prompt ? null : data.settings.chat_prompts} imagePool={detail.rules?.image ? null : data.settings.image_prompts} imageRule={detail.rules?.image || data.settings.image_rule} onImageDone={() => refresh()} key={detail.id} account={detail} app={appById.get(detail.app)}
             prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
