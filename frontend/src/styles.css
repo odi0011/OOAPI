@@ -1111,7 +1111,9 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 }
 .od-person .od-client-badge img { border-radius:3px; }
 .od-client-badge small { color:#64748b; font-weight:500; font-size:11px; }
-.logs-panel .log-charge { gap:1px; }
+.logs-panel .log-charge { gap:2px; }
+.log-charge b,.log-profit { font-variant-numeric:tabular-nums; }
+.log-profit span { font-weight:500; }
 .logs-panel .ant-table-cell { overflow-wrap:anywhere; }
 .logs-panel .ant-tag { margin:0; }
 .log-mobile { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }

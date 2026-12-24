@@ -326,11 +326,22 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   };
   const key = r => <div className="log-pair"><b title={r.backfilled ? '旧记录，按迁移时可查信息补录' : r.key_name}>{r.key_name || '历史未留存'}</b>
     <small title={r.key_prefix} className="log-prefix">{r.key_prefix || '—'}</small></div>;
-  const fee = r => showSensitive && r.protocol==='openai_images'
-    ? <div className="log-pair"><b>—</b><small>扣费 {fmtOD(r.cost_od)}</small></div>
-    : showSensitive
-    ? <b style={{color:r.profit_od < 0 ? '#cf3646' : r.profit_od > 0 ? '#00865f' : undefined}}>{r.profit_od == null ? '—' : fmtOD(r.profit_od)}</b>
-    : <div className="log-pair log-charge"><b>{fmtOD(r.cost_od)}</b></div>;
+  const fee = r => {
+    const imageWithoutCost = r.protocol === 'openai_images' && !(r.price_snapshot?.version === 2 && r.price_snapshot?.meter?.known);
+    const failedZero = r.status_code >= 400 && !r.cost_od && !r.upstream_cost_od && !r.profit_od;
+    const hasProfit = showSensitive && r.profit_od != null && !imageWithoutCost && !failedZero;
+    const profitColor = r.profit_od < 0 ? '#cf3646' : r.profit_od > 0 ? '#00865f' : undefined;
+    return (
+      <div className="log-pair log-charge">
+        <b title={`${fmtOD(r.cost_od)} OD币`}>{fmtOD(r.cost_od)}</b>
+        {hasProfit && (
+          <small className="log-profit" title={`毛利：${fmtOD(r.profit_od)} OD币`}>
+            毛利：<span style={{ color: profitColor }}>{fmtOD(r.profit_od)}</span>
+          </small>
+        )}
+      </div>
+    );
+  };
   const status = r => {
     if (r.status_code >= 200 && r.status_code < 300) return <Tag bordered={false} color="success">{r.status_code}</Tag>;
     const reason = r.status_hint || (r.error?.includes('11128') ? '渠道未经上游授权 · 11128'
@@ -346,7 +357,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     col('KEY',key,168),
     col(showSensitive?'分组 / 上游':'分组',group,145),
     col('用量',r=>r.protocol==='openai_images'?<span>{r.status_code===200?1:0} 张</span>:<Tokens row={r}/>,188),
-    col(showSensitive ? '毛利 (OD币)' : '扣费 (OD币)',fee,115),
+    col('扣费 (OD币)', fee, showSensitive ? 132 : 115),
     col('耗时',r=><Timing row={r}/>,155),
     col('端点',r=><div className="log-pair log-endpoint-cell">
       <ClientTag row={r} icons={clientIcons} />
