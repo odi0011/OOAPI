@@ -206,7 +206,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
       <div className={`auth-shell${isRegister ? ' is-register' : ''}`}>
         <div className="auth-card">
           <div className="auth-head">
-            <AuthLogoParticles size={isRegister ? 38 : 44} triggerKey={mode} />
+            <AuthLogoParticles size={isRegister ? 56 : 64} triggerKey={mode} />
             <h2>{isRegister ? '创建 ODAI 账号' : '登录 ODAI'}</h2>
             <p>
               {isRegister

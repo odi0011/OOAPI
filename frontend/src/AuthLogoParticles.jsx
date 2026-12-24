@@ -3,7 +3,7 @@ import React, { useEffect, useRef, useState } from 'react';
 const LOGO_GLYPH_D =
   'M10.6 7H14.6L10.78 25H6.78ZM16.4 7H20.1L25.22 13.5 24.16 18.5 16.28 25H12.58L13.47 20.8H15.47L20.32 16.8 20.66 15.2 17.51 11.2H15.51Z';
 
-export function OdaiLogoSvg({ size = 44, className = '' }) {
+export function OdaiLogoSvg({ size = 56, className = '' }) {
   return (
     <svg
       width={size}
@@ -19,411 +19,386 @@ export function OdaiLogoSvg({ size = 44, className = '' }) {
   );
 }
 
-function sampleLogoTargets(logoSize, cx, cy) {
-  const sampleRes = 64;
+// Curated crisp silhouette painters (in 32x32 viewBox space) for Halftone Dot Matrix Particle Morph
+function drawOdaiMark(ctx) {
+  ctx.fillStyle = '#000000';
+  ctx.beginPath();
+  ctx.arc(16, 16, 15.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.fill(new Path2D(LOGO_GLYPH_D));
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function drawSparkMark(ctx) {
+  // Concave 4-point AI spark with crisp hollow diamond core
+  ctx.fillStyle = '#000000';
+  ctx.beginPath();
+  ctx.moveTo(16, 1.8);
+  ctx.quadraticCurveTo(16.6, 15.4, 30.2, 16);
+  ctx.quadraticCurveTo(16.6, 16.6, 16, 30.2);
+  ctx.quadraticCurveTo(15.4, 16.6, 1.8, 16);
+  ctx.quadraticCurveTo(15.4, 15.4, 16, 1.8);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.beginPath();
+  ctx.arc(16, 16, 3.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function drawHexPrismMark(ctx) {
+  // Clean geometric hexagon ring with centered dot (API gateway node)
+  const drawHex = (r) => {
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const a = (Math.PI / 3) * i - Math.PI / 2;
+      const x = 16 + Math.cos(a) * r;
+      const y = 16 + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  };
+  ctx.fillStyle = '#000000';
+  drawHex(14.8);
+  ctx.fill();
+
+  ctx.globalCompositeOperation = 'destination-out';
+  drawHex(8.2);
+  ctx.fill();
+  ctx.globalCompositeOperation = 'source-over';
+
+  ctx.fillStyle = '#000000';
+  ctx.beginPath();
+  ctx.arc(16, 16, 4.1, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+const SHAPE_PAINTERS = [drawOdaiMark, drawSparkMark, drawHexPrismMark];
+const HOLD_MS = [3600, 2100, 2100];
+const MORPH_MS = 1050;
+
+// 4x4 supersampled halftone dot matrix sampling so diagonal cuts & curves have true optical halftone radii
+function sampleHalftoneMatrix(painter, gridN, canvasSize) {
+  const superScale = 4;
+  const res = gridN * superScale;
   const off = document.createElement('canvas');
-  off.width = sampleRes;
-  off.height = sampleRes;
+  off.width = res;
+  off.height = res;
   const octx = off.getContext('2d');
   if (!octx) return [];
 
-  const scale = sampleRes / 32;
+  octx.clearRect(0, 0, res, res);
   octx.save();
-  octx.scale(scale, scale);
-  octx.fillStyle = '#0000ff';
-  octx.beginPath();
-  octx.arc(16, 16, 15.4, 0, Math.PI * 2);
-  octx.fill();
-  octx.fillStyle = '#ff00ff';
-  octx.fill(new Path2D(LOGO_GLYPH_D));
+  octx.scale(res / 32, res / 32);
+  painter(octx);
   octx.restore();
 
-  const img = octx.getImageData(0, 0, sampleRes, sampleRes).data;
-  const bodyPts = [];
-  const glyphPts = [];
-  const step = 3;
+  const data = octx.getImageData(0, 0, res, res).data;
+  const pad = 4;
+  const usable = canvasSize - pad * 2;
+  const step = usable / (gridN - 1);
+  const maxDotR = step * 0.48;
+  const pts = [];
 
-  for (let y = 1; y < sampleRes; y += step) {
-    for (let x = 1; x < sampleRes; x += step) {
-      const idx = (y * sampleRes + x) * 4;
-      const r = img[idx];
-      const b = img[idx + 2];
-      if (b < 120) continue;
-      const nx = (x / sampleRes - 0.5) * logoSize;
-      const ny = (y / sampleRes - 0.5) * logoSize;
-      const tx = cx + nx;
-      const ty = cy + ny;
-      const isGlyph = r > 120;
-      const pt = { tx, ty, nx, ny, isGlyph };
-      if (isGlyph) glyphPts.push(pt);
-      else bodyPts.push(pt);
+  for (let gy = 0; gy < gridN; gy++) {
+    for (let gx = 0; gx < gridN; gx++) {
+      let sum = 0;
+      const sy0 = gy * superScale;
+      const sx0 = gx * superScale;
+      for (let dy = 0; dy < superScale; dy++) {
+        for (let dx = 0; dx < superScale; dx++) {
+          const idx = ((sy0 + dy) * res + (sx0 + dx)) * 4 + 3;
+          sum += data[idx];
+        }
+      }
+      const coverage = sum / (superScale * superScale * 255);
+      if (coverage < 0.08) continue;
+
+      const x = pad + gx * step;
+      const y = pad + gy * step;
+      const r = maxDotR * Math.pow(coverage, 0.56);
+      const nx = (gx / (gridN - 1)) * 2 - 1;
+      const ny = (gy / (gridN - 1)) * 2 - 1;
+      const angle = Math.atan2(ny, nx);
+      const dist = Math.hypot(nx, ny);
+      pts.push({ x, y, r, nx, ny, angle, dist, coverage });
     }
   }
 
-  return [...bodyPts, ...glyphPts];
+  // Deterministic polar-ring sort so dot pairings between shapes flow smoothly without chaotic criss-crossing
+  pts.sort((a, b) => {
+    const ringA = Math.floor(a.dist * 5);
+    const ringB = Math.floor(b.dist * 5);
+    if (ringA !== ringB) return ringA - ringB;
+    return a.angle - b.angle;
+  });
+  return pts;
 }
 
-function quadBezier(p0, p1, p2, t) {
-  const inv = 1 - t;
-  return inv * inv * p0 + 2 * inv * t * p1 + t * t * p2;
+function easeInOutQuart(t) {
+  return t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2;
 }
 
 function clamp(v, lo, hi) {
-  return Math.max(lo, Math.min(hi, v));
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-function easeOutQuint(t) {
-  return 1 - Math.pow(1 - t, 5);
-}
-
-function easeInOutCubic(t) {
-  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-}
-
-function strokeSmoothBezierTrail(ctx, sx, sy, cpx, cpy, tx, ty, tStart, tEnd, easeFn, steps = 6) {
-  ctx.beginPath();
-  for (let s = 0; s <= steps; s++) {
-    const frac = tStart + ((tEnd - tStart) * s) / steps;
-    const u = easeFn(frac);
-    const x = quadBezier(sx, cpx, tx, u);
-    const y = quadBezier(sy, cpy, ty, u);
-    if (s === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
-}
-
-function makeParticles(targets, canvasW, canvasH, cx, cy, logoSize, burst = false) {
-  const pad = 14;
-  const maxRx = Math.min(canvasW * 0.44, logoSize * 2.55);
-  const maxRy = Math.min(canvasH * 0.34, logoSize * 0.96);
-  const logoR = logoSize * 0.5;
-
-  return targets.map((pt, idx) => {
-    const baseAngle = Math.atan2(pt.ny, pt.nx);
-    // Counter-rotating streams: dark orb spirals clockwise, white emblem spirals counter-clockwise
-    const swirlDir = pt.isGlyph ? -1 : 1;
-    const angleSpread = baseAngle + swirlDir * (0.9 + Math.random() * 1.25);
-    const radialFactor = burst ? (0.58 + Math.random() * 0.42) : (0.64 + Math.random() * 0.36);
-    const sx = clamp(cx + Math.cos(angleSpread) * maxRx * radialFactor, pad, canvasW - pad);
-    const sy = clamp(cy + Math.sin(angleSpread) * maxRy * radialFactor, pad, canvasH - pad);
-
-    const midX = (sx + pt.tx) * 0.5;
-    const midY = (sy + pt.ty) * 0.5;
-    const dx = pt.tx - sx;
-    const dy = pt.ty - sy;
-    const curveAmt = (0.32 + Math.random() * 0.28) * swirlDir;
-    const cpx = clamp(midX - dy * curveAmt, pad, canvasW - pad);
-    const cpy = clamp(midY + dx * curveAmt, pad, canvasH - pad);
-
-    const dist = Math.hypot(pt.nx, pt.ny) / Math.max(1, logoR);
-    const delay = (burst ? 0 : 25) + (1 - dist) * 140 + Math.random() * 170;
-    const duration = 760 + Math.random() * 340;
-    const radius = pt.isGlyph ? (1.25 + Math.random() * 0.6) : (1.3 + Math.random() * 0.85);
-    const accent = !pt.isGlyph && Math.random() < 0.4;
-    const hasTrail = pt.isGlyph || idx % 2 === 0;
-
-    return {
-      ...pt,
-      sx,
-      sy,
-      cpx,
-      cpy,
-      delay,
-      duration,
-      radius,
-      accent,
-      hasTrail,
-    };
-  });
-}
-
-function spawnAmbientSpark(canvasW, canvasH, cx, cy, logoSize, now) {
-  const pad = 12;
-  const angle = Math.random() * Math.PI * 2;
-  const swirl = Math.random() < 0.5 ? 1 : -1;
-  const startRx = logoSize * (1.25 + Math.random() * 0.95);
-  const startRy = logoSize * (0.7 + Math.random() * 0.45);
-  const sx = clamp(cx + Math.cos(angle) * startRx, pad, canvasW - pad);
-  const sy = clamp(cy + Math.sin(angle) * startRy, pad, canvasH - pad);
-
-  const endAngle = angle + swirl * (0.65 + Math.random() * 0.48);
-  const rEdge = logoSize * 0.46;
-  const tx = cx + Math.cos(endAngle) * rEdge;
-  const ty = cy + Math.sin(endAngle) * rEdge;
-
-  const midX = (sx + tx) * 0.5;
-  const midY = (sy + ty) * 0.5;
-  const dx = tx - sx;
-  const dy = ty - sy;
-  const curve = (0.36 + Math.random() * 0.22) * swirl;
-
-  return {
-    sx,
-    sy,
-    tx,
-    ty,
-    cpx: clamp(midX - dy * curve, pad, canvasW - pad),
-    cpy: clamp(midY + dx * curve, pad, canvasH - pad),
-    born: now,
-    duration: 1350 + Math.random() * 700,
-    size: 1.15 + Math.random() * 0.55,
-    hue: Math.random() < 0.72 ? 'blue' : 'ink',
-  };
-}
-
-export default function AuthLogoParticles({ size = 44, triggerKey = '' }) {
+export default function AuthLogoParticles({ size = 64, triggerKey = '' }) {
   const canvasRef = useRef(null);
-  const coreRef = useRef(null);
-  const replayRef = useRef(null);
+  const ctrlRef = useRef(null);
   const [reducedMotion, setReducedMotion] = useState(false);
 
-  // Compact layout slot keeps modal tight while transparent canvas extends freely with zero edge clipping
-  const slotSize = size + 8;
-  const canvasW = Math.round(size * 6.8);
-  const canvasH = Math.round(size * 2.85);
+  const stageSize = size;
+  const gridN = size >= 58 ? 25 : 23;
 
   useEffect(() => {
-    const core = coreRef.current;
-    const setCoreStyle = (opacity, scale) => {
-      if (!core) return;
-      core.style.opacity = String(opacity);
-      core.style.transform = `scale(${scale})`;
-    };
-
     const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
     if (mq?.matches) {
       setReducedMotion(true);
-      setCoreStyle(1, 1);
       return undefined;
     }
 
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
     const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      setCoreStyle(1, 1);
-      return undefined;
-    }
+    if (!ctx) return undefined;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    canvas.width = Math.round(canvasW * dpr);
-    canvas.height = Math.round(canvasH * dpr);
+    canvas.width = Math.round(stageSize * dpr);
+    canvas.height = Math.round(stageSize * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const cx = canvasW * 0.5;
-    const cy = canvasH * 0.5;
-    const targets = sampleLogoTargets(size, cx, cy);
+    const shapes = SHAPE_PAINTERS.map((fn) => sampleHalftoneMatrix(fn, gridN, stageSize));
+    const maxCount = Math.max(...shapes.map((s) => s.length));
+    const cx = stageSize * 0.5;
+    const cy = stageSize * 0.5;
 
-    let particles = makeParticles(targets, canvasW, canvasH, cx, cy, size, false);
-    let startTime = performance.now();
-    let totalDuration = Math.max(...particles.map((p) => p.delay + p.duration), 1150);
-    let ambientSparks = [];
-    let lastAmbientAt = 0;
-    let rippleStart = 0;
-    let hovered = false;
+    // Build fixed-length particle pool with persistent per-dot spring offsets for hover physics
+    const pool = Array.from({ length: maxCount }, (_, i) => {
+      const p0 = shapes[0][i];
+      return {
+        sx: p0 ? p0.x : cx,
+        sy: p0 ? p0.y : cy,
+        sr: p0 ? p0.r : 0,
+        tx: p0 ? p0.x : cx,
+        ty: p0 ? p0.y : cy,
+        tr: p0 ? p0.r : 0,
+        delay: 0,
+        swirl: (i % 2 === 0 ? 1 : -1) * (4.5 + (i % 7) * 0.85),
+        ox: 0,
+        oy: 0,
+        ovx: 0,
+        ovy: 0,
+      };
+    });
+
+    let currentIdx = 0;
+    let state = 'intro'; // 'intro' | 'hold' | 'morph'
+    let phaseStart = performance.now();
+    let ptrX = -999;
+    let ptrY = -999;
+    let ptrActive = false;
     let rafId = 0;
-    let settled = false;
 
-    setCoreStyle(0, 0.92);
+    function setupIntro() {
+      const target = shapes[0];
+      for (let i = 0; i < maxCount; i++) {
+        const pt = target[i];
+        const p = pool[i];
+        if (pt) {
+          // Crisp halftone materialization: dots assemble from tight radial dispersion into exact halftone grid
+          const spread = 1.42 + (i % 5) * 0.08;
+          p.sx = cx + (pt.x - cx) * spread;
+          p.sy = cy + (pt.y - cy) * spread;
+          p.sr = 0;
+          p.tx = pt.x;
+          p.ty = pt.y;
+          p.tr = pt.r;
+          p.delay = clamp((pt.nx * 0.42 + pt.ny * 0.42 + 0.85) * 0.22, 0, 0.34);
+        } else {
+          p.sx = cx; p.sy = cy; p.sr = 0;
+          p.tx = cx; p.ty = cy; p.tr = 0;
+          p.delay = 0;
+        }
+      }
+      currentIdx = 0;
+      state = 'intro';
+      phaseStart = performance.now();
+    }
 
-    const triggerReplay = (burst = true) => {
-      particles = makeParticles(targets, canvasW, canvasH, cx, cy, size, burst);
-      startTime = performance.now();
-      totalDuration = Math.max(...particles.map((p) => p.delay + p.duration), 1080);
-      rippleStart = 0;
-      settled = false;
-      ambientSparks = [];
-      setCoreStyle(0, 0.92);
+    function startMorphTo(nextIdx) {
+      const src = shapes[currentIdx];
+      const dst = shapes[nextIdx];
+      for (let i = 0; i < maxCount; i++) {
+        const p = pool[i];
+        const a = src[i];
+        const b = dst[i];
+        if (a) {
+          p.sx = a.x; p.sy = a.y; p.sr = a.r;
+        } else {
+          p.sx = b ? b.x : cx;
+          p.sy = b ? b.y : cy;
+          p.sr = 0;
+        }
+        if (b) {
+          p.tx = b.x; p.ty = b.y; p.tr = b.r;
+        } else {
+          p.tx = a ? a.x : cx;
+          p.ty = a ? a.y : cy;
+          p.tr = 0;
+        }
+        const ref = b || a;
+        const wave = ref ? (ref.nx * 0.48 + ref.ny * 0.48 + 1) * 0.5 : 0.5;
+        p.delay = wave * 0.28;
+      }
+      currentIdx = nextIdx;
+      state = 'morph';
+      phaseStart = performance.now();
+    }
+
+    setupIntro();
+
+    ctrlRef.current = {
+      next: () => startMorphTo((currentIdx + 1) % shapes.length),
+      setPointer: (x, y, active) => {
+        ptrX = x;
+        ptrY = y;
+        ptrActive = active;
+      },
     };
 
-    replayRef.current = {
-      replay: () => triggerReplay(true),
-      setHover: (val) => { hovered = val; },
-    };
-
-    const drawFrame = (now) => {
+    const draw = (now) => {
       if (document.hidden) {
-        rafId = requestAnimationFrame(drawFrame);
+        rafId = requestAnimationFrame(draw);
         return;
       }
 
-      ctx.clearRect(0, 0, canvasW, canvasH);
-      const elapsed = now - startTime;
-      const overall = Math.min(1, elapsed / totalDuration);
+      const elapsed = now - phaseStart;
+      let rawT = 1;
 
-      if (!settled) {
-        const glowAlpha = Math.sin(Math.min(1, overall * 1.12) * Math.PI) * 0.16;
-        if (glowAlpha > 0.004) {
-          const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, size * 1.15);
-          grad.addColorStop(0, `rgba(49, 95, 222, ${glowAlpha.toFixed(3)})`);
-          grad.addColorStop(0.55, `rgba(49, 95, 222, ${(glowAlpha * 0.3).toFixed(3)})`);
-          grad.addColorStop(1, 'rgba(49, 95, 222, 0)');
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.arc(cx, cy, size * 1.15, 0, Math.PI * 2);
-          ctx.fill();
+      if (state === 'intro') {
+        rawT = clamp(elapsed / 820, 0, 1);
+        if (rawT >= 1) {
+          state = 'hold';
+          phaseStart = now;
         }
-
-        const fadeIn = overall <= 0.65 ? 0 : easeInOutCubic((overall - 0.65) / 0.35);
-        setCoreStyle(fadeIn.toFixed(3), (0.92 + 0.08 * fadeIn).toFixed(4));
-
-        if (overall >= 0.76 && !rippleStart) {
-          rippleStart = now;
+      } else if (state === 'hold') {
+        if (elapsed >= HOLD_MS[currentIdx]) {
+          startMorphTo((currentIdx + 1) % shapes.length);
+          rawT = 0;
         }
-
-        const particleMasterFade = overall > 0.84 ? Math.max(0, 1 - (overall - 0.84) / 0.16) : 1;
-
-        for (let i = 0; i < particles.length; i++) {
-          const p = particles[i];
-          const local = (elapsed - p.delay) / p.duration;
-          if (local <= 0) continue;
-          const clamped = Math.min(1, local);
-          const u = easeOutQuint(clamped);
-
-          const x = quadBezier(p.sx, p.cpx, p.tx, u);
-          const y = quadBezier(p.sy, p.cpy, p.ty, u);
-
-          // Delicate multi-step curved light filament behind flying particles
-          if (p.hasTrail && clamped < 0.92) {
-            const tailAlpha = (1 - clamped) * 0.27 * particleMasterFade;
-            if (tailAlpha > 0.01) {
-              ctx.lineWidth = p.radius * 0.64;
-              ctx.lineCap = 'round';
-              ctx.lineJoin = 'round';
-              ctx.strokeStyle = p.isGlyph
-                ? `rgba(96, 145, 255, ${(tailAlpha * 0.9).toFixed(3)})`
-                : p.accent
-                  ? `rgba(49, 95, 222, ${tailAlpha.toFixed(3)})`
-                  : `rgba(24, 24, 27, ${(tailAlpha * 0.55).toFixed(3)})`;
-              strokeSmoothBezierTrail(
-                ctx, p.sx, p.sy, p.cpx, p.cpy, p.tx, p.ty,
-                Math.max(0, clamped - 0.11), clamped, easeOutQuint, 6,
-              );
-            }
-          }
-
-          const appear = Math.min(1, clamped * 4.5);
-          const alpha = appear * particleMasterFade;
-          if (alpha <= 0.01) continue;
-
-          ctx.beginPath();
-          ctx.arc(x, y, p.radius * (1.14 - 0.24 * u), 0, Math.PI * 2);
-          if (p.isGlyph) {
-            const r = Math.round(118 + (255 - 118) * u);
-            const g = Math.round(162 + (255 - 162) * u);
-            ctx.fillStyle = `rgba(${r}, ${g}, 255, ${alpha.toFixed(3)})`;
-          } else if (p.accent) {
-            const r = Math.round(49 + (24 - 49) * u);
-            const g = Math.round(95 + (24 - 95) * u);
-            const b = Math.round(222 + (27 - 222) * u);
-            ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
-          } else {
-            ctx.fillStyle = `rgba(24, 24, 27, ${(alpha * 0.94).toFixed(3)})`;
-          }
-          ctx.fill();
-        }
-
-        if (overall >= 1) {
-          settled = true;
-          setCoreStyle(1, 1);
-          lastAmbientAt = now;
+      } else if (state === 'morph') {
+        rawT = clamp(elapsed / MORPH_MS, 0, 1);
+        if (rawT >= 1) {
+          state = 'hold';
+          phaseStart = now;
         }
       }
 
-      if (rippleStart) {
-        const rt = (now - rippleStart) / 640;
-        if (rt < 1) {
-          const easeR = easeOutQuint(rt);
-          const r = size * 0.5 + easeR * (size * 0.5);
-          const alpha = (1 - rt) * 0.36;
-          ctx.beginPath();
-          ctx.arc(cx, cy, r, 0, Math.PI * 2);
-          ctx.lineWidth = 1.25;
-          ctx.strokeStyle = `rgba(49, 95, 222, ${alpha.toFixed(3)})`;
-          ctx.stroke();
+      ctx.clearRect(0, 0, stageSize, stageSize);
+
+      for (let i = 0; i < maxCount; i++) {
+        const p = pool[i];
+        let x;
+        let y;
+        let r;
+        let energy = 0;
+
+        if (state === 'hold') {
+          x = p.tx;
+          y = p.ty;
+          r = p.tr;
         } else {
-          rippleStart = 0;
+          const local = clamp((rawT - p.delay) / (1 - p.delay), 0, 1);
+          const u = easeInOutQuart(local);
+          const arc = Math.sin(local * Math.PI);
+          const dx = p.tx - p.sx;
+          const dy = p.ty - p.sy;
+          const len = Math.hypot(dx, dy) || 1;
+          // Perpendicular arc displacement during morph so dots flow like an organic halftone wave
+          const lift = state === 'morph' ? arc * p.swirl * Math.min(1, len / 18) : arc * p.swirl * 0.28;
+          x = p.sx + dx * u - (dy / len) * lift;
+          y = p.sy + dy * u + (dx / len) * lift;
+          r = p.sr + (p.tr - p.sr) * u;
+          // Subtle halftone dot pulse mid-flight
+          if (state === 'morph' && p.sr > 0.1 && p.tr > 0.1) {
+            r *= 1 - arc * 0.14;
+          }
+          energy = arc * Math.min(1, len / 14 + (Math.abs(p.tr - p.sr) > 0.2 ? 0.55 : 0));
         }
+
+        // Tactile spring repulsion when cursor glides over the halftone matrix
+        if (ptrActive && r > 0.15) {
+          const mdx = x - ptrX;
+          const mdy = y - ptrY;
+          const dist = Math.hypot(mdx, mdy);
+          const influence = 20;
+          if (dist < influence && dist > 0.1) {
+            const push = (1 - dist / influence) * 4.2;
+            p.ovx += (mdx / dist) * push * 0.28;
+            p.ovy += (mdy / dist) * push * 0.28;
+          }
+        }
+        p.ovx = (p.ovx - p.ox * 0.22) * 0.72;
+        p.ovy = (p.ovy - p.oy * 0.22) * 0.72;
+        p.ox += p.ovx;
+        p.oy += p.ovy;
+        if (Math.abs(p.ox) < 0.02 && Math.abs(p.ovx) < 0.02) { p.ox = 0; p.ovx = 0; }
+        if (Math.abs(p.oy) < 0.02 && Math.abs(p.ovy) < 0.02) { p.oy = 0; p.ovy = 0; }
+
+        if (r < 0.16) continue;
+
+        const dispEnergy = Math.min(1, Math.hypot(p.ox, p.oy) / 5.5);
+        const accentMix = clamp(Math.max(energy * 0.85, dispEnergy * 0.9), 0, 1);
+
+        // Pure crisp #18181b halftone ink at rest; shifts cleanly toward ODAI #315fde while morphing or perturbed
+        const cr = Math.round(24 + (49 - 24) * accentMix);
+        const cg = Math.round(24 + (95 - 24) * accentMix);
+        const cb = Math.round(27 + (222 - 27) * accentMix);
+
+        ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
+        ctx.beginPath();
+        ctx.arc(x + p.ox, y + p.oy, r, 0, Math.PI * 2);
+        ctx.fill();
       }
 
-      if (settled) {
-        const interval = hovered ? 160 : 500;
-        const maxCount = hovered ? 14 : 6;
-        if (now - lastAmbientAt > interval && ambientSparks.length < maxCount) {
-          ambientSparks.push(spawnAmbientSpark(canvasW, canvasH, cx, cy, size, now));
-          lastAmbientAt = now;
-        }
-
-        const nextSparks = [];
-        for (let i = 0; i < ambientSparks.length; i++) {
-          const s = ambientSparks[i];
-          const t = (now - s.born) / s.duration;
-          if (t >= 1) continue;
-          nextSparks.push(s);
-
-          const u = easeInOutCubic(t);
-          const x = quadBezier(s.sx, s.cpx, s.tx, u);
-          const y = quadBezier(s.sy, s.cpy, s.ty, u);
-
-          const env = Math.sin(t * Math.PI);
-          const alpha = env * (hovered ? 0.65 : 0.42);
-          const colorRgb = s.hue === 'blue' ? '49, 95, 222' : '24, 24, 27';
-
-          ctx.lineWidth = s.size * 0.72;
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-          ctx.strokeStyle = `rgba(${colorRgb}, ${(alpha * 0.52).toFixed(3)})`;
-          strokeSmoothBezierTrail(
-            ctx, s.sx, s.sy, s.cpx, s.cpy, s.tx, s.ty,
-            Math.max(0, t - 0.14), t, easeInOutCubic, 6,
-          );
-
-          ctx.beginPath();
-          ctx.arc(x, y, s.size * (0.72 + 0.3 * env), 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(${colorRgb}, ${alpha.toFixed(3)})`;
-          ctx.fill();
-        }
-        ambientSparks = nextSparks;
-      }
-
-      rafId = requestAnimationFrame(drawFrame);
+      rafId = requestAnimationFrame(draw);
     };
 
-    rafId = requestAnimationFrame(drawFrame);
+    rafId = requestAnimationFrame(draw);
     return () => {
       cancelAnimationFrame(rafId);
-      replayRef.current = null;
+      ctrlRef.current = null;
     };
-  }, [size, canvasW, canvasH, triggerKey]);
+  }, [stageSize, gridN, triggerKey]);
+
+  function handlePointerMove(e) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    ctrlRef.current?.setPointer(e.clientX - rect.left, e.clientY - rect.top, true);
+  }
 
   return (
     <button
       type="button"
-      className="auth-logo-stage"
-      style={{ width: slotSize, height: slotSize }}
-      onClick={() => replayRef.current?.replay()}
-      onMouseEnter={() => replayRef.current?.setHover(true)}
-      onMouseLeave={() => replayRef.current?.setHover(false)}
+      className="auth-logo-morph"
+      style={{ width: stageSize, height: stageSize }}
+      onClick={() => ctrlRef.current?.next()}
+      onPointerMove={handlePointerMove}
+      onPointerLeave={() => ctrlRef.current?.setPointer(-999, -999, false)}
       aria-label="ODAI"
-      title="点击重播粒子聚合动画"
+      title="点击切换粒子形变"
     >
-      <span
-        ref={coreRef}
-        className="auth-logo-core"
-        style={{
-          width: size,
-          height: size,
-          opacity: reducedMotion ? 1 : 0,
-        }}
-      >
-        <OdaiLogoSvg size={size} />
-      </span>
-      {!reducedMotion && (
+      {reducedMotion ? (
+        <OdaiLogoSvg size={stageSize - 8} />
+      ) : (
         <canvas
           ref={canvasRef}
-          className="auth-logo-canvas"
-          style={{ width: canvasW, height: canvasH }}
+          className="auth-logo-morph-canvas"
+          style={{ width: stageSize, height: stageSize }}
           aria-hidden="true"
         />
       )}
