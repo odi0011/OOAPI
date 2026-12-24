@@ -156,7 +156,7 @@ function ModelSpecCard({ spec, mode, effort, thinkingDisabled, onSelectEffort, o
                         key={lv}
                         type="button"
                         className={`spec-chip is-level${active ? ' is-active' : ''}`}
-                        title={`点击选用 reasoning_effort="${lv}" 进行测试`}
+                        title={`${r.partial?.includes(lv) ? "部分线路支持 · " : ""}点击选用 reasoning_effort="${lv}" 进行测试`}
                         onClick={() => onSelectEffort(active ? '' : lv)}
                       >
                         {lv}{isDef && <em>默认</em>}

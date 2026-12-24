@@ -75,7 +75,7 @@ function Timing({row:r}) {
 const legacyPaths = {openai:'/chat/completions',openai_responses:'/responses',
   openai_responses_compact:'/responses/compact',claude:'/messages',plain:'/chat'};
 const effortNames = {none:'关闭',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',
-  max:'最高',ultra:'超高',adaptive:'自适应',auto:'自动'};
+  default:'默认',max:'最高',ultra:'超高',adaptive:'自适应',auto:'自动'};
 const typeColors = {生图:'purple', WS:'purple', Live:'magenta', 流式:'blue', 同步:'default' };
 function requestType(r) {
   if (r.protocol === 'openai_images') return '生图';
@@ -350,7 +350,9 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       <small>{protocols[r.protocol] || r.protocol}</small>
     </div>,186),
     col('类型',r=><RequestTags row={r}/>,122),
-    col('推理强度',r=><span title={r.reasoning_effort || undefined}>{effort(r)}</span>,96),
+    col('推理强度',r=><span title={[r.reasoning_effort,r.effective_effort].filter(Boolean).join(' → ')}>
+      {effort(r)}{r.effective_effort && <small style={{display:'block',color:'var(--ant-color-text-secondary, #667792)'}}>↳ {effortNames[r.effective_effort] || r.effective_effort}</small>}
+    </span>,96),
     ...(!isAdminView ? [col('IP',r=><div className="log-pair"><small title={r.client_ip}>{r.client_ip || '—'}</small></div>,136)] : []),
     col('状态',status,108,'right')
   ];
