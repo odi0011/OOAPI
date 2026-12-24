@@ -2606,7 +2606,7 @@ def index() -> FileResponse:
 
 from . import sharing
 app.include_router(sharing.router)
-SPA_ROUTES = frozenset({"/hosting","/admin/accounts",
+SPA_ROUTES = frozenset({"/start","/hosting","/admin/accounts",
     "/accounts",
     "/profile",
     "/keys",

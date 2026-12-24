@@ -21,6 +21,8 @@ import AuthView from './AuthView';
 import ErrorBoundary, { lazyWithRetry } from './ErrorBoundary';
 
 const QuickGroup = lazyWithRetry(() => import('./GatewayAdmin').then(m => ({ default: m.GroupSettings })));
+const StartPage = lazyWithRetry(() => import('./StartPage'));
+const BlackHole = lazyWithRetry(() => import('./BlackHole'));
 const AccountDetail = lazyWithRetry(() => import('./AccountDetail'));
 const ConnectionTest = lazyWithRetry(() => import('./ConnectionTest'));
 const AccountEditor = lazyWithRetry(() => import('./AccountEditor'));
@@ -44,6 +46,12 @@ const NavIcon = ({ children, className = '', ...rest }) => (
 );
 
 const navIcons = {
+  start: (
+    <NavIcon>
+      <circle cx="12" cy="12" r="8.5" />
+      <polygon points="10.2,10.2 15.6,8.4 13.8,13.8 8.4,15.6" />
+    </NavIcon>
+  ),
   accounts: (
     <NavIcon>
       <rect x="3.5" y="3.5" width="7" height="7" rx="1.8" />
@@ -132,6 +140,7 @@ const navIcons = {
 
 import Hosting,{Invite} from './Hosting';
 const pages = [
+  { key: 'start', icon: navIcons.start, label: '开始使用' },
   { key: 'accounts', icon: navIcons.accounts, label: '可用账户' },
   { key: 'hosting', icon: navIcons['admin-groups'], label: '我的托管' },
   { key: 'profile', icon: navIcons.profile, label: '个人中心' },
@@ -149,6 +158,7 @@ const adminPages = [
   { key: 'admin-redeem', icon: navIcons['admin-redeem'], label: '兑换码' },
 ];
 const PAGE_PATHS = {
+  start: '/start',
   hosting:'/hosting','admin-accounts':'/admin/accounts',
   accounts: '/accounts',
   profile: '/profile',
@@ -309,6 +319,8 @@ export default function ODAIApp() {
   useEffect(() => { if (desktop) setDrawerOpen(false); }, [desktop]);
   const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true, authConfig: null });
   const [activePage, setActivePage] = useState(resolvePageFromLocation);
+  const [startSiderOpen, setStartSiderOpen] = useState(false);
+  useEffect(() => { setStartSiderOpen(false); }, [activePage]);
 
   const authRevision = useRef(0);
   const loadAuth = useCallback(async () => {
@@ -656,13 +668,20 @@ export default function ODAIApp() {
     <Menu mode="inline" inlineIndent={10} selectedKeys={[activePage]} items={menuItems}
       onClick={({ key }) => navigate(key)} />
   </nav>;
+  const isStartPage = Boolean(user && activePage === 'start');
   const balance = Number(user?.balance_od || 0);
   const headerBalance = (value) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
   const wallet = <div className="sidebar-wallet"><Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
                 <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
                 <span className="sr-only">OD币余额</span>
-                <NumberTicker className="wallet-number" value={balance} format={headerBalance} blur />
+                <NumberTicker
+                  className="wallet-number"
+                  value={balance}
+                  format={headerBalance}
+                  blur={!isStartPage}
+                  startOnView={!isStartPage}
+                />
                 <span className="sr-only">前往兑换</span>
               </Button></div>;
 
@@ -719,6 +738,15 @@ export default function ODAIApp() {
   const renderMainContent = () => {
     if (auth.loading) return <Spin fullscreen delay={150} />;
     if (!user) return null;
+    if (activePage === 'start') {
+      return (
+        <ErrorBoundary onReset={() => navigate('accounts')}>
+          <Suspense fallback={null}>
+            <StartPage user={user} canManageKeys={canManageKeys} onNavigate={navigate} />
+          </Suspense>
+        </ErrorBoundary>
+      );
+    }
     if (activePage === 'accounts') return renderAccountsView();
     return (
       <ErrorBoundary onReset={() => navigate('accounts')}>
@@ -760,15 +788,49 @@ export default function ODAIApp() {
   };
 
   return (
-    <Layout className="shell" hasSider={!!user && !!desktop}>
+    <Layout className={`shell${isStartPage ? ' shell-start' : ''}`} hasSider={!!user && !!desktop && !isStartPage}>
+      {isStartPage && (
+        <div className="start-bg-layer" aria-hidden="true">
+          <Suspense fallback={null}>
+            <BlackHole
+              edgeColor="#315fde"
+              speed={0.85}
+              zoom={1.82}
+              particleCount={13}
+              orbSize={0.78}
+              glow={0.09}
+              contrast={2.8}
+              mirrorSplits={2}
+              warpEnabled
+              distanceFade={0.32}
+              bloom={1.06}
+              photonRing={1.08}
+              cursorIntensity={0.75}
+              center={desktop ? [0.53, 0.54] : [0.5, 0.58]}
+            />
+          </Suspense>
+        </div>
+      )}
       {user && desktop && (
-        <Layout.Sider className="app-sider" theme="light" width={216} trigger={null}>
+        <Layout.Sider
+          className={`app-sider${isStartPage ? ' app-sider-glass' : ''}`}
+          data-expanded={isStartPage ? String(startSiderOpen) : 'true'}
+          theme="light"
+          width={isStartPage ? (startSiderOpen ? 216 : 64) : 216}
+          trigger={null}
+          onMouseEnter={isStartPage ? () => setStartSiderOpen(true) : undefined}
+          onMouseLeave={isStartPage ? () => setStartSiderOpen(false) : undefined}
+          onFocus={isStartPage ? () => setStartSiderOpen(true) : undefined}
+          onBlur={isStartPage ? (e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) setStartSiderOpen(false);
+          } : undefined}
+        >
           <div className="sider-brand">{brand}</div>
           {menu}{wallet}
         </Layout.Sider>
       )}
       <Layout className="shell-main">
-        {user && (
+        {user && !isStartPage && (
           <Layout.Header className="app-header">
             {activePage === 'accounts' ? (
               <>
@@ -801,12 +863,36 @@ export default function ODAIApp() {
             </Flex>
           </Layout.Header>
         )}
-        {user && !desktop && (
-          <Drawer title={brand} open={drawerOpen} placement="left" width="min(272px, 84vw)" rootClassName="console-drawer"
-            styles={{ body: { padding: 0, background: 'var(--sider-bg)' } }} onClose={() => setDrawerOpen(false)}>{menu}{wallet}</Drawer>
+        {user && !desktop && isStartPage && (
+          <button
+            type="button"
+            className="start-mobile-nav-btn"
+            aria-label="打开导航"
+            aria-expanded={drawerOpen}
+            onClick={() => setDrawerOpen(true)}
+          >
+            <MenuOutlined aria-hidden />
+          </button>
         )}
-        <Layout.Content className="dashboard" aria-label="ODAI 控制台">
-          {user ? <h1 ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</h1> : <h1 className="sr-only">ODAI</h1>}
+        {user && !desktop && (
+          <Drawer
+            title={brand}
+            open={drawerOpen}
+            placement="left"
+            width="min(272px, 84vw)"
+            rootClassName={`console-drawer${isStartPage ? ' console-drawer-glass' : ''}`}
+            styles={{ body: { padding: 0, background: isStartPage ? 'transparent' : 'var(--sider-bg)' } }}
+            onClose={() => setDrawerOpen(false)}
+          >
+            {menu}{wallet}
+          </Drawer>
+        )}
+        <Layout.Content className={`dashboard${isStartPage ? ' dashboard-start' : ''}`} aria-label="ODAI 控制台">
+          {user && !isStartPage
+            ? <h1 ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</h1>
+            : !user
+              ? <h1 className="sr-only">ODAI</h1>
+              : <span ref={pageTitle} tabIndex={-1} className="sr-only">{pageTitles[activePage]}</span>}
           {activePage !== 'community' && renderMainContent()}
           {user && (activePage === 'community' || communityOwner === user.id) && (
             <ErrorBoundary key={user.id} onReset={() => { setCommunityOwner(null); navigate('accounts'); }}>
