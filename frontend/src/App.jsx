@@ -319,8 +319,6 @@ export default function ODAIApp() {
   useEffect(() => { if (desktop) setDrawerOpen(false); }, [desktop]);
   const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true, authConfig: null });
   const [activePage, setActivePage] = useState(resolvePageFromLocation);
-  const [startSiderOpen, setStartSiderOpen] = useState(false);
-  useEffect(() => { setStartSiderOpen(false); }, [activePage]);
 
   const authRevision = useRef(0);
   const loadAuth = useCallback(async () => {
@@ -817,16 +815,9 @@ export default function ODAIApp() {
       {user && desktop && (
         <Layout.Sider
           className={`app-sider${isStartPage ? ' app-sider-glass' : ''}`}
-          data-expanded={isStartPage ? String(startSiderOpen) : 'true'}
           theme="light"
-          width={isStartPage ? (startSiderOpen ? 216 : 64) : 216}
+          width={216}
           trigger={null}
-          onMouseEnter={isStartPage ? () => setStartSiderOpen(true) : undefined}
-          onMouseLeave={isStartPage ? () => setStartSiderOpen(false) : undefined}
-          onFocus={isStartPage ? () => setStartSiderOpen(true) : undefined}
-          onBlur={isStartPage ? (e) => {
-            if (!e.currentTarget.contains(e.relatedTarget)) setStartSiderOpen(false);
-          } : undefined}
         >
           <div className="sider-brand">{brand}</div>
           {menu}{wallet}
