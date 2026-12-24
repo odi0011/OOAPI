@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef } from 'react';
-import { Tooltip } from 'antd';
 import { formatTokens } from './logAnalytics';
 
 const VERT_SRC = `
@@ -11,7 +10,7 @@ void main() {
 }
 `;
 
-// Luminous rising volumetric flame shader (inspired by Shader Card)
+// Light-mode Shader Card: pure white surface with a soft-feathered luminous ODAI-blue flame rising from bottom
 const FRAG_SRC = `
 precision mediump float;
 varying vec2 v_uv;
@@ -20,8 +19,8 @@ uniform vec2 u_res;
 uniform vec2 u_mouse;
 
 float hash(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
+  p = fract(p * vec2(127.1, 311.7));
+  p += dot(p, p + 34.53);
   return fract(p.x * p.y);
 }
 
@@ -40,9 +39,9 @@ float fbm(vec2 p) {
   float v = 0.0;
   float a = 0.52;
   mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < 4; i++) {
     v += a * noise(p);
-    p = rot * p * 2.04 + vec2(0.15, -0.35);
+    p = rot * p * 2.02 + vec2(0.12, -0.28);
     a *= 0.5;
   }
   return v;
@@ -51,49 +50,55 @@ float fbm(vec2 p) {
 void main() {
   vec2 uv = v_uv;
   float t = u_time;
+  float aspect = u_res.x / max(1.0, u_res.y);
 
-  // Aspect-balanced coordinates anchored at bottom center, softly leaned by hover cursor
-  float lean = (u_mouse.x - 0.5) * 0.28 * pow(uv.y, 1.1);
-  vec2 p = vec2((uv.x - 0.5 - lean) * (u_res.x / max(1.0, u_res.y)), uv.y);
+  // Sculpted silhouette anchored bottom-center/right, gently leaning with hover cursor
+  float sway = (u_mouse.x - 0.5) * 0.24 * pow(uv.y, 0.9);
+  vec2 p = vec2((uv.x - 0.56 - sway) * aspect, uv.y);
 
-  // Domain-warped upward turbulent flame flow
-  vec2 q = vec2(
-    fbm(vec2(p.x * 2.3, p.y * 1.9 - t * 0.58)),
-    fbm(vec2(p.x * 2.3 + 4.2, p.y * 1.9 - t * 0.72 + 1.8))
+  // Smooth low-frequency organic flame billows rising upward
+  vec2 warp = vec2(
+    fbm(vec2(p.x * 1.9, p.y * 1.65 - t * 0.42)),
+    fbm(vec2(p.x * 1.9 + 3.7, p.y * 1.65 - t * 0.55 + 1.4))
   );
-  float n = fbm(vec2(p.x * 2.6 + q.x * 1.25, p.y * 2.2 - t * 0.92 + q.y * 0.85));
+  float billow = fbm(vec2(p.x * 2.15 + (warp.x - 0.5) * 0.95, p.y * 1.85 - t * 0.68 + (warp.y - 0.5) * 0.7));
 
-  // Tapered flame plume rising from bottom edge
-  float widthFalloff = 1.0 - smoothstep(0.05, 0.76 - uv.y * 0.28, abs(p.x + (q.x - 0.5) * 0.26));
-  float heightFalloff = pow(1.0 - uv.y, 1.18);
-  float flame = (heightFalloff * (0.58 + 0.72 * widthFalloff)) + (n - 0.42) * 0.68 * (1.0 - uv.y * 0.52);
+  // Primary tall central-right flame plume + secondary left lick (matches reference silhouette)
+  float mainDist = abs(p.x + (warp.x - 0.5) * 0.32) / max(0.22, 0.72 - uv.y * 0.58);
+  float mainPlume = (1.0 - smoothstep(0.32, 1.15, mainDist)) * (1.0 - smoothstep(0.18, 0.76, uv.y));
 
-  // Secondary rising ember tongues
-  float tongue = smoothstep(0.18, 0.85, flame);
-  float core = smoothstep(0.56, 1.08, flame);
-  float rimGlow = smoothstep(0.04, 0.55, flame) * (1.0 - smoothstep(0.55, 0.95, uv.y));
+  float leftLickDist = length(vec2((p.x + 0.36 + (warp.y - 0.5) * 0.16) * 1.5, (uv.y - 0.24) * 2.1));
+  float leftLick = (1.0 - smoothstep(0.18, 0.66, leftLickDist));
 
-  // Obsidian night backdrop -> deep ember violet -> molten orange -> sunlit gold-white core
-  vec3 obsidian = vec3(0.045, 0.052, 0.088);
-  vec3 ember = vec3(0.36, 0.08, 0.22);
-  vec3 crimson = vec3(0.84, 0.24, 0.10);
-  vec3 amber = vec3(1.00, 0.54, 0.16);
-  vec3 gold = vec3(1.00, 0.89, 0.62);
+  float rightPool = (1.0 - smoothstep(0.0, 0.48, uv.y)) * smoothstep(-0.35, 0.48, p.x);
 
-  vec3 col = obsidian;
-  col = mix(col, ember, rimGlow * 0.75);
-  col = mix(col, crimson, smoothstep(0.16, 0.56, flame));
-  col = mix(col, amber, tongue * 0.92);
-  col = mix(col, gold, core * 0.88);
+  float field = max(mainPlume, max(leftLick * 0.84, rightPool * 0.92));
+  field += (billow - 0.46) * 0.44 * (1.0 - smoothstep(0.38, 0.86, uv.y));
+  // Anchor solidly across the bottom strip
+  field = max(field, (1.0 - smoothstep(0.0, 0.28, uv.y)) * 0.88);
 
-  // Subtle incandescent base bar & edge glow
-  float baseHeat = exp(-uv.y * 8.5) * (0.45 + 0.55 * n);
-  col += vec3(1.0, 0.68, 0.30) * baseHeat * 0.26;
+  // Softly feathered silhouette mask (sharp enough to read as a flame plume, soft enough to feel luminous)
+  float mask = smoothstep(0.20, 0.56, field);
+  float inner = smoothstep(0.46, 0.88, field);
 
-  // Keep upper region calm and high-contrast for crisp typography
-  float topMask = smoothstep(0.36, 0.96, uv.y);
-  col = mix(col, obsidian, topMask * 0.48);
+  // Subtle tactile matte grain inside the flame body (signature Shader Card finish)
+  float grain = (hash(gl_FragCoord.xy + fract(t * 0.17) * 97.0) - 0.5) * 0.032;
 
+  // Pure white surface -> luminous sky-cobalt rim -> ODAI brand blue (#315fde) core
+  vec3 white = vec3(1.0, 1.0, 1.0);
+  vec3 softBlue = vec3(0.44, 0.59, 0.97);
+  vec3 brandBlue = vec3(0.192, 0.373, 0.871); // #315fde
+  vec3 deepCore = vec3(0.24, 0.42, 0.92);
+
+  vec3 flameCol = mix(softBlue, brandBlue, smoothstep(0.15, 0.72, field));
+  flameCol = mix(flameCol, deepCore, inner * 0.55);
+  flameCol += grain;
+
+  // Keep upper typography crisp white while sculpted flame licks up naturally from bottom-right
+  float topKeep = 1.0 - smoothstep(0.54, 0.78, uv.y);
+  float finalMask = clamp(mask * topKeep * 0.90, 0.0, 1.0);
+
+  vec3 col = mix(white, flameCol, finalMask);
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -117,7 +122,7 @@ const MILESTONES = [
 function describeTokenMilestone(tokens) {
   const n = Math.max(0, Number(tokens) || 0);
   if (n <= 0) {
-    return { prefix: '发第一条请求，点亮你的', work: '词元星火', suffix: '' };
+    return { prefix: '发第一条请求，点亮你的', work: '词元里程碑', suffix: '' };
   }
   const hit = MILESTONES.find((m) => n >= m.min) || MILESTONES[MILESTONES.length - 1];
   if (hit.multi) {
@@ -190,25 +195,24 @@ function initWebGLFlame(canvas) {
 }
 
 function drawCanvas2DFallback(ctx, w, h, t, mx) {
-  ctx.fillStyle = '#0b0d16';
+  ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, w, h);
 
-  const sway = (mx - 0.5) * w * 0.24;
-  const cx = w * 0.5 + sway + Math.sin(t * 1.2) * 14;
-  const g1 = ctx.createRadialGradient(cx, h * 1.04, 6, cx, h * 0.72, h * 0.92);
-  g1.addColorStop(0, 'rgba(255, 224, 148, 0.92)');
-  g1.addColorStop(0.28, 'rgba(255, 132, 38, 0.72)');
-  g1.addColorStop(0.58, 'rgba(186, 48, 32, 0.42)');
-  g1.addColorStop(0.84, 'rgba(72, 18, 52, 0.18)');
-  g1.addColorStop(1, 'rgba(11, 13, 22, 0)');
+  const sway = (mx - 0.5) * w * 0.2;
+  const cx = w * 0.56 + sway + Math.sin(t * 1.1) * 12;
+  const g1 = ctx.createRadialGradient(cx, h * 0.96, 8, cx, h * 0.72, h * 0.66);
+  g1.addColorStop(0, 'rgba(49, 95, 222, 0.86)');
+  g1.addColorStop(0.52, 'rgba(92, 134, 246, 0.58)');
+  g1.addColorStop(0.84, 'rgba(138, 172, 252, 0.22)');
+  g1.addColorStop(1, 'rgba(255, 255, 255, 0)');
   ctx.fillStyle = g1;
   ctx.fillRect(0, 0, w, h);
 
-  const cx2 = w * 0.5 - sway * 0.6 + Math.cos(t * 0.9) * 24;
-  const g2 = ctx.createRadialGradient(cx2, h * 0.98, 4, cx2, h * 0.64, h * 0.62);
-  g2.addColorStop(0, 'rgba(255, 198, 92, 0.55)');
-  g2.addColorStop(0.55, 'rgba(232, 76, 26, 0.24)');
-  g2.addColorStop(1, 'rgba(11, 13, 22, 0)');
+  const cx2 = w * 0.34 - sway * 0.5 + Math.cos(t * 0.85) * 14;
+  const g2 = ctx.createRadialGradient(cx2, h * 0.92, 4, cx2, h * 0.76, h * 0.44);
+  g2.addColorStop(0, 'rgba(72, 118, 242, 0.55)');
+  g2.addColorStop(0.65, 'rgba(125, 160, 252, 0.2)');
+  g2.addColorStop(1, 'rgba(255, 255, 255, 0)');
   ctx.fillStyle = g2;
   ctx.fillRect(0, 0, w, h);
 }
@@ -219,30 +223,22 @@ export default function TokenMilestoneCard({ data = null }) {
   const mouseRef = useRef({ x: 0.5, y: 0.5, tx: 0.5, ty: 0.5 });
 
   const totalTokens = Number(data?.total_tokens) || 0;
-  const totalRequests = Number(data?.total_requests) || 0;
   const beatCount = Number(data?.beat_count) || 0;
   const beatPct = Number(data?.beat_pct) || 0;
-  const totalUsers = Number(data?.total_users) || 1;
-  const rank = Number(data?.rank) || 1;
   const peerAvatars = Array.isArray(data?.peer_avatars) ? data.peer_avatars.slice(0, 4) : [];
 
   const metaphor = useMemo(() => describeTokenMilestone(totalTokens), [totalTokens]);
 
   const beatText = useMemo(() => {
-    if (totalTokens <= 0) return '完成首次调用解锁排名，继续加油！';
+    if (totalTokens <= 0) return '完成首次调用，继续加油！';
     if (beatCount > 0) {
       const pctLabel = beatPct >= 100
         ? '100%'
         : `${Number.isInteger(beatPct) ? beatPct : beatPct.toFixed(1)}%`;
       return `您超过了 ${pctLabel} 的用户，继续加油！`;
     }
-    if (totalUsers <= 1) return '当前位居榜首，继续加油！';
-    return '刚刚启程追赶前列，继续加油！';
-  }, [totalTokens, beatCount, beatPct, totalUsers]);
-
-  const rankTooltip = totalUsers > 1
-    ? `当前第 ${rank} 名 / 共 ${totalUsers} 位用户，已超越 ${beatCount} 位用户`
-    : '当前平台第 1 名';
+    return '继续加油，冲向更高里程碑！';
+  }, [totalTokens, beatCount, beatPct]);
 
   useEffect(() => {
     const card = cardRef.current;
@@ -282,11 +278,11 @@ export default function TokenMilestoneCard({ data = null }) {
     };
 
     if (reducedMotion) {
-      renderAt(2.4);
+      renderAt(2.2);
     } else {
       const loop = (now) => {
         if (!document.hidden) {
-          renderAt((now - start) * 0.001 + 1.8);
+          renderAt((now - start) * 0.001 + 1.6);
         }
         rafId = requestAnimationFrame(loop);
       };
@@ -312,8 +308,6 @@ export default function TokenMilestoneCard({ data = null }) {
     mouseRef.current.ty = 0.5;
   };
 
-  const extraCount = Math.max(0, beatCount - peerAvatars.length);
-
   return (
     <section
       ref={cardRef}
@@ -323,23 +317,17 @@ export default function TokenMilestoneCard({ data = null }) {
       onPointerLeave={handlePointerLeave}
     >
       <canvas ref={canvasRef} className="token-shader-canvas" aria-hidden="true" />
-      <div className="token-shader-sheen" aria-hidden="true" />
 
       <div className="token-shader-inner">
         <div className="token-shader-head">
           <span className="token-shader-kicker">累计消耗词元</span>
-          <span className="token-shader-req" title={`历史共发起 ${totalRequests.toLocaleString('zh-CN')} 次调用`}>
-            {totalRequests.toLocaleString('zh-CN')} 次
-          </span>
         </div>
 
         <div className="token-shader-body">
-          <Tooltip title={`精确累计 ${totalTokens.toLocaleString('zh-CN')} tokens`}>
-            <div className="token-shader-metric">
-              <b>{formatTokens(totalTokens, true)}</b>
-              <small>tokens</small>
-            </div>
-          </Tooltip>
+          <div className="token-shader-metric">
+            <b>{formatTokens(totalTokens, true)}</b>
+            <small>tokens</small>
+          </div>
           <p className="token-shader-metaphor">
             <span>{metaphor.prefix}</span>
             <strong>{metaphor.work}</strong>
@@ -347,19 +335,16 @@ export default function TokenMilestoneCard({ data = null }) {
           </p>
         </div>
 
-        <Tooltip title={rankTooltip}>
-          <div className="token-shader-foot">
-            {peerAvatars.length > 0 && (
-              <div className="token-peer-stack" aria-hidden="true">
-                {peerAvatars.map((src, idx) => (
-                  <img key={`${src}-${idx}`} src={src} alt="" className="token-peer-avatar" />
-                ))}
-                {extraCount > 0 && <span className="token-peer-more">+{extraCount}</span>}
-              </div>
-            )}
-            <span className="token-peer-text">{beatText}</span>
-          </div>
-        </Tooltip>
+        <div className="token-shader-foot">
+          {peerAvatars.length > 0 && (
+            <div className="token-peer-stack" aria-hidden="true">
+              {peerAvatars.map((src, idx) => (
+                <img key={`${src}-${idx}`} src={src} alt="" className="token-peer-avatar" />
+              ))}
+            </div>
+          )}
+          <span className="token-peer-text">{beatText}</span>
+        </div>
       </div>
     </section>
   );
