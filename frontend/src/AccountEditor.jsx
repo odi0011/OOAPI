@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Button, Col, Collapse, Empty, Flex, Form, Grid, Image,
+  Alert, App as AntApp, Button, Checkbox, Col, Collapse, Empty, Flex, Form, Grid, Image,
   Input, Modal, Row, Segmented, Select, Spin, Typography,
 } from 'antd';
 import { ArrowLeftOutlined, ExportOutlined, LoginOutlined, SearchOutlined } from '@ant-design/icons';
@@ -177,7 +177,10 @@ function defaultModeForApp(item) {
 }
 
 export default function AccountEditor({ host, apps, account, initialApp, proxies = [], onBack, onClose, onSaved }) {
-  const api=(path,opts={})=>rawApi(path,host?{...opts,headers:{...opts.headers,'x-hosting-consent':'1','x-hosting-percent':String(host.percent),'x-hosting-total':String(host.total||0),'x-hosting-group':String(host.gid||'')}}:opts);
+  const [consent, setConsent] = useState(false);
+  const api = (path, opts = {}) => rawApi(path, host && consent
+    ? { ...opts, headers: { ...opts.headers, 'x-hosting-consent': '1' } }
+    : opts);
   const { message, modal } = AntApp.useApp();
   const startingApp = apps.find((item) => item.id === (account?.app || (initialApp === 'all' ? apps[0]?.id : initialApp))) || apps[0];
   const [step, setStep] = useState(() => (account ? 'configure' : 'pick'));
@@ -240,6 +243,7 @@ export default function AccountEditor({ host, apps, account, initialApp, proxies
   ];
 
   function pickApp(id) {
+    setConsent(false);
     const next = apps.find((item) => item.id === id);
     if (!next) return;
     form.resetFields();
@@ -460,7 +464,7 @@ export default function AccountEditor({ host, apps, account, initialApp, proxies
   }
 
   async function submit(values) {
-    if (busy) return;
+    if (busy || (host && !consent)) return;
     setBusy(true);
     try {
       const batchMode = !account && ((official && officialOauth && openaiOauthMode === 'import') || manual);
@@ -483,7 +487,7 @@ export default function AccountEditor({ host, apps, account, initialApp, proxies
             const { login: result } = await api('/api/login/start', {
               method: 'POST',
               body: {
-                app: 'openai', name: values.name.trim(), proxy_id: proxy_id || undefined,
+                app: 'openai', name: values.name?.trim() || undefined, proxy_id: proxy_id || undefined,
                 ...(officialAllowed && typeof values.dots_enabled === 'boolean' ? { dots_enabled: values.dots_enabled } : {}),
               },
             });
@@ -608,7 +612,7 @@ export default function AccountEditor({ host, apps, account, initialApp, proxies
             {canGoBack ? '返回' : '取消'}
           </Button>
           {(!waiting || session.mode === 'callback') && (
-            <Button type="primary" loading={busy} disabled={(official && !officialAllowed && !allowOfficialRename) || (needsProxy && !proxies.some(p=>p.id===selectedProxy))} onClick={form.submit}
+            <Button type="primary" loading={busy} disabled={(host && !consent) || (official && !officialAllowed && !allowOfficialRename) || (needsProxy && !proxies.some(p=>p.id===selectedProxy))} onClick={form.submit}
               icon={primary === '一键登录' && sm ? <LoginOutlined aria-hidden /> : undefined}>
               {primary}
             </Button>
@@ -728,6 +732,11 @@ export default function AccountEditor({ host, apps, account, initialApp, proxies
             ) : manual ? <ManualFields app={app} account={account} proxies={proxies} credentialCount={credentialCount} /> :
               relay ? (relayKey ? <RelayKeyFields app={app} account={account} proxies={proxies} /> : <RelayFields app={app} proxies={proxies} />) : null}
           </>}
+          {host && !session && (
+            <Checkbox checked={consent} disabled={busy} onChange={e=>setConsent(e.target.checked)} style={{marginTop:16}}>
+              我有权托管所选账户，同意平台读取额度、审核和测试。通过审核后可供其他用户调用并消耗额度，平台收取 {host.fee}% 手续费。
+            </Checkbox>
+          )}
         </Form>
       )}
     </Modal>

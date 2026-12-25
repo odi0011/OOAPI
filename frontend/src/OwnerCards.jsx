@@ -20,6 +20,7 @@ const compactNum = (n) => Intl.NumberFormat('en', { notation: 'compact', maximum
 const STATUS_COLORS = {
   已启用: 'success',
   待审核: 'warning',
+  待设置额度: 'processing',
   探测恢复中: 'error',
   管理停用: 'error',
   已暂停: 'default',
@@ -271,7 +272,7 @@ export default function OwnerCards({
             width: 176,
             render: (_, r) => {
               if (r.pending_by) {
-                return <Tag bordered={false} color="warning">申请 · {r.requested_name || '待分配'}</Tag>;
+                return <Tag bordered={false} color="warning">待审核</Tag>;
               }
               if (!r.groups?.length) return <span className="oc-muted">未分组</span>;
               return (
@@ -420,7 +421,7 @@ export default function OwnerCards({
                   </button>
                   <div className="oc-card-sub">
                     <span>{app?.short || app?.name || r.app} · #{r.aid}</span>
-                    {r.shared ? <span className="oc-card-origin">托管 {r.percent}%</span> : null}
+                    {r.shared && !r.draft ? <span className="oc-card-origin">托管 {r.percent}%</span> : null}
                   </div>
                 </div>
                 <Tag bordered={false} color={STATUS_COLORS[st] || 'default'}>{st}</Tag>
@@ -438,7 +439,7 @@ export default function OwnerCards({
 
               <Rail className="oc-groups">
                 {r.pending_by
-                  ? <Tag bordered={false} color="warning">申请 · {r.requested_name || '待分配'}</Tag>
+                  ? <Tag bordered={false} color="warning">{r.draft ? '设置共享额度' : '等待管理员审核'}</Tag>
                   : r.groups?.length
                     ? r.groups.map((g) => <GroupChip key={g} name={g} badge={r.badges?.[g]} />)
                     : <span className="oc-muted">未分配分组</span>}

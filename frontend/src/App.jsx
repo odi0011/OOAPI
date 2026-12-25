@@ -563,6 +563,10 @@ export default function ODAIApp() {
 
   async function saved(account, updated, created = [account]) {
     close();
+    if (panel.host && account?.pending) {
+      panel.host.onAdded(created);
+      return;
+    }
     if (!panel.id) clearFilters();
     message.success(account?.pending ? (updated ? '申请已更新' : '已提交账户申请') : updated ? '账户已更新' : '账户已添加');
     if (updated && account?.id) load(account.id, true, true);

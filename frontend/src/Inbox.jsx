@@ -18,7 +18,7 @@ export default function Inbox({admin,reload}) {
       if(id!==seq.current)return
       fail('')
       setItems(list)
-      const fresh=list.filter(x=>x.id>seen.current && x.unread && (x.kind==='site'||x.action||x.kind==='active'||x.kind==='off'))
+      const fresh=list.filter(x=>x.id>seen.current && x.unread && (x.kind==='site'||x.kind==='hosting'||x.action||x.kind==='active'||x.kind==='off'))
       seen.current=list[0]?.id||0
       if(!open && fresh.length){
         const x=fresh.find(x=>x.action)||fresh[0]
@@ -64,6 +64,10 @@ export default function Inbox({admin,reload}) {
             <Flex align="center" gap={8} wrap>
               <time>{new Date(x.created*1000).toLocaleString('zh-CN',{hour12:false})}</time>
               {!!x.unread&&<Button type="link" size="small" disabled={busy} onClick={()=>run('/api/notices/read/'+x.id)}>标为已读</Button>}
+              {admin&&x.kind==='hosting'&&<Button size="small" disabled={busy} onClick={async()=>{
+                if(x.unread) await run('/api/notices/read/'+x.id)
+                window.location.assign('/admin/accounts?review=pending')
+              }}>查看待审核账户</Button>}
               {x.action&&<Button type="primary" size="small" disabled={busy} onClick={()=>run('/api/auth/audit-notice?notice_id='+x.id,undefined,async()=>{await reload();message.success('已确认开启内容审计')})}>同意并开启</Button>}
             </Flex>
           </article>)}

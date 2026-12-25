@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  App, Avatar, Button, Checkbox, DatePicker, Dropdown, Empty, Flex, Input, InputNumber,
+  App, Avatar, Button, DatePicker, Dropdown, Empty, Flex, Input, InputNumber,
   Modal, Select, Skeleton, Space, Switch, Table, Tag, Tooltip,
 } from 'antd';
 import {
@@ -13,6 +13,7 @@ import { GroupIcon } from './GroupIcon';
 import { ModelIcon } from './Models';
 import { ProxyTag } from './proxyTags';
 import OwnerCards, { recordColumns } from './OwnerCards';
+import HostingLimits from './HostingLimits';
 import AccountBatch from './AccountBatch';
 import LoadingIcon from './LoadingIcon';
 import { api } from './api';
@@ -42,12 +43,6 @@ const LOG_STATUS_LABELS = {
   503: '503 暂不可用',
   504: '504 请求超时',
 };
-
-const groupOptions = (c) => (c.choices || []).map((g) => ({
-  value: g.id,
-  keywords: g.name,
-  label: <span className="entity-opt"><GroupIcon apps={g.apps || []} size={18} /><span>{g.name}</span></span>,
-}));
 
 const appOption = (a) => ({
   value: a.id,
@@ -93,8 +88,6 @@ export function Policy({ apps }) {
       <strong>账户托管</strong>
       允许上传的应用
       <Select mode="multiple" placeholder="暂不开放" value={c.apps} options={apps.map(appOption)} onChange={(apps) => set({ apps })} />
-      可申请的分组
-      <Select mode="multiple" placeholder="由超管分配" value={c.groups} options={groupOptions(c)} onChange={(groups) => set({ groups })} />
       <Space wrap>
         手续费 <InputNumber min={0} max={100} suffix="%" value={c.fee} onChange={(fee) => set({ fee })} />
         每人上限 <InputNumber min={0} precision={0} value={c.limit} onChange={(limit) => set({ limit })} /> 0 不限，含待审核
@@ -131,7 +124,7 @@ export function Invite({ uid, go }) {
 }
 
 const accountState = (r) => (
-  r.pending_by ? '待审核'
+  r.draft ? '待设置额度' : r.pending_by ? '待审核'
     : r.stopped ? '管理停用'
       : r.paused ? '已暂停'
         : r.suspended ? '探测恢复中'
@@ -154,7 +147,8 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
   // Account filters (card-only on /hosting; server-side table filters on /admin/accounts)
   const [q, setQ] = useState('');
   const [appFilter, setAppFilter] = useState();
-  const [statusFilter, setStatusFilter] = useState();
+  const [statusFilter, setStatusFilter] = useState(() =>
+    manage && new URLSearchParams(window.location.search).get('review') === 'pending' ? '待审核' : undefined);
   const [groupFilter, setGroupFilter] = useState();
   const [originFilter, setOriginFilter] = useState();
   const [ownerFilter, setOwnerFilter] = useState();
@@ -171,12 +165,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
   const [logDates, setLogDates] = useState(null);
 
   // Modals / dialogs
-  const [gid, setGid] = useState();
-  const [percent, setPercent] = useState(100);
-  const [totalQuota, setTotalQuota] = useState(0);
-  const [upload, setUpload] = useState(false);
-  const [agree, setAgree] = useState(false);
-  const [limit, setLimit] = useState(null);
+  const [queue, setQueue] = useState([]);
   const [runs, setRuns] = useState(null);
   const [focus, setFocus] = useState(null);
 
@@ -246,11 +235,18 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
 
   const admin = !!d.admin;
 
+  const startHosting = () => add({
+    apps: c.apps, fee: c.fee,
+    onAdded: created => {
+      setQueue(created.map(a => ({ aid:a.id, name:a.name, app:a.app, draft:true })));
+      load();
+    },
+  });
+
   const act = async (action, list = ids, params = {}) => {
     try {
-      await api(`${url}/action`, { method: 'POST', body: { ...params, action, ids: list, gid } });
+      await api(`${url}/action`, { method: 'POST', body: { ...params, action, ids: list } });
       setIds([]);
-      setLimit(null);
       message.success('已更新');
       await load();
       refresh(true);
@@ -282,7 +278,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
           (!groupFilter || (groupFilter === '__none__' ? !r.groups?.length : r.groups?.includes(groupFilter)))
           && (!statusFilter || accountState(r) === statusFilter)
           && (!appFilter || r.app === appFilter)
-          && (!needle || [r.name, r.requested_name, ...(r.groups || []), String(r.aid), `#${r.aid}`, r.app]
+          && (!needle || [r.name, ...(r.groups || []), String(r.aid), `#${r.aid}`, r.app]
             .some((x) => x?.toLowerCase().includes(needle)))
         ));
         if (sortBy === 'default') return filtered;
@@ -343,7 +339,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
       <Space size={4}>
         {!admin && (
           <>
-            <Button size="small" type="link" onClick={() => setLimit(r)}>限额</Button>
+            <Button size="small" type="link" onClick={() => setQueue([r])}>限额</Button>
             <Button size="small" type="link" onClick={() => api(`${url}/${r.aid}/runs`).then(setRuns).catch((e) => message.error(e.message))}>自检</Button>
           </>
         )}
@@ -723,7 +719,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
                 aria-label="按状态筛选卡片"
                 placeholder="状态"
                 value={statusFilter}
-                options={statusOptions}
+                options={admin ? statusOptions : [{ value: '待设置额度', label: '待设置额度' }, ...statusOptions]}
                 onChange={setStatusFilter}
               />
               <Select
@@ -770,9 +766,9 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
                   type="primary"
                   icon={<PlusOutlined />}
                   disabled={!admin && (!c.apps.length || (!!c.limit && d.accounts.length >= c.limit))}
-                  onClick={() => (admin ? add() : setUpload(true))}
+                  onClick={() => (admin ? add() : startHosting())}
                 >
-                  {admin ? '添加账户' : '提交托管'}
+                  添加账户
                 </Button>
               </div>
             </div>
@@ -792,6 +788,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               who={who}
               stripRef={stripRef}
               open={(r) => {
+                if (r.draft) { setQueue([r]); return; }
                 const a = accounts.find((item) => item.id === r.aid);
                 if (admin && a) openAccount(a, 'overview');
                 else setFocus(r);
@@ -946,50 +943,11 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
         />
       )}
 
-      <Modal
-        title="提交托管"
-        open={upload}
-        onCancel={() => setUpload(false)}
-        okText="选择应用"
-        okButtonProps={{ disabled: !agree || percent == null }}
-        onOk={() => { setUpload(false); setAgree(false); add({ apps: c.apps, gid, percent, total: totalQuota }); }}
-      >
-        <Select style={{ width: '100%', marginBlock: 16 }} allowClear placeholder="申请分组（可由管理员分配）" options={groupOptions(c)} onChange={setGid} />
-        <Flex vertical gap={12} style={{ marginBottom: 16 }}>
-          <Flex align="center" justify="space-between">
-            最多使用总额度
-            <InputNumber suffix="%" min={0} max={100} precision={0} value={percent} onChange={setPercent} />
-          </Flex>
-          {percent < 100 && (
-            <>
-              <Flex align="center" justify="space-between">
-                余额或积分总额
-                <InputNumber min={0} value={totalQuota} onChange={setTotalQuota} />
-              </Flex>
-              <small>订阅自动读取剩余额度。无法核实时暂停分配。单次请求可能跨过保护线。</small>
-            </>
-          )}
-        </Flex>
-        <Checkbox checked={agree} onChange={(e) => setAgree(e.target.checked)}>
-          我有权共享该账户，授权平台审核、测试并向其他用户提供调用。调用会消耗上游额度，平台收取 {c.fee}% 手续费。
-        </Checkbox>
-      </Modal>
-
-      <Modal title="共享限额" open={!!limit} onCancel={() => setLimit(null)} onOk={() => act('limits', [limit.aid], limit)}>
-        {limit && [
-          ['percent', '最多使用总额度 (%)'],
-          ['total', '余额或积分总额（订阅窗口自动读取）'],
-          ['calls', '每日调用上限'],
-          ['tokens', '每日 Token 上限'],
-          ['images', '每日生图上限'],
-        ].map(([k, v]) => (
-          <Flex justify="space-between" style={{ marginBlock: 12 }} key={k}>
-            {v}
-            <InputNumber min={0} max={k === 'percent' ? 100 : undefined} value={limit[k]} onChange={(x) => setLimit({ ...limit, [k]: x })} />
-          </Flex>
-        ))}
-        每日上限为 0 表示不限。每次调度前检查，单次请求可能跨过限制。比例低于 100% 且额度无法核实时暂停分配。
-      </Modal>
+      {queue.length > 0 && (
+        <HostingLimits key={queue[0].aid} account={queue[0]} app={apps.find(a => a.id === queue[0].app)}
+          onClose={() => { setQueue([]); load(); }}
+          onDone={() => { setQueue(prev => prev.slice(1)); load(); refresh(true); }} />
+      )}
 
       <Modal title="自检记录" open={!!runs} footer={null} onCancel={() => setRuns(null)}>
         <Table
