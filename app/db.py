@@ -1467,7 +1467,7 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
 
 def list_accounts(*, reviewer=False, applicant=None) -> list[dict[str, Any]]:
     with db() as conn:
-        rows = conn.execute("SELECT * FROM accounts WHERE pending_by IS NULL OR ? OR pending_by=? ORDER BY id ASC", (reviewer, applicant)).fetchall()
+        rows = conn.execute("SELECT * FROM accounts WHERE pending_by IS NULL OR (? AND id NOT IN (SELECT aid FROM hosting_drafts)) OR pending_by=? ORDER BY id ASC", (reviewer, applicant)).fetchall()
         return [row_to_account(conn, row) for row in rows]
 
 
@@ -1517,7 +1517,7 @@ def review_log(conn, actor, action, aid, name, app, owner):
     from . import history
     frozen = history.audit(conn, actor["id"], "account", aid)
     frozen["target_name"] = name
-    label = {"submit":"提交", "approve":"通过", "reject":"驳回"}.get(action,action)
+    label = {"draft":"暂存", "submit":"提交", "approve":"通过", "reject":"驳回"}.get(action,action)
     conn.execute("""INSERT INTO audit_logs(user_id,username,category,action,target_type,target_id,
         summary,details_json,ip,created_at,archive_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
         (actor["id"],actor["username"],"mutate","account."+action,"account",str(aid),
@@ -1561,7 +1561,7 @@ def create_account(
         from . import sharing
         sharing.admit(conn,cur.lastrowid,app,credential,profile,applicant)
         if applicant:
-            review_log(conn,applicant,"submit",cur.lastrowid,name,app,applicant["id"])
+            review_log(conn,applicant,"draft",cur.lastrowid,name,app,applicant["id"])
         return int(cur.lastrowid)
 
 

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from . import auth, db, history
 
 router = APIRouter(prefix="/api/hosting")
-DEFAULT = dict(fee=5, limit=0, apps=[], groups=[])
+DEFAULT = dict(fee=5, limit=0, apps=[])
 STEP = Decimal("0.00000001")
 
 
@@ -49,6 +49,8 @@ def init(c):
       aid INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, owner INTEGER, shared INTEGER NOT NULL,
       requested INTEGER, stopped INTEGER DEFAULT 0, paused INTEGER DEFAULT 0,
       percent REAL DEFAULT 100, total REAL, calls INTEGER DEFAULT 0,tokens INTEGER DEFAULT 0,images INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS hosting_drafts(
+      aid INTEGER PRIMARY KEY REFERENCES hosting(aid) ON DELETE CASCADE, quota TEXT);
     CREATE INDEX IF NOT EXISTS idx_host_owner ON hosting(owner);
     CREATE TABLE IF NOT EXISTS platform_ownership(aid INTEGER PRIMARY KEY,owner INTEGER NOT NULL);
     CREATE TRIGGER IF NOT EXISTS platform_claim AFTER INSERT ON hosting WHEN NEW.shared=0 AND NEW.owner IS NOT NULL
@@ -90,30 +92,29 @@ def claim(c, aid, owner, shared, requested):
 
 def policy(c):
     row=c.execute("SELECT value FROM hosting_policy WHERE id=1").fetchone()
-    return json.loads(row[0]) if row else DEFAULT.copy()
+    saved=json.loads(row[0]) if row else {}
+    return {k:saved.get(k,v) for k,v in DEFAULT.items()}
 
 
-def validate(c, uid, app, gid):
+def validate(c, uid, app, *, existing=0):
     cfg=policy(c)
     if not c.execute("SELECT 1 FROM users WHERE id=? AND enabled=1",(uid,)).fetchone():
         raise HTTPException(403,"用户已停用")
     if app not in cfg["apps"]:
         raise HTTPException(403,"此应用未开放托管")
-    if gid is not None and (gid not in cfg["groups"] or not c.execute("SELECT 1 FROM account_groups WHERE id=? AND enabled=1",(gid,)).fetchone()):
-        raise HTTPException(403,"不可申请此分组")
-    if cfg["limit"] and c.execute("SELECT count(*) FROM hosting WHERE owner=? AND shared=1",(uid,)).fetchone()[0]>=cfg["limit"]:
+    if cfg["limit"] and c.execute("SELECT count(*) FROM hosting WHERE owner=? AND shared=1 AND aid<>?",(uid,existing)).fetchone()[0]>=cfg["limit"]:
         raise HTTPException(409,"托管账户数已达上限，含待审核账户")
 
 
 def admit(c,aid,app,cred,profile,actor):
     uid=actor["id"] if actor else platform(c)
-    gid=actor.get("requested") if actor else None
     if actor:
-        validate(c,uid,app,gid)
+        validate(c,uid,app)
     index_identity(c,aid,app,cred,profile,bool(actor))
-    claim(c,aid,uid,bool(actor),gid)
+    claim(c,aid,uid,bool(actor),None)
     if actor:
-        c.execute("UPDATE hosting SET percent=?,total=? WHERE aid=?",(actor.get("percent",100),actor.get("total",0),aid))
+        c.execute("UPDATE hosting SET percent=0 WHERE aid=?",(aid,))
+        c.execute("INSERT INTO hosting_drafts(aid) VALUES(?)",(aid,))
 
 
 def eligible(c, h, uid, image=False):
@@ -145,14 +146,39 @@ def candidates(members,uid,image=False):
     return [m for m in members if m["account_id"] in keep]
 
 
-def below_limit(h, values):
-    windows=[w["remaining"] for w in values.get("windows",[]) if type(w.get("remaining")) in (float,int)]
-    if type(values.get("remaining_percent")) in (float,int):
-        windows.append(values["remaining_percent"])
+def quota_info(values, app=None):
+    """Use the same units for the owner's preview and the dispatch threshold."""
+    def number(v):
+        return type(v) in (float,int) and 0 <= v <= 1e15
+
+    windows = [dict(seconds=w.get("seconds",0), remaining=w["remaining"])
+               for w in values.get("windows") or [] if isinstance(w,dict)
+               and number(w.get("remaining")) and w["remaining"] <= 100]
+    if not windows and number(values.get("remaining_percent")):
+        windows = [dict(seconds=values.get("window_seconds") or 0,remaining=values["remaining_percent"])]
     if windows:
-        return min(windows)>100-h["percent"]
-    left=next((values[k] for k in ("balance","credits_total","credits","remaining","quota","points") if type(values.get(k)) in (int,float)),None)
-    return bool(h["total"] and left is not None and left*100>h["total"]*(100-h["percent"]))
+        return dict(kind="subscription",windows=windows)
+    for k in ("balance","new_balance","newBalance","credits_total","credits","remaining","quota",
+              "points","total_reward_credits","credit_balance"):
+        if not number(values.get(k)):
+            continue
+        amount = values[k]
+        unit = "余额" if k in ("balance","new_balance","newBalance") or app in db.RELAY_APPS else "积分"
+        if k == "quota":
+            scale = values.get("quota_per_unit")
+            if number(scale) and scale > 0:
+                amount,unit = amount/scale,"余额"
+            else:
+                unit = "原始额度"
+        return dict(kind="amount",amount=amount,unit=unit)
+    return dict(kind="unknown")
+
+
+def below_limit(h, values):
+    quota = quota_info(values)
+    if quota["kind"] == "subscription":
+        return min(w["remaining"] for w in quota["windows"]) > 100-h["percent"]
+    return bool(quota["kind"]=="amount" and h["total"] and quota["amount"]*100>h["total"]*(100-h["percent"]))
 
 
 def probe(aid,rid):
@@ -231,6 +257,8 @@ def finish(c,rid,log_id,now,split,charge,archive):
 
 def decision(c,row,approve):
     h=c.execute(BASE+" WHERE h.aid=?",(row["id"],)).fetchone()
+    if c.execute("SELECT 1 FROM hosting_drafts WHERE aid=?",(row["id"],)).fetchone():
+        raise HTTPException(409,"账户尚未提交审核")
     if not approve:
         c.execute("INSERT INTO hosting_decisions VALUES(?,?,?,?,?,?)",(h["owner"],h["aid"],row["app"],row["name"],"已驳回",db.now_str()))
         return
@@ -239,9 +267,6 @@ def decision(c,row,approve):
     cfg=policy(c)
     if not h["active"] or row["app"] not in cfg["apps"]:
         raise HTTPException(409,"用户或应用已停用")
-    if h["requested"] in cfg["groups"]:
-        c.execute("""INSERT OR IGNORE INTO account_group_members(group_id,account_id)
-                     SELECT id,? FROM account_groups WHERE id=? AND enabled=1""",(h["aid"],h["requested"]))
 
 
 read=auth.require_permission("accounts:read")
@@ -258,14 +283,16 @@ def config(user=Depends(read)):
     with db.db() as c:
         cfg=policy(c)
         privileged=user["role"]=="superadmin"
-        groups=[dict(r) for r in c.execute("SELECT id,name FROM account_groups WHERE enabled=1") if privileged or r["id"] in cfg["groups"]]
-        disabled=[dict(r) for r in c.execute("SELECT id,name FROM account_groups WHERE enabled=0")] if privileged else []
+        if not privileged:
+            return dict(cfg,disabled=[],choices=[],available=cfg["apps"])
+        groups=[dict(r) for r in c.execute("SELECT id,name FROM account_groups WHERE enabled=1")]
+        disabled=[dict(r) for r in c.execute("SELECT id,name FROM account_groups WHERE enabled=0")]
         icons={}
         for gid,app in c.execute("SELECT m.group_id,a.app FROM account_group_members m JOIN accounts a ON a.id=m.account_id WHERE m.enabled=1 ORDER BY m.priority DESC,m.weight DESC,a.id"):
             icons.setdefault(gid,{})[app]=history.app_info(app)
         for g in groups+disabled:
             g["apps"]=list(icons.get(g["id"],{}).values())
-        return dict(cfg,disabled=disabled,choices=groups,available=list(providers.APPS) if privileged else cfg["apps"])
+        return dict(cfg,disabled=disabled,choices=groups,available=list(providers.APPS))
 
 
 @router.put("/policy")
@@ -274,8 +301,8 @@ def save(body:dict,user=Depends(read)):
     from . import providers
     cfg={k:body.get(k,v) for k,v in DEFAULT.items()}
     if (type(cfg["fee"]) not in (int,float) or not 0<=cfg["fee"]<=100 or type(cfg["limit"])!=int
-        or cfg["limit"]<0 or not isinstance(cfg["apps"],list) or not isinstance(cfg["groups"],list)
-        or any(type(x)!=int for x in cfg["groups"]) or any(type(x)!=str or x not in providers.APPS for x in cfg["apps"])):
+        or cfg["limit"]<0 or not isinstance(cfg["apps"],list)
+        or any(type(x)!=str or x not in providers.APPS for x in cfg["apps"])):
         raise HTTPException(422,"托管设置无效")
     with db.db() as c:
         c.execute("INSERT OR REPLACE INTO hosting_policy VALUES(1,?)",(json.dumps(cfg),))
@@ -345,8 +372,8 @@ def overview(
     with db.db() as c:
         own=c.execute("SELECT allowed FROM hosting_self WHERE uid=?",(uid,)).fetchone()
         source=""" FROM hosting h JOIN accounts a ON a.id=h.aid LEFT JOIN users u ON u.id=h.owner
-           LEFT JOIN account_groups g ON g.id=h.requested """
-        conditions=["1"] if manage else ["h.owner=? AND (h.shared=1 OR ?)"]
+           LEFT JOIN hosting_drafts d ON d.aid=h.aid """
+        conditions=["d.aid IS NULL"] if manage else ["h.owner=? AND (h.shared=1 OR ?)"]
         args=[] if manage else [uid,user["role"]=="superadmin"]
         if manage:
             if app:
@@ -400,13 +427,15 @@ def overview(
         if manage:
             total=c.execute("SELECT count(*)"+where_sql,args).fetchone()[0]
         sort_args = [today_prefix] if (manage and sort in ("calls", "tokens", "revenue")) else []
-        accounts=[dict(r) for r in c.execute("""SELECT h.*,a.app,a.name,a.pending_by,a.created_at,a.profile _profile,u.username,u.avatar,g.name requested_name,
+        accounts=[dict(r) for r in c.execute("""SELECT h.*,a.app,a.name,a.pending_by,a.created_at,a.profile _profile,u.username,u.avatar,d.aid IS NOT NULL draft,
            (SELECT coalesce(round(sum(income),8),0) FROM hosting_requests x WHERE x.aid=h.aid AND x.owner=h.owner) earned"""
            +where_sql+order_sql+(" LIMIT 25 OFFSET ?" if manage else ""),args+sort_args+([max(0,page-1)*25] if manage else []))]
         visible={a["aid"]:a for a in accounts}
         for a in accounts:
             prof=json.loads(a.pop("_profile") or "{}")
             pnode=db.find_proxy(settings, prof.get("proxy_id")) if prof.get("proxy_id") else None
+            a["limits"]={k:a[k] for k in ("percent","total","calls","tokens","images")}
+            a.pop("requested",None)
             a.update(groups=[],calls=0,tokens=0,inputs=0,writes=0,cached=0,revenue=0,commission=0,profit=None,
                      proxy_route=db.proxy_label(settings,prof),
                      proxy_key=_proxy_filter_key(settings,prof),
@@ -453,9 +482,9 @@ def overview(
                 a.pop("profit",None)
         if manage:
             owners=[dict(r) for r in c.execute("""SELECT u.id,u.username,u.avatar,count(*) count
-                FROM hosting h JOIN users u ON u.id=h.owner GROUP BY u.id ORDER BY count DESC, u.id""")]
+                FROM hosting h JOIN users u ON u.id=h.owner WHERE h.aid NOT IN (SELECT aid FROM hosting_drafts) GROUP BY u.id ORDER BY count DESC, u.id""")]
             proxy_keys=set()
-            for r in c.execute("SELECT profile FROM accounts"):
+            for r in c.execute("SELECT profile FROM accounts WHERE id NOT IN (SELECT aid FROM hosting_drafts)"):
                 proxy_keys.add(_proxy_filter_key(settings, json.loads(r[0] or "{}")))
             proxy_facets=[]
             if "__direct__" in proxy_keys:
@@ -734,13 +763,67 @@ def runs(aid:int,user=Depends(read)):
     return [{k:r.get(k) for k in ("id","kind","result","status","created_at","started_at","model","ok","duration_ms")} for r in db.list_runs(aid,60)]
 
 
+@router.post("/{aid}/quota")
+def owner_quota(aid:int,refresh:bool=False,user=Depends(read)):
+    from .main import api_balance
+    with db.db() as c:
+        row = c.execute("""SELECT a.app,a.name,h.* FROM hosting h JOIN accounts a ON h.aid=a.id
+                           WHERE h.aid=? AND h.owner=? AND h.shared=1""",(aid,user["id"])).fetchone()
+        if not row:
+            raise HTTPException(404,"托管账户不存在")
+    # No database lock while contacting the provider. Reuse the account's proxy policy.
+    result = api_balance(aid,refresh=refresh)
+    quota = quota_info(result.get("values") or {},row["app"])
+    if quota["kind"] == "unknown" and result.get("warning"):
+        raise HTTPException(503,result["warning"])
+    with db.db() as c:
+        c.execute("UPDATE hosting_drafts SET quota=? WHERE aid=?",
+                  (json.dumps(dict(quota,ts=time.time())),aid))
+        fee=policy(c)["fee"]
+    return dict(quota=quota,fee=fee,limits={k:row[k] for k in ("percent","total","calls","tokens","images")})
+
+
+def save_limits(c, row, body, user, submit):
+    aid = row["id"]
+    draft = c.execute("SELECT quota FROM hosting_drafts WHERE aid=?",(aid,)).fetchone()
+    if bool(draft) != submit:
+        raise HTTPException(409,"申请状态已更新，请刷新")
+    current = c.execute("SELECT * FROM hosting WHERE aid=?",(aid,)).fetchone()
+    percent=body.get("percent")
+    daily=[body.get(k,current[k]) for k in ("calls","tokens","images")]
+    if (type(percent) not in (int,float) or not 0 <= percent <= 100
+            or any(type(v)!=int or not 0<=v<=1e15 for v in daily)):
+        raise HTTPException(422,"共享限额无效")
+    total=current["total"]
+    if submit:
+        if user["id"]!=row["owner"] or row["pending_by"]!=user["id"]:
+            raise HTTPException(403,"仅账户本人可提交申请")
+        validate(c,user["id"],row["app"],existing=aid)
+        if body.get("fee")!=policy(c)["fee"]:
+            raise HTTPException(409,"手续费已更新，请刷新后重新确认")
+        quota = json.loads(draft["quota"] or "{}")
+        if time.time()-quota.get("ts",0)>600:
+            raise HTTPException(409,"请重新读取账户额度")
+        if 0<percent<100 and (quota["kind"]=="unknown" or quota.get("amount")==0):
+            raise HTTPException(422,"当前无法按比例共享，请重新读取额度")
+        total=quota.get("amount")
+        c.execute("DELETE FROM hosting_drafts WHERE aid=?",(aid,))
+        c.execute("""INSERT INTO notices(recipient,kind,title,body)
+            SELECT id,'hosting','新的托管申请',? FROM users WHERE role='superadmin' AND enabled=1""",
+            (f'{user["username"]} 提交了 {row["app"]} 账户 #{aid}，请前往账户管理审核。',))
+    c.execute("UPDATE hosting SET percent=?,total=?,calls=?,tokens=?,images=? WHERE aid=?",
+              (percent,total,*daily,aid))
+
+
 @router.post("/action")
 def change(body:dict,user=Depends(read)):
     action=body.get("action")
     ids=body.get("ids",[])
     if not isinstance(ids,list) or any(type(i)!=int for i in ids):
         raise HTTPException(422,"账户选择无效")
-    if action not in ("own","pause","resume","limits","withdraw"):
+    if action=="submit" and len(ids)!=1:
+        raise HTTPException(422,"请选择一个托管账户")
+    if action not in ("own","pause","resume","limits","withdraw","submit"):
         admin(user)
     with db.db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -766,11 +849,8 @@ def change(body:dict,user=Depends(read)):
                 if r["pending_by"] or not c.execute("SELECT 1 FROM account_groups WHERE id=? AND enabled=1",(body.get("gid"),)).fetchone():
                     raise HTTPException(409,"请先通过审核并选择有效分组")
                 c.execute("INSERT OR IGNORE INTO account_group_members(group_id,account_id) VALUES(?,?)",(body["gid"],aid))
-            elif action=="limits" and r["shared"]:
-                vals=[body.get(k) or 0 for k in ("percent","total","calls","tokens","images")]
-                if any(type(v) not in (int,float) or not 0<=v<=1e15 for v in vals) or vals[0]>100 or any(int(v)!=v for v in vals[2:]):
-                    raise HTTPException(422,"用量限制无效")
-                c.execute("UPDATE hosting SET percent=?,total=?,calls=?,tokens=?,images=? WHERE aid=?",(*vals,aid))
+            elif action in ("limits","submit") and r["shared"]:
+                save_limits(c,r,body,user,action=="submit")
             else:
                 raise HTTPException(422,"操作无效")
             if action in ("reject","withdraw","delete"):

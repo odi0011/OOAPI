@@ -80,7 +80,12 @@ class ConsoleTest(unittest.TestCase):
         a,b=[db.create_account("zcode",n,{},{"uid":n},applicant=dict(owner,requested=self.gid)) for n in ("first","second")]
         with self.assertRaises(main.HTTPException):
             db.create_account("zcode","dup",{},{"uid":"first"})
+        with patch.object(main,"api_balance",return_value={"values":{"credits_total":100}}):
+            for aid in (a,b):
+                sh.owner_quota(aid,user=owner)
+                sh.change(dict(action="submit",ids=[aid],percent=100,fee=5),owner)
         sh.change(dict(ids=[a,b],action="approve"),self.admin)
+        sh.change(dict(ids=[a,b],action="group",gid=self.gid),self.admin)
         self.assertFalse(sh.candidates([dict(account_id=a)],owner["id"]))
         platform_db.adjust_user_balance(self.uid,5)
         k=self.key()
@@ -106,7 +111,11 @@ class ConsoleTest(unittest.TestCase):
         aid=db.create_account("zcode","mine",{},{"uid":"mine"},applicant=dict(viewer,percent=50,total=100))
         with self.assertRaises(main.HTTPException):
             db.create_account("zcode","more",{},{"uid":"more"},applicant=viewer)
+        with patch.object(main,"api_balance",return_value={"values":{"balance":100}}):
+            self.assertEqual(client.post(f"/api/hosting/{aid}/quota").status_code,200)
+        sh.change(dict(action="submit",ids=[aid],percent=50,fee=5),viewer)
         sh.change(dict(action="approve",ids=[aid]),self.admin)
+        sh.change(dict(action="group",ids=[aid],gid=self.gid),self.admin)
         self.assertEqual(client.post("/api/hosting/action",json={"action":"own","allowed":True}).status_code,200)
         self.assertTrue(sh.candidates([dict(account_id=aid)],uid))
         with patch.object(main,"api_balance",return_value={"values":{"balance":50}}):

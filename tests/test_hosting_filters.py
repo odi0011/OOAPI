@@ -46,7 +46,11 @@ class HostingFiltersTests(unittest.TestCase):
             {"uid": "hosted-3"},
             applicant=dict(self.hoster, requested=self.gid2),
         )
+        with patch.object(main, "api_balance", return_value={"values":{"credits_total":100}}):
+            sharing.owner_quota(self.aid_hosted,user=self.hoster)
+        sharing.change(dict(ids=[self.aid_hosted], action="submit", fee=10, percent=100),self.hoster)
         sharing.change(dict(ids=[self.aid_hosted], action="approve"), self.admin)
+        sharing.change(dict(ids=[self.aid_hosted], action="group",gid=self.gid2), self.admin)
 
         self.key_admin = gateway_db.create_gateway_key(self.admin["id"], {"group_id": self.gid, "name": "k-admin"})[0]
         self.key_caller = gateway_db.create_gateway_key(self.caller["id"], {"group_id": self.gid2, "name": "k-caller"})[0]

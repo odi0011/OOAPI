@@ -557,6 +557,11 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
         accounts=db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"),applicant=user and user["id"])
     with db.db() as c:
         hosts={h["aid"]:h for h in c.execute("SELECT * FROM hosting"+(" WHERE aid IN ("+",".join("?" for _ in ids)+")" if subset is not None else ""),ids if subset is not None else [])}
+        if subset is not None:
+            drafts = {r[0] for r in c.execute(
+                "SELECT aid FROM hosting_drafts WHERE aid IN ("+",".join("?" for _ in ids)+")",ids
+            )}
+            accounts = [a for a in accounts if a["id"] not in drafts]
     for a in accounts:
         h=hosts.get(a["id"])
         a["shared"]=bool(h and h["shared"])
@@ -1201,23 +1206,12 @@ async def _submission_user(request: Request, user=Depends(auth.require_permissio
         if not session or session.get("owner") != user["id"]:
             raise HTTPException(404, "登录会话不存在")
     viewer = user["role"] != "superadmin"
-    if viewer:
-        gid=request.headers.get("x-hosting-group","")
-        if gid and not gid.isdecimal():
-            raise HTTPException(422,"分组无效")
-        try:
-            percent=int(request.headers.get("x-hosting-percent","100"))
-            total=float(request.headers.get("x-hosting-total","0"))
-            if not 0<=percent<=100 or not 0<=total<=1e15:
-                raise ValueError
-        except ValueError:
-            raise HTTPException(422,"共享限额无效")
-        user=dict(user,requested=int(gid) if gid else None,percent=percent,total=total)
-        if not owner:
-            if request.headers.get("x-hosting-consent")!="1":
-                raise HTTPException(403,"请先确认托管授权")
-            with db.db() as c:
-                sharing.validate(c,user["id"],(await request.json()).get("app"),user["requested"])
+    if viewer and not owner:
+        if request.headers.get("x-hosting-consent") != "1":
+            raise HTTPException(403, "请先确认托管授权")
+        body = await request.json()
+        with db.db() as c:
+            sharing.validate(c, user["id"], body.get("app"))
     token = login.applicant.set(user if viewer else None)
     scope = login.login_owner.set(user["id"])
     try:

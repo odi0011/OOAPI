@@ -10,6 +10,11 @@ class ReviewFlow(unittest.TestCase):
     def test_review(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(db,'DATA_DIR',Path(tmp)), patch.object(db,'DB_PATH',Path(tmp)/'test.db'):
             db.init_db()
+            main.notices.init()
+            def submit(aid):
+                with patch.object(main,"api_balance",return_value={"values":{"credits_total":100}}):
+                    self.assertEqual(client.post(f"/api/hosting/{aid}/quota").status_code,200)
+                self.assertEqual(client.post("/api/hosting/action",json=dict(action="submit",ids=[aid],percent=100,fee=5)).status_code,200)
             gateway_db.ensure_tables()
             platform_db.ensure_tables()
             user = dict(id=42, username='viewer',role='viewer',permissions=['accounts:read'])
@@ -33,6 +38,7 @@ class ReviewFlow(unittest.TestCase):
                 self.assertEqual(client.post('/api/accounts',json=dict(payload,name='duplicate')).status_code,409)
                 url=f'/api/accounts/{aid}/approve'
                 self.assertEqual(client.post(url).status_code,403)
+                submit(aid)
                 user['role']='superadmin'
                 self.assertEqual(client.post(url).status_code,200)
                 self.assertFalse(db.get_account(aid)['pending'])
@@ -40,12 +46,13 @@ class ReviewFlow(unittest.TestCase):
                 user['role']='viewer'
                 res=client.post('/api/accounts',json=dict(payload,name='second'))
                 aid=res.json()['account']['id']
+                submit(aid)
                 user['role']='superadmin'
                 self.assertEqual(client.post(f'/api/accounts/{aid}/reject').status_code,200)
                 self.assertIsNone(db.get_account(aid))
                 with db.db() as c:
                     self.assertEqual([r[0] for r in c.execute('SELECT action FROM audit_logs ORDER BY id')],
-                                     ['account.submit','account.approve','account.submit','account.reject'])
+                                     ['account.draft','account.submit','account.approve','account.draft','account.submit','account.reject'])
 
     def test_concurrent_requests(self):
         key=dict(user_id=21,username='demo',_history=({'avatar':'a'},{}))
