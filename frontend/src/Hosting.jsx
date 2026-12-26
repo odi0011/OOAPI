@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   App, Avatar, Button, DatePicker, Dropdown, Empty, Flex, Input, InputNumber,
   Modal, Select, Skeleton, Space, Switch, Table, Tag, Tooltip,
@@ -70,6 +71,218 @@ const who = (r) => (
     <span title={r.username}>{r.username || '—'}</span>
   </span>
 );
+
+const PRECHECK_LABELS = {
+  identity: '身份去重',
+  credential: '凭据可用',
+  proxy: '代理可用',
+  balance: '余额快照',
+};
+
+const qualityTone = (score) => (score >= 80 ? 'good' : score >= 60 ? 'warn' : 'bad');
+
+function formatSuccessRate(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const pct = n <= 1 ? n * 100 : n;
+  return `${pct.toFixed(1).replace(/\.0$/, '')}%`;
+}
+
+function AccountHealthInfo({ row }) {
+  const quality = row?.quality && typeof row.quality === 'object' ? row.quality : null;
+  const precheck = row?.precheck && typeof row.precheck === 'object' ? row.precheck : null;
+  const reviewFlag = !!row?.review_flag;
+  const degradedReason = row?.degraded_reason ? String(row.degraded_reason) : '';
+
+  if (!quality && !precheck && !reviewFlag && !degradedReason) return null;
+
+  const rawScore = quality ? Number(quality.score) : NaN;
+  const hasScore = Number.isFinite(rawScore);
+  const score = hasScore ? Math.max(0, Math.min(100, rawScore)) : null;
+  const scoreText = score == null ? '' : (Number.isInteger(score) ? String(score) : score.toFixed(1));
+  const rate = quality && quality.success_rate != null ? formatSuccessRate(quality.success_rate) : null;
+  const rawSelected = quality && quality.selected_24h != null ? Number(quality.selected_24h) : NaN;
+  const hasSelected = Number.isFinite(rawSelected);
+  const hasQuality = hasScore || !!rate || hasSelected;
+  const checks = precheck?.checks && typeof precheck.checks === 'object' ? precheck.checks : {};
+  const checkKeys = [
+    ...Object.keys(PRECHECK_LABELS).filter((key) => Object.prototype.hasOwnProperty.call(checks, key)),
+    ...Object.keys(checks).filter((key) => !Object.prototype.hasOwnProperty.call(PRECHECK_LABELS, key)),
+  ];
+  const reviewTitle = Array.isArray(row?.review_reasons) && row.review_reasons.length
+    ? row.review_reasons.join('；')
+    : undefined;
+
+  return (
+    <div className={`oc-health${row?.__manage ? ' oc-health--admin' : ''}`}>
+      {(reviewFlag || degradedReason) && (
+        <div className="oc-health-alerts">
+          {reviewFlag && <span className="oc-health-review" title={reviewTitle}>待复审</span>}
+          {degradedReason && <span className="oc-health-degraded">降权原因：{degradedReason}</span>}
+        </div>
+      )}
+      {quality && hasQuality && (
+        <div className="oc-health-quality">
+          {hasScore && (
+            <span className={`oc-health-score is-${qualityTone(score)}`}>
+              质量分 <b>{scoreText}</b>
+            </span>
+          )}
+          {hasSelected && (
+            <span className="oc-health-metric">
+              近24h被选中 <b>{rawSelected.toLocaleString('zh-CN')}</b> 次
+            </span>
+          )}
+          {rate && (
+            <span className="oc-health-metric">
+              成功率 <b>{rate}</b>
+            </span>
+          )}
+        </div>
+      )}
+      {precheck && (
+        <div className="oc-health-precheck">
+          <div className="oc-health-precheck-head">
+            <span className={`oc-health-pass ${precheck.passed ? 'is-pass' : 'is-fail'}`}>
+              {precheck.passed ? '预检通过' : '预检未通过'}
+            </span>
+            {precheck.checked_at && (
+              <span className="oc-health-time" title={String(precheck.checked_at)}>
+                {String(precheck.checked_at).slice(0, 16)}
+              </span>
+            )}
+          </div>
+          {checkKeys.length > 0 && (
+            <div className="oc-health-checks">
+              {checkKeys.map((key) => {
+                const item = checks[key];
+                const passed = !!(item && typeof item === 'object' ? item.passed : item);
+                const label = PRECHECK_LABELS[key] || key;
+                const detail = item && typeof item === 'object' ? item.detail : undefined;
+                return (
+                  <span
+                    key={key}
+                    className={`oc-health-check ${passed ? 'is-pass' : 'is-fail'}`}
+                    title={detail || undefined}
+                  >
+                    <span className="oc-health-mark">{passed ? '✓' : '✗'}</span>
+                    <span>{label}</span>
+                    <em>{passed ? '通过' : '未通过'}</em>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OwnerCardsWithHealth(props) {
+  const { rows, manage } = props;
+  const hostRef = useRef(null);
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  const syncRef = useRef(null);
+  const prevMountsRef = useRef([]);
+  const [mounts, setMounts] = useState([]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return undefined;
+    let raf = 0;
+    let alive = true;
+
+    const sync = () => {
+      if (!alive || !host.isConnected) return;
+      const rowByAid = new Map();
+      for (const row of rowsRef.current || []) {
+        if (row && row.aid != null) rowByAid.set(String(row.aid), row);
+      }
+      const next = [];
+      const seen = new Set();
+      const selector = manage ? 'tr.ant-table-row' : 'article.oc-card';
+      for (const item of host.querySelectorAll(selector)) {
+        const sub = item.querySelector(manage ? '.oc-acct-sub' : '.oc-card-sub');
+        const match = sub?.textContent?.match(/#(\d+)/);
+        if (!match) continue;
+        const aid = match[1];
+        const row = rowByAid.get(aid);
+        if (!row) continue;
+        let container = item.querySelector('[data-oc-health="1"]');
+        if (!container) {
+          container = document.createElement('div');
+          container.dataset.ocHealth = '1';
+          container.dataset.aid = aid;
+          container.className = `oc-health-slot${manage ? ' oc-health-slot--admin' : ' oc-health-slot--card'}`;
+          if (manage) {
+            const target = item.querySelector('.oc-acct-info');
+            if (!target) continue;
+            target.appendChild(container);
+          } else {
+            item.appendChild(container);
+          }
+        }
+        container.dataset.aid = aid;
+        seen.add(container);
+        next.push({ aid, row, container, manage: !!manage });
+      }
+      for (const old of prevMountsRef.current) {
+        if (!seen.has(old.container)) old.container.remove();
+      }
+      const prev = prevMountsRef.current;
+      const same = prev.length === next.length && prev.every((item, i) => (
+        item.container === next[i].container
+        && item.row === next[i].row
+        && item.aid === next[i].aid
+        && item.manage === next[i].manage
+      ));
+      if (!same) {
+        prevMountsRef.current = next;
+        setMounts(next);
+      }
+    };
+
+    const schedule = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        sync();
+      });
+    };
+
+    syncRef.current = sync;
+    sync();
+    const observer = new MutationObserver(schedule);
+    observer.observe(host, { childList: true, subtree: true });
+
+    return () => {
+      alive = false;
+      observer.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+      syncRef.current = null;
+      for (const item of prevMountsRef.current) item.container.remove();
+      prevMountsRef.current = [];
+      setMounts([]);
+    };
+  }, [manage]);
+
+  useEffect(() => {
+    syncRef.current?.();
+  }, [rows, manage]);
+
+  return (
+    <div ref={hostRef} className="oc-health-host">
+      <OwnerCards {...props} />
+      {mounts.map(({ aid, row, container, manage: isManage }) => createPortal(
+        <AccountHealthInfo row={{ ...row, __manage: isManage }} />,
+        container,
+        `oc-health-${aid}`,
+      ))}
+    </div>
+  );
+}
 
 const col = (title, dataIndex, render) => ({ title, dataIndex, render, ellipsis: true });
 const amount = (v) => Number(Number(v || 0).toFixed(8));
@@ -1003,7 +1216,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
             />
           )}
 
-          <OwnerCards
+          <OwnerCardsWithHealth
             load={loadModels}
             today={today}
             openAccount={openAccount}
@@ -1120,7 +1333,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               </div>
             </div>
 
-            <OwnerCards
+            <OwnerCardsWithHealth
               load={loadModels}
               today={today}
               openAccount={openAccount}

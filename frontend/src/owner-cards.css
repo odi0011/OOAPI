@@ -5,6 +5,203 @@
   max-width: 100%;
 }
 
+.oc-health-host {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.oc-health-slot {
+  min-width: 0;
+  width: 100%;
+}
+
+.oc-health {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding-top: 7px;
+  border-top: 1px dashed #e6edf7;
+  color: #4b5d79;
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.oc-health--admin {
+  gap: 4px;
+  padding-top: 5px;
+  font-size: 10.5px;
+  line-height: 14px;
+}
+
+.oc-health-alerts,
+.oc-health-quality,
+.oc-health-precheck-head,
+.oc-health-checks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.oc-health-review {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid #fda29b;
+  background: #fff1f0;
+  color: #b42318;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.oc-health-degraded {
+  min-width: 0;
+  color: #b54708;
+  font-size: 10.5px;
+  line-height: 15px;
+  overflow-wrap: anywhere;
+}
+
+.oc-health-score {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.oc-health-score b {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.oc-health-score.is-good {
+  background: #eefbf4;
+  border-color: #b7e7cf;
+  color: #087d59;
+}
+
+.oc-health-score.is-warn {
+  background: #fff8e8;
+  border-color: #f4d58a;
+  color: #a15c00;
+}
+
+.oc-health-score.is-bad {
+  background: #fff1f0;
+  border-color: #f7b4b0;
+  color: #b42318;
+}
+
+.oc-health-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  color: #5b6d88;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.oc-health-metric b {
+  color: #263a58;
+  font-weight: 650;
+}
+
+.oc-health-precheck {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 5px 6px;
+  border-radius: 7px;
+  border: 1px solid #e8eef7;
+  background: #f8fafd;
+}
+
+.oc-health-pass {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.oc-health-pass.is-pass,
+.oc-health-check.is-pass {
+  color: #087d59;
+}
+
+.oc-health-pass.is-pass {
+  background: #eaf8f1;
+}
+
+.oc-health-pass.is-fail {
+  background: #fff1f0;
+  color: #b42318;
+}
+
+.oc-health-time {
+  color: #8b9ab2;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.oc-health-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  font-size: 10.5px;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.oc-health-check em {
+  font-style: normal;
+  font-size: 10px;
+  opacity: 0.86;
+}
+
+.oc-health-check.is-fail {
+  color: #c0323f;
+}
+
+.oc-health-mark {
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.oc-health--admin .oc-health-checks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 6px;
+}
+
+.oc-health--admin .oc-health-check {
+  font-size: 10px;
+}
+
+.oc-health--admin .oc-health-review {
+  height: 17px;
+  font-size: 10px;
+}
+
 .oc-panel {
   background: #ffffff;
   border: 1px solid #e3e8f0;
