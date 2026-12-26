@@ -103,6 +103,8 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
                 wire=res.body.decode() if mode in ('rejected','exhausted') else ''.join([part async for part in res.body_iterator])
             self.assertEqual(ids,[1,2] if mode in ('early','exhausted') else [1])
             self.assertEqual(log.call_args.kwargs['status_code'],dict(early=200,rejected=400,late=502,exhausted=502)[mode])
-            self.assertIn({'early':'message_stop','late':'event: error','rejected':'policy_denied','exhausted':'failed'}[mode],wire)
+            self.assertIn({'early':'message_stop','late':'event: error','rejected':'policy_denied','exhausted':'bad_gateway'}[mode],wire)
+            if mode=='exhausted':
+                self.assertNotIn('failed',wire)
             if mode=='late':
                 self.assertNotIn('message_stop',wire)

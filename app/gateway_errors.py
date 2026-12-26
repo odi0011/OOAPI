@@ -17,6 +17,14 @@ def public_error(status, code=""):
         return 413, "request_too_large", "请求内容过大"
     if status == 400 and code == "context_length_exceeded":
         return 400, code, "请求超出模型长度限制，请减少输入或最大输出"
+    if status == 400 and code == "policy_denied":
+        return 400, code, "上游拒绝当前请求或调用渠道，请检查渠道授权"
+    if status == 400 and code == "unsupported_request":
+        return 400, code, "请求包含不支持的选项或工具；Dot 模型仅支持纯文本对话"
+    if status == 502 and code == "dot_failed":
+        return 502, code, "Dot 模型未能完成请求，请稍后重试"
+    if status == 502 and code == "upstream_empty":
+        return 502, code, "上游未返回正文或工具调用，本次未扣费"
     if status == 401 or code in ("no_group_members", "group_cooling", "account_suspended", "image_unavailable"):
         return 503, "service_unavailable", "当前分组暂无可用账户，请稍后重试"
     if status == 502:

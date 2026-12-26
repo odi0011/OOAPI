@@ -1159,7 +1159,7 @@ async def _execute_nonstream(
     )
     code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
     headers = _retry_headers(last_err) if last_err is not None else {}
-    return _public_response(req.protocol, status, headers=headers)
+    return _public_response(req.protocol, status, code, headers=headers)
 
 
 def _settle_stream(
@@ -1242,7 +1242,7 @@ async def _execute_stream(
     req_id = proto.new_req_id()
 
     def _sse_err(err_msg: str, status_code: int, code: str = "gateway_error") -> str:
-        status_code, code, err_msg = public_error(status_code)
+        status_code, code, err_msg = public_error(status_code, code)
         if req.protocol == "openai_responses":
             return proto.response_failure(req_id, req.model, err_msg, code=code)
         payload = proto.format_protocol_error(req.protocol, err_msg, status_code=status_code,
@@ -1693,7 +1693,7 @@ async def _execute_stream(
             status_code=status, error=msg, client_ip=client_ip,
         )
         code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
-        early_error = _public_response(req.protocol, status, headers=_retry_headers(last_err) if last_err else {})
+        early_error = _public_response(req.protocol, status, code, headers=_retry_headers(last_err) if last_err else {})
         yield _sse_err(msg, status, code)
 
     events = _gen()
