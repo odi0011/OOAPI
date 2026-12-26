@@ -161,6 +161,50 @@ class HostingFiltersTests(unittest.TestCase):
         self.assertEqual(h_miss["count"], 0)
         self.assertEqual(h_miss["total"], 0)
 
+    def _client_for(self, user):
+        token = auth.create_session(user["id"])
+        return TestClient(main.app, headers={"authorization": "Bearer " + token})
+
+    def test_hosting_action_requires_ids_except_own(self):
+        hoster = self._client_for(self.hoster)
+        for payload in (
+            {"action": "pause", "ids": []},
+            {"action": "pause"},
+            {"action": "resume", "ids": []},
+            {"action": "withdraw", "ids": []},
+            {"action": "limits", "ids": []},
+        ):
+            res = hoster.post("/api/hosting/action", json=payload)
+            self.assertEqual(res.status_code, 422, payload)
+            self.assertEqual(res.json()["detail"], "请选择托管账户")
+
+        for payload in ({"action": "own"}, {"action": "own", "ids": [], "allowed": True}):
+            res = hoster.post("/api/hosting/action", json=payload)
+            self.assertEqual(res.status_code, 200, payload)
+            self.assertEqual(res.json(), {"ok": True})
+
+        # Unknown actions must still fail the superadmin check before ids validation.
+        for payload in ({"action": "unknown", "ids": []}, {"action": "unknown", "ids": [self.aid_hosted]}):
+            res = hoster.post("/api/hosting/action", json=payload)
+            self.assertEqual(res.status_code, 403, payload)
+
+    def test_hosting_action_nonempty_ids_normal_path(self):
+        admin = self._client_for(self.admin)
+        res = admin.post("/api/hosting/action", json={"action": "pause", "ids": [self.aid_hosted]})
+        self.assertEqual(res.status_code, 200, res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT stopped FROM hosting WHERE aid=?", (self.aid_hosted,)).fetchone()[0], 1)
+
+        res = admin.post("/api/hosting/action", json={"action": "resume", "ids": [self.aid_hosted]})
+        self.assertEqual(res.status_code, 200, res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT stopped FROM hosting WHERE aid=?", (self.aid_hosted,)).fetchone()[0], 0)
+
+        res = admin.post("/api/hosting/action", json={"action": "limits", "ids": [self.aid_hosted], "percent": 50})
+        self.assertEqual(res.status_code, 200, res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT percent FROM hosting WHERE aid=?", (self.aid_hosted,)).fetchone()[0], 50)
+
 
 if __name__ == "__main__":
     unittest.main()

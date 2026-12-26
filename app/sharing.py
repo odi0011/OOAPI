@@ -825,6 +825,8 @@ def change(body:dict,user=Depends(read)):
         raise HTTPException(422,"请选择一个托管账户")
     if action not in ("own","pause","resume","limits","withdraw","submit"):
         admin(user)
+    if action!="own" and not ids:
+        raise HTTPException(422,"请选择托管账户")
     with db.db() as c:
         c.execute("BEGIN IMMEDIATE")
         if action=="own":
