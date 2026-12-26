@@ -120,9 +120,14 @@ def _empty_metrics(state: str | None = None) -> dict[str, Any]:
     return {
         "state": state,
         "samples": 0,
+        "raw_samples": 0,
+        "attributed_samples": 0.0,
         "successes": 0,
         "success_rate": None,
         "failure_rate": None,
+        "owner_faults_24h": 0,
+        "upstream_faults_24h": 0,
+        "unknown_faults_24h": 0,
         "ttft_median_ms": None,
         "selected_24h": 0,
         "credential_samples": 0,
@@ -301,6 +306,13 @@ def _account_row(conn: sqlite3.Connection, aid: int) -> Any | None:
         return None
 
 
+def _nonneg_int(value: object) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _build_metrics(
     conn: sqlite3.Connection,
     aid: int,
@@ -315,16 +327,42 @@ def _build_metrics(
         except Exception:
             quality_payload = _quality.neutral_quality()
 
-    samples_raw = quality_payload.get("samples", 0)
-    try:
-        samples = max(0, int(samples_raw or 0))
-    except (TypeError, ValueError):
-        samples = 0
+    raw_samples = _nonneg_int(quality_payload.get("samples", 0))
     success_rate_raw = quality_payload.get("success_rate")
     success_rate = (
         float(success_rate_raw) if _is_number(success_rate_raw) else None
     )
-    successes = int(round(success_rate * samples)) if success_rate is not None else 0
+    attributed_raw = quality_payload.get("attributed_samples")
+    if _is_number(attributed_raw):
+        attributed_samples = round(max(0.0, float(attributed_raw)), 6)
+        legacy_payload = False
+    else:
+        # Older/custom payload without attribution fields: fall back to the
+        # original raw sample basis.
+        attributed_samples = float(raw_samples)
+        legacy_payload = True
+
+    owner_faults = _nonneg_int(quality_payload.get("owner_faults_24h", 0))
+    upstream_faults = _nonneg_int(
+        quality_payload.get("upstream_faults_24h", 0)
+    )
+    unknown_faults = _nonneg_int(
+        quality_payload.get("unknown_faults_24h", 0)
+    )
+    successes_raw = quality_payload.get("successes_24h")
+    if _is_number(successes_raw):
+        successes = _nonneg_int(successes_raw)
+    elif success_rate is not None and attributed_samples > 0:
+        successes = max(0, int(round(success_rate * attributed_samples)))
+    else:
+        successes = 0
+    if legacy_payload:
+        successes = min(raw_samples, successes)
+        owner_faults = max(0, raw_samples - successes)
+        upstream_faults = 0
+        unknown_faults = 0
+        attributed_samples = float(raw_samples)
+
     failure_rate = (
         round(max(0.0, min(1.0, 1.0 - success_rate)), 6)
         if success_rate is not None
@@ -332,16 +370,17 @@ def _build_metrics(
     )
     ttft_raw = quality_payload.get("ttft_median_ms")
     ttft_median_ms = float(ttft_raw) if _is_number(ttft_raw) else None
-    selected_raw = quality_payload.get("selected_24h", samples)
+    selected_raw = quality_payload.get("selected_24h", raw_samples)
     try:
         selected_24h = int(selected_raw or 0)
     except (TypeError, ValueError):
-        selected_24h = samples
+        selected_24h = raw_samples
 
     start_text = (now_dt - timedelta(hours=24)).strftime(_TIME_FORMAT)
     end_text = now_dt.strftime(_TIME_FORMAT)
     cred_total, cred_errors = _credential_counts(conn, aid, start_text, end_text)
-    cred_base = cred_total or samples
+    # Credential review keeps its original raw 401/403 counting basis.
+    cred_base = cred_total or raw_samples
     cred_rate = (
         round(cred_errors / cred_base, 6)
         if cred_base > 0 and cred_errors >= 0
@@ -355,10 +394,15 @@ def _build_metrics(
     )
 
     return {
-        "samples": samples,
+        "samples": attributed_samples,
+        "raw_samples": raw_samples,
+        "attributed_samples": attributed_samples,
         "successes": successes,
         "success_rate": success_rate,
         "failure_rate": failure_rate,
+        "owner_faults_24h": owner_faults,
+        "upstream_faults_24h": upstream_faults,
+        "unknown_faults_24h": unknown_faults,
         "ttft_median_ms": ttft_median_ms,
         "selected_24h": selected_24h,
         "credential_samples": cred_total,
@@ -443,10 +487,14 @@ def _evaluate_detail(
         )
         return empty
 
-    samples = int(metrics["samples"])
+    samples_value = metrics.get("samples", 0)
+    samples = float(samples_value) if _is_number(samples_value) else 0.0
+    samples_text = (
+        str(int(samples)) if samples.is_integer() else f"{samples:g}"
+    )
     if state == "active":
         reasons: list[str] = []
-        if samples >= int(thresholds["min_samples"]):
+        if samples >= float(thresholds["min_samples"]):
             failure_rate = metrics["failure_rate"]
             if (
                 failure_rate is not None
@@ -454,13 +502,13 @@ def _evaluate_detail(
             ):
                 reasons.append(
                     f"近24h失败率 {failure_rate:.4f}（failure_rate={failure_rate:.4f}，"
-                    f"samples={samples}，阈值 {thresholds['failure_rate']}）"
+                    f"samples={samples_text}，阈值 {thresholds['failure_rate']}）"
                 )
             ttft = metrics["ttft_median_ms"]
             if ttft is not None and ttft >= float(thresholds["ttft_median_ms"]):
                 reasons.append(
                     f"近24h TTFT中位数 {ttft:.2f}ms（ttft_median_ms={ttft:.2f}，"
-                    f"samples={samples}，阈值 {thresholds['ttft_median_ms']}ms）"
+                    f"samples={samples_text}，阈值 {thresholds['ttft_median_ms']}ms）"
                 )
         if reasons:
             empty.update(action="degrade", reasons=reasons)
@@ -471,7 +519,7 @@ def _evaluate_detail(
     success_rate = metrics["success_rate"]
     ttft = metrics["ttft_median_ms"]
     success_ok = (
-        samples >= int(thresholds["recover_min_samples"])
+        samples >= float(thresholds["recover_min_samples"])
         and success_rate is not None
         and success_rate >= float(thresholds["recover_success_rate"])
     )
@@ -486,7 +534,7 @@ def _evaluate_detail(
     if success_ok:
         reasons.append(
             f"近24h成功率 {success_rate:.4f}（success_rate={success_rate:.4f}，"
-            f"samples={samples}，阈值 {thresholds['recover_success_rate']}）"
+            f"samples={samples_text}，阈值 {thresholds['recover_success_rate']}）"
         )
     probe_streak = int(metrics["probe_streak"])
     if probe_streak >= int(thresholds["probe_success_streak"]):

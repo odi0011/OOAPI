@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from app import db, gateway_db, gateway_router, notices, platform_db, pricing, sharing
 from app.hosting import budget as hosting_budget
-from app.hosting.quality import quality_score, quality_scores
+from app.hosting.quality import classify_usage, quality_score, quality_scores
 
 TZ = ZoneInfo("Asia/Shanghai")
 
@@ -41,6 +41,7 @@ class HostingQualityScoreTests(unittest.TestCase):
                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                    account_id INTEGER,
                    status_code INTEGER,
+                   error TEXT NOT NULL DEFAULT '',
                    ttft_ms INTEGER,
                    created_at TEXT NOT NULL
                )"""
@@ -64,12 +65,12 @@ class HostingQualityScoreTests(unittest.TestCase):
         )
         return aid
 
-    def _log(self, aid, status, ttft, created_at):
+    def _log(self, aid, status, ttft, created_at, error=""):
         self.conn.execute(
             """INSERT INTO gateway_usage_logs(
-                   account_id, status_code, ttft_ms, created_at
-               ) VALUES (?, ?, ?, ?)""",
-            (aid, status, ttft, created_at),
+                   account_id, status_code, error, ttft_ms, created_at
+               ) VALUES (?, ?, ?, ?, ?)""",
+            (aid, status, error, ttft, created_at),
         )
 
     def _hold(self, request_id, aid, amount, expires_at):
@@ -113,7 +114,11 @@ class HostingQualityScoreTests(unittest.TestCase):
         q = quality_score(self.conn, 1, now=NOW)
         self.assertEqual(q["samples"], 4)
         self.assertEqual(q["selected_24h"], 4)
-        self.assertAlmostEqual(q["success_rate"], 0.75, places=6)
+        # 429 without attribution text is an unknown failure at half weight:
+        # 3 / (3 + 0.5) = 0.857143.
+        self.assertAlmostEqual(q["success_rate"], 3 / 3.5, places=6)
+        self.assertEqual(q["unknown_faults_24h"], 1)
+        self.assertEqual(q["attributed_samples"], 3.5)
         self.assertGreaterEqual(q["score"], 0.0)
         self.assertLessEqual(q["score"], 100.0)
 
@@ -127,7 +132,11 @@ class HostingQualityScoreTests(unittest.TestCase):
         q = quality_score(self.conn, 1, now=NOW)
         self.assertEqual(q["ttft_median_ms"], 300.0)
         self.assertEqual(q["samples"], 5)
-        self.assertAlmostEqual(q["success_rate"], 0.8, places=6)
+        # The 500 is attributed to upstream, so it is excluded from the
+        # effective success rate denominator.
+        self.assertAlmostEqual(q["success_rate"], 1.0, places=6)
+        self.assertEqual(q["upstream_faults_24h"], 1)
+        self.assertEqual(q["attributed_samples"], 4.0)
 
     def test_budget_remaining_ratio_and_legacy_none(self):
         self._add_account(1, value=100)
@@ -186,7 +195,11 @@ class HostingQualityScoreTests(unittest.TestCase):
             self.conn.set_trace_callback(None)
         self.assertEqual(set(result), {1, 2})
         self.assertAlmostEqual(result[1]["success_rate"], 1.0, places=6)
-        self.assertEqual(result[2]["success_rate"], 0.0)
+        # Account 2 only has an upstream 500, so it has no effective samples.
+        self.assertIsNone(result[2]["success_rate"])
+        self.assertEqual(result[2]["upstream_faults_24h"], 1)
+        self.assertEqual(result[2]["attributed_samples"], 0.0)
+        self.assertEqual(result[2]["score"], 70.0)
         self.assertEqual(result[1]["ttft_median_ms"], 100.0)
         log_queries = [
             sql for sql in executed
@@ -197,6 +210,224 @@ class HostingQualityScoreTests(unittest.TestCase):
             quality_score(self.conn, 1, now=NOW)["score"],
             result[1]["score"],
         )
+
+    def test_classify_usage_attribution_keywords(self):
+        cases = [
+            (200, "", "success"),
+            (204, "upstream error", "success"),
+            (401, "", "owner"),
+            (403, "", "owner"),
+            (400, "invalid_api_key", "owner"),
+            (400, "Token Expired", "owner"),
+            (400, "authentication failed", "owner"),
+            (400, "凭据失效", "owner"),
+            (400, "登录失效", "owner"),
+            (400, "账号被封", "owner"),
+            (400, "账号禁用", "owner"),
+            (500, "invalid api key", "owner"),
+            (429, "账号限流", "owner"),
+            (429, "额度不足", "owner"),
+            (429, "insufficient_quota", "owner"),
+            (500, "", "upstream"),
+            (502, "", "upstream"),
+            (503, "", "upstream"),
+            (504, "", "upstream"),
+            (400, "request timed out", "upstream"),
+            (400, "连接超时", "upstream"),
+            (400, "upstream error", "upstream"),
+            (400, "上游故障", "upstream"),
+            (400, "Service Unavailable", "upstream"),
+            (429, "upstream rate limit", "upstream"),
+            (429, "上游限流", "upstream"),
+            (504, "timeout", "upstream"),
+            (400, "", "unknown"),
+            (404, "", "unknown"),
+            (429, "", "unknown"),
+            (429, "rate limit exceeded", "unknown"),
+            (None, "", "unknown"),
+        ]
+        for status, error, expected in cases:
+            with self.subTest(status=status, error=error):
+                self.assertEqual(classify_usage(status, error), expected)
+
+    def test_pure_upstream_5xx_timeout_is_neutral_and_not_penalized(self):
+        self._add_account(1, value=100)
+        upstream_logs = [
+            (500, ""),
+            (502, ""),
+            (503, ""),
+            (504, ""),
+            (400, "request timeout"),
+            (400, "连接超时"),
+            (400, "upstream error"),
+            (400, "上游故障"),
+            (400, "服务不可用"),
+            (429, "upstream rate limit"),
+        ]
+        for index, (status, error) in enumerate(upstream_logs):
+            self._log(
+                1, status, 0, ts(NOW - 60 - index), error=error
+            )
+        q = quality_score(self.conn, 1, now=NOW)
+        self.assertEqual(q["samples"], len(upstream_logs))
+        self.assertEqual(q["owner_faults_24h"], 0)
+        self.assertEqual(q["upstream_faults_24h"], len(upstream_logs))
+        self.assertEqual(q["unknown_faults_24h"], 0)
+        self.assertEqual(q["attributed_samples"], 0.0)
+        self.assertIsNone(q["success_rate"])
+        self.assertEqual(q["score"], 70.0)
+
+        # Mixed successes + upstream faults: upstream logs do not dilute the
+        # success rate or lower the score compared with the same successes.
+        self._add_account(2, value=100)
+        for index in range(4):
+            self._log(2, 200, 100, ts(NOW - 60 - index))
+        baseline = quality_score(self.conn, 2, now=NOW)
+        for index in range(6):
+            self._log(2, 503, 0, ts(NOW - 120 - index))
+        mixed = quality_score(self.conn, 2, now=NOW)
+        self.assertEqual(mixed["samples"], 10)
+        self.assertEqual(mixed["upstream_faults_24h"], 6)
+        self.assertEqual(mixed["attributed_samples"], 4.0)
+        self.assertAlmostEqual(mixed["success_rate"], 1.0, places=6)
+        self.assertEqual(mixed["score"], baseline["score"])
+
+    def test_owner_401_403_lowers_score_and_counts_owner(self):
+        self._add_account(1, value=100)
+        for index in range(15):
+            status = 401 if index % 2 == 0 else 403
+            self._log(1, status, 0, ts(NOW - 60 - index))
+        for index in range(5):
+            self._log(1, 200, 100, ts(NOW - 120 - index))
+        q = quality_score(self.conn, 1, now=NOW)
+        self.assertEqual(q["samples"], 20)
+        self.assertEqual(q["owner_faults_24h"], 15)
+        self.assertEqual(q["upstream_faults_24h"], 0)
+        self.assertEqual(q["attributed_samples"], 20.0)
+        self.assertAlmostEqual(q["success_rate"], 0.25, places=6)
+        self.assertLess(q["score"], 70.0)
+
+    def test_unknown_failures_count_half_weight(self):
+        self._add_account(1, value=100)
+        self._log(1, 200, 100, ts(NOW - 60))
+        self._log(1, 400, 100, ts(NOW - 120))
+        self._log(1, 404, 100, ts(NOW - 180))
+        self._log(1, 429, 100, ts(NOW - 240))
+        q = quality_score(self.conn, 1, now=NOW)
+        self.assertEqual(q["samples"], 4)
+        self.assertEqual(q["owner_faults_24h"], 0)
+        self.assertEqual(q["upstream_faults_24h"], 0)
+        self.assertEqual(q["unknown_faults_24h"], 3)
+        self.assertEqual(q["attributed_samples"], 2.5)
+        self.assertAlmostEqual(q["success_rate"], 0.4, places=6)
+
+    def test_mixed_scenario_effective_success_rate(self):
+        self._add_account(1, value=100)
+        for index in range(6):
+            self._log(1, 200, 100, ts(NOW - 60 - index))
+        for index in range(2):
+            self._log(1, 401, 0, ts(NOW - 70 - index))
+        for index in range(4):
+            self._log(1, 404, 0, ts(NOW - 80 - index))
+        for index in range(8):
+            self._log(1, 503, 0, ts(NOW - 90 - index))
+        q = quality_score(self.conn, 1, now=NOW)
+        self.assertEqual(q["samples"], 20)
+        self.assertEqual(q["selected_24h"], 20)
+        self.assertEqual(q["owner_faults_24h"], 2)
+        self.assertEqual(q["unknown_faults_24h"], 4)
+        self.assertEqual(q["upstream_faults_24h"], 8)
+        # 6 / (6 owner 2 + 0.5*4 unknown) = 6 / 10 = 0.6
+        self.assertEqual(q["attributed_samples"], 10.0)
+        self.assertAlmostEqual(q["success_rate"], 0.6, places=6)
+
+    def test_429_owner_vs_upstream_attribution(self):
+        self._add_account(1, value=100)
+        self._log(1, 200, 100, ts(NOW - 60))
+        for index in range(4):
+            self._log(
+                1,
+                429,
+                100,
+                ts(NOW - 70 - index),
+                error="账号限流" if index < 2 else "额度不足",
+            )
+        for index in range(2):
+            self._log(
+                1,
+                429,
+                100,
+                ts(NOW - 80 - index),
+                error="upstream rate limit",
+            )
+        self._log(1, 429, 100, ts(NOW - 90), error="rate limit exceeded")
+        q = quality_score(self.conn, 1, now=NOW)
+        self.assertEqual(q["owner_faults_24h"], 4)
+        self.assertEqual(q["upstream_faults_24h"], 2)
+        self.assertEqual(q["unknown_faults_24h"], 1)
+        self.assertEqual(q["attributed_samples"], 5.5)
+        self.assertAlmostEqual(q["success_rate"], 1 / 5.5, places=6)
+
+    def test_credential_error_text_non_401_403_counts_owner(self):
+        self._add_account(1, value=100)
+        for index in range(5):
+            self._log(
+                1,
+                400,
+                100,
+                ts(NOW - 60 - index),
+                error="invalid api key",
+            )
+        for index in range(5):
+            self._log(
+                1,
+                500,
+                100,
+                ts(NOW - 70 - index),
+                error="token expired",
+            )
+        q = quality_score(self.conn, 1, now=NOW)
+        self.assertEqual(q["samples"], 10)
+        self.assertEqual(q["owner_faults_24h"], 10)
+        self.assertEqual(q["upstream_faults_24h"], 0)
+        self.assertEqual(q["attributed_samples"], 10.0)
+        self.assertAlmostEqual(q["success_rate"], 0.0, places=6)
+
+    def test_legacy_missing_error_column_falls_back_without_raising(self):
+        legacy = sqlite3.connect(":memory:")
+        legacy.row_factory = sqlite3.Row
+        self.addCleanup(legacy.close)
+        from app.hosting import ensure_schema
+
+        ensure_schema(legacy)
+        legacy.execute(
+            """CREATE TABLE gateway_usage_logs (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   account_id INTEGER,
+                   status_code INTEGER,
+                   ttft_ms INTEGER,
+                   created_at TEXT NOT NULL
+               )"""
+        )
+        legacy.execute(
+            """INSERT INTO hosting_accounts(
+                   aid, owner, state, daily_budget_kind, daily_budget_value,
+                   concurrency_limit, allow_self_use, image_daily_limit
+               ) VALUES (1, 1001, 'active', 'od', 100, 3, 0, 0)"""
+        )
+        legacy.execute(
+            """INSERT INTO gateway_usage_logs(
+                   account_id, status_code, ttft_ms, created_at
+               ) VALUES (1, 200, 100, ?), (1, 500, 100, ?)""",
+            (ts(NOW - 60), ts(NOW - 120)),
+        )
+        q = quality_score(legacy, 1, now=NOW)
+        self.assertEqual(q["samples"], 2)
+        # Legacy fallback keeps the original raw 2xx/all-logs behavior.
+        self.assertAlmostEqual(q["success_rate"], 0.5, places=6)
+        self.assertEqual(q["owner_faults_24h"], 1)
+        self.assertEqual(q["upstream_faults_24h"], 0)
+        self.assertEqual(q["attributed_samples"], 2.0)
 
 
 class HostingQualityIntegrationTests(unittest.TestCase):
@@ -275,13 +506,13 @@ class HostingQualityIntegrationTests(unittest.TestCase):
             c.execute("DELETE FROM hosting_accounts WHERE aid=?", (aid,))
         return aid
 
-    def _log(self, aid, status, ttft=100, created_at=None):
+    def _log(self, aid, status, ttft=100, created_at=None, error=""):
         with db.db() as c:
             c.execute(
                 """INSERT INTO gateway_usage_logs(
-                       account_id, status_code, ttft_ms, created_at
-                   ) VALUES (?, ?, ?, ?)""",
-                (aid, status, ttft, created_at or db.now_str()),
+                       account_id, status_code, error, ttft_ms, created_at
+                   ) VALUES (?, ?, ?, ?, ?)""",
+                (aid, status, error, ttft, created_at or db.now_str()),
             )
 
     def test_candidates_attach_quality_without_hard_filtering_low_score(self):
@@ -290,7 +521,7 @@ class HostingQualityIntegrationTests(unittest.TestCase):
         legacy = self._add_legacy_account("legacy")
         for _ in range(4):
             self._log(high, 200, 100)
-            self._log(low, 500, 100)
+            self._log(low, 401, 100)
         result = sharing.candidates(
             [dict(account_id=high), dict(account_id=low), dict(account_id=legacy)],
             self.caller["id"],

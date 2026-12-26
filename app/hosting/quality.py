@@ -7,20 +7,48 @@ concurrency).
 Scoring formula (all component values normalized to 0..1, then weighted):
 
     score = 100 * (
-        0.60 * success_component          # 近 24h 成功率（主权重）
+        0.60 * success_component          # 近 24h 归因后有效成功率（主权重）
       + 0.20 * ttft_component             # 成功请求 TTFT 中位数（次权重）
       + 0.10 * budget_component           # 日预算剩余比例（小权重）
       + 0.10 * concurrency_component      # 1 - 在途占用比例（小权重）
     )
 
+24h usage logs are attributed conservatively before computing the success
+rate:
+
+* 2xx responses are successes.
+* Owner faults (full weight): HTTP 401/403, or error text with explicit
+  credential/account keywords (unauthorized, invalid api key/token, token
+  expired, authentication failed, 凭据, 登录失效, 账号被封/禁用, ...).
+* Upstream faults (excluded from both numerator and denominator): HTTP
+  500/502/503/504, or explicit upstream/timeout/service-unavailable keywords
+  (timeout, timed out, 连接超时, upstream, 上游故障, 服务不可用, ...), unless
+  the text is credential-related.  For 429, explicit upstream rate limits are
+  upstream faults, while explicit account rate limits / quota exhaustion are
+  owner faults.
+* Other failures (400/404/429 without explicit attribution/unknown) count as
+  half (0.5) failures.
+
+The effective success rate is::
+
+    successes / (successes + owner_faults + 0.5 * unknown_faults)
+
+Upstream faults stay out of the denominator.  ``samples`` and ``selected_24h``
+keep their original raw 24h log-count meaning for visibility/diagnostics;
+``attributed_samples`` is the weighted denominator above.  When there are no
+attributed samples (no logs, or only upstream faults), the score remains the
+neutral 70.
+
 Missing signals use a neutral component value of 0.70 instead of punishing
-new/legacy accounts.  Accounts with no samples in the last 24h always receive
-the neutral score 70 (components are still returned as diagnostic detail).
-The final score is clamped to 0..100.
+new/legacy accounts.  Accounts with no effective samples in the last 24h
+always receive the neutral score 70 (components are still returned as
+diagnostic detail).  The final score is clamped to 0..100.
 
 Usage logs are read from ``gateway_usage_logs`` using Shanghai wall-clock text
 ``%Y-%m-%d %H:%M:%S``.  Missing legacy tables never raise; each unavailable
-component falls back to its neutral value.
+component falls back to its neutral value.  Legacy logs without an ``error``
+column fall back to the original raw 2xx/all-logs behavior (non-2xx failures
+count conservatively at owner weight) so old databases never raise.
 """
 
 from __future__ import annotations
@@ -48,6 +76,176 @@ WEIGHT_CONCURRENCY: Final = 0.10
 
 TTFT_GOOD_MS: Final = 500.0
 TTFT_BAD_MS: Final = 5000.0
+
+# Attribution labels returned by ``classify_usage``.
+ATTRIBUTION_SUCCESS: Final = "success"
+ATTRIBUTION_OWNER: Final = "owner"
+ATTRIBUTION_UPSTREAM: Final = "upstream"
+ATTRIBUTION_UNKNOWN: Final = "unknown"
+
+# Keyword lists are normalized (lowercase, separators collapsed to spaces) and
+# only used for conservative attribution; matched error text is never exposed.
+_CREDENTIAL_KEYWORDS: Final = (
+    "unauthorized",
+    "invalid api key",
+    "invalid apikey",
+    "invalid token",
+    "token expired",
+    "token invalid",
+    "token 过期",
+    "token 无效",
+    "api key invalid",
+    "api key expired",
+    "api key 无效",
+    "api key 过期",
+    "authentication failed",
+    "authentication failure",
+    "auth failed",
+    "invalid credential",
+    "credential invalid",
+    "credential expired",
+    "credentials expired",
+    "凭据",
+    "凭证",
+    "登录失效",
+    "登录已失效",
+    "登录过期",
+    "认证失败",
+    "鉴权失败",
+    "密钥无效",
+    "密钥失效",
+    "密钥过期",
+    "令牌过期",
+    "令牌无效",
+    "账号被封",
+    "账号封禁",
+    "账号被禁",
+    "账号禁用",
+    "账号被禁用",
+    "账号已禁用",
+    "账号冻结",
+    "账号被冻结",
+    "帐号被封",
+    "帐号禁用",
+    "帐号被禁用",
+    "account banned",
+    "account suspended",
+    "account disabled",
+    "account deactivated",
+)
+
+_UPSTREAM_KEYWORDS: Final = (
+    "timeout",
+    "timed out",
+    "time out",
+    "deadline exceeded",
+    "超时",
+    "upstream",
+    "上游",
+    "service unavailable",
+    "temporarily unavailable",
+    "服务不可用",
+    "服务暂不可用",
+    "服务暂时不可用",
+    "暂时不可用",
+    "bad gateway",
+    "gateway timeout",
+    "internal server error",
+    "connection reset",
+    "connection refused",
+)
+
+_OWNER_LIMIT_KEYWORDS: Final = (
+    "账号限流",
+    "账号被限流",
+    "帐号限流",
+    "账户限流",
+    "账户被限流",
+    "帐户限流",
+    "用户限流",
+    "账号限速",
+    "帐号限速",
+    "账户限速",
+    "账号额度",
+    "账户额度",
+    "额度不足",
+    "余额不足",
+    "配额不足",
+    "额度耗尽",
+    "额度已用尽",
+    "account rate limit",
+    "account throttl",
+    "user rate limit",
+    "key rate limit",
+    "insufficient quota",
+    "quota exceeded",
+    "quota exhausted",
+    "quota insufficient",
+    "exceeded your current quota",
+    "out of quota",
+)
+
+
+def _normalize_error_text(error: object) -> str:
+    if error is None:
+        return ""
+    if isinstance(error, bytes):
+        text = error.decode("utf-8", errors="ignore")
+    else:
+        text = str(error)
+    text = text.lower()
+    for separator in ("_", "-", "/", ":", "\t", "\r", "\n"):
+        text = text.replace(separator, " ")
+    return " ".join(text.split())
+
+
+def _coerce_status_code(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _contains_keyword(text: str, keywords: tuple[str, ...]) -> bool:
+    return bool(text) and any(keyword in text for keyword in keywords)
+
+
+def classify_usage(status_code: object, error: object = None) -> str:
+    """Classify one usage log for quality attribution.
+
+    Returns ``success`` / ``owner`` / ``upstream`` / ``unknown``.  ``error`` is
+    only matched against keyword lists; it is never returned or logged.
+    """
+    status = _coerce_status_code(status_code)
+    if status is not None and 200 <= status <= 299:
+        return ATTRIBUTION_SUCCESS
+    text = _normalize_error_text(error)
+    if status in (401, 403) or _contains_keyword(text, _CREDENTIAL_KEYWORDS):
+        return ATTRIBUTION_OWNER
+    if status == 429:
+        if _contains_keyword(text, _UPSTREAM_KEYWORDS):
+            return ATTRIBUTION_UPSTREAM
+        if _contains_keyword(text, _OWNER_LIMIT_KEYWORDS):
+            return ATTRIBUTION_OWNER
+        return ATTRIBUTION_UNKNOWN
+    if status in (500, 502, 503, 504) or _contains_keyword(
+        text, _UPSTREAM_KEYWORDS
+    ):
+        return ATTRIBUTION_UPSTREAM
+    return ATTRIBUTION_UNKNOWN
+
+
+def _legacy_attribution(status_code: object) -> str:
+    """Original 2xx/all-logs behavior for logs lacking an error column."""
+    status = _coerce_status_code(status_code)
+    if status is not None and 200 <= status <= 299:
+        return ATTRIBUTION_SUCCESS
+    return ATTRIBUTION_OWNER
 
 
 def _stored_decimal(value: object) -> Decimal:
@@ -123,6 +321,15 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
         return False
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {
+            str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")
+        }
+    except sqlite3.Error:
+        return set()
+
+
 def _neutral_components() -> dict:
     return {
         "success_rate": {
@@ -158,6 +365,11 @@ def neutral_quality(*, state: str | None = None) -> dict:
         "score": NEUTRAL_SCORE,
         "success_rate": None,
         "samples": 0,
+        "successes_24h": 0,
+        "owner_faults_24h": 0,
+        "upstream_faults_24h": 0,
+        "unknown_faults_24h": 0,
+        "attributed_samples": 0.0,
         "ttft_median_ms": None,
         "budget_remaining_ratio": None,
         "in_flight": 0,
@@ -283,32 +495,73 @@ def _usage_batch(
     aids: list[int],
     start_text: str,
     end_text: str,
-) -> tuple[dict[int, tuple[int, int]], dict[int, list[float]]]:
-    """Aggregate 24h usage counts and successful TTFT samples in two queries."""
+) -> tuple[dict[int, dict[str, int]], dict[int, list[float]]]:
+    """Aggregate 24h attributed usage counts and successful TTFT samples.
+
+    Uses at most two queries over ``gateway_usage_logs``.  When the legacy
+    table lacks an ``error`` column, status-only legacy attribution is used
+    (original 2xx/all-logs behavior) instead of raising.
+    """
     if not aids or not _table_exists(conn, "gateway_usage_logs"):
         return {}, {}
     placeholders = ",".join("?" for _ in aids)
-    counts: dict[int, tuple[int, int]] = {}
+    columns = _table_columns(conn, "gateway_usage_logs")
+    has_status = "status_code" in columns
+    has_error = "error" in columns
+    stats: dict[int, dict[str, int]] = {}
     ttfts: dict[int, list[float]] = {}
-    try:
-        rows = conn.execute(
-            f"""SELECT account_id, COUNT(*),
-                       COALESCE(SUM(CASE WHEN status_code BETWEEN 200 AND 299
-                                         THEN 1 ELSE 0 END), 0)
-                  FROM gateway_usage_logs
-                 WHERE account_id IN ({placeholders})
-                   AND created_at >= ? AND created_at <= ?
-                 GROUP BY account_id""",
-            [*aids, start_text, end_text],
-        ).fetchall()
-        for row in rows:
-            try:
-                aid = int(row[0])
-            except (TypeError, ValueError):
-                continue
-            counts[aid] = (int(row[1] or 0), int(row[2] or 0))
-    except sqlite3.OperationalError:
-        counts = {}
+    if has_status:
+        try:
+            if has_error:
+                rows = conn.execute(
+                    f"""SELECT account_id, status_code, error, COUNT(*)
+                          FROM gateway_usage_logs
+                         WHERE account_id IN ({placeholders})
+                           AND created_at >= ? AND created_at <= ?
+                         GROUP BY account_id, status_code, error""",
+                    [*aids, start_text, end_text],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""SELECT account_id, status_code, COUNT(*)
+                          FROM gateway_usage_logs
+                         WHERE account_id IN ({placeholders})
+                           AND created_at >= ? AND created_at <= ?
+                         GROUP BY account_id, status_code""",
+                    [*aids, start_text, end_text],
+                ).fetchall()
+            for row in rows:
+                try:
+                    aid = int(row[0])
+                    count = max(1, int(row[3] if has_error else row[2]))
+                except (TypeError, ValueError):
+                    continue
+                status = row[1]
+                if has_error:
+                    category = classify_usage(status, row[2])
+                else:
+                    category = _legacy_attribution(status)
+                entry = stats.get(aid)
+                if entry is None:
+                    entry = {
+                        "samples": 0,
+                        "successes": 0,
+                        "owner": 0,
+                        "upstream": 0,
+                        "unknown": 0,
+                    }
+                    stats[aid] = entry
+                entry["samples"] += count
+                if category == ATTRIBUTION_SUCCESS:
+                    entry["successes"] += count
+                elif category == ATTRIBUTION_OWNER:
+                    entry["owner"] += count
+                elif category == ATTRIBUTION_UPSTREAM:
+                    entry["upstream"] += count
+                else:
+                    entry["unknown"] += count
+        except sqlite3.Error:
+            stats = {}
     try:
         rows = conn.execute(
             f"""SELECT account_id, ttft_ms
@@ -327,9 +580,9 @@ def _usage_batch(
                 continue
             if math.isfinite(value) and value > 0:
                 ttfts.setdefault(aid, []).append(value)
-    except sqlite3.OperationalError:
+    except sqlite3.Error:
         ttfts = {}
-    return counts, ttfts
+    return stats, ttfts
 
 
 def _effective_budget(
@@ -347,13 +600,21 @@ def _effective_budget(
     return None
 
 
+def _usage_count(stats: dict[str, int], key: str) -> int:
+    try:
+        value = int(stats.get(key, 0) or 0)
+    except (TypeError, ValueError):
+        value = 0
+    return max(0, value)
+
+
 def _build_quality(
     aid: int,
     *,
     now_dt: datetime,
     now_epoch: float,
     account: dict | None,
-    usage_counts: dict[int, tuple[int, int]],
+    usage_counts: dict[int, dict[str, int]],
     ttft_samples: dict[int, list[float]],
     snapshot_amount: object,
     daily_used: object,
@@ -361,16 +622,24 @@ def _build_quality(
     reserved_od: object,
     holds_available: bool,
 ) -> dict:
-    samples, successes = usage_counts.get(aid, (0, 0))
-    samples = max(0, int(samples))
-    successes = max(0, min(samples, int(successes)))
+    stats = usage_counts.get(aid) or {}
+    samples = _usage_count(stats, "samples")
+    successes = min(samples, _usage_count(stats, "successes"))
+    owner_faults = _usage_count(stats, "owner")
+    upstream_faults = _usage_count(stats, "upstream")
+    unknown_faults = _usage_count(stats, "unknown")
+    attributed_samples = round(
+        successes + owner_faults + 0.5 * unknown_faults, 6
+    )
 
-    if samples > 0:
-        success_rate = round(successes / samples, 6)
-        selected_24h = samples
+    # ``samples``/``selected_24h`` keep raw 24h log count semantics; the
+    # success rate uses only effective attributed samples (upstream faults are
+    # excluded entirely, unknown failures count at half weight).
+    selected_24h = samples
+    if attributed_samples > 0:
+        success_rate = round(successes / attributed_samples, 6)
     else:
         success_rate = None
-        selected_24h = 0
 
     values = ttft_samples.get(aid) or []
     ttft_median_ms = (
@@ -422,9 +691,10 @@ def _build_quality(
         + WEIGHT_BUDGET * budget_component
         + WEIGHT_CONCURRENCY * concurrency_component
     )
-    if samples == 0:
-        # New accounts have no evidence yet: keep the neutral 70 instead of
-        # letting low budget / busy holds (or missing signals) punish them.
+    if attributed_samples <= 0:
+        # New accounts -- or accounts with only upstream faults -- have no
+        # effective evidence yet: keep the neutral 70 instead of punishing
+        # them with low budget / busy holds / missing signals.
         score = NEUTRAL_SCORE
     else:
         score = max(0.0, min(100.0, round(weighted * 100.0, 2)))
@@ -456,13 +726,18 @@ def _build_quality(
         },
         "overall": {
             "score": score,
-            "neutral": samples == 0,
+            "neutral": attributed_samples <= 0,
         },
     }
     return {
         "score": score,
         "success_rate": success_rate,
         "samples": samples,
+        "successes_24h": successes,
+        "owner_faults_24h": owner_faults,
+        "upstream_faults_24h": upstream_faults,
+        "unknown_faults_24h": unknown_faults,
+        "attributed_samples": attributed_samples,
         "ttft_median_ms": ttft_median_ms,
         "budget_remaining_ratio": budget_ratio,
         "in_flight": in_flight,

@@ -48,6 +48,7 @@ class DegradedUnitTests(unittest.TestCase):
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               account_id INTEGER,
               status_code INTEGER,
+              error TEXT NOT NULL DEFAULT '',
               ttft_ms INTEGER,
               created_at TEXT NOT NULL
             );
@@ -91,12 +92,12 @@ class DegradedUnitTests(unittest.TestCase):
         )
         return aid
 
-    def _log(self, aid, status, ttft=100, at=None):
+    def _log(self, aid, status, ttft=100, at=None, error=""):
         self.conn.execute(
             """INSERT INTO gateway_usage_logs(
-                   account_id, status_code, ttft_ms, created_at
-               ) VALUES (?, ?, ?, ?)""",
-            (aid, status, ttft, ts(at if at is not None else NOW - 60)),
+                   account_id, status_code, error, ttft_ms, created_at
+               ) VALUES (?, ?, ?, ?, ?)""",
+            (aid, status, error, ttft, ts(at if at is not None else NOW - 60)),
         )
 
     def _probe(self, aid, status, at=""):
@@ -145,7 +146,7 @@ class DegradedUnitTests(unittest.TestCase):
     def test_insufficient_samples_does_not_degrade(self):
         self._account(1)
         for _ in range(5):
-            self._log(1, 500, 100)
+            self._log(1, 401, 100)
         result = evaluate_account(self.conn, 1, now=NOW)
         self.assertEqual(result["action"], "none")
         self.assertEqual(result["reasons"], [])
@@ -158,7 +159,7 @@ class DegradedUnitTests(unittest.TestCase):
     def test_failure_rate_degrades_with_audit_and_owner_notice(self):
         self._account(1)
         for _ in range(12):
-            self._log(1, 500, 100)
+            self._log(1, 400, 100, error="账号被封")
         for _ in range(8):
             self._log(1, 200, 100)
         result = evaluate_account(self.conn, 1, now=NOW)
@@ -265,8 +266,10 @@ class DegradedUnitTests(unittest.TestCase):
 
     def test_no_flapping_at_boundary_or_after_ttft_degrade(self):
         self._account(1)
-        for _ in range(10):
-            self._log(1, 500, 100)
+        # Unknown failures carry half weight: 20*0.5 + 10 successes = 20
+        # attributed samples, failure_rate exactly 0.5.
+        for _ in range(20):
+            self._log(1, 400, 100)
         for _ in range(10):
             self._log(1, 200, 100)
         self.assertEqual(evaluate_account(self.conn, 1, now=NOW)["action"], "degrade")
@@ -393,7 +396,7 @@ class DegradedUnitTests(unittest.TestCase):
 
         self._account(1)
         for _ in range(5):
-            self._log(1, 500, 100)
+            self._log(1, 401, 100)
         # Default needs 20 samples; a valid override allows a 5-sample demotion.
         self.assertEqual(evaluate_account(self.conn, 1, now=NOW)["action"], "none")
         self.assertEqual(
@@ -416,11 +419,172 @@ class DegradedUnitTests(unittest.TestCase):
         # Notices table missing: transition still succeeds and no exception.
         self._account(1)
         for _ in range(20):
-            self._log(1, 500, 100)
+            self._log(1, 400, 100, error="账号被封")
         self.conn.execute("DROP TABLE notices")
         changes = evaluate_all(self.conn, now=NOW)
         self.assertEqual([c["action"] for c in changes], ["degrade"])
         self.assertEqual(self._state(1), "degraded")
+
+    def test_pure_upstream_5xx_and_timeouts_do_not_degrade(self):
+        self._account(1)
+        upstream_logs = [
+            (500, ""),
+            (502, ""),
+            (503, ""),
+            (504, ""),
+            (400, "request timeout"),
+            (400, "连接超时"),
+            (400, "upstream error"),
+            (400, "上游故障"),
+            (400, "服务不可用"),
+            (429, "upstream rate limit"),
+        ]
+        for status, error in upstream_logs:
+            for _ in range(3):
+                self._log(1, status, 100, error=error)
+        result = evaluate_account(self.conn, 1, now=NOW)
+        self.assertEqual(result["action"], "none")
+        self.assertEqual(result["metrics"]["raw_samples"], 30)
+        self.assertEqual(result["metrics"]["attributed_samples"], 0.0)
+        self.assertEqual(result["metrics"]["upstream_faults_24h"], 30)
+        self.assertEqual(result["metrics"]["owner_faults_24h"], 0)
+        self.assertIsNone(result["metrics"]["success_rate"])
+        self.assertIsNone(result["metrics"]["failure_rate"])
+        self.assertEqual(evaluate_all(self.conn, now=NOW), [])
+        self.assertEqual(self._state(1), "active")
+
+        # Upstream faults are excluded from the denominator even when there
+        # are enough raw logs and successes.
+        self._account(2)
+        for _ in range(20):
+            self._log(2, 200, 100)
+            self._log(2, 500, 100)
+        mixed = evaluate_account(self.conn, 2, now=NOW)
+        self.assertEqual(mixed["action"], "none")
+        self.assertEqual(mixed["metrics"]["raw_samples"], 40)
+        self.assertEqual(mixed["metrics"]["attributed_samples"], 20.0)
+        self.assertAlmostEqual(mixed["metrics"]["success_rate"], 1.0, places=6)
+        self.assertAlmostEqual(mixed["metrics"]["failure_rate"], 0.0, places=6)
+
+    def test_owner_401_403_counted_and_can_trigger_degrade(self):
+        self._account(1)
+        for index in range(10):
+            status = 401 if index < 5 else 403
+            self._log(1, status, 100)
+        for _ in range(20):
+            self._log(1, 400, 100)
+        for _ in range(10):
+            self._log(1, 200, 100)
+        result = evaluate_account(self.conn, 1, now=NOW)
+        self.assertEqual(result["action"], "degrade")
+        self.assertEqual(result["metrics"]["owner_faults_24h"], 10)
+        self.assertEqual(result["metrics"]["unknown_faults_24h"], 20)
+        self.assertEqual(result["metrics"]["attributed_samples"], 30.0)
+        self.assertAlmostEqual(result["metrics"]["failure_rate"], 20 / 30, places=6)
+        self.assertTrue(any("失败率" in reason for reason in result["reasons"]))
+
+        # 403 alone also degrades when the credential review threshold is not
+        # reached (threshold override only, defaults unchanged).
+        self._account(2)
+        for _ in range(20):
+            self._log(2, 403, 100)
+        solo = evaluate_account(
+            self.conn,
+            2,
+            thresholds={"credential_min_samples": 100},
+            now=NOW,
+        )
+        self.assertEqual(solo["action"], "degrade")
+        self.assertEqual(solo["metrics"]["owner_faults_24h"], 20)
+        self.assertAlmostEqual(solo["metrics"]["failure_rate"], 1.0, places=6)
+
+    def test_unknown_failures_use_half_weight_for_degraded(self):
+        self._account(1)
+        for _ in range(19):
+            self._log(1, 400, 100)
+        self._log(1, 200, 100)
+        # 19 raw unknown failures -> 9.5 attributed + 1 success = 10.5 < 20.
+        not_enough = evaluate_account(self.conn, 1, now=NOW)
+        self.assertEqual(not_enough["metrics"]["raw_samples"], 20)
+        self.assertEqual(not_enough["metrics"]["attributed_samples"], 10.5)
+        self.assertEqual(not_enough["action"], "none")
+
+        self._account(2)
+        for _ in range(20):
+            self._log(2, 400, 100)
+        for _ in range(10):
+            self._log(2, 200, 100)
+        result = evaluate_account(self.conn, 2, now=NOW)
+        self.assertEqual(result["metrics"]["attributed_samples"], 20.0)
+        self.assertAlmostEqual(result["metrics"]["failure_rate"], 0.5, places=6)
+        self.assertEqual(result["action"], "degrade")
+
+    def test_credential_text_non_401_403_counts_owner_for_degraded(self):
+        self._account(1)
+        for _ in range(10):
+            self._log(1, 400, 100, error="invalid api key")
+        for _ in range(10):
+            self._log(1, 500, 100, error="token expired")
+        result = evaluate_account(self.conn, 1, now=NOW)
+        self.assertEqual(result["action"], "degrade")
+        self.assertEqual(result["metrics"]["credential_errors"], 0)
+        self.assertEqual(result["metrics"]["owner_faults_24h"], 20)
+        self.assertEqual(result["metrics"]["upstream_faults_24h"], 0)
+        self.assertAlmostEqual(result["metrics"]["failure_rate"], 1.0, places=6)
+
+    def test_recovery_uses_attributed_metrics(self):
+        self._account(1, state="degraded")
+        for _ in range(10):
+            self._log(1, 200, 100)
+        for _ in range(10):
+            self._log(1, 503, 100)
+        result = evaluate_account(self.conn, 1, now=NOW)
+        self.assertEqual(result["action"], "recover")
+        self.assertEqual(result["metrics"]["attributed_samples"], 10.0)
+        self.assertAlmostEqual(result["metrics"]["success_rate"], 1.0, places=6)
+
+        self._account(2, state="degraded")
+        for _ in range(5):
+            self._log(2, 200, 100)
+        for _ in range(5):
+            self._log(2, 503, 100)
+        # Only 5 attributed samples, below recover_min_samples=10.
+        self.assertEqual(evaluate_account(self.conn, 2, now=NOW)["action"], "none")
+
+    def test_legacy_missing_error_column_does_not_raise(self):
+        legacy = sqlite3.connect(":memory:")
+        legacy.row_factory = sqlite3.Row
+        self.addCleanup(legacy.close)
+        from app.hosting import ensure_schema
+
+        ensure_schema(legacy)
+        legacy.execute(
+            """CREATE TABLE gateway_usage_logs (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   account_id INTEGER,
+                   status_code INTEGER,
+                   ttft_ms INTEGER,
+                   created_at TEXT NOT NULL
+               )"""
+        )
+        legacy.execute(
+            """INSERT INTO hosting_accounts(
+                   aid, owner, state, daily_budget_kind, daily_budget_value,
+                   concurrency_limit, allow_self_use, image_daily_limit,
+                   created_at, updated_at
+               ) VALUES (1, 10, 'active', 'od', 100, 3, 0, 0, '', '')"""
+        )
+        for _ in range(20):
+            legacy.execute(
+                """INSERT INTO gateway_usage_logs(
+                       account_id, status_code, ttft_ms, created_at
+                   ) VALUES (1, 500, 100, ?)""",
+                (ts(NOW - 60),),
+            )
+        result = evaluate_account(legacy, 1, now=NOW)
+        # Legacy fallback keeps original raw behavior and does not raise.
+        self.assertEqual(result["action"], "degrade")
+        self.assertEqual(result["metrics"]["attributed_samples"], 20.0)
 
 
 class DegradedSchedulerTests(unittest.TestCase):
@@ -456,15 +620,15 @@ class DegradedSchedulerTests(unittest.TestCase):
                 (aid, owner, state),
             )
 
-    def _logs(self, aid, status, count):
+    def _logs(self, aid, status, count, error=""):
         now_epoch = int(datetime.now(TZ).timestamp())
         with db.db() as conn:
             for i in range(count):
                 conn.execute(
                     """INSERT INTO gateway_usage_logs(
-                           account_id, status_code, ttft_ms, created_at
-                       ) VALUES (?, ?, 100, ?)""",
-                    (aid, status, ts(now_epoch - 60 - i)),
+                           account_id, status_code, error, ttft_ms, created_at
+                       ) VALUES (?, ?, ?, 100, ?)""",
+                    (aid, status, error, ts(now_epoch - 60 - i)),
                 )
 
     def test_throttled_function_runs_once_per_interval(self):
@@ -485,7 +649,7 @@ class DegradedSchedulerTests(unittest.TestCase):
 
     def test_scheduler_evaluation_migrates_and_failure_does_not_block_tick(self):
         self._hosted(1)
-        self._logs(1, 500, 20)
+        self._logs(1, 400, 20, error="账号被封")
         with patch.object(scheduler, "_last_degraded_eval", 0.0):
             scheduler._evaluate_degraded_throttled(now_ts=1000.0)
         with db.db() as conn:
@@ -551,22 +715,22 @@ class DegradedOverviewTests(unittest.TestCase):
             )
         return aid
 
-    def _logs(self, aid, status, count):
+    def _logs(self, aid, status, count, error=""):
         now_epoch = int(datetime.now(TZ).timestamp())
         with db.db() as c:
             for i in range(count):
                 c.execute(
                     """INSERT INTO gateway_usage_logs(
-                           account_id, status_code, ttft_ms, created_at
-                       ) VALUES (?, ?, 100, ?)""",
-                    (aid, status, ts(now_epoch - 60 - i)),
+                           account_id, status_code, error, ttft_ms, created_at
+                       ) VALUES (?, ?, ?, 100, ?)""",
+                    (aid, status, error, ts(now_epoch - 60 - i)),
                 )
 
     def test_manage_overview_exposes_review_flag_and_degraded_reason(self):
         flagged = self._hosted("flagged")
         self._logs(flagged, 401, 20)
         degraded_aid = self._hosted("degraded")
-        self._logs(degraded_aid, 500, 20)
+        self._logs(degraded_aid, 400, 20, error="账号被封")
         with db.db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             evaluate_all(conn)
