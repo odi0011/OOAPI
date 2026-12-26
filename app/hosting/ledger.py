@@ -5,6 +5,14 @@ values. ``sharing.finish`` writes new earnings as ``state='pending'`` with an
 ``available_at`` settlement deadline; ``mature_pending`` moves due rows to
 ``state='available'`` and credits ``users.balance_od`` exactly once.
 
+Refunds are append-only reversal rows (``kind='refund'``) with negated
+``charge_od``/``fee_od``/``income_od`` values. A refund of a pending earn
+voids the original row and records an equally voided reversal (no balance
+movement). A refund of an available earn keeps the original row available and
+writes an available reversal while deducting the owner's balance (which may
+go negative). Because non-voided reversal amounts are negative,
+``owner_summary`` nets them to zero without double counting, including fees.
+
 Callers own the transaction: this module never commits or rolls back.
 """
 
@@ -14,6 +22,7 @@ import json
 import logging
 import math
 import sqlite3
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Final
@@ -30,6 +39,10 @@ _MONEY_FIELDS: Final = ("charge_od", "fee_rate", "fee_od", "income_od")
 
 class HostingLedgerError(ValueError):
     """Raised when a hosting ledger operation fails validation."""
+
+
+class HostingLedgerNotFound(HostingLedgerError):
+    """Raised when a requested hosting ledger row does not exist."""
 
 
 def _decimal(value: object, field: str) -> Decimal:
@@ -221,8 +234,287 @@ def record_earn(
     return int(cursor.lastrowid)
 
 
+def _positive_id(value: object, field: str) -> int:
+    if value is None or isinstance(value, bool):
+        raise HostingLedgerError(f"{field} 无效")
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        raise HostingLedgerError(f"{field} 无效") from None
+    if result <= 0:
+        raise HostingLedgerError(f"{field} 无效")
+    return result
+
+
+def _actor_fields(actor: object) -> tuple[object | None, str]:
+    if isinstance(actor, Mapping):
+        raw_id = actor.get("id")
+        name = actor.get("username") or actor.get("name") or ""
+        label = str(name).strip() or (
+            str(raw_id).strip() if raw_id is not None else ""
+        )
+        if not label:
+            raise HostingLedgerError("操作者不能为空")
+        return raw_id, label
+    label = str(actor).strip() if actor is not None else ""
+    if not label:
+        raise HostingLedgerError("操作者不能为空")
+    return None, label
+
+
+def _refund_reason(reason: object) -> str:
+    if not isinstance(reason, str) or not reason.strip():
+        raise HostingLedgerError("冲正理由必填")
+    text = reason.strip()
+    if len(text) > 500:
+        raise HostingLedgerError("冲正理由不能超过 500 字")
+    return text
+
+
+def _detail_object(raw: object) -> dict:
+    try:
+        value = json.loads(raw or "{}") if isinstance(raw, str) else {}
+    except (TypeError, ValueError):
+        value = {}
+    return value if isinstance(value, dict) else {}
+
+
+def _find_existing_refund(conn: sqlite3.Connection, usage_log_id, original_id):
+    if usage_log_id is not None:
+        return conn.execute(
+            """SELECT id, state, charge_od, fee_rate, fee_od, income_od, detail_json
+                 FROM hosting_ledger
+                WHERE usage_log_id=? AND kind='refund'""",
+            (usage_log_id,),
+        ).fetchone()
+    for row in conn.execute(
+        """SELECT id, state, charge_od, fee_rate, fee_od, income_od, detail_json
+             FROM hosting_ledger WHERE kind='refund'"""
+    ).fetchall():
+        if _detail_object(row[6]).get("refund_of") == original_id:
+            return row
+    return None
+
+
+def _refund_result(
+    conn: sqlite3.Connection,
+    original_row,
+    refund_row,
+    *,
+    already_refunded: bool,
+    fallback_reason: str = "",
+) -> dict:
+    orig_id, orig_aid, orig_owner, orig_log_id, _kind, _charge, _rate, _fee, orig_income, orig_state = original_row
+    refund_id, refund_state, charge, fee_rate, fee, income, raw_detail = refund_row
+    detail = _detail_object(raw_detail)
+    original_state = detail.get("original_state")
+    if original_state not in ("pending", "available"):
+        if orig_state == "available":
+            original_state = "available"
+        elif orig_state == "voided" and refund_state == "voided":
+            original_state = "pending"
+        else:
+            original_state = orig_state
+    balance_row = conn.execute(
+        "SELECT balance_od FROM users WHERE id=?", (orig_owner,)
+    ).fetchone() if orig_owner is not None else None
+    return {
+        "ledger_id": int(orig_id),
+        "refund_id": int(refund_id),
+        "usage_log_id": orig_log_id,
+        "aid": orig_aid,
+        "owner": orig_owner,
+        "original_state": original_state,
+        "state": orig_state,
+        "refund_state": refund_state,
+        "charge_od": _round_money(charge),
+        "fee_rate": _round_money(fee_rate),
+        "fee_od": _round_money(fee),
+        "income_od": _round_money(income),
+        "refunded_od": _round_money(orig_income),
+        "balance_before": detail.get("balance_before"),
+        "balance_after": (
+            _round_money(balance_row[0]) if balance_row is not None
+            else detail.get("balance_after")
+        ),
+        "already_refunded": already_refunded,
+        "reason": detail.get("reason") or fallback_reason,
+    }
+
+
+def refund_earn(
+    conn: sqlite3.Connection,
+    ledger_id: int | None = None,
+    *,
+    usage_log_id=None,
+    actor,
+    reason,
+    now=None,
+) -> dict:
+    """Reverse an ``earn`` row and return the resulting refund status.
+
+    Pending earnings are voided in place and an additional ``voided`` refund
+    row is appended without touching the owner's balance. Available earnings
+    stay ``available`` and an ``available`` refund row with negated amounts is
+    appended; the owner's ``balance_od`` is reduced by the original income and
+    may become negative. Repeated calls for an already-refunded row are
+    idempotent and return the existing refund without moving money again.
+    Non-earn, already-voided-without-refund, missing rows, blank reasons and
+    missing actors raise ``HostingLedgerError``; missing rows use
+    ``HostingLedgerNotFound``. Callers own the transaction.
+    """
+    actor_id, actor_label = _actor_fields(actor)
+    reason_text = _refund_reason(reason)
+    target_id = None
+    requested_log_id = None
+    if usage_log_id is not None:
+        requested_log_id = _normalize_usage_log_id(usage_log_id)
+        if requested_log_id is None:
+            raise HostingLedgerError("usage_log_id 无效")
+    if ledger_id is not None:
+        target_id = _positive_id(ledger_id, "ledger_id")
+    elif requested_log_id is None:
+        raise HostingLedgerError("请指定 ledger_id 或 usage_log_id")
+
+    columns = """id, aid, owner, usage_log_id, kind, charge_od, fee_rate,
+                 fee_od, income_od, state"""
+    if target_id is not None:
+        original = conn.execute(
+            f"SELECT {columns} FROM hosting_ledger WHERE id=?", (target_id,)
+        ).fetchone()
+        if original is None:
+            raise HostingLedgerNotFound(f"账本行不存在：{target_id}")
+        if requested_log_id is not None and original[3] != requested_log_id:
+            raise HostingLedgerError("ledger_id 与 usage_log_id 不一致")
+    else:
+        original = conn.execute(
+            f"SELECT {columns} FROM hosting_ledger WHERE usage_log_id=? AND kind='earn'",
+            (requested_log_id,),
+        ).fetchone()
+        if original is None:
+            raise HostingLedgerNotFound(f"收益账本行不存在：{requested_log_id}")
+
+    orig_id, orig_aid, orig_owner, orig_log_id, orig_kind, *orig_values = original
+    orig_charge, orig_rate, orig_fee, orig_income, orig_state = orig_values
+    if orig_kind != "earn":
+        raise HostingLedgerError("只能冲正收益（earn）账本行")
+
+    existing = _find_existing_refund(conn, orig_log_id, int(orig_id))
+    if existing is not None:
+        return _refund_result(
+            conn, original, existing, already_refunded=True,
+            fallback_reason=reason_text,
+        )
+
+    if orig_state == "voided":
+        raise HostingLedgerError(f"账本行已作废，无法冲正：{orig_id}")
+    if orig_state not in ("pending", "available"):
+        raise HostingLedgerError(f"不支持的账本状态：{orig_state}")
+    if orig_owner is None:
+        raise HostingLedgerError(f"账本行缺少收益账户：{orig_id}")
+    charge = _money(orig_charge, "charge_od")
+    fee_rate = _money(orig_rate, "fee_rate")
+    fee = _money(orig_fee, "fee_od")
+    income = _money(orig_income, "income_od")
+
+    created_at = _timestamp(now, "now")
+    refund_state = "voided" if orig_state == "pending" else "available"
+    owner_row = conn.execute(
+        "SELECT balance_od FROM users WHERE id=?", (orig_owner,)
+    ).fetchone()
+    if orig_state == "available" and owner_row is None:
+        raise HostingLedgerError(f"收益账户不存在：{orig_owner}")
+    balance_before = _round_money(owner_row[0]) if owner_row is not None else None
+
+    if orig_state == "pending":
+        cursor = conn.execute(
+            "UPDATE hosting_ledger SET state='voided' WHERE id=? AND state='pending'",
+            (orig_id,),
+        )
+        if cursor.rowcount != 1:
+            raise HostingLedgerError("账本行状态已变化，请重试")
+
+    refund_charge, refund_fee, refund_income = -charge, -fee, -income
+    detail = {
+        "refund_of": int(orig_id),
+        "original_state": orig_state,
+        "usage_log_id": orig_log_id,
+        "aid": orig_aid,
+        "owner": orig_owner,
+        "actor": actor_label,
+        "actor_id": actor_id,
+        "reason": reason_text,
+        "reversed_charge_od": charge,
+        "reversed_fee_od": fee,
+        "reversed_income_od": income,
+        "balance_before": balance_before,
+        "balance_after": None,
+    }
+    try:
+        cursor = conn.execute(
+            """INSERT INTO hosting_ledger(
+                   aid, owner, usage_log_id, kind, charge_od, fee_rate,
+                   fee_od, income_od, state, available_at, created_at, detail_json
+               ) VALUES (?, ?, ?, 'refund', ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                orig_aid,
+                orig_owner,
+                orig_log_id,
+                refund_charge,
+                fee_rate,
+                refund_fee,
+                refund_income,
+                refund_state,
+                created_at,
+                created_at,
+                json.dumps(detail, ensure_ascii=False),
+            ),
+        )
+    except sqlite3.IntegrityError:
+        raise HostingLedgerError(f"账本行已冲正：{orig_id}") from None
+    refund_id = int(cursor.lastrowid)
+
+    balance_after = balance_before
+    if orig_state == "available":
+        deducted = conn.execute(
+            "UPDATE users SET balance_od=round(balance_od+?,8) WHERE id=?",
+            (-income, orig_owner),
+        )
+        if deducted.rowcount != 1:
+            raise HostingLedgerError(f"收益账户不存在：{orig_owner}")
+    owner_row = conn.execute(
+        "SELECT balance_od FROM users WHERE id=?", (orig_owner,)
+    ).fetchone()
+    if owner_row is not None:
+        balance_after = _round_money(owner_row[0])
+    detail["balance_after"] = balance_after
+    conn.execute(
+        "UPDATE hosting_ledger SET detail_json=? WHERE id=?",
+        (json.dumps(detail, ensure_ascii=False), refund_id),
+    )
+
+    original_row = tuple(original)
+    state_after = "voided" if orig_state == "pending" else orig_state
+    original_after = (*original_row[:9], state_after)
+    refund_row = (
+        refund_id, refund_state, refund_charge, fee_rate, refund_fee,
+        refund_income, json.dumps(detail, ensure_ascii=False),
+    )
+    return _refund_result(
+        conn, original_after, refund_row, already_refunded=False,
+        fallback_reason=reason_text,
+    )
+
+
 def owner_summary(conn: sqlite3.Connection, owner) -> dict:
-    """Summarize an owner's ledger. Voided rows count as entries only."""
+    """Summarize an owner's ledger. Voided rows count as entries only.
+
+    Available/pending refund rows carry negative amounts, so summing all
+    non-voided rows nets a refunded earning (and its fee) back to zero without
+    double counting. Pending refunds void both the earn and the reversal, so
+    they are excluded entirely. ``total_fee_od`` is the reversed platform fee
+    as well, matching the income reversal.
+    """
     row = conn.execute(
         """SELECT
                COALESCE(SUM(CASE WHEN state='pending' THEN income_od ELSE 0 END), 0),

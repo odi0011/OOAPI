@@ -16,10 +16,12 @@ from .budget import (
 )
 from .ledger import (
     HostingLedgerError,
+    HostingLedgerNotFound,
     list_entries,
     mature_pending,
     owner_summary,
     record_earn,
+    refund_earn,
     settlement_available_at,
 )
 from .migrate import migrate_legacy
@@ -35,6 +37,7 @@ __all__ = [
     "HOLD_TTL_SECONDS",
     "HostingBudgetError",
     "HostingLedgerError",
+    "HostingLedgerNotFound",
     "HostingStateError",
     "LEGAL_TRANSITIONS",
     "can_transition",
@@ -47,6 +50,7 @@ __all__ = [
     "migrate_legacy",
     "owner_summary",
     "record_earn",
+    "refund_earn",
     "release",
     "settlement_available_at",
     "remaining_budget",

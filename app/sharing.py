@@ -1507,3 +1507,53 @@ def batch(body:dict,user=Depends(read)):
             for aid in ids:
                 main._balance_cache.pop(aid,None)
     return dict(updated=len(ids)-len(skipped),skipped=skipped)
+
+
+@router.post("/ledger/{ledger_id}/refund")
+def refund_ledger(ledger_id:int,body:dict,user=Depends(read)):
+    admin(user)
+    raw=body.get("reason")
+    if not isinstance(raw,str) or not 1<=len(raw.strip())<=500:
+        raise HTTPException(422,"请填写冲正理由")
+    reason=raw.strip()
+    from .hosting import ledger as hosting_ledger
+    try:
+        with db.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            result=hosting_ledger.refund_earn(
+                c,ledger_id=ledger_id,actor=user,reason=reason
+            )
+    except hosting_ledger.HostingLedgerNotFound as exc:
+        raise HTTPException(404,str(exc)) from None
+    except hosting_ledger.HostingLedgerError as exc:
+        raise HTTPException(409,str(exc)) from None
+    from . import platform_db
+    state_label="已冲正" if result["already_refunded"] else "冲正"
+    platform_db.log_audit(
+        user_id=user["id"],
+        username=user["username"],
+        category="mutate",
+        action="hosting_ledger_refund",
+        target_type="hosting_ledger",
+        target_id=result["ledger_id"],
+        target_name=f"usage_log:{result['usage_log_id']}",
+        summary=f"{state_label}托管收益 #{result['ledger_id']}（{result['refunded_od']:.8f} OD）：{reason}",
+        details={
+            "ledger_id":result["ledger_id"],
+            "refund_id":result["refund_id"],
+            "usage_log_id":result["usage_log_id"],
+            "aid":result["aid"],
+            "owner":result["owner"],
+            "original_state":result["original_state"],
+            "refund_state":result["refund_state"],
+            "refunded_od":result["refunded_od"],
+            "income_od":result["income_od"],
+            "fee_od":result["fee_od"],
+            "charge_od":result["charge_od"],
+            "balance_before":result["balance_before"],
+            "balance_after":result["balance_after"],
+            "reason":reason,
+            "already_refunded":result["already_refunded"],
+        },
+    )
+    return dict(result,ok=True)
