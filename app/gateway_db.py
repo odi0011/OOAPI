@@ -1423,7 +1423,7 @@ def reserve_charge(request_id: str, key: dict[str, Any], amount: float, aid=None
     with db.db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         if aid:
-            sharing.hold(conn,request_id,aid,key["user_id"],now,checked,image)
+            sharing.hold(conn,request_id,aid,key["user_id"],now,checked,image,est_od=amount)
         conn.execute("DELETE FROM gateway_charge_holds WHERE expires_at <= ?", (now,))
         conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
         _check_charge(conn, key["id"], key["user_id"], key["group_id"], amount)
@@ -1435,6 +1435,10 @@ def release_charge(request_id: str) -> None:
     with db.db() as conn:
         conn.execute("DELETE FROM hosting_requests WHERE rid=? AND log_id IS NULL",(request_id,))
         conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
+        try:
+            conn.execute("DELETE FROM hosting_budget_holds WHERE request_id=?", (request_id,))
+        except sqlite3.OperationalError:
+            pass
 
 
 def record_usage(
@@ -1513,7 +1517,11 @@ def record_usage(
         archive = history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured,client=client)
         from . import sharing
         price_snapshot=dict(price_snapshot or {})
-        split=sharing.settle(conn,request_id,account_id,user_id,cost_val,price_snapshot,archive,now)
+        split=sharing.settle(
+            conn,request_id,account_id,user_id,cost_val,price_snapshot,archive,now,
+            tokens=max(0,int(prompt_tokens))+max(0,int(completion_tokens)),
+            images=1 if protocol=="openai_images" else 0,
+        )
         if split:
             up_cost_val,profit_val,billing_mode=split[1],split[2],"shared"
         if group_id and (price_snapshot or {}).get("factor") is None:
