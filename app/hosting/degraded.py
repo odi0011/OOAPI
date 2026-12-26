@@ -1,0 +1,804 @@
+"""Automatic degraded / recovery transitions and review flags (phase-three).
+
+The evaluator only acts on accounts that have a redesigned ``hosting_accounts``
+row in ``active`` or ``degraded`` state.  Platform/legacy accounts without a
+row are never touched.  ``evaluate_account`` is pure (read-only); the caller
+can use ``evaluate_all`` to apply transitions and notifications, leaving
+transaction ownership to the caller (the scheduler wraps it in
+``BEGIN IMMEDIATE``).
+
+Conservative defaults intentionally require a meaningful sample size before
+demoting an account, and recovery is stricter than demotion so an account
+does not flap between ``active`` and ``degraded`` on every round.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import sqlite3
+from collections.abc import Mapping
+from datetime import datetime, timedelta
+from typing import Any, Final
+from zoneinfo import ZoneInfo
+
+from . import quality as _quality
+from . import state as _state
+
+log = logging.getLogger("signin_panel.hosting.degraded")
+
+_TZ: Final = ZoneInfo("Asia/Shanghai")
+_TIME_FORMAT: Final = "%Y-%m-%d %H:%M:%S"
+_REVIEW_WINDOW_SECONDS: Final = 24 * 3600
+
+DEFAULT_THRESHOLDS: Final[dict[str, Any]] = {
+    "min_samples": 20,
+    "failure_rate": 0.5,
+    "ttft_median_ms": 15000,
+    "recover_success_rate": 0.8,
+    "recover_min_samples": 10,
+    "zero_balance_days": 3,
+    "probe_success_streak": 3,
+    "credential_failure_rate": 0.5,
+    "credential_min_samples": 10,
+}
+
+_INT_THRESHOLDS: Final = {
+    "min_samples": 100000,
+    "recover_min_samples": 100000,
+    "credential_min_samples": 100000,
+    "probe_success_streak": 100000,
+    "zero_balance_days": 3650,
+}
+_RATE_THRESHOLDS: Final = frozenset(
+    {"failure_rate", "recover_success_rate", "credential_failure_rate"}
+)
+
+
+def _is_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def normalize_thresholds(thresholds: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Merge overrides onto conservative defaults, rejecting invalid values.
+
+    Each key is validated independently; invalid values silently fall back to
+    the default.  If the requested ``recover_success_rate`` is not strictly
+    stricter than the demotion failure boundary (``1 - failure_rate``), both
+    are reset to defaults to guarantee no same-round flapping.
+    """
+    result = dict(DEFAULT_THRESHOLDS)
+    if isinstance(thresholds, Mapping):
+        for key, default in DEFAULT_THRESHOLDS.items():
+            if key not in thresholds:
+                continue
+            value = thresholds[key]
+            if key in _INT_THRESHOLDS:
+                if (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and 1 <= value <= _INT_THRESHOLDS[key]
+                ):
+                    result[key] = value
+            elif key in _RATE_THRESHOLDS:
+                if _is_number(value) and 0.0 < float(value) <= 1.0:
+                    result[key] = float(value)
+            elif key == "ttft_median_ms":
+                if _is_number(value) and 0.0 < float(value) <= 3_600_000.0:
+                    result[key] = (
+                        int(value) if float(value).is_integer() else float(value)
+                    )
+    if result["recover_success_rate"] <= 1.0 - result["failure_rate"]:
+        result["failure_rate"] = DEFAULT_THRESHOLDS["failure_rate"]
+        result["recover_success_rate"] = DEFAULT_THRESHOLDS["recover_success_rate"]
+    return result
+
+
+def _normalize_now(now: object) -> datetime:
+    try:
+        return _quality._normalize_now(now)
+    except ValueError:
+        return datetime.now(_TZ)
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return _quality._table_exists(conn, table)
+
+
+def _row_value(row: Any, index: int) -> Any:
+    try:
+        return row[index]
+    except (IndexError, KeyError, TypeError):
+        return None
+
+
+def _empty_metrics(state: str | None = None) -> dict[str, Any]:
+    return {
+        "state": state,
+        "samples": 0,
+        "successes": 0,
+        "success_rate": None,
+        "failure_rate": None,
+        "ttft_median_ms": None,
+        "selected_24h": 0,
+        "credential_samples": 0,
+        "credential_errors": 0,
+        "credential_error_rate": None,
+        "probe_streak": 0,
+        "latest_balance": None,
+        "zero_balance_days": 0.0,
+        "zero_balance_snapshots": 0,
+        "zero_balance_triggered": False,
+    }
+
+
+def _credential_counts(
+    conn: sqlite3.Connection, aid: int, start_text: str, end_text: str
+) -> tuple[int, int]:
+    if not _table_exists(conn, "gateway_usage_logs"):
+        return 0, 0
+    try:
+        row = conn.execute(
+            """SELECT COUNT(*),
+                      COALESCE(SUM(CASE WHEN status_code IN (401, 403)
+                                        THEN 1 ELSE 0 END), 0)
+                 FROM gateway_usage_logs
+                WHERE account_id = ?
+                  AND created_at >= ? AND created_at <= ?""",
+            (aid, start_text, end_text),
+        ).fetchone()
+    except sqlite3.Error:
+        return 0, 0
+    if row is None:
+        return 0, 0
+    try:
+        return int(row[0] or 0), int(row[1] or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+
+
+def _probe_streak(conn: sqlite3.Connection, aid: int, limit: int) -> int:
+    if not _table_exists(conn, "runs"):
+        return 0
+    try:
+        rows = conn.execute(
+            """SELECT status FROM runs
+                WHERE account_id = ? AND kind = 'chat'
+                  AND status IN ('success', 'already', 'failed')
+                ORDER BY id DESC LIMIT ?""",
+            (aid, max(1, int(limit))),
+        ).fetchall()
+    except sqlite3.Error:
+        try:
+            rows = conn.execute(
+                """SELECT status FROM runs
+                    WHERE account_id = ? AND kind = 'chat'
+                      AND status IN ('success', 'already', 'failed')
+                    ORDER BY rowid DESC LIMIT ?""",
+                (aid, max(1, int(limit))),
+            ).fetchall()
+        except sqlite3.Error:
+            return 0
+    streak = 0
+    for row in rows:
+        status = row[0] if row else None
+        if status in ("success", "already"):
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def _parse_time(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        moment = value
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=_TZ)
+        return moment.astimezone(_TZ)
+    if _is_number(value):
+        try:
+            return datetime.fromtimestamp(float(value), _TZ)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return _quality._normalize_now(text)
+        except ValueError:
+            try:
+                return datetime.fromtimestamp(float(text), _TZ)
+            except (OverflowError, OSError, ValueError):
+                return None
+    return None
+
+
+def _amount_number(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _zero_balance_info(
+    conn: sqlite3.Connection, aid: int, now_dt: datetime, days_threshold: int
+) -> dict[str, Any]:
+    info = {
+        "latest_balance": None,
+        "zero_balance_days": 0.0,
+        "zero_balance_snapshots": 0,
+        "is_zero": False,
+    }
+    if not _table_exists(conn, "hosting_quota_snapshots"):
+        return info
+    try:
+        rows = conn.execute(
+            """SELECT amount, captured_at
+                 FROM hosting_quota_snapshots
+                WHERE aid = ?
+                ORDER BY captured_at DESC, rowid DESC
+                LIMIT 500""",
+            (aid,),
+        ).fetchall()
+    except sqlite3.Error:
+        return info
+    if not rows:
+        return info
+    latest_amount = _amount_number(rows[0][0])
+    info["latest_balance"] = latest_amount
+    if latest_amount is None or abs(latest_amount) > 1e-9:
+        return info
+
+    zero_times: list[datetime] = []
+    zero_count = 0
+    for row in rows:
+        amount = _amount_number(row[0])
+        if amount is None or abs(amount) > 1e-9:
+            break
+        zero_count += 1
+        moment = _parse_time(row[1])
+        if moment is not None:
+            zero_times.append(moment)
+    info["zero_balance_snapshots"] = zero_count
+    if not zero_times:
+        return info
+
+    oldest = min(zero_times)
+    newest = max(zero_times)
+    span_now = max(0.0, (now_dt - oldest).total_seconds() / 86400.0)
+    span_snapshots = (
+        max(0.0, (newest - oldest).total_seconds() / 86400.0)
+        if len(zero_times) >= 2
+        else 0.0
+    )
+    span = max(span_now, span_snapshots)
+    info["zero_balance_days"] = round(span, 4)
+    info["is_zero"] = (
+        span_now >= float(days_threshold)
+        or (len(zero_times) >= 2 and span_snapshots >= float(days_threshold))
+    )
+    return info
+
+
+def _account_row(conn: sqlite3.Connection, aid: int) -> Any | None:
+    if not _table_exists(conn, "hosting_accounts"):
+        return None
+    try:
+        return conn.execute(
+            "SELECT aid, owner, state FROM hosting_accounts WHERE aid = ?", (aid,)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def _build_metrics(
+    conn: sqlite3.Connection,
+    aid: int,
+    *,
+    thresholds: dict[str, Any],
+    now_dt: datetime,
+    quality_payload: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    if quality_payload is None:
+        try:
+            quality_payload = _quality.quality_score(conn, aid, now=now_dt)
+        except Exception:
+            quality_payload = _quality.neutral_quality()
+
+    samples_raw = quality_payload.get("samples", 0)
+    try:
+        samples = max(0, int(samples_raw or 0))
+    except (TypeError, ValueError):
+        samples = 0
+    success_rate_raw = quality_payload.get("success_rate")
+    success_rate = (
+        float(success_rate_raw) if _is_number(success_rate_raw) else None
+    )
+    successes = int(round(success_rate * samples)) if success_rate is not None else 0
+    failure_rate = (
+        round(max(0.0, min(1.0, 1.0 - success_rate)), 6)
+        if success_rate is not None
+        else None
+    )
+    ttft_raw = quality_payload.get("ttft_median_ms")
+    ttft_median_ms = float(ttft_raw) if _is_number(ttft_raw) else None
+    selected_raw = quality_payload.get("selected_24h", samples)
+    try:
+        selected_24h = int(selected_raw or 0)
+    except (TypeError, ValueError):
+        selected_24h = samples
+
+    start_text = (now_dt - timedelta(hours=24)).strftime(_TIME_FORMAT)
+    end_text = now_dt.strftime(_TIME_FORMAT)
+    cred_total, cred_errors = _credential_counts(conn, aid, start_text, end_text)
+    cred_base = cred_total or samples
+    cred_rate = (
+        round(cred_errors / cred_base, 6)
+        if cred_base > 0 and cred_errors >= 0
+        else None
+    )
+
+    probe_limit = max(100, int(thresholds["probe_success_streak"]))
+    probe_streak = _probe_streak(conn, aid, probe_limit)
+    zero_info = _zero_balance_info(
+        conn, aid, now_dt, int(thresholds["zero_balance_days"])
+    )
+
+    return {
+        "samples": samples,
+        "successes": successes,
+        "success_rate": success_rate,
+        "failure_rate": failure_rate,
+        "ttft_median_ms": ttft_median_ms,
+        "selected_24h": selected_24h,
+        "credential_samples": cred_total,
+        "credential_errors": cred_errors,
+        "credential_error_rate": cred_rate,
+        "probe_streak": probe_streak,
+        "latest_balance": zero_info["latest_balance"],
+        "zero_balance_days": zero_info["zero_balance_days"],
+        "zero_balance_snapshots": zero_info["zero_balance_snapshots"],
+        "zero_balance_triggered": zero_info["is_zero"],
+    }
+
+
+def _evaluate_detail(
+    conn: sqlite3.Connection,
+    aid: int,
+    row: Any,
+    *,
+    thresholds: dict[str, Any],
+    now_dt: datetime,
+    quality_payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    state = _row_value(row, 2)
+    owner = _row_value(row, 1)
+    metrics = _empty_metrics(state)
+    empty = {
+        "action": "none",
+        "reasons": [],
+        "metrics": metrics,
+        "signals": [],
+        "owner": owner,
+        "state": state,
+    }
+    if state not in ("active", "degraded"):
+        return empty
+
+    metrics = _build_metrics(
+        conn,
+        aid,
+        thresholds=thresholds,
+        now_dt=now_dt,
+        quality_payload=quality_payload,
+    )
+    metrics["state"] = state
+    empty["metrics"] = metrics
+
+    signals: list[tuple[str, str, str]] = []
+    cred_samples = metrics["credential_samples"]
+    cred_errors = metrics["credential_errors"]
+    cred_rate = metrics["credential_error_rate"]
+    if (
+        cred_samples >= int(thresholds["credential_min_samples"])
+        and cred_rate is not None
+        and cred_rate >= float(thresholds["credential_failure_rate"])
+    ):
+        text = (
+            f"凭据失效：近24h 401/403 占比 {cred_rate:.4f}"
+            f"（credential_failure_rate={cred_rate:.4f}，"
+            f"{cred_errors}/{cred_samples}，阈值 {thresholds['credential_failure_rate']}）"
+        )
+        signals.append(("credential_invalid", "凭据失效", text))
+
+    zero_days = float(metrics["zero_balance_days"])
+    latest_balance = metrics["latest_balance"]
+    if (
+        latest_balance is not None
+        and abs(float(latest_balance)) <= 1e-9
+        and metrics.get("zero_balance_triggered")
+    ):
+        text = (
+            f"余额长期为零：最近余额 {latest_balance:g}，零快照跨度 {zero_days:.2f} 天"
+            f"（zero_balance_days={zero_days:.2f}，"
+            f"阈值 {thresholds['zero_balance_days']} 天）"
+        )
+        signals.append(("zero_balance", "余额长期为零", text))
+
+    if signals:
+        empty.update(
+            action="flag_review",
+            reasons=[item[2] for item in signals],
+            signals=signals,
+        )
+        return empty
+
+    samples = int(metrics["samples"])
+    if state == "active":
+        reasons: list[str] = []
+        if samples >= int(thresholds["min_samples"]):
+            failure_rate = metrics["failure_rate"]
+            if (
+                failure_rate is not None
+                and failure_rate >= float(thresholds["failure_rate"])
+            ):
+                reasons.append(
+                    f"近24h失败率 {failure_rate:.4f}（failure_rate={failure_rate:.4f}，"
+                    f"samples={samples}，阈值 {thresholds['failure_rate']}）"
+                )
+            ttft = metrics["ttft_median_ms"]
+            if ttft is not None and ttft >= float(thresholds["ttft_median_ms"]):
+                reasons.append(
+                    f"近24h TTFT中位数 {ttft:.2f}ms（ttft_median_ms={ttft:.2f}，"
+                    f"samples={samples}，阈值 {thresholds['ttft_median_ms']}ms）"
+                )
+        if reasons:
+            empty.update(action="degrade", reasons=reasons)
+        return empty
+
+    # state == "degraded": recovery requires stricter success rate, or probes.
+    reasons = []
+    success_rate = metrics["success_rate"]
+    ttft = metrics["ttft_median_ms"]
+    success_ok = (
+        samples >= int(thresholds["recover_min_samples"])
+        and success_rate is not None
+        and success_rate >= float(thresholds["recover_success_rate"])
+    )
+    if (
+        success_ok
+        and ttft is not None
+        and ttft >= float(thresholds["ttft_median_ms"])
+    ):
+        # Do not recover on success rate alone while latency is still over the
+        # demotion threshold, otherwise a TTFT-demoted account would flap.
+        success_ok = False
+    if success_ok:
+        reasons.append(
+            f"近24h成功率 {success_rate:.4f}（success_rate={success_rate:.4f}，"
+            f"samples={samples}，阈值 {thresholds['recover_success_rate']}）"
+        )
+    probe_streak = int(metrics["probe_streak"])
+    if probe_streak >= int(thresholds["probe_success_streak"]):
+        reasons.append(
+            f"最近连续探测成功 {probe_streak} 次"
+            f"（probe_success_streak={probe_streak}，"
+            f"阈值 {thresholds['probe_success_streak']}）"
+        )
+    if reasons:
+        empty.update(action="recover", reasons=reasons)
+    return empty
+
+
+def evaluate_account(
+    conn: sqlite3.Connection,
+    aid: int,
+    thresholds: Mapping[str, Any] | None = None,
+    now: object = None,
+) -> dict[str, Any]:
+    """Return ``{action, reasons, metrics}`` for one hosted account."""
+    normalized = normalize_thresholds(thresholds)
+    now_dt = _normalize_now(now)
+    try:
+        aid_int = int(aid)
+    except (TypeError, ValueError):
+        return {"action": "none", "reasons": [], "metrics": _empty_metrics()}
+    row = _account_row(conn, aid_int)
+    if row is None:
+        return {"action": "none", "reasons": [], "metrics": _empty_metrics()}
+    detail = _evaluate_detail(
+        conn, aid_int, row, thresholds=normalized, now_dt=now_dt
+    )
+    return {
+        "action": detail["action"],
+        "reasons": list(detail["reasons"]),
+        "metrics": detail["metrics"],
+    }
+
+
+def review_flags(
+    conn: sqlite3.Connection,
+    aids,
+    thresholds: Mapping[str, Any] | None = None,
+    now: object = None,
+) -> dict[int, dict[str, Any]]:
+    """Best-effort read-only review flags for overview/admin display."""
+    try:
+        aid_list = list(dict.fromkeys(int(aid) for aid in (aids or [])))
+    except (TypeError, ValueError):
+        return {}
+    if not aid_list or not _table_exists(conn, "hosting_accounts"):
+        return {}
+    normalized = normalize_thresholds(thresholds)
+    now_dt = _normalize_now(now)
+    try:
+        quality_map = _quality.quality_scores(conn, aid_list, now=now_dt)
+    except Exception:
+        quality_map = {}
+    result: dict[int, dict[str, Any]] = {}
+    for aid in aid_list:
+        row = _account_row(conn, aid)
+        if row is None:
+            continue
+        try:
+            detail = _evaluate_detail(
+                conn,
+                aid,
+                row,
+                thresholds=normalized,
+                now_dt=now_dt,
+                quality_payload=quality_map.get(aid),
+            )
+        except Exception as exc:
+            log.warning("托管复审标记评估跳过 aid=%s: %s", aid, type(exc).__name__)
+            continue
+        if detail["action"] == "flag_review":
+            result[aid] = {
+                "flagged": True,
+                "codes": [item[0] for item in detail["signals"]],
+                "reasons": list(detail["reasons"]),
+                "metrics": detail["metrics"],
+            }
+    return result
+
+
+def _admin_recipients(conn: sqlite3.Connection) -> list[int]:
+    if not _table_exists(conn, "users"):
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT id FROM users WHERE role = 'superadmin' AND enabled = 1 ORDER BY id"
+        ).fetchall()
+    except sqlite3.Error:
+        try:
+            rows = conn.execute(
+                "SELECT id FROM users WHERE role = 'superadmin' ORDER BY id"
+            ).fetchall()
+        except sqlite3.Error:
+            return []
+    result = []
+    for row in rows:
+        if not row or row[0] is None:
+            continue
+        try:
+            result.append(int(row[0]))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _notify(
+    conn: sqlite3.Connection,
+    recipient: object,
+    title: str,
+    body: str,
+    now_dt: datetime,
+) -> bool:
+    if recipient is None:
+        return False
+    if not _table_exists(conn, "notices"):
+        return False
+    try:
+        recipient_id = int(recipient)
+    except (TypeError, ValueError):
+        return False
+    created = int(now_dt.timestamp())
+    try:
+        conn.execute(
+            "INSERT INTO notices(recipient, kind, title, body, created) "
+            "VALUES (?, 'hosting', ?, ?, ?)",
+            (recipient_id, title, body, created),
+        )
+        return True
+    except sqlite3.Error:
+        try:
+            conn.execute(
+                "INSERT INTO notices(recipient, kind, title, body) "
+                "VALUES (?, 'hosting', ?, ?)",
+                (recipient_id, title, body),
+            )
+            return True
+        except sqlite3.Error:
+            return False
+
+
+def _notice_exists_recent(
+    conn: sqlite3.Connection, recipient: int, title: str, cutoff_epoch: float
+) -> bool:
+    if not _table_exists(conn, "notices"):
+        return False
+    try:
+        row = conn.execute(
+            """SELECT 1 FROM notices
+                WHERE recipient = ? AND kind = 'hosting' AND title = ?
+                  AND created IS NOT NULL AND created > ?
+                LIMIT 1""",
+            (recipient, title, cutoff_epoch),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def _notify_review(
+    conn: sqlite3.Connection,
+    aid: int,
+    detail: dict[str, Any],
+    now_dt: datetime,
+) -> None:
+    recipients = _admin_recipients(conn)
+    if not recipients:
+        return
+    cutoff = now_dt.timestamp() - _REVIEW_WINDOW_SECONDS
+    for _code, label, text in detail["signals"]:
+        title = f"托管账号复审提醒：{label}（#{aid}）"
+        body = (
+            f"托管账号 #{aid} 触发复审标记（{label}）：{text}。"
+            "请前往账户管理复核。"
+        )
+        for recipient in recipients:
+            if _notice_exists_recent(conn, recipient, title, cutoff):
+                continue
+            _notify(conn, recipient, title, body, now_dt)
+
+
+def _notify_owner(
+    conn: sqlite3.Connection,
+    aid: int,
+    owner: object,
+    action: str,
+    reason_text: str,
+    now_dt: datetime,
+) -> None:
+    if action == "degrade":
+        title = f"托管账号 #{aid} 已自动降权（探测恢复中）"
+        body = (
+            f"您的托管账号 #{aid} 已自动降权，原因：{reason_text}。"
+            "系统将持续探测，恢复后自动重新启用。"
+        )
+    else:
+        title = f"托管账号 #{aid} 已恢复启用"
+        body = f"您的托管账号 #{aid} 已自动恢复为启用状态，原因：{reason_text}。"
+    _notify(conn, owner, title, body, now_dt)
+
+
+def evaluate_all(
+    conn: sqlite3.Connection,
+    thresholds: Mapping[str, Any] | None = None,
+    now: object = None,
+) -> list[dict[str, Any]]:
+    """Evaluate active/degraded accounts, applying transitions and notices.
+
+    Returns a list of change entries for degrade/recover/flag_review actions.
+    The caller owns the transaction.
+    """
+    normalized = normalize_thresholds(thresholds)
+    now_dt = _normalize_now(now)
+    if not _table_exists(conn, "hosting_accounts"):
+        return []
+    try:
+        rows = conn.execute(
+            """SELECT aid, owner, state FROM hosting_accounts
+                WHERE state IN ('active', 'degraded')
+                ORDER BY aid ASC"""
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    if not rows:
+        return []
+
+    aids: list[int] = []
+    accounts: dict[int, Any] = {}
+    for row in rows:
+        try:
+            aid = int(_row_value(row, 0))
+        except (TypeError, ValueError):
+            continue
+        aids.append(aid)
+        accounts[aid] = row
+    try:
+        quality_map = _quality.quality_scores(conn, aids, now=now_dt)
+    except Exception:
+        quality_map = {}
+
+    can_transition = _table_exists(conn, "hosting_transitions")
+    changes: list[dict[str, Any]] = []
+    for aid in aids:
+        row = accounts[aid]
+        state = _row_value(row, 2)
+        owner = _row_value(row, 1)
+        try:
+            detail = _evaluate_detail(
+                conn,
+                aid,
+                row,
+                thresholds=normalized,
+                now_dt=now_dt,
+                quality_payload=quality_map.get(aid),
+            )
+        except Exception as exc:
+            log.warning("托管账号评估跳过 aid=%s: %s", aid, type(exc).__name__)
+            continue
+        action = detail["action"]
+        if action == "none":
+            continue
+
+        if action == "flag_review":
+            _notify_review(conn, aid, detail, now_dt)
+            changes.append(
+                {
+                    "aid": aid,
+                    "action": "flag_review",
+                    "reasons": list(detail["reasons"]),
+                    "metrics": detail["metrics"],
+                    "from_state": state,
+                    "to_state": state,
+                }
+            )
+            continue
+
+        if action not in ("degrade", "recover"):
+            continue
+        if not can_transition:
+            log.warning("托管状态迁移表缺失，跳过自动迁移 aid=%s", aid)
+            continue
+        to_state = "degraded" if action == "degrade" else "active"
+        reason_text = "；".join(detail["reasons"])
+        full_reason = (
+            ("自动降权（探测恢复中）：" if action == "degrade" else "自动恢复：")
+            + reason_text
+        )
+        try:
+            _state.transition(
+                conn, aid, to_state, "system", "system", full_reason
+            )
+        except Exception as exc:
+            log.warning(
+                "托管账号自动迁移跳过 aid=%s -> %s: %s",
+                aid,
+                to_state,
+                type(exc).__name__,
+            )
+            continue
+        _notify_owner(conn, aid, owner, action, full_reason, now_dt)
+        changes.append(
+            {
+                "aid": aid,
+                "action": action,
+                "reasons": list(detail["reasons"]),
+                "metrics": detail["metrics"],
+                "from_state": state,
+                "to_state": to_state,
+            }
+        )
+    return changes

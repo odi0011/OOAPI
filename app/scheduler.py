@@ -10,14 +10,17 @@ from typing import Any
 
 from . import db, service
 from .db import TZ
+from .hosting import degraded as hosting_degraded
 from .hosting import ledger as hosting_ledger
 
 log = logging.getLogger("signin_panel.scheduler")
 
+DEGRADED_EVAL_INTERVAL = 600.0
 _stop_event = threading.Event()
 _thread: threading.Thread | None = None
 _last_cleanup = 0.0
 _last_minute: datetime | None = None
+_last_degraded_eval = 0.0
 _loop_lock = threading.Lock()
 
 
@@ -155,6 +158,34 @@ def _mature_pending(now: datetime | None = None) -> int:
     return matured
 
 
+def _run_degraded_evaluation(now: datetime | None = None) -> list[dict[str, Any]]:
+    """Run hosting degraded evaluation in an independent immediate transaction."""
+    try:
+        with db.db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            changes = hosting_degraded.evaluate_all(
+                conn, now=now or db.now_cn()
+            )
+    except Exception as exc:
+        log.warning("托管自动降权评估失败: %s", type(exc).__name__)
+        return []
+    if changes:
+        log.info("托管自动降权评估变更 %d 项", len(changes))
+    return changes
+
+
+def _evaluate_degraded_throttled(
+    now: datetime | None = None, *, now_ts: float | None = None
+) -> list[dict[str, Any]]:
+    """Evaluate degraded accounts at most once per interval (default 10 min)."""
+    global _last_degraded_eval
+    current = time.time() if now_ts is None else float(now_ts)
+    if _last_degraded_eval and current - _last_degraded_eval < DEGRADED_EVAL_INTERVAL:
+        return []
+    _last_degraded_eval = current
+    return _run_degraded_evaluation(now)
+
+
 def tick(now: datetime | None = None) -> None:
     """Run due slots for the current minute plus recently missed minutes.
 
@@ -165,6 +196,7 @@ def tick(now: datetime | None = None) -> None:
     global _last_cleanup, _last_minute
     now = now or db.now_cn()
     _mature_pending(now)
+    _evaluate_degraded_throttled(now)
     current = now.replace(second=0, microsecond=0)
     minutes = [current]
     if _last_minute is not None and current > _last_minute:

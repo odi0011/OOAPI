@@ -887,6 +887,58 @@ def _attach_quality(c, accounts):
         a["quality"] = q
 
 
+def _attach_review_flags(c, accounts):
+    """Attach best-effort review flags and degraded reasons to overview rows."""
+    if not accounts:
+        return
+    row_map = {a.get("aid"): a for a in accounts}
+    for a in accounts:
+        a["review_flag"] = False
+        a["review_reasons"] = []
+        a["degraded_reason"] = None
+
+    try:
+        if _has_hosting_accounts(c):
+            aids = [a["aid"] for a in accounts]
+            placeholders = ",".join("?" for _ in aids)
+            rows = c.execute(
+                f"""SELECT aid, reason FROM hosting_transitions
+                     WHERE aid IN ({placeholders}) AND to_state = 'degraded'
+                     ORDER BY id DESC""",
+                aids,
+            ).fetchall()
+            for aid, reason in rows:
+                row = row_map.get(aid)
+                if (
+                    row is not None
+                    and row.get("state") == "degraded"
+                    and row.get("degraded_reason") is None
+                ):
+                    row["degraded_reason"] = reason
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "hosting overview degraded reason query skipped: %s", exc
+        )
+
+    try:
+        from .hosting import degraded as hosting_degraded
+        flags = hosting_degraded.review_flags(c, [a["aid"] for a in accounts])
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "hosting overview review flags skipped: %s", exc
+        )
+        flags = {}
+    if not isinstance(flags, dict):
+        flags = {}
+    for a in accounts:
+        info = flags.get(a.get("aid"))
+        if not isinstance(info, dict):
+            continue
+        a["review_flag"] = True
+        a["review_reasons"] = list(info.get("reasons") or [])
+        a["review_detail"] = info
+
+
 def _group_apps_map(c):
     icons = {}
     for name, app_id in c.execute("""SELECT g.name, a.app
@@ -1011,6 +1063,7 @@ def overview(
                 visible[aid]["groups"].append(name if enabled else name+"（停用）")
         _apply_account_states(c, accounts)
         _attach_quality(c, accounts)
+        _attach_review_flags(c, accounts)
         badges={}
         for gid,name,visibility,factor,app_id in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
                 FROM account_groups g JOIN account_group_members m ON m.group_id=g.id

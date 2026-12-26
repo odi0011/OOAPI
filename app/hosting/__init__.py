@@ -14,6 +14,13 @@ from .budget import (
     reserve,
     settle,
 )
+from .degraded import (
+    DEFAULT_THRESHOLDS,
+    evaluate_account,
+    evaluate_all,
+    normalize_thresholds,
+    review_flags,
+)
 from .ledger import (
     HostingLedgerError,
     HostingLedgerNotFound,
@@ -42,6 +49,7 @@ from .state import (
 )
 
 __all__ = [
+    "DEFAULT_THRESHOLDS",
     "HOLD_TTL_SECONDS",
     "HostingBudgetError",
     "HostingLedgerError",
@@ -53,12 +61,15 @@ __all__ = [
     "daily_usage",
     "effective_daily_budget",
     "ensure_schema",
+    "evaluate_account",
+    "evaluate_all",
     "expire_holds",
     "list_detailed_entries",
     "list_entries",
     "mature_pending",
     "migrate_legacy",
     "neutral_quality",
+    "normalize_thresholds",
     "owner_daily",
     "owner_earnings",
     "owner_summary",
@@ -70,6 +81,7 @@ __all__ = [
     "record_earn",
     "refund_earn",
     "release",
+    "review_flags",
     "settlement_available_at",
     "remaining_budget",
     "reserve",
