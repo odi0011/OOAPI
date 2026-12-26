@@ -96,7 +96,11 @@ class ConsoleTest(unittest.TestCase):
         report=sh.overview(user=owner)
         self.assertEqual(report["total"],.95)
         self.assertEqual(report["logs"][0]["commission"],.05)
-        self.assertEqual(len(report["accounts"]),1)
+        self.assertEqual(len(report["accounts"]),2)
+        withdrawn=next(x for x in report["accounts"] if x["aid"]==a)
+        self.assertEqual(withdrawn["paused"],1)
+        self.assertEqual(withdrawn["percent"],0)
+        self.assertIsNone(withdrawn["pending_by"])
         self.assertFalse(sh.below_limit({"percent":40,"total":100},{"balance":60}))
 
     def test_hosting_access_and_limits(self):

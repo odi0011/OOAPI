@@ -85,8 +85,20 @@ class HostingSubmission(unittest.TestCase):
     def test_abandon_and_retry(self):
         aid=self.create()
         self.assertEqual(self.client.post("/api/hosting/action",json=dict(action="withdraw",ids=[aid])).status_code,200)
-        self.assertFalse(sharing.overview(user=self.owner)["accounts"])
-        self.assertGreater(self.create(),aid)
+        accounts=sharing.overview(user=self.owner)["accounts"]
+        self.assertEqual([a["aid"] for a in accounts],[aid])
+        self.assertEqual(accounts[0]["draft"],0)
+        self.assertIsNone(accounts[0]["pending_by"])
+        self.assertEqual(accounts[0]["paused"],1)
+        self.assertEqual(accounts[0]["percent"],0)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM hosting_drafts WHERE aid=?",(aid,)).fetchone()[0],0)
+        # Withdraw keeps the account and its shared ownership, so the retained
+        # account still occupies this owner's hosting limit of 1.
+        with patch.object(main.providers,"parse_credential",return_value=({"token":"demo-token-2"},{"uid":"demo-2"})):
+            res=self.client.post("/api/accounts",json=dict(app="workbuddy",name="example-2",credential="test-credential-2"),
+                                 headers={"x-hosting-consent":"1","x-hosting-group":"1","x-hosting-percent":"85","x-hosting-total":"1500"})
+            self.assertEqual(res.status_code,409,res.text)
 
     def test_subscription_and_missing_balance(self):
         aid=self.create()
