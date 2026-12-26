@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import unittest
 from datetime import datetime
@@ -55,6 +56,26 @@ class HostingBudgetTests(unittest.TestCase):
             (aid, owner, state, kind, value, concurrency, self_use, images),
         )
         return aid
+
+    def _set_account_app(self, aid, app="workbuddy"):
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, app TEXT)"
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO accounts(id, app) VALUES (?, ?)", (aid, app)
+        )
+
+    def _set_policy(self, payload):
+        self.conn.execute(
+            """CREATE TABLE IF NOT EXISTS hosting_policy(
+                   id INTEGER PRIMARY KEY, value TEXT NOT NULL
+               )"""
+        )
+        value = payload if isinstance(payload, str) else json.dumps(payload)
+        self.conn.execute(
+            "INSERT OR REPLACE INTO hosting_policy(id, value) VALUES (1, ?)",
+            (value,),
+        )
 
     def _add_snapshot(self, aid, captured_at, amount, kind="balance"):
         self.conn.execute(
@@ -143,6 +164,77 @@ class HostingBudgetTests(unittest.TestCase):
             reserve(self.conn, f"bad-{index}", bad_value, 1, now=NOW)
         with self.assertRaises(HostingBudgetError):
             reserve(self.conn, "bad-3", bad_value, 1, now=NOW)
+
+    def test_policy_max_concurrency_caps_reserve_below_account_limit(self):
+        aid = self._add_account(1, value=1000, concurrency=5)
+        self._set_account_app(aid, "workbuddy")
+        self._set_policy({"apps_policy": {"workbuddy": {"max_concurrency": 2}}})
+
+        reserve(self.conn, "policy-1", aid, 1, now=NOW)
+        reserve(self.conn, "policy-2", aid, 1, now=NOW)
+        with self.assertRaises(HostingBudgetError) as ctx:
+            reserve(self.conn, "policy-3", aid, 1, now=NOW)
+        self.assertIn("并发已达上限", str(ctx.exception))
+        self.assertEqual(self._hold_count(aid), 2)
+
+    def test_policy_max_concurrency_does_not_exceed_account_limit(self):
+        aid = self._add_account(1, value=1000, concurrency=1)
+        self._set_account_app(aid, "workbuddy")
+        self._set_policy({"apps_policy": {"workbuddy": {"max_concurrency": 4}}})
+
+        reserve(self.conn, "account-1", aid, 1, now=NOW)
+        with self.assertRaises(HostingBudgetError) as ctx:
+            reserve(self.conn, "account-2", aid, 1, now=NOW)
+        self.assertIn("并发已达上限", str(ctx.exception))
+        self.assertEqual(self._hold_count(aid), 1)
+
+    def test_missing_policy_or_accounts_table_falls_back_to_account_limit(self):
+        aid = self._add_account(1, value=1000, concurrency=2)
+        self._set_account_app(aid, "workbuddy")
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosting_policy'"
+            ).fetchone()
+        )
+        reserve(self.conn, "no-policy-1", aid, 1, now=NOW)
+        reserve(self.conn, "no-policy-2", aid, 1, now=NOW)
+        with self.assertRaises(HostingBudgetError):
+            reserve(self.conn, "no-policy-3", aid, 1, now=NOW)
+        self.assertEqual(self._hold_count(aid), 2)
+
+        # Restrictive policy exists, but a legacy database has no accounts table.
+        self.conn.execute("DROP TABLE accounts")
+        self._set_policy({"apps_policy": {"workbuddy": {"max_concurrency": 1}}})
+        legacy = self._add_account(2, value=1000, concurrency=2)
+        reserve(self.conn, "legacy-1", legacy, 1, now=NOW)
+        reserve(self.conn, "legacy-2", legacy, 1, now=NOW)
+        with self.assertRaises(HostingBudgetError):
+            reserve(self.conn, "legacy-3", legacy, 1, now=NOW)
+        self.assertEqual(self._hold_count(legacy), 2)
+
+        # An account row without an app cannot match an app policy either.
+        self._set_account_app(3, None)
+        no_app = self._add_account(3, value=1000, concurrency=2)
+        reserve(self.conn, "no-app-1", no_app, 1, now=NOW)
+        reserve(self.conn, "no-app-2", no_app, 1, now=NOW)
+        with self.assertRaises(HostingBudgetError):
+            reserve(self.conn, "no-app-3", no_app, 1, now=NOW)
+        self.assertEqual(self._hold_count(no_app), 2)
+
+    def test_invalid_policy_max_concurrency_is_ignored(self):
+        invalid_values = (0, 11, 2.5, "1", True, None)
+        for index, invalid in enumerate(invalid_values, 10):
+            with self.subTest(max_concurrency=invalid):
+                aid = self._add_account(index, value=1000, concurrency=2)
+                self._set_account_app(aid, "workbuddy")
+                self._set_policy(
+                    {"apps_policy": {"workbuddy": {"max_concurrency": invalid}}}
+                )
+                reserve(self.conn, f"invalid-{index}-1", aid, 1, now=NOW)
+                reserve(self.conn, f"invalid-{index}-2", aid, 1, now=NOW)
+                with self.assertRaises(HostingBudgetError):
+                    reserve(self.conn, f"invalid-{index}-3", aid, 1, now=NOW)
+                self.assertEqual(self._hold_count(aid), 2)
 
     def test_hold_expiry_releases_budget_and_concurrency(self):
         aid = self._add_account(1, value=5, concurrency=1)

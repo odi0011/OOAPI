@@ -8,6 +8,7 @@ the boundaries. Days and audit timestamps use Asia/Shanghai time.
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import time
@@ -134,6 +135,59 @@ def _image_limit(value: object) -> int:
     return max(0, int(number))
 
 
+def _policy(conn: sqlite3.Connection) -> dict:
+    from .policy import normalize_policy
+
+    try:
+        row = conn.execute(
+            "SELECT value FROM hosting_policy WHERE id = 1"
+        ).fetchone()
+    except sqlite3.Error:
+        row = None
+    saved = {}
+    if row is not None:
+        value = row[0]
+        try:
+            parsed = (
+                json.loads(value)
+                if isinstance(value, (str, bytes, bytearray))
+                else value
+            )
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            saved = parsed
+    return normalize_policy(saved)
+
+
+def _account_app(conn: sqlite3.Connection, aid: int) -> str | None:
+    try:
+        row = conn.execute(
+            "SELECT app FROM accounts WHERE id = ?", (aid,)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    app = row[0]
+    return app if isinstance(app, str) and app else None
+
+
+def _effective_max_concurrency(conn: sqlite3.Connection, aid: int) -> int | None:
+    from .policy import app_policy
+
+    try:
+        app = _account_app(conn, aid)
+        if not app:
+            return None
+        value = app_policy(_policy(conn), app).get("max_concurrency")
+    except Exception:
+        return None
+    if type(value) is not int or not 1 <= value <= 10:
+        return None
+    return value
+
+
 def _get_account(conn: sqlite3.Connection, aid: int):
     row = conn.execute(
         """SELECT owner, state, daily_budget_kind, daily_budget_value,
@@ -244,6 +298,9 @@ def reserve(
         raise HostingBudgetError("托管账号未开启自用")
 
     concurrency_limit = _concurrency_limit(concurrency_raw)
+    policy_limit = _effective_max_concurrency(conn, aid)
+    if policy_limit is not None:
+        concurrency_limit = min(concurrency_limit, policy_limit)
     in_flight_row = conn.execute(
         """SELECT COUNT(*), COALESCE(SUM(amount_od), 0),
                   COALESCE(SUM(est_tokens), 0), COALESCE(SUM(est_images), 0)
