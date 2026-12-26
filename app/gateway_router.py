@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import random
 import threading
 import time
@@ -359,7 +360,15 @@ class HealthTracker:
 
     def weighted_first(self, group_id: int, members: list[dict[str, Any]]) -> int:
         """Smooth weighted round-robin without duplicating failover candidates."""
-        weights = {m["account_id"]: max(1, int(m["weight"])) for m in members}
+        weights = {}
+        for member in members:
+            try:
+                weight = float(member.get("weight", 1))
+            except (TypeError, ValueError):
+                weight = 1.0
+            if not math.isfinite(weight) or weight <= 0:
+                weight = 0.0001
+            weights[member["account_id"]] = weight
         with self._lock:
             prev = self._rr_cursor.get(group_id, {})
             scores = {aid: prev.get(aid, 0) + w for aid, w in weights.items()}
@@ -403,6 +412,42 @@ class HealthTracker:
 health_tracker = HealthTracker(persistent=True)
 
 
+def _hosting_quality_factor(member: dict[str, Any]) -> float:
+    """Return the routing weight multiplier for a hosted account's quality.
+
+    Missing quality (platform/legacy accounts) stays exactly 1.0 so their
+    relative routing semantics are unchanged.  Hosted accounts use
+    0.5 + score/100 (0.5..1.5); degraded accounts drop one extra tier (*0.3)
+    but are still routed.
+    """
+    raw = member.get("_quality_score")
+    quality = member.get("_quality")
+    if raw is None and isinstance(quality, dict):
+        raw = quality.get("score")
+    if raw is None:
+        return 1.0
+    try:
+        score = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(score):
+        return 1.0
+    score = max(0.0, min(100.0, score))
+    factor = 0.5 + score / 100.0
+    degraded = (
+        member.get("state") == "degraded"
+        or member.get("_hosting_state") == "degraded"
+        or member.get("degraded") is True
+    )
+    if isinstance(quality, dict) and (
+        quality.get("state") == "degraded" or quality.get("degraded")
+    ):
+        degraded = True
+    if degraded:
+        factor *= 0.3
+    return factor
+
+
 def select_candidates(
     group_id: int,
     *,
@@ -429,6 +474,15 @@ def select_candidates(
     from . import sharing
     enabled = sharing.candidates([m for m in group['members'] if m['enabled']],caller)
     members = [dict(m) for m in enabled if not m.get("_paused")]
+    for member in members:
+        quality_factor = _hosting_quality_factor(member)
+        if quality_factor != 1.0:
+            try:
+                base_weight = float(member.get("weight", 1))
+            except (TypeError, ValueError):
+                base_weight = 1.0
+            member["weight"] = base_weight * quality_factor
+            member["_quality_factor"] = quality_factor
     if enabled and not members:
         raise GatewayError("分组账户连续四次对话测试失败，对话调度已暂停，等待对话测试成功",
                            status_code=503, code="account_suspended")

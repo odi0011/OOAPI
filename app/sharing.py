@@ -464,16 +464,41 @@ def candidates(members,uid,image=False):
         legacy = {h["aid"]: h for h in c.execute(
             BASE+" WHERE h.aid IN ("+",".join("?" for _ in aids)+")", aids)}
         keep = set()
+        new_keep = set()
         for aid in set(aids):
             account = _new_account(c, aid)
             if account is not None:
                 ok = _new_eligible(c, account, uid, image)
+                if ok:
+                    new_keep.add(aid)
             else:
                 h = legacy.get(aid)
                 ok = bool(h) and eligible(c, h, uid, image)
             if ok:
                 keep.add(aid)
-    return [m for m in members if m["account_id"] in keep]
+        from .hosting import quality as hosting_quality
+        quality_map = {}
+        if new_keep:
+            try:
+                quality_map = hosting_quality.quality_scores(c, list(new_keep))
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "hosting quality query skipped: %s", exc
+                )
+    result = []
+    for m in members:
+        aid = m["account_id"]
+        if aid not in keep:
+            continue
+        if aid in new_keep:
+            q = quality_map.get(aid) or hosting_quality.neutral_quality()
+            item = dict(m)
+            item["_quality_score"] = q["score"]
+            item["_quality"] = q
+            result.append(item)
+        else:
+            result.append(m)
+    return result
 
 
 def quota_info(values, app=None):
@@ -843,6 +868,25 @@ def _apply_account_states(c, accounts):
         a["state_label"] = _state_label(state, has_enabled_group)
 
 
+def _attach_quality(c, accounts):
+    """Attach best-effort quality payloads to overview account rows."""
+    if not accounts:
+        return
+    from .hosting import quality as hosting_quality
+    try:
+        scores = hosting_quality.quality_scores(c, [a["aid"] for a in accounts])
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "hosting overview quality query skipped: %s", exc
+        )
+        scores = {}
+    for a in accounts:
+        q = scores.get(a.get("aid"))
+        if not isinstance(q, dict):
+            q = hosting_quality.neutral_quality()
+        a["quality"] = q
+
+
 def _group_apps_map(c):
     icons = {}
     for name, app_id in c.execute("""SELECT g.name, a.app
@@ -966,6 +1010,7 @@ def overview(
             if aid in visible:
                 visible[aid]["groups"].append(name if enabled else name+"（停用）")
         _apply_account_states(c, accounts)
+        _attach_quality(c, accounts)
         badges={}
         for gid,name,visibility,factor,app_id in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
                 FROM account_groups g JOIN account_group_members m ON m.group_id=g.id
