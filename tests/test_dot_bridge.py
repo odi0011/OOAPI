@@ -76,9 +76,11 @@ class DotBase(unittest.TestCase):
 
     def create_account(self, *, dots=False, client=None, name="Dot fixture", api_key=KEY_A):
         if dots:
-            uid = "acct_" + str(time.time_ns())
+            nonce = str(time.time_ns())
+            uid = "acct_" + nonce
             account, _ = login._store_openai_subscription(
-                {"auth_mode":"chatgpt_oauth","access_token":"at_fixture_only","refresh_token":"rt_fixture_only",
+                {"auth_mode":"chatgpt_oauth","access_token":"at_fixture_only_" + nonce,
+                 "refresh_token":"rt_fixture_only_" + nonce,
                  "account_id":uid,"expires_at":int(time.time())+3600},
                 {"base_url":db.OPENAI_API_BASE,"official_auth_mode":"chatgpt_oauth","uid":uid},
                 session={"name":name,"dots_enabled":True})
@@ -547,7 +549,14 @@ class DotGatewayE2E(DotBase):
             "model": "dot", "messages": [{"role": "user", "content": "hi"}],
         })
         self.assertEqual(response.status_code, 503, response.text)
-        self.assertEqual(response.json()["error"]["code"], "dot_not_connected")
+        self.assertEqual(response.json()["error"]["code"], "service_unavailable")
+        self.assertEqual(response.json()["error"]["message"], "服务暂不可用，请稍后重试")
+        with self.assertRaises(dot_bridge.DotError) as error:
+            dot_bridge.submit_task(account["id"], [{"role": "user", "content": "hi"}])
+        self.assertEqual(error.exception.code, "dot_not_connected")
+        with db.db() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM dot_tasks WHERE account_id=?", (account["id"],)).fetchone()[0], 0)
         self.assertTrue(conn_info.startswith("odai_dot_"))
 
     def start_dot_worker(self, handler, needed=1):

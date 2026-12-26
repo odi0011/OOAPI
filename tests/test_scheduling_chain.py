@@ -315,14 +315,20 @@ class SessionSticky(unittest.TestCase):
 
     def test_weighted_rr_ignores_implicit_affinity_but_keeps_explicit_session(self):
         import asyncio
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name)
+        self.enterContext(patch.multiple(db, DATA_DIR=path, DB_PATH=path / 'panel.db'))
+        db.init_db()
+        aid = db.create_account('workbuddy', 'fixture', {}, {})
         req = api.proto.CanonicalRequest('openai', 'model', [], False)
-        members = [dict(account_id=2, app='workbuddy', enabled=True, model_routes={'model': 'm'})]
+        members = [dict(account_id=aid, app='workbuddy', enabled=True, model_routes={'model': 'm'})]
         group = dict(enabled=True, members=members)
-        for headers, expected_affinity in (({}, None), ({'session_id': 'abc'}, 2)):
+        for headers, expected_affinity in (({}, None), ({'session_id': 'abc'}, aid)):
             key = dict(user_id=1, id=2, group_id=3, group_strategy='weighted_rr')
             sid = api._session_key(headers, key, req)
             key['_session'] = sid
-            with patch.object(api, '_sessions', {sid: (time.monotonic() + 100, 2)}), patch.object(
+            with patch.object(api, '_sessions', {sid: (time.monotonic() + 100, aid)}), patch.object(
                     api.gateway_db, 'get_group', return_value=group), patch.object(
                     api.router, 'select_candidates', return_value=[]) as select:
                 asyncio.run(api._candidates(req, key))
