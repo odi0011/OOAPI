@@ -49,8 +49,12 @@ class ReviewFlow(unittest.TestCase):
                 submit(aid)
                 user['role']='superadmin'
                 self.assertEqual(client.post(f'/api/accounts/{aid}/reject').status_code,200)
-                self.assertIsNone(db.get_account(aid))
+                self.assertIsNotNone(db.get_account(aid))
+                self.assertFalse(db.get_account(aid)['pending'])
                 with db.db() as c:
+                    self.assertEqual(c.execute('SELECT percent FROM hosting WHERE aid=?',(aid,)).fetchone()[0],0)
+                    self.assertEqual(c.execute('SELECT reason FROM hosting_decisions WHERE aid=?',(aid,)).fetchone()[0],'已驳回')
+                    self.assertEqual(c.execute("SELECT count(*) FROM notices WHERE recipient=42 AND kind='hosting' AND title='托管申请已驳回'").fetchone()[0],1)
                     self.assertEqual([r[0] for r in c.execute('SELECT action FROM audit_logs ORDER BY id')],
                                      ['account.draft','account.submit','account.approve','account.draft','account.submit','account.reject'])
 

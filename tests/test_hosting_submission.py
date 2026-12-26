@@ -19,10 +19,10 @@ class HostingSubmission(unittest.TestCase):
         platform_db.ensure_tables()
         self.admin = dict(id=1, username="admin", role="superadmin")
         self.owner = dict(id=2, username="owner", role="viewer", permissions=["accounts:read"])
-        other = dict(self.owner, id=3, username="other")
+        self.other = dict(self.owner, id=3, username="other")
         self.user = self.owner
         with db.db() as c:
-            for u in (self.admin,self.owner,other):
+            for u in (self.admin,self.owner,self.other):
                 c.execute("INSERT INTO users(id,username,role,password_hash,created_at,updated_at) VALUES(:id,:username,:role,'','','')",u)
             c.execute("INSERT INTO account_groups(id,name,created_at,updated_at) VALUES(1,'test','','')")
         self.startPatch(patch.dict(main.app.dependency_overrides,{auth.get_current_user:lambda:self.user}))
@@ -111,7 +111,131 @@ class HostingSubmission(unittest.TestCase):
         self.assertEqual(self.client.post(quota+"?refresh=true").json()["quota"]["kind"],"subscription")
         self.assertEqual(self.client.post("/api/hosting/action",json=payload).status_code,200)
         self.assertTrue(db.review_account(aid,self.admin,False))
+        account=db.get_account(aid)
+        self.assertIsNotNone(account)
+        self.assertFalse(account["pending"])
+        with db.db() as c:
+            self.assertIsNone(c.execute("SELECT pending_by FROM accounts WHERE id=?",(aid,)).fetchone()[0])
+            self.assertEqual(c.execute("SELECT percent FROM hosting WHERE aid=?",(aid,)).fetchone()[0],0)
+            notice=c.execute("SELECT kind,title,body FROM notices WHERE recipient=? AND kind='hosting' ORDER BY id DESC LIMIT 1",(self.owner["id"],)).fetchone()
+            self.assertIsNotNone(notice)
+            self.assertEqual(notice["title"],"托管申请已驳回")
+            self.assertIn("workbuddy",notice["body"])
+            self.assertIn(f"#{aid}",notice["body"])
+            self.assertIn("已驳回",notice["body"])
+            decision=c.execute("SELECT reason FROM hosting_decisions WHERE aid=?",(aid,)).fetchone()
+            self.assertIsNotNone(decision)
+            self.assertEqual(decision["reason"],"已驳回")
+
+    def submitted(self):
+        aid=self.create()
+        self.assertEqual(self.client.post(f"/api/hosting/{aid}/quota").status_code,200)
+        res=self.client.post("/api/hosting/action",json=dict(ids=[aid],action="submit",fee=5,percent=25))
+        self.assertEqual(res.status_code,200,res.text)
+        return aid
+
+    def test_legacy_reject_with_reason_keeps_account_and_syncs_state(self):
+        aid=self.submitted()
+        with db.db() as c:
+            c.execute("INSERT INTO hosting_accounts(aid,owner,state) VALUES(?,?,?)",(aid,self.owner["id"],"pending"))
+        self.user=self.admin
+        res=self.client.post(f"/api/accounts/{aid}/reject",json={"reason":"  资料不完整  "})
+        self.assertEqual(res.status_code,200,res.text)
+        self.assertEqual(res.json(),{"ok":True})
+        account=db.get_account(aid)
+        self.assertIsNotNone(account)
+        self.assertFalse(account["pending"])
+        with db.db() as c:
+            self.assertIsNone(c.execute("SELECT pending_by FROM accounts WHERE id=?",(aid,)).fetchone()[0])
+            self.assertEqual(c.execute("SELECT percent FROM hosting WHERE aid=?",(aid,)).fetchone()[0],0)
+            decision=c.execute("SELECT uid,aid,app,name,reason FROM hosting_decisions WHERE aid=?",(aid,)).fetchone()
+            self.assertIsNotNone(decision)
+            self.assertEqual(decision["uid"],self.owner["id"])
+            self.assertEqual(decision["app"],"workbuddy")
+            self.assertEqual(decision["reason"],"资料不完整")
+            notice=c.execute("SELECT kind,title,body FROM notices WHERE recipient=? AND kind='hosting' ORDER BY id DESC LIMIT 1",(self.owner["id"],)).fetchone()
+            self.assertIsNotNone(notice)
+            self.assertEqual(notice["title"],"托管申请已驳回")
+            for part in ("workbuddy",f"#{aid}","资料不完整"):
+                self.assertIn(part,notice["body"])
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"rejected")
+            transition=c.execute("SELECT from_state,to_state,actor,reason FROM hosting_transitions WHERE aid=?",(aid,)).fetchone()
+            self.assertEqual(tuple(transition),("pending","rejected",str(self.admin["id"]),"资料不完整"))
+            self.assertEqual(c.execute("SELECT count(*) FROM audit_logs WHERE action='account.reject' AND target_id=?",(str(aid),)).fetchone()[0],1)
+
+    def test_legacy_reject_without_body_or_blank_uses_default_reason(self):
+        aid=self.submitted()
+        self.user=self.admin
+        res=self.client.post(f"/api/accounts/{aid}/reject")
+        self.assertEqual(res.status_code,200,res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT reason FROM hosting_decisions WHERE aid=?",(aid,)).fetchone()[0],"已驳回")
+            notice=c.execute("SELECT body FROM notices WHERE recipient=? AND kind='hosting' ORDER BY id DESC LIMIT 1",(self.owner["id"],)).fetchone()
+            self.assertIsNotNone(notice)
+            self.assertIn("已驳回",notice["body"])
+        # Blank reason also falls back to the default instead of 422.
+        blank=db.create_account("workbuddy","blank-reason",{},{"uid":"blank"},applicant=self.other)
+        with db.db() as c:
+            c.execute("DELETE FROM hosting_drafts WHERE aid=?",(blank,))
+        res=self.client.post(f"/api/accounts/{blank}/reject",json={"reason":"   "})
+        self.assertEqual(res.status_code,200,res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT reason FROM hosting_decisions WHERE aid=?",(blank,)).fetchone()[0],"已驳回")
+
+    def test_legacy_reject_truncates_long_reason(self):
+        aid=self.submitted()
+        self.user=self.admin
+        res=self.client.post(f"/api/accounts/{aid}/reject",json={"reason":"x"*600})
+        self.assertEqual(res.status_code,200,res.text)
+        with db.db() as c:
+            reason=c.execute("SELECT reason FROM hosting_decisions WHERE aid=?",(aid,)).fetchone()[0]
+            self.assertEqual(reason,"x"*500)
+            notice=c.execute("SELECT body FROM notices WHERE recipient=? AND kind='hosting' ORDER BY id DESC LIMIT 1",(self.owner["id"],)).fetchone()
+            self.assertIn("x"*500,notice["body"])
+
+    def test_legacy_reject_permissions_and_already_processed(self):
+        aid=self.submitted()
+        self.user=self.owner
+        self.assertEqual(self.client.post(f"/api/accounts/{aid}/reject",json={"reason":"不行"}).status_code,403)
+        self.assertTrue(db.get_account(aid)["pending"])
+        self.user=self.admin
+        self.assertEqual(self.client.post(f"/api/accounts/{aid}/reject",json={"reason":"不行"}).status_code,200)
+        self.assertEqual(self.client.post(f"/api/accounts/{aid}/reject",json={"reason":"不行"}).status_code,409)
+        self.assertEqual(self.client.post(f"/api/accounts/{aid}/approve").status_code,409)
+
+    def test_delete_pending_account_superadmin_and_forbidden_for_others(self):
+        aid=self.create()
+        self.user=dict(self.owner,permissions=["accounts:read","accounts:delete"])
+        res=self.client.delete(f"/api/accounts/{aid}")
+        self.assertEqual(res.status_code,403)
+        self.assertTrue(db.get_account(aid)["pending"])
+        self.user=self.admin
+        res=self.client.delete(f"/api/accounts/{aid}")
+        self.assertEqual(res.status_code,200,res.text)
+        self.assertEqual(res.json(),{"ok":True})
         self.assertIsNone(db.get_account(aid))
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM hosting WHERE aid=?",(aid,)).fetchone()[0],0)
+            self.assertEqual(c.execute("SELECT count(*) FROM audit_logs WHERE action='account.delete' AND target_id=?",(str(aid),)).fetchone()[0],1)
+
+    def test_legacy_approve_auto_assigns_group_and_syncs_state(self):
+        seed=db.create_account("workbuddy","group-seed",{},{"uid":"group-seed"})
+        with db.db() as c:
+            c.execute("INSERT INTO account_group_members(group_id,account_id) VALUES(1,?)",(seed,))
+        aid=self.submitted()
+        with db.db() as c:
+            c.execute("INSERT INTO hosting_accounts(aid,owner,state) VALUES(?,?,?)",(aid,self.owner["id"],"pending"))
+        self.user=self.admin
+        res=self.client.post(f"/api/accounts/{aid}/approve")
+        self.assertEqual(res.status_code,200,res.text)
+        self.assertEqual(res.json(),{"ok":True})
+        self.assertFalse(db.get_account(aid)["pending"])
+        with db.db() as c:
+            groups=[r[0] for r in c.execute("SELECT group_id FROM account_group_members WHERE account_id=?",(aid,))]
+            self.assertEqual(groups,[1])
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"active")
+            transition=c.execute("SELECT from_state,to_state,actor,reason FROM hosting_transitions WHERE aid=?",(aid,)).fetchone()
+            self.assertEqual(tuple(transition),("pending","active",str(self.admin["id"]),None))
 
     def test_quota_units(self):
         h=dict(percent=25,total=20)

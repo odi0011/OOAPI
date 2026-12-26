@@ -150,6 +150,10 @@ class AccountPatch(BaseModel):
     totp_secret: str | None = None
 
 
+class AccountReject(BaseModel):
+    reason: str | None = None
+
+
 
 
 # Account forms accept secrets even when the request is invalid. Pydantic's
@@ -1237,10 +1241,15 @@ async def _submission_user(request: Request, user=Depends(auth.require_permissio
 
 
 @app.post("/api/accounts/{account_id}/reject")
-def reject_account(account_id: int, user=Depends(auth.get_current_user)):
+def reject_account(
+    account_id: int,
+    body: AccountReject | None = Body(default=None),
+    user=Depends(auth.get_current_user),
+):
     if user["role"] != "superadmin":
         raise HTTPException(403,"仅超管可审核")
-    if not db.review_account(account_id,user,False):
+    reason = ((body.reason if body is not None and body.reason is not None else "").strip()[:500]) or "已驳回"
+    if not db.review_account(account_id,user,False,reason):
         raise HTTPException(409,"申请已处理")
     chat.invalidate_models(account_id)
     with _balance_lock:
@@ -1688,7 +1697,7 @@ def _bind_relay_keys(account_id: int, body: RelayBindBody) -> dict[str, Any]:
     return _relay_updated(account_id)
 
 
-@app.delete("/api/accounts/{account_id}", dependencies=[Depends(_account_access)])
+@app.delete("/api/accounts/{account_id}")
 def api_delete_account(
     account_id: int,
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:delete")),
@@ -1696,9 +1705,9 @@ def api_delete_account(
     row = db.get_account(account_id)
     if row and row["pending"]:
         if _user["role"] != "superadmin":
-            raise HTTPException(403, "仅超管可驳回")
-        if not db.review_account(account_id,_user,False):
-            raise HTTPException(409,"申请已处理")
+            raise HTTPException(403, "仅超管可删除待审核申请")
+        if not db.delete_account(account_id, actor=_user, pending_only=True):
+            raise HTTPException(409, "申请已处理")
     elif not db.delete_account(account_id):
         raise HTTPException(status_code=404, detail="账户不存在")
     chat.invalidate_models(account_id)

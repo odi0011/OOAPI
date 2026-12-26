@@ -6,6 +6,7 @@ import base64
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -1517,14 +1518,14 @@ def review_log(conn, actor, action, aid, name, app, owner):
     from . import history
     frozen = history.audit(conn, actor["id"], "account", aid)
     frozen["target_name"] = name
-    label = {"draft":"暂存", "submit":"提交", "approve":"通过", "reject":"驳回"}.get(action,action)
+    label = {"draft":"暂存", "submit":"提交", "approve":"通过", "reject":"驳回", "delete":"删除"}.get(action,action)
     conn.execute("""INSERT INTO audit_logs(user_id,username,category,action,target_type,target_id,
         summary,details_json,ip,created_at,archive_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
         (actor["id"],actor["username"],"mutate","account."+action,"account",str(aid),
          f"{label}账户申请 · {app} · {name}",json.dumps({"app":app,"applicant_id":owner}),"",now_str(),json.dumps(frozen)))
 
 
-def review_account(aid, actor, approve):
+def review_account(aid, actor, approve, reason=None):
     if actor.get("role") != "superadmin":
         raise PermissionError
     with db() as conn:
@@ -1533,9 +1534,28 @@ def review_account(aid, actor, approve):
         if not row:
             return False
         from . import sharing
-        sharing.decision(conn,row,approve)
-        review_log(conn,actor,"approve" if approve else "reject",aid,row["name"],row["app"],row["pending_by"])
-        conn.execute("UPDATE accounts SET pending_by=NULL WHERE id=?" if approve else "DELETE FROM accounts WHERE id=?", (aid,))
+        if approve:
+            sharing.decision(conn,row,True)
+            review_log(conn,actor,"approve",aid,row["name"],row["app"],row["pending_by"])
+            conn.execute("UPDATE accounts SET pending_by=NULL WHERE id=?", (aid,))
+            try:
+                sharing._auto_assign_group(conn,aid,row["app"])
+            except sqlite3.OperationalError:
+                logging.getLogger(__name__).warning("托管自动分组失败：aid=%s",aid,exc_info=True)
+            sharing._safe_transition(conn,aid,"active",actor["id"],"admin",expected_from="pending")
+        else:
+            text = str(reason).strip()[:500] if reason is not None else ""
+            text = text or "已驳回"
+            sharing.decision(conn,row,False,text)
+            review_log(conn,actor,"reject",aid,row["name"],row["app"],row["pending_by"])
+            conn.execute("UPDATE accounts SET pending_by=NULL WHERE id=?", (aid,))
+            conn.execute("UPDATE hosting SET percent=0 WHERE aid=?", (aid,))
+            owner = conn.execute("SELECT owner FROM hosting WHERE aid=?", (aid,)).fetchone()
+            if owner and owner[0] is not None:
+                conn.execute("""INSERT INTO notices(recipient,kind,title,body)
+                    VALUES(?,?,?,?)""",(owner[0],"hosting","托管申请已驳回",
+                    f'{row["app"]} 账户 #{aid} 托管申请已被驳回，理由：{text}'))
+            sharing._safe_transition(conn,aid,"rejected",actor["id"],"admin",text,expected_from="pending")
         return True
 
 
@@ -1626,8 +1646,20 @@ def update_account(
             conn.execute("DELETE FROM model_variant_backoff WHERE account_id=? AND result IN ('AUTH_EXPIRED','NO_ENTITLEMENT','FORBIDDEN')", (account_id,))
 
 
-def delete_account(account_id: int) -> bool:
+def delete_account(account_id: int, *, actor: dict[str, Any] | None = None,
+                   pending_only: bool = False) -> bool:
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = None
+        if actor is not None or pending_only:
+            sql = "SELECT * FROM accounts WHERE id=?"
+            if pending_only:
+                sql += " AND pending_by IS NOT NULL"
+            row = conn.execute(sql, (account_id,)).fetchone()
+            if not row:
+                return False
+        if actor is not None and row is not None:
+            review_log(conn, actor, "delete", account_id, row["name"], row["app"], row["pending_by"])
         cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
         deleted = cur.rowcount > 0
     if deleted:
