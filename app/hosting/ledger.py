@@ -11,12 +11,15 @@ Callers own the transaction: this module never commits or rolls back.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sqlite3
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Final
 from zoneinfo import ZoneInfo
+
+log = logging.getLogger("signin_panel.hosting.ledger")
 
 _STEP: Final = Decimal("0.00000001")
 _TZ: Final = ZoneInfo("Asia/Shanghai")
@@ -269,9 +272,14 @@ def list_entries(
 
 
 def mature_pending(conn: sqlite3.Connection, now=None, *, ledger_id=None) -> int:
-    """Move due pending rows to available and credit owner balances once."""
+    """Move due pending rows to available and credit owner balances once.
+
+    Each row is validated before any write. A malformed row (missing owner,
+    unknown owner, invalid amount or settlement timestamp) is skipped and left
+    ``pending`` so it can never block or lose money for the rest of the batch.
+    """
     cutoff = _timestamp(now, "now")
-    query = """SELECT id, owner, income_od
+    query = """SELECT id, owner, income_od, available_at
              FROM hosting_ledger
             WHERE state='pending'
               AND available_at IS NOT NULL
@@ -291,23 +299,43 @@ def mature_pending(conn: sqlite3.Connection, now=None, *, ledger_id=None) -> int
     rows = conn.execute(query, args).fetchall()
     processed = 0
     for row in rows:
-        ledger_id, owner, income_raw = row[0], row[1], row[2]
-        income = _money(income_raw, "income_od", nonnegative=False)
-        if owner is None:
-            raise HostingLedgerError(f"账本行缺少收益账户：{ledger_id}")
-        if not conn.execute(
-            "SELECT 1 FROM users WHERE id=?", (owner,)
-        ).fetchone():
-            raise HostingLedgerError(f"收益账户不存在：{owner}")
+        ledger_id, owner, income_raw, available_raw = row[0], row[1], row[2], row[3]
+        try:
+            if not isinstance(available_raw, str):
+                raise HostingLedgerError("available_at 时间无效")
+            available_text = _timestamp(available_raw, "available_at")
+            if available_text > cutoff:
+                continue
+            income = _money(income_raw, "income_od", nonnegative=False)
+            if owner is None:
+                raise HostingLedgerError(f"账本行缺少收益账户：{ledger_id}")
+            if not conn.execute(
+                "SELECT 1 FROM users WHERE id=?", (owner,)
+            ).fetchone():
+                raise HostingLedgerError(f"收益账户不存在：{owner}")
+        except Exception as exc:
+            log.warning("跳过异常托管账本行 %s: %s", ledger_id, exc)
+            continue
         cursor = conn.execute(
             "UPDATE hosting_ledger SET state='available' WHERE id=? AND state='pending'",
             (ledger_id,),
         )
         if cursor.rowcount != 1:
             continue
-        conn.execute(
-            "UPDATE users SET balance_od=round(balance_od+?,8) WHERE id=?",
-            (income, owner),
-        )
+        try:
+            credited = conn.execute(
+                "UPDATE users SET balance_od=round(balance_od+?,8) WHERE id=?",
+                (income, owner),
+            )
+            if credited.rowcount != 1:
+                raise HostingLedgerError(f"收益账户不存在：{owner}")
+        except Exception as exc:
+            # Do not leave a row available without crediting its owner.
+            conn.execute(
+                "UPDATE hosting_ledger SET state='pending' WHERE id=? AND state='available'",
+                (ledger_id,),
+            )
+            log.warning("跳过异常托管账本行 %s: %s", ledger_id, exc)
+            continue
         processed += 1
     return processed

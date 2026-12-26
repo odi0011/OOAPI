@@ -10,6 +10,7 @@ from typing import Any
 
 from . import db, service
 from .db import TZ
+from .hosting import ledger as hosting_ledger
 
 log = logging.getLogger("signin_panel.scheduler")
 
@@ -140,6 +141,20 @@ def _run_slots(settings: dict[str, Any], now: datetime) -> None:
             service.run_accounts_async(pending, kind, trigger="schedule")
 
 
+def _mature_pending(now: datetime | None = None) -> int:
+    """Mature due hosting ledger rows in an independent immediate transaction."""
+    try:
+        with db.db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            matured = hosting_ledger.mature_pending(conn, now=now or db.now_cn())
+    except Exception as exc:
+        log.warning("托管收益到期入账失败: %s", type(exc).__name__)
+        return 0
+    if matured > 0:
+        log.info("托管收益到期入账 %d 笔", matured)
+    return matured
+
+
 def tick(now: datetime | None = None) -> None:
     """Run due slots for the current minute plus recently missed minutes.
 
@@ -149,6 +164,7 @@ def tick(now: datetime | None = None) -> None:
     """
     global _last_cleanup, _last_minute
     now = now or db.now_cn()
+    _mature_pending(now)
     current = now.replace(second=0, microsecond=0)
     minutes = [current]
     if _last_minute is not None and current > _last_minute:
@@ -185,6 +201,7 @@ def start_scheduler() -> None:
     global _thread
     if _thread is not None and _thread.is_alive():
         return
+    _mature_pending()
     _stop_event.clear()
     _thread = threading.Thread(target=_loop, name="signin-scheduler", daemon=True)
     _thread.start()
