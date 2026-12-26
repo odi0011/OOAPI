@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from . import auth, db, history
 
 router = APIRouter(prefix="/api/hosting")
-DEFAULT = dict(fee=5, limit=0, apps=[])
+DEFAULT = dict(fee=5, limit=0, apps=[], settlement_hours=24)
 STEP = Decimal("0.00000001")
 
 
@@ -99,6 +99,35 @@ def policy(c):
     row=c.execute("SELECT value FROM hosting_policy WHERE id=1").fetchone()
     saved=json.loads(row[0]) if row else {}
     return {k:saved.get(k,v) for k,v in DEFAULT.items()}
+
+
+def _settlement_hours(c):
+    """Read the settlement delay, defaulting legacy/invalid configs to 24h."""
+    try:
+        value = policy(c).get("settlement_hours", DEFAULT["settlement_hours"])
+    except sqlite3.OperationalError:
+        return DEFAULT["settlement_hours"]
+    if (type(value) not in (int, float) or not math.isfinite(value)
+            or not 0 <= value <= 720):
+        return DEFAULT["settlement_hours"]
+    return value
+
+
+def _settlement_available_at(now, hours):
+    from .hosting import ledger as hosting_ledger
+    return hosting_ledger.settlement_available_at(now, hours)
+
+
+def _owner_exists(c, owner):
+    if owner is None:
+        return False
+    try:
+        return c.execute("SELECT 1 FROM users WHERE id=?", (owner,)).fetchone() is not None
+    except sqlite3.OperationalError as exc:
+        # Minimal legacy test databases may not create the users table.
+        if "no such table" in str(exc).lower() and "users" in str(exc).lower():
+            return True
+        raise
 
 
 def validate(c, uid, app, *, existing=0):
@@ -570,17 +599,20 @@ def settle(c,rid,aid,uid,charge,snap,archive,now,tokens=0,images=0):
         return None
     if row["uid"]!=uid:
         raise ValueError("账户归属不一致")
+    owner=row["owner"]
+    if not _owner_exists(c, owner):
+        raise ValueError("收益账户不存在")
     amount=Decimal(str(charge))
     fee=(amount*Decimal(str(row["fee"]))/100).quantize(STEP,rounding=ROUND_HALF_UP)
     income=float(amount-fee)
-    if income:
-        if not c.execute("UPDATE users SET balance_od=round(balance_od+?,8) WHERE id=?",(income,row["owner"])).rowcount:
-            raise ValueError("收益账户不存在")
-    snap["sharing"]=dict(rate=row["fee"],fee=float(fee),income=income)
+    hours=_settlement_hours(c)
+    available_at=_settlement_available_at(now, hours)
+    snap["sharing"]=dict(rate=row["fee"],fee=float(fee),income=income,
+                         settlement_hours=hours,available_at=available_at)
     previous=snap.get("meter") or {}
     snap["meter"]=dict(mode="shared",known=True,basis="shared",
                        credits=previous.get("credits"),receipt=previous.get("receipt"))
-    return row["owner"],income,float(fee)
+    return owner,income,float(fee)
 
 
 def finish(c,rid,log_id,now,split,charge,archive):
@@ -596,16 +628,31 @@ def finish(c,rid,log_id,now,split,charge,archive):
     if row:
         from .hosting import ledger as hosting_ledger
         try:
-            hosting_ledger.record_earn(
+            existing=c.execute(
+                "SELECT id FROM hosting_ledger WHERE usage_log_id=? AND kind='earn'",
+                (log_id,),
+            ).fetchone()
+            if existing is not None:
+                return
+            owner=row[1]
+            if not _owner_exists(c, owner):
+                raise ValueError("收益账户不存在")
+            income=split[1]
+            if not income:
+                return
+            hours=_settlement_hours(c)
+            available_at=hosting_ledger.settlement_available_at(now, hours)
+            ledger_id=hosting_ledger.record_earn(
                 c,
                 aid=row[0],
-                owner=row[1],
+                owner=owner,
                 usage_log_id=log_id,
                 charge_od=charge,
                 fee_rate=row[2],
                 fee_od=split[2],
-                income_od=split[1],
-                state="available",
+                income_od=income,
+                state="pending",
+                available_at=available_at,
                 now=now,
                 detail={
                     "rid": rid,
@@ -613,6 +660,8 @@ def finish(c,rid,log_id,now,split,charge,archive):
                     "group_name": archive.get("group_name"),
                 },
             )
+            if hours == 0 and ledger_id is not None:
+                hosting_ledger.mature_pending(c, now=now, ledger_id=ledger_id)
         except sqlite3.OperationalError:
             # Legacy databases that have not run init lack hosting_ledger.
             pass
@@ -663,9 +712,11 @@ def save(body:dict,user=Depends(read)):
     admin(user)
     from . import providers
     cfg={k:body.get(k,v) for k,v in DEFAULT.items()}
+    hours=cfg["settlement_hours"]
     if (type(cfg["fee"]) not in (int,float) or not 0<=cfg["fee"]<=100 or type(cfg["limit"])!=int
         or cfg["limit"]<0 or not isinstance(cfg["apps"],list)
-        or any(type(x)!=str or x not in providers.APPS for x in cfg["apps"])):
+        or any(type(x)!=str or x not in providers.APPS for x in cfg["apps"])
+        or type(hours) not in (int,float) or not math.isfinite(hours) or not 0<=hours<=720):
         raise HTTPException(422,"托管设置无效")
     with db.db() as c:
         c.execute("INSERT OR REPLACE INTO hosting_policy VALUES(1,?)",(json.dumps(cfg),))

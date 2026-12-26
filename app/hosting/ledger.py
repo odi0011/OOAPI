@@ -1,9 +1,9 @@
-"""Immutable income ledger for hosted accounts (phase T5, phase-one subset).
+"""Immutable income ledger for hosted accounts (phase T5, phase-two settlement).
 
 The ledger records each settlement as an ``earn`` row with 8-decimal monetary
-values. Phase one still credits ``users.balance_od`` immediately in
-``sharing.settle`` and writes the row as ``state='available'``; pending rows
-and ``mature_pending`` are provided for phase two without being scheduled yet.
+values. ``sharing.finish`` writes new earnings as ``state='pending'`` with an
+``available_at`` settlement deadline; ``mature_pending`` moves due rows to
+``state='available'`` and credits ``users.balance_od`` exactly once.
 
 Callers own the transaction: this module never commits or rolls back.
 """
@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Final
 from zoneinfo import ZoneInfo
@@ -92,6 +92,21 @@ def _timestamp(value: object, field: str) -> str:
             raise HostingLedgerError(f"{field} 时间格式无效") from None
         return moment.strftime(_TIME_FORMAT)
     raise HostingLedgerError(f"{field} 时间无效")
+
+
+def settlement_available_at(now, settlement_hours) -> str:
+    """Return the Shanghai wall-clock time when a pending earning matures."""
+    hours = _decimal(settlement_hours, "settlement_hours")
+    if hours < 0:
+        raise HostingLedgerError("settlement_hours 不得为负")
+    base = datetime.strptime(_timestamp(now, "now"), _TIME_FORMAT).replace(tzinfo=_TZ)
+    try:
+        seconds = float(hours * Decimal(3600))
+        if not math.isfinite(seconds):
+            raise OverflowError
+        return (base + timedelta(seconds=seconds)).strftime(_TIME_FORMAT)
+    except (OverflowError, OSError, ValueError):
+        raise HostingLedgerError("settlement_hours 无效") from None
 
 
 def _normalize_usage_log_id(value: object) -> int | None:
@@ -253,19 +268,27 @@ def list_entries(
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
-def mature_pending(conn: sqlite3.Connection, now=None) -> int:
+def mature_pending(conn: sqlite3.Connection, now=None, *, ledger_id=None) -> int:
     """Move due pending rows to available and credit owner balances once."""
     cutoff = _timestamp(now, "now")
-    rows = conn.execute(
-        """SELECT id, owner, income_od
+    query = """SELECT id, owner, income_od
              FROM hosting_ledger
             WHERE state='pending'
               AND available_at IS NOT NULL
               AND available_at<>''
-              AND available_at<=?
-            ORDER BY id""",
-        (cutoff,),
-    ).fetchall()
+              AND available_at<=?"""
+    args: list[object] = [cutoff]
+    if ledger_id is not None:
+        if isinstance(ledger_id, bool):
+            raise HostingLedgerError("ledger_id 无效")
+        try:
+            target_id = int(ledger_id)
+        except (TypeError, ValueError):
+            raise HostingLedgerError("ledger_id 无效") from None
+        query += " AND id=?"
+        args.append(target_id)
+    query += " ORDER BY id"
+    rows = conn.execute(query, args).fetchall()
     processed = 0
     for row in rows:
         ledger_id, owner, income_raw = row[0], row[1], row[2]

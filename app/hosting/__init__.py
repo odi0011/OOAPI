@@ -20,6 +20,7 @@ from .ledger import (
     mature_pending,
     owner_summary,
     record_earn,
+    settlement_available_at,
 )
 from .migrate import migrate_legacy
 from .schema import ensure_schema
@@ -47,6 +48,7 @@ __all__ = [
     "owner_summary",
     "record_earn",
     "release",
+    "settlement_available_at",
     "remaining_budget",
     "reserve",
     "settle",

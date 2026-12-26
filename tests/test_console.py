@@ -136,6 +136,16 @@ class ConsoleTest(unittest.TestCase):
         self.assertFalse({"key_id","endpoint","client_ip","reasoning_effort","price_snapshot"} & data["logs"][0].keys())
         self.assertEqual(gateway_db.list_usage_logs(user_id=uid,is_superadmin=False)[0]["owner"]["username"],"owner-user")
         with db.db() as c:
+            # Self-use income is pending for the default 24h settlement window.
+            self.assertEqual(c.execute("SELECT balance_od FROM users WHERE id=?",(uid,)).fetchone()[0],1.0)
+            ledger = c.execute(
+                "SELECT income_od, state, available_at FROM hosting_ledger WHERE owner=?", (uid,)
+            ).fetchone()
+            self.assertIsNotNone(ledger)
+            self.assertEqual(ledger["state"], "pending")
+            self.assertAlmostEqual(ledger["income_od"], 0.95, places=8)
+            from app.hosting import mature_pending
+            self.assertEqual(mature_pending(c, now=ledger["available_at"]), 1)
             self.assertEqual(c.execute("SELECT balance_od FROM users WHERE id=?",(uid,)).fetchone()[0],1.95)
             c.execute("UPDATE users SET enabled=0 WHERE id=?",(uid,))
         self.assertFalse(sh.candidates([dict(account_id=aid)],self.uid))

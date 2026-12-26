@@ -6,7 +6,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -285,19 +285,42 @@ class SharingFinishLedgerTests(unittest.TestCase):
         self.conn = sqlite3.connect(":memory:")
         self.addCleanup(self.conn.close)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute(
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, balance_od REAL NOT NULL DEFAULT 0)"
+        )
+        self.conn.execute("INSERT INTO users(id, balance_od) VALUES(2, 1.0)")
+        self.conn.execute(
+            "CREATE TABLE hosting_policy(id INTEGER PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        self._set_policy()
+
+    def _set_policy(self, hours=None):
+        cfg = {"fee": 5, "limit": 0, "apps": []}
+        if hours is not None:
+            cfg["settlement_hours"] = hours
+        self.conn.execute(
+            "INSERT OR REPLACE INTO hosting_policy(id,value) VALUES(1,?)",
+            (json.dumps(cfg),),
+        )
 
     @staticmethod
-    def _request(conn, rid="req-fin-1", *, log_id=None):
+    def _request(conn, rid="req-fin-1", *, log_id=None, uid=3, owner=2):
         conn.execute(
             """INSERT INTO hosting_requests(
                    rid, aid, uid, owner, shared, fee, identity, expires,
                    log_id, created_at, charge, commission, income, detail
                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (rid, 5, 3, 2, 1, 10.0, "{}", 0, log_id, None, None, None, None, None),
+            (rid, 5, uid, owner, 1, 10.0, "{}", 0, log_id, None, None, None, None, None),
         )
 
-    # 4. sharing.finish writes an available earn row with archive detail.
-    def test_finish_writes_ledger(self):
+    def _balance(self, uid=2):
+        return self.conn.execute(
+            "SELECT balance_od FROM users WHERE id=?", (uid,)
+        ).fetchone()[0]
+
+    # 4. sharing.finish writes a pending earn row with default 24h settlement
+    #    delay and does not credit balance until the row matures.
+    def test_finish_writes_pending_ledger_with_default_24h(self):
         self.conn.executescript(MINIMAL_REQUESTS_SCHEMA)
         ensure_schema(self.conn)
         self._request(self.conn)
@@ -325,8 +348,8 @@ class SharingFinishLedgerTests(unittest.TestCase):
         self.assertAlmostEqual(row["fee_rate"], 10.0, places=8)
         self.assertAlmostEqual(row["fee_od"], 1.0, places=8)
         self.assertAlmostEqual(row["income_od"], 9.0, places=8)
-        self.assertEqual(row["state"], "available")
-        self.assertEqual(row["available_at"], when)
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(row["available_at"], "2026-01-03 03:04:05")
         self.assertEqual(row["created_at"], when)
         detail = json.loads(row["detail_json"])
         self.assertEqual(detail["rid"], "req-fin-1")
@@ -336,8 +359,96 @@ class SharingFinishLedgerTests(unittest.TestCase):
             "SELECT log_id, charge, commission, income FROM hosting_requests"
         ).fetchone()
         self.assertEqual(tuple(request), (901, 10.0, 1.0, 9.0))
+        self.assertAlmostEqual(self._balance(), 1.0, places=8)
+        self.assertEqual(
+            mature_pending(self.conn, now="2026-01-03 03:04:04"), 0
+        )
+        self.assertAlmostEqual(self._balance(), 1.0, places=8)
+        self.assertEqual(
+            mature_pending(self.conn, now="2026-01-03 03:04:05"), 1
+        )
+        self.assertAlmostEqual(self._balance(), 10.0, places=8)
 
-    # 5. Repeated finish for the same log_id keeps a single ledger row.
+    # 5. settle snap carries settlement_hours/available_at and never credits
+    #    balance; finish uses the configured fractional settlement delay.
+    def test_finish_custom_settlement_hours_and_snap(self):
+        self._set_policy(12.5)
+        self.conn.executescript(MINIMAL_REQUESTS_SCHEMA)
+        ensure_schema(self.conn)
+        self._request(self.conn)
+        when = "2026-01-02 03:04:05"
+        snap = {}
+        split = sharing.settle(
+            self.conn, "req-fin-1", 5, 3, 10.0, snap, {}, when
+        )
+        self.assertEqual(split, (2, 9.0, 1.0))
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM hosting_ledger").fetchone()[0], 0
+        )
+        self.assertAlmostEqual(self._balance(), 1.0, places=8)
+        self.assertEqual(snap["sharing"]["rate"], 10)
+        self.assertAlmostEqual(snap["sharing"]["fee"], 1.0, places=8)
+        self.assertAlmostEqual(snap["sharing"]["income"], 9.0, places=8)
+        self.assertEqual(snap["sharing"]["settlement_hours"], 12.5)
+        self.assertEqual(snap["sharing"]["available_at"], "2026-01-02 15:34:05")
+
+        sharing.finish(
+            self.conn,
+            "req-fin-1",
+            905,
+            when,
+            split,
+            10.0,
+            {"username": "alice", "group_name": "vip"},
+        )
+        row = self.conn.execute(
+            "SELECT state, available_at, income_od FROM hosting_ledger"
+        ).fetchone()
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(row["available_at"], "2026-01-02 15:34:05")
+        self.assertAlmostEqual(row["income_od"], 9.0, places=8)
+        self.assertAlmostEqual(self._balance(), 1.0, places=8)
+
+    # 6. Zero settlement delay writes pending at now and matures exactly once.
+    def test_finish_zero_settlement_hours_credits_once(self):
+        self._set_policy(0)
+        self.conn.executescript(MINIMAL_REQUESTS_SCHEMA)
+        ensure_schema(self.conn)
+        self._request(self.conn)
+        when = "2026-01-02 03:04:05"
+        snap = {}
+        split = sharing.settle(
+            self.conn, "req-fin-1", 5, 3, 10.0, snap, {}, when
+        )
+        self.assertEqual(snap["sharing"]["settlement_hours"], 0)
+        self.assertEqual(snap["sharing"]["available_at"], when)
+        args = (
+            self.conn,
+            "req-fin-1",
+            906,
+            when,
+            split,
+            10.0,
+            {"username": "alice", "group_name": "vip"},
+        )
+        sharing.finish(*args)
+        row = self.conn.execute(
+            "SELECT state, available_at, income_od FROM hosting_ledger"
+        ).fetchone()
+        self.assertEqual(row["state"], "available")
+        self.assertEqual(row["available_at"], when)
+        self.assertAlmostEqual(row["income_od"], 9.0, places=8)
+        self.assertAlmostEqual(self._balance(), 10.0, places=8)
+
+        sharing.finish(*args)
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM hosting_ledger").fetchone()[0], 1
+        )
+        self.assertEqual(mature_pending(self.conn, now=when), 0)
+        self.assertAlmostEqual(self._balance(), 10.0, places=8)
+
+    # 7. Repeated finish for the same log_id keeps a single ledger row and
+    #    never double-credits before or after maturation.
     def test_finish_repeated_does_not_duplicate_ledger(self):
         self.conn.executescript(MINIMAL_REQUESTS_SCHEMA)
         ensure_schema(self.conn)
@@ -357,6 +468,146 @@ class SharingFinishLedgerTests(unittest.TestCase):
         self.assertEqual(
             self.conn.execute("SELECT count(*) FROM hosting_ledger").fetchone()[0], 1
         )
+        self.assertAlmostEqual(self._balance(), 1.0, places=8)
+        self.assertEqual(
+            mature_pending(self.conn, now="2026-01-03 03:04:05"), 1
+        )
+        self.assertAlmostEqual(self._balance(), 10.0, places=8)
+        sharing.finish(*args)
+        self.assertEqual(
+            mature_pending(self.conn, now="2026-01-04 03:04:05"), 0
+        )
+        self.assertAlmostEqual(self._balance(), 10.0, places=8)
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM hosting_ledger").fetchone()[0], 1
+        )
+
+    # 8. Legacy phase-one available rows stay untouched and are not re-credited.
+    def test_finish_legacy_available_row_not_recredited(self):
+        self.conn.executescript(MINIMAL_REQUESTS_SCHEMA)
+        ensure_schema(self.conn)
+        legacy_id = record_earn(
+            self.conn,
+            aid=5,
+            owner=2,
+            usage_log_id=907,
+            charge_od=10,
+            fee_rate=10,
+            fee_od=1,
+            income_od=9,
+            state="available",
+            available_at="2026-01-01 00:00:00",
+            now="2026-01-01 00:00:00",
+        )
+        self.conn.execute("UPDATE users SET balance_od=10.0 WHERE id=2")
+        self._request(self.conn)
+        sharing.finish(
+            self.conn,
+            "req-fin-1",
+            907,
+            "2026-01-02 03:04:05",
+            (2, 9.0, 1.0),
+            10.0,
+            {"username": "alice", "group_name": "vip"},
+        )
+        rows = self.conn.execute(
+            "SELECT id, state, available_at, income_od FROM hosting_ledger"
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], legacy_id)
+        self.assertEqual(rows[0]["state"], "available")
+        self.assertEqual(rows[0]["available_at"], "2026-01-01 00:00:00")
+        self.assertAlmostEqual(rows[0]["income_od"], 9.0, places=8)
+        self.assertAlmostEqual(self._balance(), 10.0, places=8)
+        self.assertEqual(
+            mature_pending(self.conn, now="2026-02-01 00:00:00"), 0
+        )
+        self.assertAlmostEqual(self._balance(), 10.0, places=8)
+
+    # 9. Missing income account raises without writing a ledger row.
+    def test_missing_income_account_errors_without_ledger(self):
+        self.conn.executescript(MINIMAL_REQUESTS_SCHEMA)
+        ensure_schema(self.conn)
+        when = "2026-01-02 03:04:05"
+        self._request(self.conn, "req-missing-settle", uid=3, owner=999)
+        with self.assertRaises(ValueError) as ctx:
+            sharing.settle(
+                self.conn, "req-missing-settle", 5, 3, 10.0, {}, {}, when
+            )
+        self.assertEqual(str(ctx.exception), "收益账户不存在")
+        self._request(self.conn, "req-missing-finish", uid=3, owner=999)
+        with self.assertRaises(ValueError) as ctx:
+            sharing.finish(
+                self.conn,
+                "req-missing-finish",
+                908,
+                when,
+                (999, 9.0, 1.0),
+                10.0,
+                {},
+            )
+        self.assertEqual(str(ctx.exception), "收益账户不存在")
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM hosting_ledger").fetchone()[0], 0
+        )
+        self.assertAlmostEqual(self._balance(), 1.0, places=8)
+
+    # 10. Zero income does not create a meaningless ledger row or credit.
+    def test_finish_zero_income_writes_no_ledger_row(self):
+        self.conn.executescript(MINIMAL_REQUESTS_SCHEMA)
+        ensure_schema(self.conn)
+        self._request(self.conn)
+        when = "2026-01-02 03:04:05"
+        snap = {}
+        split = sharing.settle(
+            self.conn, "req-fin-1", 5, 3, 0.0, snap, {}, when
+        )
+        self.assertEqual(split, (2, 0.0, 0.0))
+        self.assertAlmostEqual(snap["sharing"]["income"], 0.0, places=8)
+        sharing.finish(
+            self.conn,
+            "req-fin-1",
+            909,
+            when,
+            split,
+            0.0,
+            {"username": "alice", "group_name": "vip"},
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM hosting_ledger").fetchone()[0], 0
+        )
+        self.assertAlmostEqual(self._balance(), 1.0, places=8)
+
+    # 11. Self-use earnings follow the same pending path as any other owner.
+    def test_self_use_income_is_pending(self):
+        self.conn.executescript(MINIMAL_REQUESTS_SCHEMA)
+        ensure_schema(self.conn)
+        self._request(self.conn, uid=2, owner=2)
+        when = "2026-01-02 03:04:05"
+        snap = {}
+        split = sharing.settle(
+            self.conn, "req-fin-1", 5, 2, 10.0, snap, {}, when
+        )
+        self.assertEqual(split[0], 2)
+        sharing.finish(
+            self.conn,
+            "req-fin-1",
+            910,
+            when,
+            split,
+            10.0,
+            {"username": "alice", "group_name": "vip"},
+        )
+        row = self.conn.execute(
+            "SELECT state, available_at FROM hosting_ledger"
+        ).fetchone()
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(row["available_at"], "2026-01-03 03:04:05")
+        self.assertAlmostEqual(self._balance(), 1.0, places=8)
+        self.assertEqual(
+            mature_pending(self.conn, now="2026-01-03 03:04:05"), 1
+        )
+        self.assertAlmostEqual(self._balance(), 10.0, places=8)
 
     def test_finish_tolerates_missing_ledger_table(self):
         self.conn.executescript(MINIMAL_REQUESTS_SCHEMA)
@@ -455,6 +706,7 @@ class SharedUsageAccountingTests(unittest.TestCase):
             self.assertEqual(snapshot["sharing"]["rate"], 10)
             self.assertAlmostEqual(snapshot["sharing"]["fee"], 0.4, places=8)
             self.assertAlmostEqual(snapshot["sharing"]["income"], 3.6, places=8)
+            self.assertEqual(snapshot["sharing"]["settlement_hours"], 24)
             self.assertEqual(snapshot["meter"]["mode"], "shared")
 
             ledger = c.execute(
@@ -463,17 +715,158 @@ class SharedUsageAccountingTests(unittest.TestCase):
             ).fetchone()
             self.assertIsNotNone(ledger)
             self.assertEqual(ledger["kind"], "earn")
-            self.assertEqual(ledger["state"], "available")
+            self.assertEqual(ledger["state"], "pending")
             self.assertEqual(ledger["aid"], 190)
             self.assertEqual(ledger["owner"], 2)
             self.assertAlmostEqual(ledger["charge_od"], 4.0, places=8)
             self.assertAlmostEqual(ledger["fee_rate"], 10.0, places=8)
             self.assertAlmostEqual(ledger["fee_od"], 0.4, places=8)
             self.assertAlmostEqual(ledger["income_od"], 3.6, places=8)
+            expected_available = (
+                datetime.strptime(ledger["created_at"], "%Y-%m-%d %H:%M:%S")
+                + timedelta(hours=24)
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            self.assertEqual(ledger["available_at"], expected_available)
+            self.assertEqual(snapshot["sharing"]["available_at"], expected_available)
+            balance = c.execute(
+                "SELECT balance_od FROM users WHERE id=2"
+            ).fetchone()[0]
+            self.assertAlmostEqual(balance, 0.0, places=8)
+
+            self.assertEqual(
+                mature_pending(c, now=ledger["available_at"]), 1
+            )
             balance = c.execute(
                 "SELECT balance_od FROM users WHERE id=2"
             ).fetchone()[0]
             self.assertAlmostEqual(balance, 3.6, places=8)
+            self.assertEqual(
+                c.execute(
+                    "SELECT state FROM hosting_ledger WHERE id=?", (ledger["id"],)
+                ).fetchone()[0],
+                "available",
+            )
+            self.assertEqual(
+                mature_pending(c, now=ledger["available_at"]), 0
+            )
+            self.assertAlmostEqual(
+                c.execute(
+                    "SELECT balance_od FROM users WHERE id=2"
+                ).fetchone()[0],
+                3.6,
+                places=8,
+            )
+
+
+class HostingPolicyTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        patcher = patch.multiple(db, DATA_DIR=root, DB_PATH=root / "panel.db")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        db.init_db()
+        gateway_db.ensure_tables()
+        self.admin = {
+            "id": 1,
+            "username": "admin",
+            "role": "superadmin",
+            "permissions": [],
+        }
+        self.viewer = {
+            "id": 2,
+            "username": "viewer",
+            "role": "viewer",
+            "permissions": ["accounts:read"],
+        }
+
+    def _policy(self):
+        with db.db() as c:
+            return sharing.policy(c)
+
+    def _saved_value(self):
+        with db.db() as c:
+            row = c.execute("SELECT value FROM hosting_policy WHERE id=1").fetchone()
+            return json.loads(row[0]) if row else None
+
+    def test_legacy_config_without_settlement_hours_defaults_to_24(self):
+        with db.db() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO hosting_policy(id,value) VALUES(1,?)",
+                (json.dumps({"fee": 10, "limit": 0, "apps": []}),),
+            )
+        cfg = self._policy()
+        self.assertEqual(cfg["fee"], 10)
+        self.assertEqual(cfg["settlement_hours"], 24)
+
+    def test_save_roundtrip_settlement_hours_including_fractional_and_zero(self):
+        saved = sharing.save(
+            dict(apps=[], fee=5, limit=0, settlement_hours=12.5), self.admin
+        )
+        self.assertEqual(saved["settlement_hours"], 12.5)
+        self.assertEqual(self._policy()["settlement_hours"], 12.5)
+        self.assertEqual(self._saved_value()["settlement_hours"], 12.5)
+
+        self.assertEqual(
+            sharing.save(
+                dict(apps=[], fee=5, limit=0, settlement_hours=0), self.admin
+            )["settlement_hours"],
+            0,
+        )
+        self.assertEqual(self._policy()["settlement_hours"], 0)
+
+        self.assertEqual(
+            sharing.save(
+                dict(apps=[], fee=5, limit=0, settlement_hours=720), self.admin
+            )["settlement_hours"],
+            720,
+        )
+        self.assertEqual(self._policy()["settlement_hours"], 720)
+
+    def test_save_missing_settlement_hours_uses_default_24(self):
+        saved = sharing.save(dict(apps=[], fee=5, limit=0), self.admin)
+        self.assertEqual(saved["settlement_hours"], 24)
+        self.assertEqual(self._policy()["settlement_hours"], 24)
+
+    def test_save_rejects_invalid_settlement_hours(self):
+        sharing.save(
+            dict(apps=[], fee=5, limit=0, settlement_hours=7), self.admin
+        )
+        for bad in (
+            -1,
+            -0.01,
+            720.01,
+            721,
+            "24",
+            True,
+            False,
+            None,
+            float("nan"),
+            float("inf"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(sharing.HTTPException) as ctx:
+                    sharing.save(
+                        dict(apps=[], fee=5, limit=0, settlement_hours=bad),
+                        self.admin,
+                    )
+                self.assertEqual(ctx.exception.status_code, 422)
+                self.assertEqual(self._policy()["settlement_hours"], 7)
+
+    def test_config_view_public_settlement_hours_without_private_details(self):
+        sharing.save(
+            dict(apps=[], fee=5, limit=0, settlement_hours=6), self.admin
+        )
+        public = sharing.config(self.viewer)
+        self.assertEqual(public["settlement_hours"], 6)
+        self.assertEqual(public["disabled"], [])
+        self.assertEqual(public["choices"], [])
+        self.assertEqual(public["available"], [])
+        self.assertNotIn("groups", public)
+        admin_view = sharing.config(self.admin)
+        self.assertEqual(admin_view["settlement_hours"], 6)
+        self.assertIn("choices", admin_view)
 
 
 if __name__ == "__main__":

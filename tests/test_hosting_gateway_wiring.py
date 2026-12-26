@@ -274,7 +274,8 @@ class HostingGatewayWiringTests(unittest.TestCase):
                 c.execute("SELECT 1 FROM hosting_requests WHERE rid='budget-fail'").fetchone()
             )
 
-    # 7. settle records daily usage, credits the owner split, and updates snap.
+    # 7. settle records daily usage, returns the owner split snapshot, and
+    #    never credits the owner balance before the ledger matures.
     def test_settle_new_account_budget_and_split(self):
         self._policy(fee=10)
         self._add_new_account(160, value=100)
@@ -292,6 +293,8 @@ class HostingGatewayWiringTests(unittest.TestCase):
             self.assertEqual(snap["sharing"]["rate"], 10)
             self.assertAlmostEqual(snap["sharing"]["fee"], 0.4, places=8)
             self.assertAlmostEqual(snap["sharing"]["income"], 3.6, places=8)
+            self.assertEqual(snap["sharing"]["settlement_hours"], 24)
+            self.assertIn("available_at", snap["sharing"])
             self.assertEqual(snap["meter"]["mode"], "shared")
             self.assertNotIn("budget_error", snap)
             usage = hosting_budget.daily_usage(c, 160)
@@ -301,7 +304,13 @@ class HostingGatewayWiringTests(unittest.TestCase):
             self.assertEqual(usage["images"], 0)
             self.assertEqual(usage["in_flight"], 0)
             balance = c.execute("SELECT balance_od FROM users WHERE id=2").fetchone()[0]
-            self.assertAlmostEqual(balance, 3.6, places=8)
+            self.assertAlmostEqual(balance, 0.0, places=8)
+            self.assertEqual(
+                c.execute(
+                    "SELECT count(*) FROM hosting_ledger WHERE aid=160"
+                ).fetchone()[0],
+                0,
+            )
 
     # 8. Over-budget settle records usage, auto-pauses, and still pays the split.
     def test_settle_new_account_over_budget_auto_pauses_and_splits(self):
@@ -335,7 +344,7 @@ class HostingGatewayWiringTests(unittest.TestCase):
                 ("active", "paused", "system", "daily_budget_exceeded"),
             )
             balance = c.execute("SELECT balance_od FROM users WHERE id=2").fetchone()[0]
-            self.assertAlmostEqual(balance, 7.2, places=8)
+            self.assertAlmostEqual(balance, 0.0, places=8)
 
     # Requirement 6 fallback: budget.settle errors are recorded, not allowed to
     # swallow the already-delivered split.
@@ -359,7 +368,7 @@ class HostingGatewayWiringTests(unittest.TestCase):
             self.assertTrue(snap["budget_error"])
             self.assertEqual(snap["sharing"]["rate"], 10)
             balance = c.execute("SELECT balance_od FROM users WHERE id=2").fetchone()[0]
-            self.assertAlmostEqual(balance, 1.8, places=8)
+            self.assertAlmostEqual(balance, 0.0, places=8)
 
     # 9. Legacy accounts keep their old admission, probe, single-flight and split.
     def test_legacy_account_regression(self):
@@ -404,8 +413,9 @@ class HostingGatewayWiringTests(unittest.TestCase):
             self.assertEqual(snap["sharing"]["rate"], 5)
             self.assertAlmostEqual(snap["sharing"]["fee"], 0.5, places=8)
             self.assertAlmostEqual(snap["sharing"]["income"], 9.5, places=8)
+            self.assertEqual(snap["sharing"]["settlement_hours"], 24)
             balance = c.execute("SELECT balance_od FROM users WHERE id=2").fetchone()[0]
-            self.assertAlmostEqual(balance, 9.5, places=8)
+            self.assertAlmostEqual(balance, 0.0, places=8)
             self.assertEqual(
                 c.execute(
                     "SELECT count(*) FROM hosting_daily_usage WHERE aid=170"
