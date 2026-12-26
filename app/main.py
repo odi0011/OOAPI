@@ -539,12 +539,25 @@ def _history_view(data, user):
     return data
 
 
+def _redact_chat_content(value):
+    if isinstance(value, dict):
+        value.pop("prompt", None)
+        value.pop("response", None)
+        for child in value.values():
+            _redact_chat_content(child)
+    elif isinstance(value, list):
+        for child in value:
+            _redact_chat_content(child)
+
+
 def _mask_account(account, user):
     if user and user["role"] != "superadmin":
         account["name"] = f"账户 #{account['id']}"
         _history_view(account, user)
+        _redact_chat_content(account.get("latest_chat"))
         profile = account.get("profile") or {}
-        for field in ("email", "nickname", "username", "uid", "name", "user_id"):
+        for field in ("email", "nickname", "username", "uid", "name", "user_id",
+                      "phone", "mobile", "telephone"):
             profile.pop(field, None)
 
 
@@ -701,6 +714,8 @@ def api_account_detail(
         account["profile"].pop("proxy_id", None)
     runs = db.list_runs(account_id, 60)
     chats = db.list_chats(account_id, 30)
+    if _user["role"] != "superadmin":
+        _redact_chat_content(chats)
     return _history_view({"account": account, "runs": runs, "chats": chats}, _user)
 
 

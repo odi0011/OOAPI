@@ -181,12 +181,71 @@ class ConsoleTest(unittest.TestCase):
 
     def test_private_account_identity(self):
         import copy
-        account = dict(id=7, name="hidden", profile={"email":"hidden"}, daily={"day":{"events":[dict(account_name="hidden")]}})
+        account = dict(
+            id=7, name="hidden",
+            profile={"email":"hidden@example.test", "phone":"13800000001",
+                     "mobile":"13900000002", "telephone":"13700000003", "plan_type":"free"},
+            rules={"test":{"prompt":"custom rule prompt","model":"m"}},
+            latest_test={"id":1,"details":{"prompt":"test prompt","response":"test response"}},
+            latest_chat={"id":2,"prompt":"chat prompt","response":"chat response","model":"m"},
+            daily={"day":{"events":[dict(account_name="hidden")]}},
+        )
         public = copy.deepcopy(account)
         main._mask_account(public, {"role":"user"})
         self.assertNotIn("hidden", str(public))
+        self.assertEqual(public["profile"], {"plan_type":"free"})
+        self.assertNotIn("prompt", public["latest_chat"])
+        self.assertNotIn("response", public["latest_chat"])
+        self.assertEqual(public["rules"]["test"]["prompt"], "custom rule prompt")
+        self.assertEqual(public["latest_test"]["details"]["response"], "test response")
         main._mask_account(account, {"role":"superadmin"})
         self.assertEqual(account["name"],"hidden")
+        self.assertEqual(account["profile"]["phone"], "13800000001")
+        self.assertEqual(account["profile"]["mobile"], "13900000002")
+        self.assertEqual(account["profile"]["telephone"], "13700000003")
+        self.assertEqual(account["latest_chat"]["prompt"], "chat prompt")
+        self.assertEqual(account["latest_chat"]["response"], "chat response")
+
+    def test_private_account_detail_chats(self):
+        aid = db.create_account(
+            "zcode", "private-chat",
+            {"uid":"private-chat"},
+            {"phone":"13800001001","mobile":"13900001002","telephone":"13700001003","plan_type":"free"},
+        )
+        db.update_account(aid, rules={"test":{"prompt":"custom rule prompt","model":"m"}})
+        db.insert_chat(aid, "m", "secret prompt", "secret response", "success", "", 12, 3, None)
+        db.insert_run(aid, "test", "manual", "success", "OK", "run ok",
+                      {"prompt":"run prompt","response":"run response","model":"m"}, 12)
+        viewer_client = TestClient(main.app, headers={"authorization": "Bearer " + auth.create_session(self.uid)})
+        admin_client = TestClient(main.app, headers={"authorization": "Bearer " + auth.create_session(self.admin["id"])})
+        self.addCleanup(viewer_client.close)
+        self.addCleanup(admin_client.close)
+
+        response = viewer_client.get(f"/api/accounts/{aid}")
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        account = body["account"]
+        self.assertNotIn("phone", account["profile"])
+        self.assertNotIn("mobile", account["profile"])
+        self.assertNotIn("telephone", account["profile"])
+        self.assertEqual(account["profile"], {"plan_type":"free"})
+        self.assertNotIn("prompt", account["latest_chat"])
+        self.assertNotIn("response", account["latest_chat"])
+        chat, = body["chats"]
+        self.assertNotIn("prompt", chat)
+        self.assertNotIn("response", chat)
+        self.assertEqual(chat["model"], "m")
+        self.assertEqual(account["rules"]["test"]["prompt"], "custom rule prompt")
+        self.assertEqual(body["runs"][0]["details"]["response"], "run response")
+
+        full = admin_client.get(f"/api/accounts/{aid}").json()
+        self.assertEqual(full["account"]["profile"]["phone"], "13800001001")
+        self.assertEqual(full["account"]["profile"]["mobile"], "13900001002")
+        self.assertEqual(full["account"]["profile"]["telephone"], "13700001003")
+        self.assertEqual(full["account"]["latest_chat"]["prompt"], "secret prompt")
+        self.assertEqual(full["account"]["latest_chat"]["response"], "secret response")
+        self.assertEqual(full["chats"][0]["prompt"], "secret prompt")
+        self.assertEqual(full["chats"][0]["response"], "secret response")
 
     def test_private_routes_and_facets(self):
         from app import route_modes, platform_api
