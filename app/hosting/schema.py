@@ -57,7 +57,9 @@ _STATEMENTS: Final = (
       request_id TEXT PRIMARY KEY,
       aid INTEGER NOT NULL,
       amount_od REAL NOT NULL DEFAULT 0,
-      expires_at INTEGER NOT NULL
+      expires_at INTEGER NOT NULL,
+      est_tokens INTEGER NOT NULL DEFAULT 0,
+      est_images INTEGER NOT NULL DEFAULT 0
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_hosting_budget_holds_aid ON hosting_budget_holds(aid)",
@@ -122,7 +124,22 @@ _STATEMENTS: Final = (
 )
 
 
+_HOLD_EXTRA_COLUMNS: Final = (
+    ("est_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("est_images", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the new hosting schema. Safe to call repeatedly."""
     for statement in _STATEMENTS:
         conn.execute(statement)
+    columns = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(hosting_budget_holds)")
+    }
+    for name, definition in _HOLD_EXTRA_COLUMNS:
+        if name not in columns:
+            conn.execute(
+                f"ALTER TABLE hosting_budget_holds ADD COLUMN {name} {definition}"
+            )
