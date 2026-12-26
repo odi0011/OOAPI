@@ -67,7 +67,8 @@ class HostingReviewFlowTests(unittest.TestCase):
             c.execute("DELETE FROM hosting_drafts WHERE aid=?", (aid,))
             if new_state:
                 c.execute(
-                    "INSERT INTO hosting_accounts(aid,owner,state) VALUES(?,?,?)",
+                    "INSERT INTO hosting_accounts(aid,owner,state) VALUES(?,?,?) "
+                    "ON CONFLICT(aid) DO UPDATE SET owner=excluded.owner, state=excluded.state",
                     (aid, owner_id, "pending"),
                 )
         return aid

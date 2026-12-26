@@ -137,7 +137,9 @@ class HostingSubmission(unittest.TestCase):
     def test_legacy_reject_with_reason_keeps_account_and_syncs_state(self):
         aid=self.submitted()
         with db.db() as c:
-            c.execute("INSERT INTO hosting_accounts(aid,owner,state) VALUES(?,?,?)",(aid,self.owner["id"],"pending"))
+            c.execute("INSERT INTO hosting_accounts(aid,owner,state) VALUES(?,?,?) "
+                      "ON CONFLICT(aid) DO UPDATE SET owner=excluded.owner, state=excluded.state",
+                      (aid,self.owner["id"],"pending"))
         self.user=self.admin
         res=self.client.post(f"/api/accounts/{aid}/reject",json={"reason":"  资料不完整  "})
         self.assertEqual(res.status_code,200,res.text)
@@ -159,7 +161,8 @@ class HostingSubmission(unittest.TestCase):
             for part in ("workbuddy",f"#{aid}","资料不完整"):
                 self.assertIn(part,notice["body"])
             self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"rejected")
-            transition=c.execute("SELECT from_state,to_state,actor,reason FROM hosting_transitions WHERE aid=?",(aid,)).fetchone()
+            self.assertEqual(c.execute("SELECT review_reason FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"资料不完整")
+            transition=c.execute("SELECT from_state,to_state,actor,reason FROM hosting_transitions WHERE aid=? ORDER BY id DESC LIMIT 1",(aid,)).fetchone()
             self.assertEqual(tuple(transition),("pending","rejected",str(self.admin["id"]),"资料不完整"))
             self.assertEqual(c.execute("SELECT count(*) FROM audit_logs WHERE action='account.reject' AND target_id=?",(str(aid),)).fetchone()[0],1)
 
@@ -224,7 +227,9 @@ class HostingSubmission(unittest.TestCase):
             c.execute("INSERT INTO account_group_members(group_id,account_id) VALUES(1,?)",(seed,))
         aid=self.submitted()
         with db.db() as c:
-            c.execute("INSERT INTO hosting_accounts(aid,owner,state) VALUES(?,?,?)",(aid,self.owner["id"],"pending"))
+            c.execute("INSERT INTO hosting_accounts(aid,owner,state) VALUES(?,?,?) "
+                      "ON CONFLICT(aid) DO UPDATE SET owner=excluded.owner, state=excluded.state",
+                      (aid,self.owner["id"],"pending"))
         self.user=self.admin
         res=self.client.post(f"/api/accounts/{aid}/approve")
         self.assertEqual(res.status_code,200,res.text)
@@ -234,7 +239,7 @@ class HostingSubmission(unittest.TestCase):
             groups=[r[0] for r in c.execute("SELECT group_id FROM account_group_members WHERE account_id=?",(aid,))]
             self.assertEqual(groups,[1])
             self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"active")
-            transition=c.execute("SELECT from_state,to_state,actor,reason FROM hosting_transitions WHERE aid=?",(aid,)).fetchone()
+            transition=c.execute("SELECT from_state,to_state,actor,reason FROM hosting_transitions WHERE aid=? ORDER BY id DESC LIMIT 1",(aid,)).fetchone()
             self.assertEqual(tuple(transition),("pending","active",str(self.admin["id"]),None))
 
     def test_quota_units(self):

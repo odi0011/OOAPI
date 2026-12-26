@@ -122,9 +122,9 @@ class ConsoleTest(unittest.TestCase):
         sh.change(dict(action="group",ids=[aid],gid=self.gid),self.admin)
         self.assertEqual(client.post("/api/hosting/action",json={"action":"own","allowed":True}).status_code,200)
         self.assertTrue(sh.candidates([dict(account_id=aid)],uid))
-        with patch.object(main,"api_balance",return_value={"values":{"balance":50}}):
-            with self.assertRaises(gateway_db.SettlementError):
-                sh.probe(aid,"r")
+        with patch.object(main,"api_balance") as balance:
+            self.assertIsNone(sh.probe(aid,"r"))
+            balance.assert_not_called()
         platform_db.adjust_user_balance(uid,2)
         k=gateway_db.create_gateway_key(uid,{"group_id":self.gid,"name":"private"})[0]
         with patch.object(main,"api_balance",return_value={"values":{"windows":[{"remaining":70}]}}):

@@ -111,6 +111,34 @@ def validate(c, uid, app, *, existing=0):
         raise HTTPException(409,"托管账户数已达上限，含待审核账户")
 
 
+def _insert_hosting_account(c, aid, owner):
+    timestamp = db.now_str()
+    c.execute(
+        """INSERT OR IGNORE INTO hosting_accounts(
+               aid, owner, state, daily_budget_kind, daily_budget_value,
+               concurrency_limit, allow_self_use, image_daily_limit,
+               created_at, updated_at
+           ) VALUES (?, ?, 'draft', 'od', 0, 3, 0, 0, ?, ?)""",
+        (aid, owner, timestamp, timestamp),
+    )
+
+
+def _create_hosting_account(c, aid, owner):
+    """Best-effort creation of the redesigned draft row for a new account."""
+    c.execute("SAVEPOINT hosting_account_create")
+    try:
+        _insert_hosting_account(c, aid, owner)
+    except sqlite3.OperationalError as exc:
+        c.execute("ROLLBACK TO SAVEPOINT hosting_account_create")
+        c.execute("RELEASE SAVEPOINT hosting_account_create")
+        logging.getLogger(__name__).warning(
+            "hosting account create skipped: aid=%s owner=%s: %s", aid, owner, exc
+        )
+        return False
+    c.execute("RELEASE SAVEPOINT hosting_account_create")
+    return True
+
+
 def admit(c,aid,app,cred,profile,actor):
     uid=actor["id"] if actor else platform(c)
     if actor:
@@ -120,6 +148,7 @@ def admit(c,aid,app,cred,profile,actor):
     if actor:
         c.execute("UPDATE hosting SET percent=0 WHERE aid=?",(aid,))
         c.execute("INSERT INTO hosting_drafts(aid) VALUES(?)",(aid,))
+        _create_hosting_account(c, aid, uid)
 
 
 def _new_account(c, aid):
@@ -152,6 +181,16 @@ def _safe_transition(c, aid, to_state, actor_id, actor_role, reason=None, *, exp
     c.execute("SAVEPOINT hosting_state_sync")
     try:
         hosting_state.transition(c, aid, to_state, actor_id, actor_role, reason)
+        if to_state == "rejected":
+            c.execute(
+                "UPDATE hosting_accounts SET review_reason=?, reviewed_by=? WHERE aid=?",
+                (reason, actor_id, aid),
+            )
+        elif to_state == "active" and actor_role == "admin":
+            c.execute(
+                "UPDATE hosting_accounts SET reviewed_by=?, review_reason=NULL WHERE aid=?",
+                (actor_id, aid),
+            )
     except Exception as exc:
         c.execute("ROLLBACK TO SAVEPOINT hosting_state_sync")
         c.execute("RELEASE SAVEPOINT hosting_state_sync")
@@ -161,6 +200,84 @@ def _safe_transition(c, aid, to_state, actor_id, actor_role, reason=None, *, exp
         )
         return False
     c.execute("RELEASE SAVEPOINT hosting_state_sync")
+    return True
+
+
+def _sync_submission(c, aid, owner, percent, quota):
+    """Best-effort submission sync into the redesigned hosting tables.
+
+    The legacy hosting tables stay authoritative during phase one, so any
+    failure (including an old database without the new tables) is rolled back
+    to a savepoint and logged instead of aborting the caller's transaction.
+    """
+    c.execute("SAVEPOINT hosting_submit_sync")
+    try:
+        _insert_hosting_account(c, aid, owner)
+        account = _new_account(c, aid)
+        if account is None:
+            raise sqlite3.OperationalError("hosting_accounts row unavailable")
+        state = account["state"]
+        if state == "draft":
+            if not _safe_transition(c, aid, "pending", owner, "owner"):
+                raise RuntimeError("draft -> pending failed")
+        elif state in ("rejected", "withdrawn"):
+            if not _safe_transition(c, aid, "draft", owner, "owner"):
+                raise RuntimeError(f"{state} -> draft failed")
+            if not _safe_transition(c, aid, "pending", owner, "owner"):
+                raise RuntimeError("draft -> pending failed")
+        elif state != "pending":
+            raise ValueError(f"cannot submit from state {state}")
+        timestamp = db.now_str()
+        c.execute(
+            """UPDATE hosting_accounts
+                  SET submitted_at=?, review_reason=NULL,
+                      daily_budget_kind='percent', daily_budget_value=?,
+                      updated_at=?
+                WHERE aid=?""",
+            (timestamp, percent, timestamp, aid),
+        )
+        if isinstance(quota, dict):
+            c.execute(
+                """INSERT INTO hosting_quota_snapshots(
+                       aid, captured_at, kind, amount, unit, raw_json
+                   ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    aid,
+                    timestamp,
+                    str(quota.get("kind") or "unknown"),
+                    quota.get("amount") if type(quota.get("amount")) in (int, float) else None,
+                    quota.get("unit"),
+                    json.dumps(quota, ensure_ascii=False),
+                ),
+            )
+    except Exception as exc:
+        c.execute("ROLLBACK TO SAVEPOINT hosting_submit_sync")
+        c.execute("RELEASE SAVEPOINT hosting_submit_sync")
+        logging.getLogger(__name__).warning(
+            "hosting submission sync skipped: aid=%s owner=%s: %s",
+            aid, owner, exc,
+        )
+        return False
+    c.execute("RELEASE SAVEPOINT hosting_submit_sync")
+    return True
+
+
+def _sync_allow_self_use(c, uid, allowed):
+    """Keep the redesigned rows' self-use flag aligned with hosting_self."""
+    c.execute("SAVEPOINT hosting_self_sync")
+    try:
+        c.execute(
+            "UPDATE hosting_accounts SET allow_self_use=?, updated_at=? WHERE owner=?",
+            (int(allowed), db.now_str(), uid),
+        )
+    except sqlite3.OperationalError as exc:
+        c.execute("ROLLBACK TO SAVEPOINT hosting_self_sync")
+        c.execute("RELEASE SAVEPOINT hosting_self_sync")
+        logging.getLogger(__name__).warning(
+            "hosting self-use sync skipped: uid=%s allowed=%s: %s", uid, allowed, exc
+        )
+        return False
+    c.execute("RELEASE SAVEPOINT hosting_self_sync")
     return True
 
 
@@ -242,6 +359,10 @@ def _new_eligible(c, account, uid, image=False):
     if account["state"] not in ("active", "degraded"):
         return False
     owner = account["owner"]
+    if owner is not None and not c.execute(
+        "SELECT 1 FROM users WHERE id=? AND enabled=1", (owner,)
+    ).fetchone():
+        return False
     if (owner is not None and str(uid).strip() == str(owner).strip()
             and not _truthy(account["allow_self_use"])):
         return False
@@ -1040,6 +1161,8 @@ def save_limits(c, row, body, user, submit):
             (f'{user["username"]} 提交了 {row["app"]} 账户 #{aid}，请前往账户管理审核。',))
     c.execute("UPDATE hosting SET percent=?,total=?,calls=?,tokens=?,images=? WHERE aid=?",
               (percent,total,*daily,aid))
+    if submit:
+        _sync_submission(c, aid, row["owner"], percent, quota)
 
 
 @router.post("/action")
@@ -1063,7 +1186,9 @@ def change(body:dict,user=Depends(read)):
     with db.db() as c:
         c.execute("BEGIN IMMEDIATE")
         if action=="own":
-            c.execute("INSERT OR REPLACE INTO hosting_self VALUES(?,?)",(user["id"],int(body.get("allowed") is True)))
+            allowed=body.get("allowed") is True
+            c.execute("INSERT OR REPLACE INTO hosting_self VALUES(?,?)",(user["id"],int(allowed)))
+            _sync_allow_self_use(c,user["id"],allowed)
             return {"ok":True}
         removed=[]
         invalidated=[]
