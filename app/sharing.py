@@ -107,8 +107,23 @@ def validate(c, uid, app, *, existing=0):
         raise HTTPException(403,"用户已停用")
     if app not in cfg["apps"]:
         raise HTTPException(403,"此应用未开放托管")
-    if cfg["limit"] and c.execute("SELECT count(*) FROM hosting WHERE owner=? AND shared=1 AND aid<>?",(uid,existing)).fetchone()[0]>=cfg["limit"]:
-        raise HTTPException(409,"托管账户数已达上限，含待审核账户")
+    if cfg["limit"]:
+        try:
+            count=c.execute(
+                """SELECT count(*) FROM hosting h
+                   LEFT JOIN hosting_accounts ha ON ha.aid=h.aid
+                   WHERE h.owner=? AND h.shared=1 AND h.aid<>?
+                     AND (ha.aid IS NULL OR ha.state NOT IN ('withdrawn','rejected'))""",
+                (uid,existing),
+            ).fetchone()[0]
+        except sqlite3.OperationalError:
+            # Legacy databases may not have the redesigned hosting_accounts table yet.
+            count=c.execute(
+                "SELECT count(*) FROM hosting WHERE owner=? AND shared=1 AND aid<>?",
+                (uid,existing),
+            ).fetchone()[0]
+        if count>=cfg["limit"]:
+            raise HTTPException(409,"托管账户数已达上限，含待审核账户")
 
 
 def _insert_hosting_account(c, aid, owner):
@@ -1173,7 +1188,7 @@ def change(body:dict,user=Depends(read)):
         raise HTTPException(422,"账户选择无效")
     if action=="submit" and len(ids)!=1:
         raise HTTPException(422,"请选择一个托管账户")
-    if action not in ("own","pause","resume","limits","withdraw","submit"):
+    if action not in ("own","pause","resume","limits","withdraw","submit","reopen"):
         admin(user)
     if action!="own" and not ids:
         raise HTTPException(422,"请选择托管账户")
@@ -1220,6 +1235,26 @@ def change(body:dict,user=Depends(read)):
                 if user["role"]!="superadmin":
                     _safe_transition(c,aid,"paused" if action=="pause" else "active",
                                      user["id"],"owner")
+            elif action=="reopen":
+                hosting=c.execute("SELECT * FROM hosting WHERE aid=?",(aid,)).fetchone()
+                if not hosting or not hosting["shared"]:
+                    raise HTTPException(409,"仅托管的账户可重新提交")
+                if hosting["stopped"]:
+                    raise HTTPException(409,"账户已被管理停用，无法重新提交")
+                if r["pending_by"] is not None or c.execute(
+                    "SELECT 1 FROM hosting_drafts WHERE aid=?",(aid,)
+                ).fetchone():
+                    raise HTTPException(409,"账户已在申请流程中，请刷新")
+                if hosting["percent"]!=0:
+                    raise HTTPException(409,"仅已撤回或已驳回的账户可重新提交")
+                account=_new_account(c,aid)
+                if account is not None and account["state"] not in ("rejected","withdrawn"):
+                    raise HTTPException(409,"当前账户状态不支持重新提交")
+                c.execute("INSERT INTO hosting_drafts(aid) VALUES(?)",(aid,))
+                c.execute("UPDATE accounts SET pending_by=? WHERE id=?",(r["owner"],aid))
+                c.execute("UPDATE hosting SET paused=0 WHERE aid=?",(aid,))
+                if account is not None:
+                    _safe_transition(c,aid,"draft",r["owner"],"owner")
             elif action=="withdraw":
                 c.execute("UPDATE accounts SET pending_by=NULL WHERE id=?",(aid,))
                 c.execute("UPDATE hosting SET shared=1,percent=0,paused=1 WHERE aid=?",(aid,))

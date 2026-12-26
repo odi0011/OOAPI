@@ -45,6 +45,16 @@ class HostingSubmission(unittest.TestCase):
         self.assertEqual(res.status_code,200,res.text)
         return res.json()["account"]["id"]
 
+    def create_with_identity(self,name,uid):
+        with patch.object(main.providers,"parse_credential",
+                          return_value=({"token":f"token-{uid}"},{"uid":uid})):
+            return self.client.post(
+                "/api/accounts",
+                json=dict(app="workbuddy",name=name,credential=f"credential-{uid}"),
+                headers={"x-hosting-consent":"1","x-hosting-group":"1",
+                         "x-hosting-percent":"85","x-hosting-total":"1500"},
+            )
+
     def test_lifecycle(self):
         aid=self.create()
         action="/api/hosting/action"
@@ -93,12 +103,164 @@ class HostingSubmission(unittest.TestCase):
         self.assertEqual(accounts[0]["percent"],0)
         with db.db() as c:
             self.assertEqual(c.execute("SELECT count(*) FROM hosting_drafts WHERE aid=?",(aid,)).fetchone()[0],0)
-        # Withdraw keeps the account and its shared ownership, so the retained
-        # account still occupies this owner's hosting limit of 1.
+        # Withdraw keeps the account and its shared ownership, but withdrawn
+        # accounts no longer occupy this owner's hosting limit of 1.
         with patch.object(main.providers,"parse_credential",return_value=({"token":"demo-token-2"},{"uid":"demo-2"})):
             res=self.client.post("/api/accounts",json=dict(app="workbuddy",name="example-2",credential="test-credential-2"),
                                  headers={"x-hosting-consent":"1","x-hosting-group":"1","x-hosting-percent":"85","x-hosting-total":"1500"})
-            self.assertEqual(res.status_code,409,res.text)
+            self.assertEqual(res.status_code,200,res.text)
+            self.assertNotEqual(res.json()["account"]["id"],aid)
+
+    def test_rejected_account_does_not_occupy_limit(self):
+        aid=self.create()
+        self.assertEqual(self.client.post(f"/api/hosting/{aid}/quota").status_code,200)
+        self.assertEqual(self.client.post("/api/hosting/action",
+                         json=dict(ids=[aid],action="submit",fee=5,percent=25)).status_code,200)
+        self.user=self.admin
+        self.assertEqual(self.client.post(f"/api/accounts/{aid}/reject",
+                         json={"reason":"材料不全"}).status_code,200)
+        self.user=self.owner
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"rejected")
+        res=self.create_with_identity("rejected-new","uid-rejected-new")
+        self.assertEqual(res.status_code,200,res.text)
+        self.assertNotEqual(res.json()["account"]["id"],aid)
+
+    def test_pending_account_still_occupies_limit(self):
+        aid=self.create()
+        self.assertEqual(self.client.post(f"/api/hosting/{aid}/quota").status_code,200)
+        self.assertEqual(self.client.post("/api/hosting/action",
+                         json=dict(ids=[aid],action="submit",fee=5,percent=25)).status_code,200)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"pending")
+        res=self.create_with_identity("pending-new","uid-pending-new")
+        self.assertEqual(res.status_code,409,res.text)
+
+    def test_active_account_still_occupies_limit(self):
+        aid=self.create()
+        self.assertEqual(self.client.post(f"/api/hosting/{aid}/quota").status_code,200)
+        self.assertEqual(self.client.post("/api/hosting/action",
+                         json=dict(ids=[aid],action="submit",fee=5,percent=25)).status_code,200)
+        self.user=self.admin
+        self.assertEqual(self.client.post(f"/api/accounts/{aid}/approve").status_code,200)
+        self.user=self.owner
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"active")
+        res=self.create_with_identity("active-new","uid-active-new")
+        self.assertEqual(res.status_code,409,res.text)
+
+    def test_reopen_rejected_account_and_submit(self):
+        aid=self.create()
+        self.assertEqual(self.client.post(f"/api/hosting/{aid}/quota").status_code,200)
+        self.assertEqual(self.client.post("/api/hosting/action",
+                         json=dict(ids=[aid],action="submit",fee=5,percent=25)).status_code,200)
+        self.user=self.admin
+        self.assertEqual(self.client.post(f"/api/accounts/{aid}/reject",
+                         json={"reason":"材料不全"}).status_code,200)
+        self.user=self.owner
+        res=self.client.post("/api/hosting/action",json=dict(ids=[aid],action="reopen"))
+        self.assertEqual(res.status_code,200,res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM hosting_drafts WHERE aid=?",(aid,)).fetchone()[0],1)
+            self.assertEqual(c.execute("SELECT pending_by FROM accounts WHERE id=?",(aid,)).fetchone()[0],self.owner["id"])
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"draft")
+            self.assertEqual(tuple(c.execute(
+                "SELECT paused,stopped,percent,shared FROM hosting WHERE aid=?",(aid,)).fetchone()),
+                (0,0,0,1))
+            transitions=[tuple(r) for r in c.execute(
+                "SELECT from_state,to_state,actor,reason FROM hosting_transitions WHERE aid=? ORDER BY id",(aid,))]
+            self.assertEqual(transitions,[
+                ("draft","pending",str(self.owner["id"]),None),
+                ("pending","rejected",str(self.admin["id"]),"材料不全"),
+                ("rejected","draft",str(self.owner["id"]),None),
+            ])
+        self.assertEqual(self.client.post(f"/api/hosting/{aid}/quota").status_code,200)
+        res=self.client.post("/api/hosting/action",json=dict(ids=[aid],action="submit",fee=5,percent=30))
+        self.assertEqual(res.status_code,200,res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"pending")
+            self.assertEqual(c.execute("SELECT count(*) FROM hosting_drafts WHERE aid=?",(aid,)).fetchone()[0],0)
+            self.assertEqual(c.execute("SELECT pending_by FROM accounts WHERE id=?",(aid,)).fetchone()[0],self.owner["id"])
+
+    def test_reopen_withdrawn_account_and_submit(self):
+        aid=self.create()
+        self.assertEqual(self.client.post("/api/hosting/action",
+                         json=dict(ids=[aid],action="withdraw")).status_code,200)
+        res=self.client.post("/api/hosting/action",json=dict(ids=[aid],action="reopen"))
+        self.assertEqual(res.status_code,200,res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM hosting_drafts WHERE aid=?",(aid,)).fetchone()[0],1)
+            self.assertEqual(c.execute("SELECT pending_by FROM accounts WHERE id=?",(aid,)).fetchone()[0],self.owner["id"])
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"draft")
+            self.assertEqual(c.execute("SELECT paused FROM hosting WHERE aid=?",(aid,)).fetchone()[0],0)
+            transitions=[tuple(r) for r in c.execute(
+                "SELECT from_state,to_state,actor,reason FROM hosting_transitions WHERE aid=? ORDER BY id",(aid,))]
+            self.assertEqual(transitions,[
+                ("draft","withdrawn",str(self.owner["id"]),None),
+                ("withdrawn","draft",str(self.owner["id"]),None),
+            ])
+        self.assertEqual(self.client.post(f"/api/hosting/{aid}/quota").status_code,200)
+        res=self.client.post("/api/hosting/action",json=dict(ids=[aid],action="submit",fee=5,percent=30))
+        self.assertEqual(res.status_code,200,res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"pending")
+
+    def test_reopen_stopped_account_is_rejected(self):
+        aid=self.create()
+        self.assertEqual(self.client.post("/api/hosting/action",
+                         json=dict(ids=[aid],action="withdraw")).status_code,200)
+        with db.db() as c:
+            c.execute("UPDATE hosting SET stopped=1 WHERE aid=?",(aid,))
+        res=self.client.post("/api/hosting/action",json=dict(ids=[aid],action="reopen"))
+        self.assertEqual(res.status_code,409,res.text)
+        self.assertIn("停用",res.json()["detail"])
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"withdrawn")
+            self.assertEqual(c.execute("SELECT count(*) FROM hosting_drafts WHERE aid=?",(aid,)).fetchone()[0],0)
+            self.assertIsNone(c.execute("SELECT pending_by FROM accounts WHERE id=?",(aid,)).fetchone()[0])
+            self.assertEqual(tuple(c.execute(
+                "SELECT paused,stopped FROM hosting WHERE aid=?",(aid,)).fetchone()),(1,1))
+
+    def test_reopen_by_other_user_is_forbidden(self):
+        aid=self.create()
+        self.assertEqual(self.client.post("/api/hosting/action",
+                         json=dict(ids=[aid],action="withdraw")).status_code,200)
+        self.user=self.other
+        res=self.client.post("/api/hosting/action",json=dict(ids=[aid],action="reopen"))
+        self.assertEqual(res.status_code,403)
+        self.assertEqual(res.json()["detail"],"无权管理此账户")
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"withdrawn")
+            self.assertEqual(c.execute("SELECT count(*) FROM hosting_drafts WHERE aid=?",(aid,)).fetchone()[0],0)
+            self.assertIsNone(c.execute("SELECT pending_by FROM accounts WHERE id=?",(aid,)).fetchone()[0])
+
+    def test_reopen_active_account_conflicts(self):
+        aid=self.create()
+        self.assertEqual(self.client.post(f"/api/hosting/{aid}/quota").status_code,200)
+        self.assertEqual(self.client.post("/api/hosting/action",
+                         json=dict(ids=[aid],action="submit",fee=5,percent=25)).status_code,200)
+        self.user=self.admin
+        self.assertEqual(self.client.post(f"/api/accounts/{aid}/approve").status_code,200)
+        self.user=self.owner
+        res=self.client.post("/api/hosting/action",json=dict(ids=[aid],action="reopen"))
+        self.assertEqual(res.status_code,409,res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"active")
+            self.assertEqual(c.execute("SELECT count(*) FROM hosting_drafts WHERE aid=?",(aid,)).fetchone()[0],0)
+            self.assertIsNone(c.execute("SELECT pending_by FROM accounts WHERE id=?",(aid,)).fetchone()[0])
+
+    def test_superadmin_reopen_assigns_owner_as_pending(self):
+        aid=self.create()
+        self.assertEqual(self.client.post("/api/hosting/action",
+                         json=dict(ids=[aid],action="withdraw")).status_code,200)
+        self.user=self.admin
+        res=self.client.post("/api/hosting/action",json=dict(ids=[aid],action="reopen"))
+        self.assertEqual(res.status_code,200,res.text)
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT state FROM hosting_accounts WHERE aid=?",(aid,)).fetchone()[0],"draft")
+            self.assertEqual(c.execute("SELECT pending_by FROM accounts WHERE id=?",(aid,)).fetchone()[0],self.owner["id"])
+            self.assertEqual(c.execute("SELECT count(*) FROM hosting_drafts WHERE aid=?",(aid,)).fetchone()[0],1)
+            self.assertEqual(c.execute("SELECT paused FROM hosting WHERE aid=?",(aid,)).fetchone()[0],0)
 
     def test_subscription_and_missing_balance(self):
         aid=self.create()
