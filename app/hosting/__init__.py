@@ -39,6 +39,13 @@ from .ledger import (
     settlement_available_at,
 )
 from .migrate import migrate_legacy
+from .policy import (
+    APP_POLICY_FIELDS,
+    DEFAULT_POLICY,
+    app_policy,
+    normalize_policy,
+    validate_policy,
+)
 from .precheck import latest_precheck, latest_prechecks, run_precheck
 from .quality import neutral_quality, quality_score, quality_scores
 from .schema import ensure_schema
@@ -50,6 +57,8 @@ from .state import (
 )
 
 __all__ = [
+    "APP_POLICY_FIELDS",
+    "DEFAULT_POLICY",
     "DEFAULT_THRESHOLDS",
     "HOLD_TTL_SECONDS",
     "HostingBudgetError",
@@ -58,6 +67,9 @@ __all__ = [
     "HostingStateError",
     "LEGAL_TRANSITIONS",
     "admin_earnings",
+    "app_policy",
+    "normalize_policy",
+    "validate_policy",
     "can_transition",
     "daily_usage",
     "effective_daily_budget",

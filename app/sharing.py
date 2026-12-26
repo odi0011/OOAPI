@@ -96,13 +96,109 @@ def claim(c, aid, owner, shared, requested):
 
 
 def policy(c):
-    row=c.execute("SELECT value FROM hosting_policy WHERE id=1").fetchone()
-    saved=json.loads(row[0]) if row else {}
-    cfg={k:saved.get(k,v) for k,v in DEFAULT.items()}
-    for key in ("auto_approve","apps_policy"):
-        if key in saved:
-            cfg[key]=saved[key]
-    return cfg
+    from .hosting.policy import normalize_policy
+    try:
+        row=c.execute("SELECT value FROM hosting_policy WHERE id=1").fetchone()
+    except sqlite3.Error:
+        row=None
+    saved={}
+    if row is not None:
+        value=row[0]
+        try:
+            parsed=json.loads(value) if isinstance(value,(str,bytes,bytearray)) else value
+        except (TypeError, ValueError):
+            parsed=None
+        if isinstance(parsed,dict):
+            saved=parsed
+    return normalize_policy(saved)
+
+
+def _account_app(c,aid):
+    try:
+        row=c.execute("SELECT app FROM accounts WHERE id=?",(aid,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    app=row[0]
+    return app if isinstance(app,str) and app else None
+
+
+def _effective_fee(c,aid):
+    from .hosting.policy import app_policy
+    cfg=policy(c)
+    app=_account_app(c,aid)
+    if not app:
+        return cfg["fee"]
+    try:
+        return app_policy(cfg,app)["fee"]
+    except Exception:
+        return cfg["fee"]
+
+
+def _effective_max_concurrency(c,aid):
+    from .hosting.policy import app_policy
+    try:
+        app=_account_app(c,aid)
+        if not app:
+            return None
+        value=app_policy(policy(c),app).get("max_concurrency")
+    except Exception:
+        return None
+    if type(value) is not int or not 1<=value<=10:
+        return None
+    return value
+
+
+def _last_rejected_epoch(c,aid):
+    from datetime import datetime
+    moments=[]
+    for sql in (
+        "SELECT created_at FROM hosting_transitions WHERE aid=? AND to_state='rejected'",
+        "SELECT created_at FROM hosting_decisions WHERE aid=?",
+    ):
+        try:
+            rows=c.execute(sql,(aid,)).fetchall()
+        except sqlite3.Error:
+            continue
+        for row in rows:
+            if row is None or row[0] is None:
+                continue
+            text=str(row[0]).strip()
+            if not text:
+                continue
+            moment=None
+            try:
+                moment=datetime.strptime(text[:19],"%Y-%m-%d %H:%M:%S").replace(tzinfo=db.TZ)
+            except ValueError:
+                try:
+                    moment=datetime.fromisoformat(text)
+                    if moment.tzinfo is None:
+                        moment=moment.replace(tzinfo=db.TZ)
+                except ValueError:
+                    moment=None
+            if moment is not None:
+                moments.append(moment.timestamp())
+    return max(moments) if moments else None
+
+
+def _check_reject_cooldown(c,aid):
+    hours=policy(c).get("reject_cooldown_hours",0)
+    if type(hours) not in (int,float) or not math.isfinite(hours) or hours<=0:
+        return
+    last=_last_rejected_epoch(c,aid)
+    if last is None:
+        return
+    remaining=last+float(hours)*3600-time.time()
+    if remaining<=0:
+        return
+    if remaining>=3600:
+        text=f"{remaining/3600:.1f} 小时"
+    elif remaining>=60:
+        text=f"{math.ceil(remaining/60)} 分钟"
+    else:
+        text=f"{max(1,math.ceil(remaining))} 秒"
+    raise HTTPException(409,f"该账户处于驳回冷却期，剩余 {text}")
 
 
 def _settlement_hours(c):
@@ -135,12 +231,14 @@ def _owner_exists(c, owner):
 
 
 def validate(c, uid, app, *, existing=0):
+    from .hosting.policy import app_policy
     cfg=policy(c)
     if not c.execute("SELECT 1 FROM users WHERE id=? AND enabled=1",(uid,)).fetchone():
         raise HTTPException(403,"用户已停用")
-    if app not in cfg["apps"]:
+    if not app_policy(cfg,app)["enabled"]:
         raise HTTPException(403,"此应用未开放托管")
-    if cfg["limit"]:
+    limit=cfg.get("per_user_limit",cfg.get("limit",0))
+    if limit:
         try:
             count=c.execute(
                 """SELECT count(*) FROM hosting h
@@ -155,7 +253,7 @@ def validate(c, uid, app, *, existing=0):
                 "SELECT count(*) FROM hosting WHERE owner=? AND shared=1 AND aid<>?",
                 (uid,existing),
             ).fetchone()[0]
-        if count>=cfg["limit"]:
+        if count>=limit:
             raise HTTPException(409,"托管账户数已达上限，含待审核账户")
 
 
@@ -431,7 +529,11 @@ def _new_eligible(c, account, uid, image=False):
             return False
         if Decimal(int(usage["tokens"]) + int(usage["reserved_tokens"])) >= limit:
             return False
-    if int(usage["in_flight"]) >= _concurrency_limit(account["concurrency_limit"]):
+    concurrency_limit=_concurrency_limit(account["concurrency_limit"])
+    policy_limit=_effective_max_concurrency(c,account["aid"])
+    if policy_limit is not None:
+        concurrency_limit=min(concurrency_limit,policy_limit)
+    if int(usage["in_flight"]) >= concurrency_limit:
         return False
     if image:
         image_limit = _image_limit(account["image_daily_limit"])
@@ -578,7 +680,7 @@ def hold(c,rid,aid,uid,now,checked,image,est_od=0):
         c.execute("DELETE FROM hosting_requests WHERE rid=? AND log_id IS NULL",(rid,))
         c.execute("DELETE FROM hosting_requests WHERE log_id IS NULL AND expires<=?",(now,))
         c.execute("""INSERT INTO hosting_requests(rid,aid,uid,owner,shared,fee,identity,expires)
-             VALUES(?,?,?,?,?,?,?,?)""",(rid,aid,uid,h["owner"],h["shared"],policy(c)["fee"],json.dumps(history.actor(c,h["owner"])),now+1200))
+             VALUES(?,?,?,?,?,?,?,?)""",(rid,aid,uid,h["owner"],h["shared"],_effective_fee(c,aid),json.dumps(history.actor(c,h["owner"])),now+1200))
         return
 
     from .hosting import budget as hosting_budget
@@ -592,7 +694,7 @@ def hold(c,rid,aid,uid,now,checked,image,est_od=0):
     c.execute("DELETE FROM hosting_requests WHERE log_id IS NULL AND expires<=?",(now,))
     owner = account["owner"]
     c.execute("""INSERT INTO hosting_requests(rid,aid,uid,owner,shared,fee,identity,expires)
-         VALUES(?,?,?,?,?,?,?,?)""",(rid,aid,uid,owner,1,policy(c)["fee"],json.dumps(history.actor(c,owner)),now+1200))
+         VALUES(?,?,?,?,?,?,?,?)""",(rid,aid,uid,owner,1,_effective_fee(c,aid),json.dumps(history.actor(c,owner)),now+1200))
     try:
         hosting_budget.reserve(c,rid,aid,est_od,est_images=1 if image else 0,
                                requester_id=uid,now=now)
@@ -704,9 +806,10 @@ def decision(c,row,approve,reason=None):
         c.execute("INSERT INTO hosting_decisions VALUES(?,?,?,?,?,?)",(h["owner"],h["aid"],row["app"],row["name"],text or "已驳回",db.now_str()))
         return
     from .main import _require_new_proxy
+    from .hosting.policy import app_policy
     _require_new_proxy(row["app"],json.loads(row["profile"]).get("proxy_id"))
     cfg=policy(c)
-    if not h["active"] or row["app"] not in cfg["apps"]:
+    if not h["active"] or not app_policy(cfg,row["app"])["enabled"]:
         raise HTTPException(409,"用户或应用已停用")
 
 
@@ -740,7 +843,8 @@ def config(user=Depends(read)):
         cfg=policy(c)
         privileged=user["role"]=="superadmin"
         if not privileged:
-            return dict(cfg,disabled=[],choices=[],available=cfg["apps"])
+            legacy={k:cfg[k] for k in ("fee","limit","apps","settlement_hours")}
+            return dict(legacy,disabled=[],choices=[],available=legacy["apps"])
         groups=[dict(r) for r in c.execute("SELECT id,name FROM account_groups WHERE enabled=1")]
         disabled=[dict(r) for r in c.execute("SELECT id,name FROM account_groups WHERE enabled=0")]
         icons={}
@@ -755,18 +859,13 @@ def config(user=Depends(read)):
 def save(body:dict,user=Depends(read)):
     admin(user)
     from . import providers
-    cfg={k:body.get(k,v) for k,v in DEFAULT.items()}
-    for key in ("auto_approve","apps_policy"):
-        if key in body:
-            cfg[key]=body[key]
-    hours=cfg["settlement_hours"]
-    if (type(cfg["fee"]) not in (int,float) or not 0<=cfg["fee"]<=100 or type(cfg["limit"])!=int
-        or cfg["limit"]<0 or not isinstance(cfg["apps"],list)
-        or any(type(x)!=str or x not in providers.APPS for x in cfg["apps"])
-        or type(hours) not in (int,float) or not math.isfinite(hours) or not 0<=hours<=720):
-        raise HTTPException(422,"托管设置无效")
+    from .hosting.policy import validate_policy
+    try:
+        cfg=validate_policy(body,providers.APPS)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from None
     with db.db() as c:
-        c.execute("INSERT OR REPLACE INTO hosting_policy VALUES(1,?)",(json.dumps(cfg),))
+        c.execute("INSERT OR REPLACE INTO hosting_policy VALUES(1,?)",(json.dumps(cfg,ensure_ascii=False),))
     return cfg
 
 
@@ -972,15 +1071,10 @@ def _attach_prechecks(c, accounts):
 
 def _auto_approve_enabled(c, app):
     try:
-        cfg = policy(c)
+        from .hosting.policy import app_policy
+        return bool(app_policy(policy(c), app).get("auto_approve"))
     except Exception:
         return False
-    apps_policy = cfg.get("apps_policy")
-    if isinstance(apps_policy, dict):
-        app_cfg = apps_policy.get(app)
-        if isinstance(app_cfg, dict) and "auto_approve" in app_cfg:
-            return _truthy(app_cfg.get("auto_approve"))
-    return _truthy(cfg.get("auto_approve", False))
 
 
 def _attempt_auto_approve(c, row, aid):
@@ -1489,7 +1583,8 @@ def owner_quota(aid:int,refresh:bool=False,user=Depends(read)):
     with db.db() as c:
         c.execute("UPDATE hosting_drafts SET quota=? WHERE aid=?",
                   (json.dumps(dict(quota,ts=time.time())),aid))
-        fee=policy(c)["fee"]
+        from .hosting.policy import app_policy
+        fee=app_policy(policy(c),row["app"])["fee"]
     return dict(quota=quota,fee=fee,limits={k:row[k] for k in ("percent","total","calls","tokens","images")})
 
 
@@ -1508,8 +1603,15 @@ def save_limits(c, row, body, user, submit):
     if submit:
         if user["id"]!=row["owner"] or row["pending_by"]!=user["id"]:
             raise HTTPException(403,"仅账户本人可提交申请")
+        _check_reject_cooldown(c,aid)
         validate(c,user["id"],row["app"],existing=aid)
-        if body.get("fee")!=policy(c)["fee"]:
+        from .hosting.policy import app_policy
+        try:
+            app=row["app"]
+        except (KeyError, IndexError, TypeError):
+            app=_account_app(c,aid)
+        effective_fee=app_policy(policy(c),app)["fee"] if app else policy(c)["fee"]
+        if body.get("fee")!=effective_fee:
             raise HTTPException(409,"手续费已更新，请刷新后重新确认")
         quota = json.loads(draft["quota"] or "{}")
         if time.time()-quota.get("ts",0)>600:
@@ -1525,7 +1627,9 @@ def save_limits(c, row, body, user, submit):
         precheck_result = None
         try:
             from .hosting import precheck as hosting_precheck
-            precheck_result = hosting_precheck.run_precheck(c, aid, quota=quota)
+            precheck_result = hosting_precheck.run_precheck(
+                c, aid, quota=quota, policy=policy(c)
+            )
         except Exception as exc:
             logging.getLogger(__name__).warning(
                 "hosting precheck skipped: aid=%s: %s", aid, exc
@@ -1626,6 +1730,7 @@ def change(body:dict,user=Depends(read)):
                 account=_new_account(c,aid)
                 if account is not None and account["state"] not in ("rejected","withdrawn"):
                     raise HTTPException(409,"当前账户状态不支持重新提交")
+                _check_reject_cooldown(c,aid)
                 c.execute("INSERT INTO hosting_drafts(aid) VALUES(?)",(aid,))
                 c.execute("UPDATE accounts SET pending_by=? WHERE id=?",(r["owner"],aid))
                 c.execute("UPDATE hosting SET paused=0 WHERE aid=?",(aid,))

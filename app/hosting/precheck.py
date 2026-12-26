@@ -281,7 +281,78 @@ def _check_proxy(
     return {"passed": False, "detail": f"代理模式无效：{mode}"}
 
 
-def _balance_outcome(kind: Any, amount: Any, source: str) -> dict[str, Any]:
+def _load_precheck_policy(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Read the hosting policy for precheck, tolerating legacy databases."""
+    try:
+        from .policy import normalize_policy
+    except Exception:
+        return {}
+    try:
+        if not _table_exists(conn, "hosting_policy"):
+            return normalize_policy({})
+        row = conn.execute(
+            "SELECT value FROM hosting_policy WHERE id=1"
+        ).fetchone()
+        if row is None:
+            return normalize_policy({})
+        raw = _row_value(row, 0)
+        if isinstance(raw, (str, bytes, bytearray)):
+            data = json.loads(raw)
+        else:
+            data = raw
+        return normalize_policy(data if isinstance(data, Mapping) else {})
+    except Exception:
+        try:
+            return normalize_policy({})
+        except Exception:
+            return {}
+
+
+def _account_app(conn: sqlite3.Connection, aid: int) -> str | None:
+    if not _table_exists(conn, "accounts"):
+        return None
+    try:
+        row = conn.execute(
+            "SELECT app FROM accounts WHERE id=?", (aid,)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    app = _row_value(row, 0)
+    return app if isinstance(app, str) and app else None
+
+
+def _effective_min_balance(
+    conn: sqlite3.Connection,
+    aid: int,
+    policy_cfg: Mapping[str, Any] | None,
+) -> float:
+    app = _account_app(conn, aid)
+    if not app:
+        return 0.0
+    try:
+        from .policy import app_policy
+        value = app_policy(policy_cfg, app).get("min_balance", 0)
+    except Exception:
+        return 0.0
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number) or number < 0:
+        return 0.0
+    return number
+
+
+def _balance_outcome(
+    kind: Any,
+    amount: Any,
+    source: str,
+    min_balance: float = 0.0,
+) -> dict[str, Any]:
     kind_text = str(kind or "").strip()
     if not kind_text or kind_text.lower() == "unknown":
         return {"passed": False, "detail": f"{source} 余额类型未知"}
@@ -293,13 +364,25 @@ def _balance_outcome(kind: Any, amount: Any, source: str) -> dict[str, Any]:
             number = None
         if number is not None and not math.isfinite(number):
             number = None
+    min_value = max(0.0, float(min_balance or 0.0))
+    min_display = int(min_value) if min_value.is_integer() else round(min_value, 8)
     if number is not None and abs(number) <= 1e-12:
-        return {
-            "passed": False,
-            "detail": f"{source} 余额为 0（不阻断提交）",
-        }
+        detail = f"{source} 余额为 0（不阻断提交）"
+        if min_value > 0:
+            detail = (
+                f"{source} 余额为 0，低于最低要求 {min_display}（不阻断提交）"
+            )
+        return {"passed": False, "detail": detail}
     if number is not None and number < 0:
         return {"passed": False, "detail": f"{source} 余额无效"}
+    if number is not None and min_value > 0 and number + 1e-12 < min_value:
+        display = int(number) if number.is_integer() else round(number, 8)
+        return {
+            "passed": False,
+            "detail": (
+                f"{source} 余额 {display} 低于最低要求 {min_display}（不阻断提交）"
+            ),
+        }
     if number is None:
         return {"passed": True, "detail": f"{source} 余额可用（{kind_text}）"}
     display = int(number) if number.is_integer() else round(number, 8)
@@ -310,12 +393,13 @@ def _check_balance(
     conn: sqlite3.Connection,
     aid: int,
     quota: Mapping[str, Any] | None,
+    min_balance: float = 0.0,
 ) -> dict[str, Any]:
     if isinstance(quota, Mapping):
         kind = quota.get("kind")
         if str(kind or "").strip().lower() == "unknown":
             return {"passed": False, "detail": "quota 余额类型未知"}
-        return _balance_outcome(kind, quota.get("amount"), "quota")
+        return _balance_outcome(kind, quota.get("amount"), "quota", min_balance)
     if not _table_exists(conn, "hosting_quota_snapshots"):
         return {"passed": False, "detail": "无余额快照"}
     try:
@@ -332,7 +416,7 @@ def _check_balance(
     if row is None:
         return {"passed": False, "detail": "无余额快照"}
     return _balance_outcome(
-        _row_value(row, 0), _row_value(row, 1), "快照"
+        _row_value(row, 0), _row_value(row, 1), "快照", min_balance
     )
 
 
@@ -383,6 +467,7 @@ def run_precheck(
     quota: Mapping[str, Any] | None = None,
     now: object = None,
     settings: Mapping[str, Any] | None = None,
+    policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the four offline submission checks and persist the result."""
     try:
@@ -390,6 +475,8 @@ def run_precheck(
     except (TypeError, ValueError):
         aid_int = aid
     checked_at = _normalize_now(now).strftime(TIME_FORMAT)
+    policy_cfg = policy if isinstance(policy, Mapping) else _load_precheck_policy(conn)
+    min_balance = _effective_min_balance(conn, aid_int, policy_cfg)
 
     def _safe(check, *args) -> dict[str, Any]:
         try:
@@ -408,7 +495,7 @@ def run_precheck(
         "identity": _safe(_check_identity, conn, aid_int),
         "credential": _safe(_check_credential, conn, aid_int),
         "proxy": _safe(_check_proxy, conn, aid_int, settings),
-        "balance": _safe(_check_balance, conn, aid_int, quota),
+        "balance": _safe(_check_balance, conn, aid_int, quota, min_balance),
     }
     passed = all(bool(item.get("passed")) for item in checks.values())
     result = {
