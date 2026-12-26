@@ -77,6 +77,10 @@ export default function HostingLimits({account, app, onClose, onDone}) {
         <Button type="text" aria-label="刷新额度" style={{marginLeft:'auto'}} icon={<ReloadOutlined/>}
           loading={loading} disabled={saving} onClick={()=>reload(x=>x+1)}/>
       </Flex>
+      {draft&&<Flex vertical gap={4} style={{padding:'9px 12px',borderRadius:10,background:'#f5f8ff'}}>
+        <Typography.Text strong>三步完成托管设置</Typography.Text>
+        <Typography.Text type="secondary">1 确认额度 · 2 设置每日让出预算 · 3 提交审核</Typography.Text>
+      </Flex>}
       {loading?<Skeleton active paragraph={{rows:3}}/>:error?
         <Typography.Text type="danger">{error}</Typography.Text>:<>
         {quota.kind==='subscription' && quota.windows.map((w,i)=>
@@ -87,15 +91,24 @@ export default function HostingLimits({account, app, onClose, onDone}) {
         {quota.kind==='amount' && <Flex justify="space-between"><span>当前{quota.unit}</span><b>{format(quota.amount)}</b></Flex>}
         {canScale?<div>
           <Flex align="center" justify="space-between">
-            <strong>最多共享</strong>
-            <InputNumber aria-label="共享比例" suffix="%" precision={0} min={0} max={100}
+            <strong>{draft?'每日让出预算（按余额比例）':'最多共享'}</strong>
+            <InputNumber aria-label={draft?'每日让出预算比例':'共享比例'} suffix="%" precision={0} min={0} max={100}
               value={limits.percent} onChange={v=>update('percent',v)}/>
           </Flex>
           <Slider min={0} max={100} value={limits.percent??0} onChange={v=>update('percent',v)}/>
           <Typography.Text type="secondary">
-            {limits.percent===0?'暂停共享':limits.percent==null?'请输入共享比例':limits.percent===100?'共享全部可用额度':quota.kind==='subscription'?
-              '任一周期剩余不超过 '+(100-limits.percent)+'% 时停止分配新请求':
-              '按'+(draft?'当前':'提交时')+quota.unit+' '+format(base)+' 计算，保留 '+format(base*(100-limits.percent)/100)}
+            {draft ? (
+              limits.percent===0?'每日让出预算为 0（暂停共享）'
+                :limits.percent==null?'请输入每日让出预算比例'
+                  :limits.percent===100?'按余额比例每日让出全部可用额度'
+                    :quota.kind==='subscription'
+                      ?'按余额比例每日让出预算；任一周期剩余不超过 '+(100-limits.percent)+'% 时停止分配新请求'
+                      :'按余额比例每日让出预算；以'+quota.unit+' '+format(base)+' 为基数，保留 '+format(base*(100-limits.percent)/100)
+            ) : (
+              limits.percent===0?'暂停共享':limits.percent==null?'请输入共享比例':limits.percent===100?'共享全部可用额度':quota.kind==='subscription'?
+                '任一周期剩余不超过 '+(100-limits.percent)+'% 时停止分配新请求':
+                '按'+(draft?'当前':'提交时')+quota.unit+' '+format(base)+' 计算，保留 '+format(base*(100-limits.percent)/100)
+            )}
           </Typography.Text>
         </div>:<Typography.Text type="secondary">
           {quota.kind==='unknown'?'上游未提供可核实的额度':'暂无可计算的额度基数'}，无法按比例保护。每日上限留空或为 0 时不限量。
@@ -107,7 +120,7 @@ export default function HostingLimits({account, app, onClose, onDone}) {
                 value={limits[k]||null} onChange={v=>update(k,v??0)}/>
             </Flex>)}
           </Flex>}]}/>
-        {draft&&<Typography.Text type="secondary">平台手续费 {snapshot.fee}% · 审核通过后由超管分配分组</Typography.Text>}
+        {draft&&<Typography.Text type="secondary">平台手续费 {snapshot.fee}% · 审核通过后自动启用</Typography.Text>}
       </>}
     </Flex>
   </Modal>

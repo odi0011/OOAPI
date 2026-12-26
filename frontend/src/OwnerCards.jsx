@@ -25,6 +25,8 @@ const STATUS_COLORS = {
   管理停用: 'error',
   已暂停: 'default',
   未分配: 'default',
+  已驳回: 'error',
+  已撤回: 'default',
 };
 
 function GroupChip({ name, badge = {} }) {
@@ -135,6 +137,7 @@ export default function OwnerCards({
   confirm,
   who,
   open,
+  onReopen,
   page: serverPage,
   P,
   totalRows,
@@ -401,6 +404,10 @@ export default function OwnerCards({
           const a = lookup.get(r.aid);
           const app = appById.get(r.app);
           const st = state(r);
+          const canReopen = !admin && onReopen && (
+            r.state === 'rejected' || r.state === 'withdrawn'
+            || st === '已驳回' || st === '已撤回'
+          );
           const rate = r.inputs ? Math.min(100, (r.cached * 100) / r.inputs) : null;
           const tone = rate == null ? undefined : rate < 30 ? 'bad' : rate < 80 ? 'warn' : 'good';
           const moneyVal = admin ? r.revenue : r.earned;
@@ -424,7 +431,19 @@ export default function OwnerCards({
                     {r.shared && !r.draft ? <span className="oc-card-origin">托管 {r.percent}%</span> : null}
                   </div>
                 </div>
-                <Tag bordered={false} color={STATUS_COLORS[st] || 'default'}>{st}</Tag>
+                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2, flex: 'none' }}>
+                  <Tag bordered={false} color={STATUS_COLORS[st] || 'default'}>{st}</Tag>
+                  {canReopen && (
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0, height: 'auto', fontSize: 11 }}
+                      onClick={(e) => { e.stopPropagation(); onReopen(r); }}
+                    >
+                      重新提交
+                    </Button>
+                  )}
+                </div>
               </header>
 
               <div className="oc-card-mid">

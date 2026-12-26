@@ -685,13 +685,96 @@ def _proxy_filter_key(settings, profile):
     return "__direct__"
 
 
-def _status_sql():
-    return """CASE WHEN a.pending_by IS NOT NULL THEN '待审核'
+ACCOUNT_STATE_LABELS = {
+    "draft": "待设置额度",
+    "pending": "待审核",
+    "active": "已启用",
+    "paused": "已暂停",
+    "suspended": "管理停用",
+    "degraded": "探测恢复中",
+    "rejected": "已驳回",
+    "withdrawn": "已撤回",
+}
+
+
+def _has_hosting_accounts(c):
+    try:
+        return c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosting_accounts'"
+        ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _legacy_status_sql():
+    return """CASE WHEN d.aid IS NOT NULL THEN '待设置额度'
+     WHEN a.pending_by IS NOT NULL THEN '待审核'
      WHEN h.stopped THEN '管理停用'
      WHEN h.paused THEN '已暂停'
      WHEN (SELECT sum(status='failed') FROM (SELECT status FROM runs WHERE account_id=a.id AND kind='chat' AND status IN ('success','already','failed') ORDER BY id DESC LIMIT 4))=4 THEN '探测恢复中'
      WHEN EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND m.enabled AND t.enabled) THEN '已启用'
      ELSE '未分配' END"""
+
+
+def _status_sql(with_new_state=True):
+    legacy = _legacy_status_sql()
+    if not with_new_state:
+        return legacy
+    state_label = """CASE ha.state
+     WHEN 'draft' THEN '待设置额度'
+     WHEN 'pending' THEN '待审核'
+     WHEN 'active' THEN CASE WHEN EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND m.enabled AND t.enabled) THEN '已启用' ELSE '未分配' END
+     WHEN 'paused' THEN '已暂停'
+     WHEN 'suspended' THEN '管理停用'
+     WHEN 'degraded' THEN '探测恢复中'
+     WHEN 'rejected' THEN '已驳回'
+     WHEN 'withdrawn' THEN '已撤回'
+     ELSE NULL END"""
+    return f"CASE WHEN ha.state IS NOT NULL THEN {state_label} ELSE {legacy} END"
+
+
+def _legacy_account_state(a):
+    if a.get("draft"):
+        return "draft"
+    if a.get("pending_by") is not None:
+        return "pending"
+    if a.get("stopped"):
+        return "suspended"
+    if a.get("paused"):
+        return "paused"
+    if a.get("suspended"):
+        return "degraded"
+    return "active"
+
+
+def _state_label(state, has_enabled_group):
+    if state == "active":
+        return "已启用" if has_enabled_group else "未分配"
+    return ACCOUNT_STATE_LABELS.get(state, state)
+
+
+def _apply_account_states(c, accounts):
+    states = {}
+    if accounts and _has_hosting_accounts(c):
+        aids = [a["aid"] for a in accounts]
+        placeholders = ",".join("?" for _ in aids)
+        try:
+            states = {
+                row[0]: row[1]
+                for row in c.execute(
+                    f"SELECT aid, state FROM hosting_accounts WHERE aid IN ({placeholders})",
+                    aids,
+                )
+            }
+        except sqlite3.OperationalError:
+            states = {}
+    for a in accounts:
+        state = states.get(a["aid"]) or _legacy_account_state(a)
+        has_enabled_group = any(
+            not str(name).endswith("（停用）") for name in a.get("groups") or []
+        )
+        a["state"] = state
+        a["state_label"] = _state_label(state, has_enabled_group)
 
 
 def _group_apps_map(c):
@@ -734,8 +817,11 @@ def overview(
     today_prefix=db.today_str()
     with db.db() as c:
         own=c.execute("SELECT allowed FROM hosting_self WHERE uid=?",(uid,)).fetchone()
+        use_new_state=_has_hosting_accounts(c)
         source=""" FROM hosting h JOIN accounts a ON a.id=h.aid LEFT JOIN users u ON u.id=h.owner
            LEFT JOIN hosting_drafts d ON d.aid=h.aid """
+        if manage and status and use_new_state:
+            source += " LEFT JOIN hosting_accounts ha ON ha.aid=h.aid "
         conditions=["d.aid IS NULL"] if manage else ["h.owner=? AND (h.shared=1 OR ?)"]
         args=[] if manage else [uid,user["role"]=="superadmin"]
         if manage:
@@ -763,7 +849,7 @@ def overview(
                     conditions.append("EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND t.name=?)")
                     args.append(group)
             if status:
-                conditions.append(_status_sql()+"=?")
+                conditions.append(_status_sql(use_new_state)+"=?")
                 args.append(status)
             if proxy:
                 all_profiles = c.execute("SELECT id, profile FROM accounts").fetchall()
@@ -813,6 +899,7 @@ def overview(
                 FROM account_group_members m JOIN account_groups g ON g.id=m.group_id WHERE m.account_id IN host_page ORDER BY g.name"""):
             if aid in visible:
                 visible[aid]["groups"].append(name if enabled else name+"（停用）")
+        _apply_account_states(c, accounts)
         badges={}
         for gid,name,visibility,factor,app_id in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
                 FROM account_groups g JOIN account_group_members m ON m.group_id=g.id

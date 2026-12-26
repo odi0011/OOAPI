@@ -24,8 +24,11 @@ const url = '/api/hosting';
 
 const STATUS_META = [
   { value: '已启用', state: 'active' },
-  { value: '待审核', state: 'pending' },
   { value: '未分配', state: 'unassigned' },
+  { value: '待设置额度', state: 'draft' },
+  { value: '待审核', state: 'pending' },
+  { value: '已驳回', state: 'rejected' },
+  { value: '已撤回', state: 'withdrawn' },
   { value: '管理停用', state: 'stopped' },
   { value: '已暂停', state: 'paused' },
   { value: '探测恢复中', state: 'suspended' },
@@ -124,12 +127,12 @@ export function Invite({ uid, go }) {
 }
 
 const accountState = (r) => (
-  r.draft ? '待设置额度' : r.pending_by ? '待审核'
+  r.state_label || (r.draft ? '待设置额度' : r.pending_by ? '待审核'
     : r.stopped ? '管理停用'
       : r.paused ? '已暂停'
         : r.suspended ? '探测恢复中'
           : !r.groups?.some((g) => !g.endsWith('（停用）')) ? '未分配'
-            : '已启用'
+            : '已启用')
 );
 
 export default function Hosting({ load: loadModels, today, setSubset, manage, settings, catalogs, apps, accounts, add, openAccount, refresh, run }) {
@@ -250,17 +253,55 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
       message.success('已更新');
       await load();
       refresh(true);
+      return true;
     } catch (e) {
       message.error(e.message);
+      return false;
     }
   };
 
-  const confirm = (title, action, list = ids) => modal.confirm({
-    title: `${title} ${list.length} 个账户？`,
-    okText: title,
-    cancelText: '取消',
-    onOk: () => act(action, list),
-  });
+  const reopen = async (r) => {
+    if (await act('reopen', [r.aid])) setQueue([{ ...r, draft: true }]);
+  };
+
+  const confirmReject = (title, list) => {
+    let reason = '';
+    return modal.confirm({
+      title: `${title} ${list.length} 个账户？`,
+      okText: title,
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      content: (
+        <Input.TextArea
+          autoFocus
+          rows={3}
+          maxLength={500}
+          showCount
+          placeholder="请填写驳回理由（必填）"
+          style={{ marginTop: 12 }}
+          onChange={(e) => { reason = e.target.value; }}
+        />
+      ),
+      onOk: async () => {
+        const text = reason.trim();
+        if (!text) {
+          message.error('请填写驳回理由');
+          return Promise.reject(new Error('请填写驳回理由'));
+        }
+        await act('reject', list, { reason: text });
+      },
+    });
+  };
+
+  const confirm = (title, action, list = ids) => {
+    if (action === 'reject') return confirmReject(title, list);
+    return modal.confirm({
+      title: `${title} ${list.length} 个账户？`,
+      okText: title,
+      cancelText: '取消',
+      onOk: () => act(action, list),
+    });
+  };
 
   const pair = (v, s) => (
     <div className="log-pair">
@@ -335,8 +376,13 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
   const ownerActions = (r) => {
     const one = [r.aid];
     const paused = admin ? r.stopped : r.paused;
+    const canReopen = !admin && (
+      r.state === 'rejected' || r.state === 'withdrawn'
+      || ['已驳回', '已撤回'].includes(accountState(r))
+    );
     return (
       <Space size={4}>
+        {canReopen && <Button size="small" type="primary" onClick={() => reopen(r)}>重新提交</Button>}
         {!admin && (
           <>
             <Button size="small" type="link" onClick={() => setQueue([r])}>限额</Button>
@@ -719,7 +765,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
                 aria-label="按状态筛选卡片"
                 placeholder="状态"
                 value={statusFilter}
-                options={admin ? statusOptions : [{ value: '待设置额度', label: '待设置额度' }, ...statusOptions]}
+                options={statusOptions}
                 onChange={setStatusFilter}
               />
               <Select
@@ -785,6 +831,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               admin={admin}
               manage={false}
               state={accountState}
+              onReopen={reopen}
               who={who}
               stripRef={stripRef}
               open={(r) => {
