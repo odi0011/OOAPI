@@ -689,6 +689,21 @@ def admin(user):
         raise HTTPException(403,"仅超管可操作")
 
 
+@router.get("/earnings")
+def earnings(user=Depends(read)):
+    from .hosting import ledger as hosting_ledger
+    with db.db() as c:
+        return hosting_ledger.owner_earnings(c, user["id"])
+
+
+@router.get("/earnings/admin")
+def earnings_admin(user=Depends(read)):
+    admin(user)
+    from .hosting import ledger as hosting_ledger
+    with db.db() as c:
+        return hosting_ledger.admin_earnings(c)
+
+
 @router.get("/policy")
 def config(user=Depends(read)):
     from . import providers

@@ -104,6 +104,304 @@ export function Policy({ apps }) {
   );
 }
 
+const LEDGER_KIND_LABELS = { earn: '收益', refund: '冲正', fee: '手续费', adjust: '调整' };
+const LEDGER_STATE_LABELS = { pending: '待结算', available: '已入账', voided: '已作废' };
+const LEDGER_STATE_COLORS = { pending: 'warning', available: 'success', voided: 'default' };
+const shortTime = (value) => (value ? String(value).slice(0, 16) : '—');
+
+function EarningsStat({ label, value, tone }) {
+  return (
+    <div className={`oc-earn-stat${tone ? ` is-${tone}` : ''}`}>
+      <span className="oc-earn-stat-label">{label}</span>
+      <span className="oc-earn-stat-value">{fmtOD(value)}</span>
+      <small>OD币</small>
+    </div>
+  );
+}
+
+function EarningsEmpty({ loading }) {
+  return loading
+    ? <Skeleton active paragraph={{ rows: 3 }} />
+    : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无收益记录" />;
+}
+
+function OwnerEarnings() {
+  const { message } = App.useApp();
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const load = () => {
+    setLoading(true);
+    api(`${url}/earnings`)
+      .then(setData)
+      .catch((e) => message.error(e.message))
+      .finally(() => setLoading(false));
+  };
+  useEffect(() => { load(); }, []);
+
+  const summary = data?.summary || {};
+  const daily = data?.daily || [];
+  const recent = data?.entries || data?.recent || [];
+  const dailyColumns = [
+    { title: '日期', dataIndex: 'date', width: 100 },
+    {
+      title: '笔数',
+      dataIndex: 'entries',
+      width: 88,
+      render: (v, r) => (
+        <Tooltip title={`收益 ${r.earn_entries || 0} 笔 · 冲正 ${r.refund_entries || 0} 笔`}>
+          <span>{v || 0} <small className="oc-muted">({r.earn_entries || 0}/{r.refund_entries || 0})</small></span>
+        </Tooltip>
+      ),
+    },
+    {
+      title: '收益净额 (OD币)',
+      dataIndex: 'income_od',
+      align: 'right',
+      render: (v, r) => (
+        <Tooltip title={`收益 ${fmtOD(r.earn_od)} · 冲正 ${fmtOD(r.refund_od)}`}>
+          <span className={Number(v) < 0 ? 'oc-earn-neg' : ''}>{fmtOD(v)}</span>
+        </Tooltip>
+      ),
+    },
+    {
+      title: '手续费 (OD币)',
+      dataIndex: 'fee_od',
+      align: 'right',
+      render: (v) => fmtOD(v),
+    },
+  ];
+  const entryColumns = [
+    { title: '时间', dataIndex: 'created_at', width: 132, render: shortTime },
+    { title: '账户', dataIndex: 'aid', width: 68, render: (v) => `#${v}` },
+    {
+      title: '类型',
+      dataIndex: 'kind',
+      width: 72,
+      render: (v, r) => (
+        <Tag bordered={false} color={v === 'refund' ? 'red' : v === 'earn' ? 'blue' : 'default'} title={r.detail?.reason || undefined}>
+          {LEDGER_KIND_LABELS[v] || v}
+        </Tag>
+      ),
+    },
+    {
+      title: '状态',
+      dataIndex: 'state',
+      width: 78,
+      render: (v) => <Tag bordered={false} color={LEDGER_STATE_COLORS[v] || 'default'}>{LEDGER_STATE_LABELS[v] || v}</Tag>,
+    },
+    {
+      title: '模型',
+      dataIndex: 'model',
+      width: 132,
+      ellipsis: true,
+      render: (v) => v || <span className="oc-muted">—</span>,
+    },
+    { title: '扣费', dataIndex: 'charge_od', width: 92, align: 'right', render: (v) => fmtOD(v) },
+    { title: '手续费', dataIndex: 'fee_od', width: 86, align: 'right', render: (v) => fmtOD(v) },
+    {
+      title: '收益',
+      dataIndex: 'income_od',
+      width: 96,
+      align: 'right',
+      render: (v) => <span className={Number(v) < 0 ? 'oc-earn-neg' : ''}>{fmtOD(v)}</span>,
+    },
+    {
+      title: '可用时间',
+      dataIndex: 'available_at',
+      width: 136,
+      render: (v, r) => (r.state === 'pending' ? shortTime(v) : r.state === 'available' ? '已入账' : '—'),
+    },
+  ];
+
+  return (
+    <div className="oc-panel oc-earnings-panel">
+      <div className="oc-toolbar-row">
+        <span className="oc-bar-title">
+          我的收益
+          <span className="oc-count-badge">{summary.entries || 0} 笔</span>
+        </span>
+        <div className="oc-toolbar-right">
+          <span className="oc-summary-pill">
+            <span>手续费合计 <b>{fmtOD(summary.total_fee_od)}</b> OD币</span>
+          </span>
+          <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={load}>刷新</Button>
+        </div>
+      </div>
+      <div className="oc-earn-stats">
+        <EarningsStat label="待结算" value={summary.pending_od} tone="pending" />
+        <EarningsStat label="已入账" value={summary.available_od} tone="available" />
+        <EarningsStat label="累计收益" value={summary.total_income_od} tone="total" />
+      </div>
+      {loading && !data ? <EarningsEmpty loading /> : (
+        <div className="oc-earnings-grid">
+          <section className="oc-earnings-section">
+            <div className="oc-earnings-subtitle">
+              近 30 天按日明细
+              <span className="oc-count-badge">{daily.length} 天</span>
+            </div>
+            <Table
+              size="small"
+              className="usage-table oc-earnings-table"
+              rowKey="date"
+              pagination={false}
+              scroll={{ x: 430, y: 246 }}
+              dataSource={daily}
+              locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="近 30 天暂无收益" /> }}
+              columns={dailyColumns}
+            />
+          </section>
+          <section className="oc-earnings-section">
+            <div className="oc-earnings-subtitle">
+              最近账本明细
+              <span className="oc-count-badge">{recent.length} 条</span>
+            </div>
+            <Table
+              size="small"
+              className="usage-table oc-earnings-table"
+              rowKey="id"
+              pagination={false}
+              scroll={{ x: 900, y: 246 }}
+              dataSource={recent}
+              locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无账本明细" /> }}
+              columns={entryColumns}
+            />
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AdminEarnings() {
+  const { message } = App.useApp();
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const load = () => {
+    setLoading(true);
+    api(`${url}/earnings/admin`)
+      .then(setData)
+      .catch((e) => message.error(e.message))
+      .finally(() => setLoading(false));
+  };
+  useEffect(() => { load(); }, []);
+
+  const summary = data?.summary || {};
+  const refunds = data?.refunds || data?.refund_records || [];
+  const owners = data?.top_owners || [];
+  const ownerColumns = [
+    {
+      title: '号主',
+      dataIndex: 'username',
+      width: 130,
+      ellipsis: true,
+      render: (v, r) => v || `#${r.owner}`,
+    },
+    { title: '待结算', dataIndex: 'pending_od', width: 96, align: 'right', render: (v) => fmtOD(v) },
+    { title: '已入账', dataIndex: 'available_od', width: 96, align: 'right', render: (v) => fmtOD(v) },
+    { title: '累计收益', dataIndex: 'total_income_od', width: 106, align: 'right', render: (v) => fmtOD(v) },
+    { title: '手续费', dataIndex: 'total_fee_od', width: 92, align: 'right', render: (v) => fmtOD(v) },
+    { title: '笔数', dataIndex: 'entries', width: 66, align: 'right' },
+  ];
+  const refundColumns = [
+    { title: '时间', dataIndex: 'created_at', width: 132, render: shortTime },
+    {
+      title: '号主',
+      dataIndex: 'username',
+      width: 112,
+      ellipsis: true,
+      render: (v, r) => v || `#${r.owner}`,
+    },
+    { title: '账户', dataIndex: 'aid', width: 68, render: (v) => `#${v}` },
+    {
+      title: '状态',
+      dataIndex: 'state',
+      width: 78,
+      render: (v) => <Tag bordered={false} color={LEDGER_STATE_COLORS[v] || 'default'}>{LEDGER_STATE_LABELS[v] || v}</Tag>,
+    },
+    {
+      title: '冲正金额',
+      dataIndex: 'income_od',
+      width: 102,
+      align: 'right',
+      render: (v) => <span className="oc-earn-neg">{fmtOD(v)}</span>,
+    },
+    { title: '手续费', dataIndex: 'fee_od', width: 88, align: 'right', render: (v) => fmtOD(v) },
+    {
+      title: '原因',
+      dataIndex: 'reason',
+      width: 150,
+      ellipsis: true,
+      render: (v) => v || <span className="oc-muted">—</span>,
+    },
+    {
+      title: '操作人',
+      dataIndex: 'actor',
+      width: 96,
+      ellipsis: true,
+      render: (v) => v || <span className="oc-muted">—</span>,
+    },
+  ];
+
+  return (
+    <div className="oc-panel oc-earnings-panel">
+      <div className="oc-toolbar-row">
+        <span className="oc-bar-title">
+          平台收益汇总
+          <span className="oc-count-badge">{summary.entries || 0} 笔</span>
+        </span>
+        <div className="oc-toolbar-right">
+          <span className="oc-summary-pill">
+            <span>手续费净额 <b>{fmtOD(summary.total_fee_od)}</b> OD币</span>
+          </span>
+          <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={load}>刷新</Button>
+        </div>
+      </div>
+      <div className="oc-earn-stats oc-earn-stats--admin">
+        <EarningsStat label="平台手续费净额" value={summary.total_fee_od} tone="fee" />
+        <EarningsStat label="待结算总额" value={summary.pending_od} tone="pending" />
+        <EarningsStat label="已入账总额" value={summary.available_od} tone="available" />
+        <EarningsStat label="累计收益" value={summary.total_income_od} tone="total" />
+      </div>
+      {loading && !data ? <EarningsEmpty loading /> : (
+        <div className="oc-earnings-grid">
+          <section className="oc-earnings-section">
+            <div className="oc-earnings-subtitle">
+              号主收益 Top
+              <span className="oc-count-badge">{owners.length}</span>
+            </div>
+            <Table
+              size="small"
+              className="usage-table oc-earnings-table"
+              rowKey={(r) => String(r.owner)}
+              pagination={false}
+              scroll={{ x: 586, y: 220 }}
+              dataSource={owners}
+              locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无号主收益" /> }}
+              columns={ownerColumns}
+            />
+          </section>
+          <section className="oc-earnings-section">
+            <div className="oc-earnings-subtitle">
+              最近冲正记录
+              <span className="oc-count-badge">{refunds.length}</span>
+            </div>
+            <Table
+              size="small"
+              className="usage-table oc-earnings-table"
+              rowKey="id"
+              pagination={false}
+              scroll={{ x: 826, y: 220 }}
+              dataSource={refunds}
+              locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无冲正记录" /> }}
+              columns={refundColumns}
+            />
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function Invite({ uid, go }) {
   const [c] = usePolicy();
   const key = `hosting-invite-${uid}`;
@@ -584,7 +882,9 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
   return (
     <Flex vertical gap={12} className="oc-page">
       {manage ? (
-        <div className="oc-panel oc-admin-panel">
+        <>
+          <AdminEarnings />
+          <div className="oc-panel oc-admin-panel">
           <div className="oc-toolbar-row">
             <Input
               size="small"
@@ -725,7 +1025,8 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
             P={setPage}
             totalRows={d.totalRows}
           />
-        </div>
+          </div>
+        </>
       ) : (
         <>
           <div className="oc-panel oc-hosting-top">
@@ -854,6 +1155,9 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               </div>
             )}
           </div>
+
+          <OwnerEarnings />
+          {admin && <AdminEarnings />}
 
           <div className="oc-panel oc-usage-panel">
             <div className="oc-toolbar-row">

@@ -471,6 +471,16 @@ def refund_earn(
             ),
         )
     except sqlite3.IntegrityError:
+        existing = _find_existing_refund(conn, orig_log_id, int(orig_id))
+        if existing is not None:
+            original_after = (
+                *tuple(original)[:9],
+                "voided" if orig_state == "pending" else orig_state,
+            )
+            return _refund_result(
+                conn, original_after, existing, already_refunded=True,
+                fallback_reason=reason_text,
+            )
         raise HostingLedgerError(f"账本行已冲正：{orig_id}") from None
     refund_id = int(cursor.lastrowid)
 
@@ -506,6 +516,67 @@ def refund_earn(
     )
 
 
+def _empty_summary() -> dict:
+    return {
+        "pending_od": 0.0,
+        "available_od": 0.0,
+        "total_income_od": 0.0,
+        "total_fee_od": 0.0,
+        "entries": 0,
+    }
+
+
+def _has_ledger_table(conn: sqlite3.Connection) -> bool:
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosting_ledger'"
+        ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {
+            str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")
+        }
+    except sqlite3.OperationalError:
+        return set()
+
+
+def _bounded_limit(
+    limit: object, *, default: int = 50, maximum: int = 500
+) -> int:
+    if limit is None:
+        return default
+    if isinstance(limit, bool):
+        raise HostingLedgerError("limit 无效")
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        raise HostingLedgerError("limit 无效") from None
+    if value < 0:
+        raise HostingLedgerError("limit 不得为负")
+    return min(value, maximum)
+
+
+def _usernames(conn: sqlite3.Connection, owners) -> dict:
+    ids = {int(owner) for owner in owners if owner is not None}
+    if not ids:
+        return {}
+    if not {"id", "username"} <= _table_columns(conn, "users"):
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        rows = conn.execute(
+            f"SELECT id, username FROM users WHERE id IN ({placeholders})",
+            tuple(ids),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {int(row[0]): row[1] for row in rows}
+
+
 def owner_summary(conn: sqlite3.Connection, owner) -> dict:
     """Summarize an owner's ledger. Voided rows count as entries only.
 
@@ -515,6 +586,8 @@ def owner_summary(conn: sqlite3.Connection, owner) -> dict:
     they are excluded entirely. ``total_fee_od`` is the reversed platform fee
     as well, matching the income reversal.
     """
+    if not _has_ledger_table(conn):
+        return _empty_summary()
     row = conn.execute(
         """SELECT
                COALESCE(SUM(CASE WHEN state='pending' THEN income_od ELSE 0 END), 0),
@@ -534,10 +607,74 @@ def owner_summary(conn: sqlite3.Connection, owner) -> dict:
     }
 
 
+def owner_daily(
+    conn: sqlite3.Connection,
+    owner,
+    *,
+    days: int = 30,
+    now=None,
+) -> list[dict]:
+    """Aggregate an owner's non-voided ledger rows by day within a window.
+
+    Refund rows carry negated amounts, so ``income_od``/``fee_od``/``charge_od``
+    are net figures and ``earn_od``/``refund_od`` expose the two directions.
+    Missing ledger tables return an empty list for legacy databases.
+    """
+    if isinstance(days, bool):
+        raise HostingLedgerError("days 无效")
+    try:
+        day_count = int(days)
+    except (TypeError, ValueError):
+        raise HostingLedgerError("days 无效") from None
+    if day_count <= 0:
+        raise HostingLedgerError("days 必须为正数")
+    if not _has_ledger_table(conn):
+        return []
+    now_text = _timestamp(now, "now")
+    today = datetime.strptime(now_text, _TIME_FORMAT).date()
+    start = (today - timedelta(days=day_count - 1)).isoformat()
+    end = today.isoformat()
+    rows = conn.execute(
+        """SELECT substr(created_at, 1, 10) AS day,
+                  COALESCE(SUM(CASE WHEN kind='earn' THEN income_od ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN kind='refund' THEN income_od ELSE 0 END), 0),
+                  COALESCE(SUM(income_od), 0),
+                  COALESCE(SUM(charge_od), 0),
+                  COALESCE(SUM(fee_od), 0),
+                  COUNT(*),
+                  COALESCE(SUM(CASE WHEN kind='earn' THEN 1 ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN kind='refund' THEN 1 ELSE 0 END), 0)
+             FROM hosting_ledger
+            WHERE owner=?
+              AND state<>'voided'
+              AND substr(created_at, 1, 10)>=?
+              AND substr(created_at, 1, 10)<=?
+            GROUP BY day
+            ORDER BY day DESC""",
+        (owner, start, end),
+    ).fetchall()
+    return [
+        {
+            "date": row[0],
+            "earn_od": _round_money(row[1]),
+            "refund_od": _round_money(row[2]),
+            "income_od": _round_money(row[3]),
+            "charge_od": _round_money(row[4]),
+            "fee_od": _round_money(row[5]),
+            "entries": int(row[6] or 0),
+            "earn_entries": int(row[7] or 0),
+            "refund_entries": int(row[8] or 0),
+        }
+        for row in rows
+    ]
+
+
 def list_entries(
     conn: sqlite3.Connection, *, owner=None, aid=None, limit: int = 100
 ) -> list[dict]:
     """List ledger rows newest-first, optionally filtered by owner/account."""
+    if not _has_ledger_table(conn):
+        return []
     clauses: list[str] = []
     args: list[object] = []
     if owner is not None:
@@ -561,6 +698,260 @@ def list_entries(
     )
     columns = [column[0] for column in cursor.description]
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def list_detailed_entries(
+    conn: sqlite3.Connection, *, owner=None, limit: int = 50
+) -> list[dict]:
+    """List recent ledger rows with optional gateway usage details.
+
+    Old databases may not have ``gateway_usage_logs`` (or the redesigned
+    ledger table) yet; missing tables simply yield null usage fields or an
+    empty list instead of failing.
+    """
+    limit_value = _bounded_limit(limit, default=50)
+    if not _has_ledger_table(conn):
+        return []
+    usage_columns = _table_columns(conn, "gateway_usage_logs")
+    has_usage = {"id", "model", "created_at"} <= usage_columns
+    status_column = (
+        "l.status_code"
+        if has_usage and "status_code" in usage_columns
+        else "NULL"
+    )
+    if has_usage:
+        from_sql = (
+            "hosting_ledger h LEFT JOIN gateway_usage_logs l "
+            "ON l.id=h.usage_log_id"
+        )
+        usage_select = f"l.model, l.created_at, {status_column}"
+    else:
+        from_sql = "hosting_ledger h"
+        usage_select = "NULL, NULL, NULL"
+    clauses: list[str] = []
+    args: list[object] = []
+    if owner is not None:
+        clauses.append("h.owner=?")
+        args.append(owner)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = conn.execute(
+        f"""SELECT h.id, h.aid, h.owner, h.usage_log_id, h.kind, h.state,
+                   h.charge_od, h.fee_rate, h.fee_od, h.income_od,
+                   h.available_at, h.created_at, h.detail_json,
+                   {usage_select}
+              FROM {from_sql}{where}
+             ORDER BY h.id DESC LIMIT ?""",
+        (*args, limit_value),
+    ).fetchall()
+    result: list[dict] = []
+    for row in rows:
+        charge = _round_money(row[6])
+        fee = _round_money(row[8])
+        income = _round_money(row[9])
+        usage_log_id = row[3]
+        model = row[13]
+        usage_created_at = row[14]
+        status_code = row[15]
+        detail = _detail_object(row[12])
+        result.append(
+            {
+                "id": int(row[0]),
+                "aid": row[1],
+                "owner": row[2],
+                "usage_log_id": usage_log_id,
+                "kind": row[4],
+                "state": row[5],
+                "charge_od": charge,
+                "fee_od": fee,
+                "income_od": income,
+                "fee_rate": _round_money(row[7]),
+                "charge": charge,
+                "fee": fee,
+                "income": income,
+                "available_at": row[10],
+                "created_at": row[11],
+                "model": model,
+                "usage_model": model,
+                "usage_created_at": usage_created_at,
+                "status_code": status_code,
+                "detail": detail,
+                "usage": (
+                    {
+                        "id": usage_log_id,
+                        "model": model,
+                        "created_at": usage_created_at,
+                        "status_code": status_code,
+                    }
+                    if usage_log_id is not None
+                    else None
+                ),
+            }
+        )
+    return result
+
+
+def owner_earnings(
+    conn: sqlite3.Connection,
+    owner,
+    *,
+    days: int = 30,
+    limit: int = 50,
+    now=None,
+) -> dict:
+    """Return the complete owner earnings payload for the panel/API."""
+    if not _has_ledger_table(conn):
+        return {
+            "summary": _empty_summary(),
+            "daily": [],
+            "entries": [],
+            "recent": [],
+        }
+    summary = owner_summary(conn, owner)
+    daily = owner_daily(conn, owner, days=days, now=now)
+    entries = list_detailed_entries(conn, owner=owner, limit=limit)
+    return {
+        "summary": summary,
+        "daily": daily,
+        "entries": entries,
+        "recent": entries,
+    }
+
+
+def platform_summary(conn: sqlite3.Connection) -> dict:
+    """Platform-wide totals using the same semantics as owner_summary()."""
+    if not _has_ledger_table(conn):
+        return _empty_summary()
+    row = conn.execute(
+        """SELECT
+               COALESCE(SUM(CASE WHEN state='pending' THEN income_od ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN state='available' THEN income_od ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN state<>'voided' THEN income_od ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN state<>'voided' THEN fee_od ELSE 0 END), 0),
+               COUNT(*)
+             FROM hosting_ledger"""
+    ).fetchone()
+    return {
+        "pending_od": _round_money(row[0]),
+        "available_od": _round_money(row[1]),
+        "total_income_od": _round_money(row[2]),
+        "total_fee_od": _round_money(row[3]),
+        "entries": int(row[4] or 0),
+    }
+
+
+def recent_refunds(conn: sqlite3.Connection, *, limit: int = 50) -> list[dict]:
+    """List recent refund reversal rows, newest first."""
+    limit_value = _bounded_limit(limit, default=50)
+    if not _has_ledger_table(conn):
+        return []
+    rows = conn.execute(
+        """SELECT id, aid, owner, usage_log_id, kind, charge_od, fee_rate,
+                  fee_od, income_od, state, available_at, created_at, detail_json
+             FROM hosting_ledger
+            WHERE kind='refund'
+            ORDER BY id DESC LIMIT ?""",
+        (limit_value,),
+    ).fetchall()
+    names = _usernames(conn, [row[2] for row in rows])
+    result: list[dict] = []
+    for row in rows:
+        charge = _round_money(row[5])
+        fee = _round_money(row[7])
+        income = _round_money(row[8])
+        detail = _detail_object(row[12])
+        reversed_income = detail.get("reversed_income_od")
+        refunded_od = (
+            _round_money(reversed_income)
+            if reversed_income is not None
+            else _round_money(-income)
+        )
+        owner = row[2]
+        result.append(
+            {
+                "id": int(row[0]),
+                "aid": row[1],
+                "owner": owner,
+                "username": names.get(owner) if owner is not None else None,
+                "usage_log_id": row[3],
+                "kind": row[4],
+                "state": row[9],
+                "charge_od": charge,
+                "fee_od": fee,
+                "income_od": income,
+                "fee_rate": _round_money(row[6]),
+                "charge": charge,
+                "fee": fee,
+                "income": income,
+                "refunded_od": refunded_od,
+                "available_at": row[10],
+                "created_at": row[11],
+                "detail": detail,
+                "reason": detail.get("reason"),
+                "actor": detail.get("actor"),
+                "actor_id": detail.get("actor_id"),
+                "refund_of": detail.get("refund_of"),
+                "original_state": detail.get("original_state"),
+            }
+        )
+    return result
+
+
+def owner_totals(conn: sqlite3.Connection, *, limit: int = 10) -> list[dict]:
+    """Return per-owner totals ordered by net income, highest first."""
+    limit_value = _bounded_limit(limit, default=10, maximum=100)
+    if not _has_ledger_table(conn):
+        return []
+    rows = conn.execute(
+        """SELECT owner,
+                  COALESCE(SUM(CASE WHEN state='pending' THEN income_od ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN state='available' THEN income_od ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN state<>'voided' THEN income_od ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN state<>'voided' THEN fee_od ELSE 0 END), 0),
+                  COUNT(*)
+             FROM hosting_ledger
+            WHERE owner IS NOT NULL
+            GROUP BY owner
+            ORDER BY 4 DESC, owner ASC
+            LIMIT ?""",
+        (limit_value,),
+    ).fetchall()
+    names = _usernames(conn, [row[0] for row in rows])
+    return [
+        {
+            "owner": row[0],
+            "username": names.get(row[0]),
+            "pending_od": _round_money(row[1]),
+            "available_od": _round_money(row[2]),
+            "total_income_od": _round_money(row[3]),
+            "total_fee_od": _round_money(row[4]),
+            "entries": int(row[5] or 0),
+        }
+        for row in rows
+    ]
+
+
+def admin_earnings(
+    conn: sqlite3.Connection,
+    *,
+    refund_limit: int = 50,
+    top_limit: int = 10,
+) -> dict:
+    """Return the platform-wide earnings summary for superadmins."""
+    summary = platform_summary(conn)
+    refunds = recent_refunds(conn, limit=refund_limit)
+    top_owners = owner_totals(conn, limit=top_limit)
+    return {
+        "summary": summary,
+        "pending_od": summary["pending_od"],
+        "available_od": summary["available_od"],
+        "total_income_od": summary["total_income_od"],
+        "total_fee_od": summary["total_fee_od"],
+        "platform_fee_od": summary["total_fee_od"],
+        "entries": summary["entries"],
+        "refunds": refunds,
+        "refund_records": refunds,
+        "top_owners": top_owners,
+    }
 
 
 def mature_pending(conn: sqlite3.Connection, now=None, *, ledger_id=None) -> int:

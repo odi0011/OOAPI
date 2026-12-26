@@ -682,9 +682,125 @@
   color: #64748b;
 }
 
+/* Hosting earnings panel */
+.oc-earnings-panel {
+  overflow: hidden;
+}
+
+.oc-earn-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.oc-earn-stats--admin {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.oc-earn-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid #e1e7f1;
+  background: linear-gradient(135deg, #f8fafd 0%, #ffffff 72%);
+  font-variant-numeric: tabular-nums;
+}
+
+.oc-earn-stat-label {
+  color: #62728a;
+  font-size: 12px;
+}
+
+.oc-earn-stat-value {
+  color: #16253e;
+  font-size: 20px;
+  font-weight: 650;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.oc-earn-stat small {
+  color: #8b9ab2;
+  font-size: 11px;
+}
+
+.oc-earn-stat.is-pending {
+  border-color: #f3e1bd;
+  background: linear-gradient(135deg, #fffaf0 0%, #ffffff 72%);
+}
+
+.oc-earn-stat.is-pending .oc-earn-stat-value { color: #a16207; }
+
+.oc-earn-stat.is-available {
+  border-color: #cdebdc;
+  background: linear-gradient(135deg, #f1fbf6 0%, #ffffff 72%);
+}
+
+.oc-earn-stat.is-available .oc-earn-stat-value { color: #07805b; }
+
+.oc-earn-stat.is-total .oc-earn-stat-value,
+.oc-earn-stat.is-fee .oc-earn-stat-value { color: #2952cc; }
+
+.oc-earn-stat.is-total,
+.oc-earn-stat.is-fee {
+  border-color: #d7e0fb;
+  background: linear-gradient(135deg, #f4f7ff 0%, #ffffff 72%);
+}
+
+.oc-earnings-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.oc-earnings-section {
+  min-width: 0;
+}
+
+.oc-earnings-subtitle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+  color: #40516b;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.oc-earn-neg {
+  color: #cf3646;
+  font-weight: 600;
+}
+
+.oc-earnings-table .ant-table-cell {
+  padding-top: 6px !important;
+  padding-bottom: 6px !important;
+}
+
+@media (max-width: 980px) {
+  .oc-earn-stats,
+  .oc-earn-stats--admin {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .oc-earnings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 760px) {
   .oc-panel {
     padding: 12px;
+  }
+
+  .oc-earn-stats,
+  .oc-earn-stats--admin {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .oc-card {
