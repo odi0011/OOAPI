@@ -1523,7 +1523,8 @@ def record_usage(
             images=1 if protocol=="openai_images" else 0,
         )
         if split:
-            up_cost_val,profit_val,billing_mode=split[1],split[2],"shared"
+            profit_val = round(split[2] - up_cost_val, 8)
+            billing_mode = "shared"
         if group_id and (price_snapshot or {}).get("factor") is None:
             row = conn.execute("SELECT price_factor FROM account_groups WHERE id=?", (group_id,)).fetchone()
             if row:

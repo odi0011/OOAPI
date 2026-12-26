@@ -407,6 +407,30 @@ def finish(c,rid,log_id,now,split,charge,archive):
     detail={k:archive.get(k) for k in ("username","avatar","group_name","native_label","native_icon","account_name")}
     c.execute("""UPDATE hosting_requests SET log_id=?,created_at=?,charge=?,commission=?,income=?,detail=?
           WHERE rid=? AND log_id IS NULL""",(log_id,now,charge,split[2],split[1],json.dumps(detail),rid))
+    row=c.execute("SELECT aid,owner,fee FROM hosting_requests WHERE rid=?",(rid,)).fetchone()
+    if row:
+        from .hosting import ledger as hosting_ledger
+        try:
+            hosting_ledger.record_earn(
+                c,
+                aid=row[0],
+                owner=row[1],
+                usage_log_id=log_id,
+                charge_od=charge,
+                fee_rate=row[2],
+                fee_od=split[2],
+                income_od=split[1],
+                state="available",
+                now=now,
+                detail={
+                    "rid": rid,
+                    "username": archive.get("username"),
+                    "group_name": archive.get("group_name"),
+                },
+            )
+        except sqlite3.OperationalError:
+            # Legacy databases that have not run init lack hosting_ledger.
+            pass
 
 def decision(c,row,approve):
     h=c.execute(BASE+" WHERE h.aid=?",(row["id"],)).fetchone()
