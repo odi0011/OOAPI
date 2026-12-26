@@ -121,6 +121,14 @@ _STATEMENTS: Final = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_hosting_transitions_aid ON hosting_transitions(aid, id)",
+    """
+    CREATE TABLE IF NOT EXISTS hosting_prechecks (
+      aid INTEGER PRIMARY KEY,
+      checked_at TEXT NOT NULL DEFAULT '',
+      passed INTEGER NOT NULL DEFAULT 0,
+      detail_json TEXT NOT NULL DEFAULT '{}'
+    )
+    """,
 )
 
 

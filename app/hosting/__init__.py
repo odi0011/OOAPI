@@ -39,6 +39,7 @@ from .ledger import (
     settlement_available_at,
 )
 from .migrate import migrate_legacy
+from .precheck import latest_precheck, latest_prechecks, run_precheck
 from .quality import neutral_quality, quality_score, quality_scores
 from .schema import ensure_schema
 from .state import (
@@ -66,6 +67,8 @@ __all__ = [
     "expire_holds",
     "list_detailed_entries",
     "list_entries",
+    "latest_precheck",
+    "latest_prechecks",
     "mature_pending",
     "migrate_legacy",
     "neutral_quality",
@@ -85,6 +88,7 @@ __all__ = [
     "settlement_available_at",
     "remaining_budget",
     "reserve",
+    "run_precheck",
     "settle",
     "transition",
 ]

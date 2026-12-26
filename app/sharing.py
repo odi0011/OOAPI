@@ -98,7 +98,11 @@ def claim(c, aid, owner, shared, requested):
 def policy(c):
     row=c.execute("SELECT value FROM hosting_policy WHERE id=1").fetchone()
     saved=json.loads(row[0]) if row else {}
-    return {k:saved.get(k,v) for k,v in DEFAULT.items()}
+    cfg={k:saved.get(k,v) for k,v in DEFAULT.items()}
+    for key in ("auto_approve","apps_policy"):
+        if key in saved:
+            cfg[key]=saved[key]
+    return cfg
 
 
 def _settlement_hours(c):
@@ -752,6 +756,9 @@ def save(body:dict,user=Depends(read)):
     admin(user)
     from . import providers
     cfg={k:body.get(k,v) for k,v in DEFAULT.items()}
+    for key in ("auto_approve","apps_policy"):
+        if key in body:
+            cfg[key]=body[key]
     hours=cfg["settlement_hours"]
     if (type(cfg["fee"]) not in (int,float) or not 0<=cfg["fee"]<=100 or type(cfg["limit"])!=int
         or cfg["limit"]<0 or not isinstance(cfg["apps"],list)
@@ -939,6 +946,94 @@ def _attach_review_flags(c, accounts):
         a["review_detail"] = info
 
 
+def _attach_prechecks(c, accounts):
+    """Attach the latest submission precheck payload (best-effort)."""
+    if not accounts:
+        return
+    for a in accounts:
+        a["precheck"] = None
+    try:
+        from .hosting import precheck as hosting_precheck
+        results = hosting_precheck.latest_prechecks(
+            c, [a.get("aid") for a in accounts]
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "hosting overview precheck query skipped: %s", exc
+        )
+        results = {}
+    if not isinstance(results, dict):
+        results = {}
+    for a in accounts:
+        item = results.get(a.get("aid"))
+        if isinstance(item, dict):
+            a["precheck"] = item
+
+
+def _auto_approve_enabled(c, app):
+    try:
+        cfg = policy(c)
+    except Exception:
+        return False
+    apps_policy = cfg.get("apps_policy")
+    if isinstance(apps_policy, dict):
+        app_cfg = apps_policy.get(app)
+        if isinstance(app_cfg, dict) and "auto_approve" in app_cfg:
+            return _truthy(app_cfg.get("auto_approve"))
+    return _truthy(cfg.get("auto_approve", False))
+
+
+def _attempt_auto_approve(c, row, aid):
+    """Auto-approve a freshly submitted account, rolling back on any failure."""
+    try:
+        c.execute("SAVEPOINT hosting_auto_approve")
+    except sqlite3.Error as exc:
+        logging.getLogger(__name__).warning(
+            "hosting auto approve savepoint failed: aid=%s: %s", aid, exc
+        )
+        return False
+    try:
+        decision(c, row, True)
+        c.execute("UPDATE accounts SET pending_by=NULL WHERE id=?", (aid,))
+        _auto_assign_group(c, aid, row["app"])
+        admin_id = platform(c)
+        actor = admin_id if admin_id is not None else "system"
+        if not _safe_transition(
+            c, aid, "active", actor, "admin", expected_from="pending"
+        ):
+            raise RuntimeError("pending -> active failed")
+        if row["owner"] is not None:
+            c.execute(
+                """INSERT INTO notices(recipient,kind,title,body)
+                   VALUES(?,?,?,?)""",
+                (
+                    row["owner"],
+                    "hosting",
+                    "托管已启用",
+                    f'{row["app"]} 账户 #{aid} 托管申请已自动通过，现已启用。',
+                ),
+            )
+    except Exception as exc:
+        try:
+            c.execute("ROLLBACK TO SAVEPOINT hosting_auto_approve")
+            c.execute("RELEASE SAVEPOINT hosting_auto_approve")
+        except sqlite3.Error:
+            pass
+        logging.getLogger(__name__).warning(
+            "hosting auto approve skipped, falling back to pending: aid=%s: %s",
+            aid, exc,
+        )
+        return False
+    try:
+        c.execute("RELEASE SAVEPOINT hosting_auto_approve")
+    except sqlite3.Error as exc:
+        logging.getLogger(__name__).warning(
+            "hosting auto approve release failed: aid=%s: %s", aid, exc
+        )
+        return False
+    return True
+
+
 def _group_apps_map(c):
     icons = {}
     for name, app_id in c.execute("""SELECT g.name, a.app
@@ -1064,6 +1159,7 @@ def overview(
         _apply_account_states(c, accounts)
         _attach_quality(c, accounts)
         _attach_review_flags(c, accounts)
+        _attach_prechecks(c, accounts)
         badges={}
         for gid,name,visibility,factor,app_id in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
                 FROM account_groups g JOIN account_group_members m ON m.group_id=g.id
@@ -1422,13 +1518,42 @@ def save_limits(c, row, body, user, submit):
             raise HTTPException(422,"当前无法按比例共享，请重新读取额度")
         total=quota.get("amount")
         c.execute("DELETE FROM hosting_drafts WHERE aid=?",(aid,))
-        c.execute("""INSERT INTO notices(recipient,kind,title,body)
-            SELECT id,'hosting','新的托管申请',? FROM users WHERE role='superadmin' AND enabled=1""",
-            (f'{user["username"]} 提交了 {row["app"]} 账户 #{aid}，请前往账户管理审核。',))
     c.execute("UPDATE hosting SET percent=?,total=?,calls=?,tokens=?,images=? WHERE aid=?",
               (percent,total,*daily,aid))
     if submit:
         _sync_submission(c, aid, row["owner"], percent, quota)
+        precheck_result = None
+        try:
+            from .hosting import precheck as hosting_precheck
+            precheck_result = hosting_precheck.run_precheck(c, aid, quota=quota)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "hosting precheck skipped: aid=%s: %s", aid, exc
+            )
+        auto_approved = False
+        if (
+            isinstance(precheck_result, dict)
+            and precheck_result.get("passed")
+            and _auto_approve_enabled(c, row["app"])
+        ):
+            auto_approved = _attempt_auto_approve(c, row, aid)
+        if auto_approved:
+            c.execute("""INSERT INTO notices(recipient,kind,title,body)
+                SELECT id,'hosting','托管申请已自动通过',? FROM users WHERE role='superadmin' AND enabled=1""",
+                (f'{user["username"]} 提交的 {row["app"]} 账户 #{aid} 预检全部通过，已自动审核通过并启用。',))
+        else:
+            body = f'{user["username"]} 提交了 {row["app"]} 账户 #{aid}，请前往账户管理审核。'
+            if isinstance(precheck_result, dict) and not precheck_result.get("passed"):
+                checks = precheck_result.get("checks") or {}
+                failed = [
+                    name for name in ("identity", "credential", "proxy", "balance")
+                    if not (isinstance(checks.get(name), dict) and checks[name].get("passed"))
+                ]
+                if failed:
+                    body += " 预检未通过项：" + "、".join(failed) + "。"
+            c.execute("""INSERT INTO notices(recipient,kind,title,body)
+                SELECT id,'hosting','新的托管申请',? FROM users WHERE role='superadmin' AND enabled=1""",
+                (body,))
 
 
 @router.post("/action")
