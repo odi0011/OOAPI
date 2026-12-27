@@ -9,6 +9,49 @@ import subprocess
 import sys
 import time
 
+DEFAULT_DRAIN_TIMEOUT_SEC = 120.0
+
+
+def drain_timeout_seconds(value=None):
+    """Return the configured drain timeout in seconds (default 120)."""
+    if value is None:
+        raw = os.getenv("ODAI_DRAIN_TIMEOUT_SEC", str(DEFAULT_DRAIN_TIMEOUT_SEC))
+    else:
+        raw = value
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_DRAIN_TIMEOUT_SEC
+    if seconds <= 0:
+        return DEFAULT_DRAIN_TIMEOUT_SEC
+    return seconds
+
+
+def drain_expired(now, deadline):
+    """Pure helper: whether a draining worker's deadline has been reached."""
+    return now >= deadline
+
+
+def prune_draining(draining, now):
+    """Drop exited workers and kill workers past their drain deadline."""
+    active = []
+    for proc, deadline in draining:
+        if proc.poll() is not None:
+            continue
+        if drain_expired(now, deadline):
+            print(
+                "draining worker %s exceeded drain timeout; killing" % proc.pid,
+                flush=True,
+            )
+            proc.kill()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            continue
+        active.append((proc, deadline))
+    return active
+
 
 def worker():
     import uvicorn
@@ -61,6 +104,7 @@ def supervise():
     pending = True
     current = None
     draining = []
+    drain_timeout = drain_timeout_seconds()
     marker = root / ".draining"
     marker.unlink(missing_ok=True)
 
@@ -95,7 +139,7 @@ def supervise():
 
     try:
         while not stopping:
-            draining[:] = [p for p in draining if p.poll() is None]
+            draining[:] = prune_draining(draining, time.monotonic())
             if not draining and marker.exists():
                 marker.unlink()
             if current and current.poll() is not None:
@@ -119,14 +163,14 @@ def supervise():
                     tmp.unlink(missing_ok=True)
                     if child:
                         child.terminate()
-                        draining.append(child)
+                        draining.append((child, time.monotonic() + drain_timeout))
                     if not current:
                         raise
                     print("release rejected:", exc, flush=True)
                 else:
                     if current:
                         current.terminate()
-                        draining.append(current)
+                        draining.append((current, time.monotonic() + drain_timeout))
                     current = child
                     print("serving", release, current.pid, flush=True)
             time.sleep(.1)
@@ -134,9 +178,12 @@ def supervise():
         listener.close()
         if current and current.poll() is None:
             current.terminate()
-            draining.append(current)
-        for proc in draining:
-            proc.wait()
+            draining.append((current, time.monotonic() + drain_timeout))
+        while draining:
+            draining[:] = prune_draining(draining, time.monotonic())
+            if draining:
+                time.sleep(.05)
+        marker.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

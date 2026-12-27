@@ -12,7 +12,7 @@
 
 运行 bash deploy/release.sh publish <提交号>。回滚使用相同命令指定旧提交。不要使用 restart。检查 /opt/signin-panel-releases/active 和 journalctl -u signin-panel。上次排空未结束时发布会被拒绝，确认后再试。保留活动、排空及回滚版本，按磁盘余量清理其他目录。旧版资源会复制到新目录以支持已打开的页面。
 
-虚拟环境共享，禁止在线覆盖依赖。依赖、父进程逻辑、服务配置变更需要单独维护。数据库迁移必须前后兼容。进程内会话、限流、实时推送不共享，WebSocket 需要重连。排空不设强制超时，卡住时检查长请求。定时任务及对账通过共享目录文件锁交接。
+虚拟环境共享，禁止在线覆盖依赖。依赖、父进程逻辑、服务配置变更需要单独维护。数据库迁移必须前后兼容。进程内会话、限流、实时推送不共享，WebSocket 需要重连。旧 worker 排空默认强制超时 120 秒（`ODAI_DRAIN_TIMEOUT_SEC` 可调），超时会被 kill 并写入日志，`.draining` 标记随之清理，避免后续发布被永久阻塞；发布脚本等待 active 切换默认 180 秒（`ODAI_PUBLISH_WAIT_SEC` 可调）。定时任务及对账通过共享目录文件锁交接。
 
 ## 依赖锁定与虚拟环境升级
 
@@ -28,6 +28,40 @@
 回滚时保留旧 venv 目录不要删除：把 `/opt/signin-panel/.venv` 切回旧 venv 目录（或设置 `ODAI_VENV_PYTHON`），在维护窗口重启服务，并用 `release.sh publish <旧提交号>` 切回对应 release。不要删除仍可能被活动或排空进程使用的 venv；确认没有进程引用且新版本稳定后再清理旧目录。
 
 隔离测试用 .venv/bin/python deploy/check_rolling.py，使用临时目录和本机随机端口。
+
+## 发布门禁
+
+`release.sh publish` 在保留依赖锁校验后、创建 candidate 并 reload 之前，会运行目标 release 内的 `deploy/check_release.py --root "$dest"`。门禁失败以退出码 1 中止发布，不会 reload 服务，也不会修改 active。`stage` 与 `init` 不运行门禁。门禁依次执行：
+
+1. 前端一致性：按 `deploy/frontend_fingerprint.py` 的规则重算 `frontend` 源码指纹并与 `static/app/build-manifest.json` 比对，同时检查 `static/app/index.html` 引用的 `/static/app/assets/*` 文件均存在。指纹覆盖 `frontend/src` 全部文件以及 `package.json`、`package-lock.json`、`vite.config.js`、`index.html`（相对 frontend 根目录的 POSIX 路径按 UTF-8 排序、原始字节计算）；Vite 构建通过 `frontend/build-manifest.mjs` 用相同算法写入 manifest。
+2. 后端全量测试：使用 `ODAI_GATE_PYTHON` 指定的解释器（默认当前门禁解释器）运行 `-m pytest tests -q`，子进程使用临时 `SIGNIN_PANEL_DATA_DIR` 与临时 `HOME`，超时 `ODAI_GATE_TIMEOUT_SEC` 默认 900 秒。
+3. 快速导入检查：在同一临时数据目录下执行 `python -c "import app.main"`。
+
+门禁解释器按 `ODAI_GATE_PYTHON`、`ODAI_VENV_PYTHON`、`/opt/signin-panel/.venv/bin/python` 的顺序选择。服务器生产 venv 没有 pytest 也没有 pip/ensurepip，需要一次性用有 pip 的机器准备测试依赖包目录：
+
+```sh
+python3 -m pip install --target gate-packages pytest==9.2.0
+chmod -R a+rX gate-packages
+# 将 gate-packages 拷贝到服务器后放置为 /opt/signin-panel/.gate-packages
+```
+
+`release.sh` 检测到 `/opt/signin-panel/.gate-packages` 存在时会把该目录前置到门禁子进程的 `PYTHONPATH`。pytest 不可用时门禁 fail closed（退出 1 并提示），不会静默跳过。
+
+排查门禁失败时，先看输出中的 `[gate] 1/3`、`2/3`、`3/3` 步骤日志，也可在服务器手动复现（替换提交号）：
+
+```sh
+sudo env PYTHONPATH=/opt/signin-panel/.gate-packages \
+  /opt/signin-panel/.venv/bin/python \
+  /opt/signin-panel-releases/<rev>/deploy/check_release.py \
+  --root /opt/signin-panel-releases/<rev>
+```
+
+- 指纹不一致或资源缺失：前端源码改过但未重新构建；在 `frontend` 执行 `npm run build`，提交新的 `static/app`（含 `build-manifest.json`）。
+- 提示 pytest 不可用：确认 `/opt/signin-panel/.gate-packages` 已正确拷贝并可读，或通过 `ODAI_GATE_PYTHON` 指定带 pytest 的解释器。
+- 后端测试失败：按日志复现失败的测试，核对依赖锁与运行环境；不要通过降低门禁绕过。
+- `import app.main` 失败：检查共享 venv 依赖、配置与临时数据目录权限。
+
+`--skip-tests` 仅用于本地演练门禁脚本，`release.sh` 永远不会传入该参数，服务器发布不要使用。
 
 ## systemd 沙箱
 

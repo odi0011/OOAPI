@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Release gate: verify frontend consistency, backend tests and app import.
+
+Only the standard library is used by this script itself.  The full backend
+suite runs in a subprocess selected by ``ODAI_GATE_PYTHON`` (default: the
+current interpreter) with temporary data/HOME directories.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+DEPLOY_DIR = Path(__file__).resolve().parent
+if str(DEPLOY_DIR) not in sys.path:
+    sys.path.insert(0, str(DEPLOY_DIR))
+
+from frontend_fingerprint import (  # noqa: E402
+    FrontendFingerprintError,
+    compute_fingerprint,
+)
+
+DEFAULT_GATE_TIMEOUT_SEC = 900
+IMPORT_TIMEOUT_SEC = 60
+INDEX_ASSET_RE = re.compile(
+    r"""(?:src|href)\s*=\s*["'](/static/app/assets/[^"'<>\s]+)["']"""
+)
+
+
+def parse_index_asset_refs(html):
+    """Return sorted unique ``/static/app/assets/...`` references in index.html."""
+    refs = set()
+    for match in INDEX_ASSET_RE.finditer(html):
+        ref = match.group(1).split("#", 1)[0].split("?", 1)[0]
+        refs.add(ref)
+    return sorted(refs)
+
+
+def asset_ref_to_path(root, ref):
+    """Map a ``/static/...`` URL reference to a path inside the release root."""
+    relative = ref.lstrip("/")
+    parts = Path(relative).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError("invalid static asset reference: %s" % ref)
+    if parts[0] != "static":
+        raise ValueError("asset reference is outside static/: %s" % ref)
+    return Path(root).joinpath(*parts)
+
+
+def verify_frontend(root, out=None, err=None):
+    """Check frontend fingerprint manifest and index asset references."""
+    out = out or sys.stdout
+    err = err or sys.stderr
+    root = Path(root)
+    print("[gate] 1/3 frontend consistency", file=out, flush=True)
+
+    manifest_path = root / "static" / "app" / "build-manifest.json"
+    if not manifest_path.is_file():
+        print("frontend gate failed: missing %s" % manifest_path, file=err, flush=True)
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(
+            "frontend gate failed: cannot parse %s: %s" % (manifest_path, exc),
+            file=err,
+            flush=True,
+        )
+        return False
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("fingerprint"), str):
+        print(
+            "frontend gate failed: %s is missing a string fingerprint field"
+            % manifest_path,
+            file=err,
+            flush=True,
+        )
+        return False
+
+    try:
+        actual = compute_fingerprint(root / "frontend")
+    except FrontendFingerprintError as exc:
+        print("frontend gate failed: %s" % exc, file=err, flush=True)
+        return False
+
+    expected = manifest["fingerprint"]
+    if actual != expected:
+        print(
+            "frontend gate failed: source fingerprint mismatch "
+            "(manifest %s, actual %s); rebuild frontend and commit static/app"
+            % (expected, actual),
+            file=err,
+            flush=True,
+        )
+        return False
+    print("frontend fingerprint ok: %s" % actual, file=out, flush=True)
+
+    index_path = root / "static" / "app" / "index.html"
+    if not index_path.is_file():
+        print("frontend gate failed: missing %s" % index_path, file=err, flush=True)
+        return False
+    try:
+        html = index_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print("frontend gate failed: cannot read %s: %s" % (index_path, exc), file=err, flush=True)
+        return False
+
+    refs = parse_index_asset_refs(html)
+    missing = []
+    for ref in refs:
+        try:
+            target = asset_ref_to_path(root, ref)
+        except ValueError as exc:
+            missing.append("%s (%s)" % (ref, exc))
+            continue
+        if not target.is_file():
+            missing.append(ref)
+    if missing:
+        print(
+            "frontend gate failed: index.html references missing assets: %s"
+            % ", ".join(missing),
+            file=err,
+            flush=True,
+        )
+        return False
+    print("index asset references ok: %d files" % len(refs), file=out, flush=True)
+    return True
+
+
+def gate_python():
+    return os.environ.get("ODAI_GATE_PYTHON") or sys.executable
+
+
+def gate_timeout():
+    raw = os.environ.get("ODAI_GATE_TIMEOUT_SEC", str(DEFAULT_GATE_TIMEOUT_SEC))
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_GATE_TIMEOUT_SEC
+    if value <= 0:
+        return DEFAULT_GATE_TIMEOUT_SEC
+    return value
+
+
+def _gate_env(temp_root):
+    data_dir = temp_root / "data"
+    home_dir = temp_root / "home"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    home_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["SIGNIN_PANEL_DATA_DIR"] = str(data_dir)
+    env["HOME"] = str(home_dir)
+    return env
+
+
+def check_pytest_available(python, root, env):
+    try:
+        probe = subprocess.run(
+            [python, "-c", "import pytest"],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    if probe.returncode != 0:
+        detail = (probe.stderr or probe.stdout or "").strip()
+        return False, detail or "import pytest exited with %d" % probe.returncode
+    return True, ""
+
+
+def run_backend_tests(root, python, env, timeout, out=None, err=None):
+    out = out or sys.stdout
+    err = err or sys.stderr
+    print("[gate] 2/3 backend tests", file=out, flush=True)
+    available, detail = check_pytest_available(python, root, env)
+    if not available:
+        print(
+            "backend test gate failed: pytest is not available for %s (%s). "
+            "Prepare /opt/signin-panel/.gate-packages with pytest or set "
+            "ODAI_GATE_PYTHON to an interpreter that has pytest; "
+            "use --skip-tests only for local rehearsal." % (python, detail),
+            file=err,
+            flush=True,
+        )
+        return False
+    print(
+        "[gate] running %s -m pytest tests -q (timeout %ss)" % (python, timeout),
+        file=out,
+        flush=True,
+    )
+    try:
+        result = subprocess.run(
+            [python, "-m", "pytest", "tests", "-q"],
+            cwd=root,
+            env=env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            "backend test gate failed: pytest timed out after %ss" % timeout,
+            file=err,
+            flush=True,
+        )
+        return False
+    except OSError as exc:
+        print(
+            "backend test gate failed: cannot run %s: %s" % (python, exc),
+            file=err,
+            flush=True,
+        )
+        return False
+    if result.returncode != 0:
+        print(
+            "backend test gate failed: pytest exited with %d" % result.returncode,
+            file=err,
+            flush=True,
+        )
+        return False
+    print("backend tests ok", file=out, flush=True)
+    return True
+
+
+def run_import_check(root, python, env, out=None, err=None):
+    out = out or sys.stdout
+    err = err or sys.stderr
+    print("[gate] 3/3 import app.main", file=out, flush=True)
+    try:
+        result = subprocess.run(
+            [python, "-c", "import app.main"],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=IMPORT_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            "import gate failed: import app.main timed out after %ss"
+            % IMPORT_TIMEOUT_SEC,
+            file=err,
+            flush=True,
+        )
+        return False
+    except OSError as exc:
+        print(
+            "import gate failed: cannot run %s: %s" % (python, exc),
+            file=err,
+            flush=True,
+        )
+        return False
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        print(
+            "import gate failed: import app.main exited with %d%s"
+            % (result.returncode, (": " + detail) if detail else ""),
+            file=err,
+            flush=True,
+        )
+        return False
+    print("import app.main ok", file=out, flush=True)
+    return True
+
+
+def run_gate(root, skip_tests=False, out=None, err=None):
+    """Run all gate steps and return 0 on success, 1 on failure."""
+    out = out or sys.stdout
+    err = err or sys.stderr
+    root = Path(root).resolve()
+    print("[gate] release root: %s" % root, file=out, flush=True)
+
+    if not verify_frontend(root, out, err):
+        return 1
+
+    python = gate_python()
+    with tempfile.TemporaryDirectory(prefix="odai-gate-") as tmp:
+        temp_root = Path(tmp)
+        env = _gate_env(temp_root)
+        if skip_tests:
+            print("[gate] 2/3 backend tests skipped (--skip-tests)", file=out, flush=True)
+        elif not run_backend_tests(root, python, env, gate_timeout(), out, err):
+            return 1
+        if not run_import_check(root, python, env, out, err):
+            return 1
+    print("[gate] PASS", file=out, flush=True)
+    return 0
+
+
+def _parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Verify a prepared release directory")
+    parser.add_argument(
+        "--root",
+        default=".",
+        help="release root directory (default: current directory)",
+    )
+    parser.add_argument(
+        "--skip-tests",
+        action="store_true",
+        help="skip backend pytest suite (local rehearsal only; release.sh never uses this)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = _parse_args(argv)
+    try:
+        return run_gate(args.root, skip_tests=args.skip_tests)
+    except Exception as exc:  # fail closed on unexpected gate errors
+        print("release gate failed unexpectedly: %s" % exc, file=sys.stderr, flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

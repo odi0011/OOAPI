@@ -42,9 +42,32 @@ case ${1:-stage} in
     test -L "$base/active"
     if [[ -e "$base/.draining" ]]; then echo "Previous worker draining" >&2; exit 1; fi
     [[ $(readlink "$base/active") != "$dest" ]] || exit 0
+    wait_sec="${ODAI_PUBLISH_WAIT_SEC:-180}"
+    if ! [[ "$wait_sec" =~ ^[0-9]+$ ]] || (( wait_sec <= 0 )); then
+      echo "Invalid ODAI_PUBLISH_WAIT_SEC: $wait_sec" >&2
+      exit 2
+    fi
+    gate_python="${ODAI_GATE_PYTHON:-${ODAI_VENV_PYTHON:-/opt/signin-panel/.venv/bin/python}}"
+    if [[ ! -x "$gate_python" ]]; then
+      if command -v "$gate_python" >/dev/null 2>&1; then
+        gate_python=$(command -v "$gate_python")
+      else
+        echo "Gate python not found at $gate_python; publish aborted." >&2
+        exit 1
+      fi
+    fi
+    gate_packages=/opt/signin-panel/.gate-packages
+    gate_env=(env)
+    if [[ -e "$gate_packages" ]]; then
+      gate_env=(env "PYTHONPATH=${gate_packages}${PYTHONPATH:+:$PYTHONPATH}")
+    fi
+    if ! "${gate_env[@]}" "$gate_python" "$dest/deploy/check_release.py" --root "$dest"; then
+      echo "Release gate failed for $dest; publish aborted before reload." >&2
+      exit 1
+    fi
     ln -sfnT "$dest" "$base/candidate"
     systemctl reload signin-panel.service
-    for ((i=0;i<750;i++)); do
+    for ((i=0;i<wait_sec*10;i++)); do
       if [[ $(readlink "$base/active") == "$dest" ]]; then
         python3 deploy/cleanup_releases.py --base "$base" --keep "${ODAI_RELEASE_KEEP:-10}" || {
           echo "Warning: release cleanup failed; publish succeeded" >&2
