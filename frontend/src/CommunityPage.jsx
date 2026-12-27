@@ -27,7 +27,7 @@ function useFeed(url,ms,enabled=true,actorId){
  const [value,set]=useState(null),[error,setError]=useState(''),[tick,reload]=useState(0);
  const refresh=useCallback(()=>reload(x=>x+1),[]);
  useEffect(()=>{if(!enabled||!url)return;let dead=false,ctl=new AbortController();
- async function read(){try{const d=await api(url,{signal:ctl.signal,actorId});if(!dead){set(d);setError('')}}catch(e){if(!dead)setError(e.message)}}
+ async function read(){try{const d=await api(url,{signal:ctl.signal,actorId});if(!dead){set(d);setError('')}return true}catch(e){if(!dead)setError(e.message);return false}}
  const stop=startCommunityPoll(read,ms);return()=>{dead=true;stop();ctl.abort()}},[url,ms,enabled,tick,actorId]);
  return {value,error,refresh,set,markStale:setError};
 }
