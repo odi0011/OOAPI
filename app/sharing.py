@@ -408,6 +408,29 @@ def _sync_submission(c, aid, owner, percent, quota):
     return True
 
 
+def _sync_limits(c, aid, percent):
+    """Keep the redesigned daily-budget percentage aligned with saved limits."""
+    c.execute("SAVEPOINT hosting_limits_sync")
+    try:
+        c.execute(
+            """UPDATE hosting_accounts
+                  SET daily_budget_kind='percent', daily_budget_value=?,
+                      updated_at=?
+                WHERE aid=?""",
+            (percent, db.now_str(), aid),
+        )
+    except sqlite3.OperationalError as exc:
+        c.execute("ROLLBACK TO SAVEPOINT hosting_limits_sync")
+        c.execute("RELEASE SAVEPOINT hosting_limits_sync")
+        logging.getLogger(__name__).warning(
+            "hosting limits sync skipped: aid=%s percent=%s: %s",
+            aid, percent, exc,
+        )
+        return False
+    c.execute("RELEASE SAVEPOINT hosting_limits_sync")
+    return True
+
+
 def _sync_allow_self_use(c, uid, allowed):
     """Keep the redesigned rows' self-use flag aligned with hosting_self."""
     c.execute("SAVEPOINT hosting_self_sync")
@@ -708,8 +731,11 @@ def hold(c,rid,aid,uid,now,checked,image,est_od=0):
 
 
 def settle(c,rid,aid,uid,charge,snap,archive,now,tokens=0,images=0):
+    row=c.execute("SELECT * FROM hosting_requests WHERE rid=? AND aid=?",(rid,aid)).fetchone() if rid else None
     new_account = _new_account(c, aid) if aid is not None else None
-    if new_account is not None or _budget_hold_exists(c, rid):
+    # Failed/rejected requests leave neither a hold nor a credential row; they
+    # must not consume daily budget usage or pollute call/token counters.
+    if _budget_hold_exists(c, rid) or (new_account is not None and row is not None):
         from .hosting import budget as hosting_budget
         try:
             hosting_budget.settle(
@@ -717,7 +743,6 @@ def settle(c,rid,aid,uid,charge,snap,archive,now,tokens=0,images=0):
             )
         except hosting_budget.HostingBudgetError as exc:
             snap["budget_error"]=str(exc)
-    row=c.execute("SELECT * FROM hosting_requests WHERE rid=? AND aid=?",(rid,aid)).fetchone() if rid else None
     if row:
         archive["owner"]=json.loads(row["identity"])
     elif aid:
@@ -1775,6 +1800,8 @@ def save_limits(c, row, body, user, submit):
         c.execute("DELETE FROM hosting_drafts WHERE aid=?",(aid,))
     c.execute("UPDATE hosting SET percent=?,total=?,calls=?,tokens=?,images=? WHERE aid=?",
               (percent,total,*daily,aid))
+    if not submit:
+        _sync_limits(c, aid, percent)
     if submit:
         existing_account = _new_account(c, aid)
         already_pending = existing_account is not None and existing_account["state"] == "pending"

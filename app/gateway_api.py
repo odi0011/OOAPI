@@ -1241,6 +1241,7 @@ async def _execute_nonstream(
         except gateway_db.SettlementError as exc:
             if exc.status_code==503 and not pending:
                 last_err=router.GatewayError(str(exc),status_code=503,code="sharing_limit")
+                last_route.update(prompt_tokens=0, completion_tokens=0)
                 key_info["_route"]["steps"].append(_rejection_step(aid,last_err,model=native.model))
                 continue
             if official_budget is not None and not pending:
@@ -1752,6 +1753,7 @@ async def _execute_stream(
             except gateway_db.SettlementError as exc:
                 if exc.status_code==503 and not pending:
                     last_err=router.GatewayError(str(exc),status_code=503,code="sharing_limit")
+                    last_route.update(prompt_tokens=0, completion_tokens=0)
                     key_info["_route"]["steps"].append(_rejection_step(aid,last_err,model=native.model))
                     continue
                 if official_budget is not None and not pending:
