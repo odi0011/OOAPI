@@ -100,13 +100,14 @@ export default function HostingLimits({account, app, onClose, onDone}) {
             {draft ? (
               limits.percent===0?'每日让出预算为 0（暂停共享）'
                 :limits.percent==null?'请输入每日让出预算比例'
+                  :quota.kind==='subscription'
+                    ?'订阅额度按剩余份额与周期折算日预算，单日上限 5 OD/天；任一周期剩余不超过 '+(100-limits.percent)+'% 时停止分配新请求'
                   :limits.percent===100?'按余额比例每日让出全部可用额度'
-                    :quota.kind==='subscription'
-                      ?'按余额比例每日让出预算；任一周期剩余不超过 '+(100-limits.percent)+'% 时停止分配新请求'
-                      :'按余额比例每日让出预算；以'+quota.unit+' '+format(base)+' 为基数，保留 '+format(base*(100-limits.percent)/100)
+                    :'按余额比例每日让出预算；以'+quota.unit+' '+format(base)+' 为基数，保留 '+format(base*(100-limits.percent)/100)
             ) : (
-              limits.percent===0?'暂停共享':limits.percent==null?'请输入共享比例':limits.percent===100?'共享全部可用额度':quota.kind==='subscription'?
-                '任一周期剩余不超过 '+(100-limits.percent)+'% 时停止分配新请求':
+              limits.percent===0?'暂停共享':limits.percent==null?'请输入共享比例':quota.kind==='subscription'?
+                '订阅额度按剩余份额与周期折算日预算，单日上限 5 OD/天；任一周期剩余不超过 '+(100-limits.percent)+'% 时停止分配新请求':
+                limits.percent===100?'共享全部可用额度':
                 '按'+(draft?'当前':'提交时')+quota.unit+' '+format(base)+' 计算，保留 '+format(base*(100-limits.percent)/100)
             )}
           </Typography.Text>

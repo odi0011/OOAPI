@@ -12,12 +12,23 @@ import json
 import math
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Final
 from zoneinfo import ZoneInfo
 
 HOLD_TTL_SECONDS: Final = 1200
+
+# Subscription quota snapshots have no monetary amount anchor (amount is NULL),
+# so percent budgets must be derived from the remaining quota windows. The
+# reference is the account's recent ledger earnings, falling back to a small
+# conservative placeholder when no ledger history exists. Because neither value
+# is a real balance, the derived daily budget is capped at 5 OD/day so a
+# subscription account can never be drained without bound.
+SUBSCRIPTION_DAILY_BUDGET_CAP_OD: Final = Decimal("5")
+SUBSCRIPTION_REFERENCE_DEFAULT_OD: Final = Decimal("10")
+SUBSCRIPTION_REFERENCE_DAYS: Final = 30
+SUBSCRIPTION_DAY_SECONDS: Final = Decimal(86400)
 
 _STEP: Final = Decimal("0.00000001")
 _TZ: Final = ZoneInfo("Asia/Shanghai")
@@ -200,6 +211,114 @@ def _get_account(conn: sqlite3.Connection, aid: int):
     return row
 
 
+def _subscription_windows(raw_json: object) -> list[tuple[Decimal, Decimal]] | None:
+    """Parse snapshot windows, failing closed on malformed data."""
+    if isinstance(raw_json, (bytes, bytearray)):
+        try:
+            raw_json = raw_json.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(raw_json, str):
+        try:
+            payload = json.loads(raw_json)
+        except (TypeError, ValueError):
+            return None
+    else:
+        payload = raw_json
+    if not isinstance(payload, dict):
+        return None
+    raw_windows = payload.get("windows")
+    if not isinstance(raw_windows, list) or not raw_windows:
+        return None
+    windows: list[tuple[Decimal, Decimal]] = []
+    for item in raw_windows:
+        if not isinstance(item, dict):
+            return None
+        remaining_raw = item.get("remaining")
+        if isinstance(remaining_raw, bool) or not isinstance(
+            remaining_raw, (int, float)
+        ):
+            return None
+        try:
+            remaining = Decimal(str(remaining_raw))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        if not remaining.is_finite():
+            return None
+        seconds_raw = item.get("seconds")
+        seconds = Decimal(0)
+        if isinstance(seconds_raw, (int, float)) and not isinstance(
+            seconds_raw, bool
+        ):
+            try:
+                candidate = Decimal(str(seconds_raw))
+            except (InvalidOperation, TypeError, ValueError):
+                candidate = Decimal(0)
+            if candidate.is_finite():
+                seconds = candidate
+        windows.append((remaining, seconds))
+    return windows
+
+
+def _subscription_reference_od(conn: sqlite3.Connection, aid: int) -> Decimal:
+    """Return the account's 30-day earn total, or the conservative default."""
+    cutoff = (
+        datetime.now(_TZ) - timedelta(days=SUBSCRIPTION_REFERENCE_DAYS)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        row = conn.execute(
+            """SELECT SUM(income_od)
+                 FROM hosting_ledger
+                WHERE aid = ?
+                  AND kind = 'earn'
+                  AND state <> 'voided'
+                  AND created_at >= ?""",
+            (aid, cutoff),
+        ).fetchone()
+    except sqlite3.Error:
+        return SUBSCRIPTION_REFERENCE_DEFAULT_OD
+    if row is None or row[0] is None:
+        return SUBSCRIPTION_REFERENCE_DEFAULT_OD
+    return _stored_decimal(row[0])
+
+
+def _subscription_daily_budget(
+    conn: sqlite3.Connection, aid: int, percent: Decimal, raw_json: object
+) -> Decimal:
+    # Fail closed: malformed snapshots, empty windows or non-numeric remaining
+    # values produce a zero budget instead of guessing.
+    windows = _subscription_windows(raw_json)
+    if not windows:
+        return _round_money(Decimal(0))
+
+    # Protection line matches the sharing gate: stop allocating whenever any
+    # window's remaining percentage is at or below (100 - percent). For
+    # percent=100 this is remaining <= 0.
+    protection_line = Decimal(100) - percent
+    if any(remaining <= protection_line for remaining, _ in windows):
+        return _round_money(Decimal(0))
+
+    # The tightest remaining window binds. On ties prefer the longer period so
+    # proration stays conservative.
+    binding_remaining, binding_seconds = min(
+        windows, key=lambda window: (window[0], -window[1])
+    )
+    share = (percent / Decimal(100)) * (
+        (binding_remaining - protection_line) / Decimal(100)
+    )
+    if binding_seconds > SUBSCRIPTION_DAY_SECONDS:
+        proration = SUBSCRIPTION_DAY_SECONDS / binding_seconds
+        if proration > 1:
+            proration = Decimal(1)
+    else:
+        proration = Decimal(1)
+    reference = _subscription_reference_od(conn, aid)
+    budget = reference * share * proration
+    if budget > SUBSCRIPTION_DAILY_BUDGET_CAP_OD:
+        budget = SUBSCRIPTION_DAILY_BUDGET_CAP_OD
+    return _round_money(budget)
+
+
 def effective_daily_budget(
     conn: sqlite3.Connection, aid: int
 ) -> Decimal | None:
@@ -219,16 +338,20 @@ def effective_daily_budget(
         return _round_money(value)
     if kind == "percent":
         snapshot = conn.execute(
-            """SELECT amount FROM hosting_quota_snapshots
+            """SELECT amount, kind, raw_json FROM hosting_quota_snapshots
                 WHERE aid = ?
                 ORDER BY captured_at DESC, rowid DESC
                 LIMIT 1""",
             (aid,),
         ).fetchone()
-        if snapshot is None or snapshot[0] is None:
+        if snapshot is None:
             return _round_money(Decimal(0))
-        amount = _stored_decimal(snapshot[0])
-        return _round_money(amount * value / Decimal(100))
+        if snapshot[0] is not None:
+            amount = _stored_decimal(snapshot[0])
+            return _round_money(amount * value / Decimal(100))
+        if snapshot[1] == "subscription":
+            return _subscription_daily_budget(conn, aid, value, snapshot[2])
+        return _round_money(Decimal(0))
     raise HostingBudgetError(f"未知的日预算类型：{kind}")
 
 
