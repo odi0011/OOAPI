@@ -1,17 +1,15 @@
-import Inbox from './Inbox';
 import { useTestFeed, finishManual } from './TestLine';
 import { appGroup } from './GroupIcon';
 import { accountBalance } from './AccountFacts';
 import { HoverDropdown, HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { HOVER_TIMING, createHoverTimer } from './hoverIntent.js';
 import { SwapOutlined } from '@ant-design/icons';
-import AccountFilters from './AccountFilters';
 import { accountStats, availability, matches, overall } from './accountFilterUtils';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, App as AntApp, Avatar, Button, Card, Drawer, Empty, Flex, Grid, Input, Layout, Menu, Result, Skeleton, Spin,
 } from 'antd';
-import { MenuOutlined, PlusOutlined, UserOutlined } from '@ant-design/icons';
+import { MenuOutlined, PlusOutlined, UnorderedListOutlined, UserOutlined } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { AppIcon, DEFAULT_PROMPT } from './shared';
 import { useWalletLive } from './wallet';
@@ -19,25 +17,68 @@ import NumberTicker from './NumberTicker';
 import { AccountCard, AccountSkeleton, Tools } from './Dashboard';
 import { useModels } from './Models';
 import ErrorBoundary, { lazyWithRetry } from './ErrorBoundary';
+import { preloadLazy } from './lazyPreload';
 
-const QuickGroup = lazyWithRetry(() => import('./GatewayAdmin').then(m => ({ default: m.GroupSettings })));
-const StartPage = lazyWithRetry(() => import('./StartPage'));
-const BlackHole = lazyWithRetry(() => import('./BlackHole'));
-const AccountDetail = lazyWithRetry(() => import('./AccountDetail'));
-const ConnectionTest = lazyWithRetry(() => import('./ConnectionTest'));
-const AccountEditor = lazyWithRetry(() => import('./AccountEditor'));
-const Settings = lazyWithRetry(() => import('./Settings'));
-const ProfilePage = lazyWithRetry(() => import('./ProfilePage').then((m) => ({ default: m.ProfilePage })));
-const KeysPage = lazyWithRetry(() => import('./KeysPage').then((m) => ({ default: m.KeysPage })));
-const LogsPage = lazyWithRetry(() => import('./LogsPage').then((m) => ({ default: m.LogsPage })));
-const CommunityPage = lazyWithRetry(() => import('./CommunityPage'));
-const RedeemPage = lazyWithRetry(() => import('./RedeemPage').then((m) => ({ default: m.RedeemPage })));
-const AdminRedeemPage = lazyWithRetry(() => import('./AdminRedeemPage').then((m) => ({ default: m.AdminRedeemPage })));
-const AdminGroupsPage = lazyWithRetry(() => import('./AdminGroupsPage').then((m) => ({ default: m.AdminGroupsPage })));
-const UserPermissions = lazyWithRetry(() => import('./UserPermissions'));
-const Hosting = lazyWithRetry(() => import('./Hosting'));
-const Invite = lazyWithRetry(() => import('./Hosting').then((m) => ({ default: m.Invite })));
-const AuthView = lazyWithRetry(() => import('./AuthView'));
+const loadHostingModule = () => import('./Hosting');
+const lazyImports = {
+  inbox: () => import('./Inbox'),
+  accountFilters: () => import('./AccountFilters'),
+  quickGroup: () => import('./GatewayAdmin').then(m => ({ default: m.GroupSettings })),
+  start: () => import('./StartPage'),
+  blackHole: () => import('./BlackHole'),
+  accountDetail: () => import('./AccountDetail'),
+  connectionTest: () => import('./ConnectionTest'),
+  accountEditor: () => import('./AccountEditor'),
+  settings: () => import('./Settings'),
+  profile: () => import('./ProfilePage').then((m) => ({ default: m.ProfilePage })),
+  keys: () => import('./KeysPage').then((m) => ({ default: m.KeysPage })),
+  logs: () => import('./LogsPage').then((m) => ({ default: m.LogsPage })),
+  community: () => import('./CommunityPage'),
+  redeem: () => import('./RedeemPage').then((m) => ({ default: m.RedeemPage })),
+  adminRedeem: () => import('./AdminRedeemPage').then((m) => ({ default: m.AdminRedeemPage })),
+  adminGroups: () => import('./AdminGroupsPage').then((m) => ({ default: m.AdminGroupsPage })),
+  userPermissions: () => import('./UserPermissions'),
+  hosting: loadHostingModule,
+  invite: () => loadHostingModule().then((m) => ({ default: m.Invite })),
+  auth: () => import('./AuthView'),
+};
+const Inbox = lazyWithRetry(lazyImports.inbox);
+const AccountFilters = lazyWithRetry(lazyImports.accountFilters);
+const QuickGroup = lazyWithRetry(lazyImports.quickGroup);
+const StartPage = lazyWithRetry(lazyImports.start);
+const BlackHole = lazyWithRetry(lazyImports.blackHole);
+const AccountDetail = lazyWithRetry(lazyImports.accountDetail);
+const ConnectionTest = lazyWithRetry(lazyImports.connectionTest);
+const AccountEditor = lazyWithRetry(lazyImports.accountEditor);
+const Settings = lazyWithRetry(lazyImports.settings);
+const ProfilePage = lazyWithRetry(lazyImports.profile);
+const KeysPage = lazyWithRetry(lazyImports.keys);
+const LogsPage = lazyWithRetry(lazyImports.logs);
+const CommunityPage = lazyWithRetry(lazyImports.community);
+const RedeemPage = lazyWithRetry(lazyImports.redeem);
+const AdminRedeemPage = lazyWithRetry(lazyImports.adminRedeem);
+const AdminGroupsPage = lazyWithRetry(lazyImports.adminGroups);
+const UserPermissions = lazyWithRetry(lazyImports.userPermissions);
+const Hosting = lazyWithRetry(lazyImports.hosting);
+const Invite = lazyWithRetry(lazyImports.invite);
+const AuthView = lazyWithRetry(lazyImports.auth);
+
+// Navigation intent preloads reuse the exact loader functions above.
+const PAGE_LOADERS = {
+  start: lazyImports.start,
+  hosting: lazyImports.hosting,
+  'admin-accounts': lazyImports.hosting,
+  profile: lazyImports.profile,
+  keys: lazyImports.keys,
+  logs: lazyImports.logs,
+  'admin-logs': lazyImports.logs,
+  community: lazyImports.community,
+  redeem: lazyImports.redeem,
+  'admin-settings': lazyImports.settings,
+  'admin-groups': lazyImports.adminGroups,
+  'admin-users': lazyImports.userPermissions,
+  'admin-redeem': lazyImports.adminRedeem,
+};
 
 const NavIcon = ({ children, className = '', ...rest }) => (
   <span className={`nav-icon${className ? ` ${className}` : ''}`} aria-hidden="true" {...rest}>
@@ -383,13 +424,18 @@ function useDashboard(enabled, active, scope) {
   return { data, status, error, refresh, refreshing };
 }
 
-export default function ODAIApp() {
+export default function ODAIApp({ initialAuth } = {}) {
   const { message, modal } = AntApp.useApp();
   const { lg: desktop } = Grid.useBreakpoint();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const pageTitle = useRef(null);
   useEffect(() => { if (desktop) setDrawerOpen(false); }, [desktop]);
-  const [auth, setAuth] = useState({ loading: true, user: null, hasUsers: true, authConfig: null });
+  const [auth, setAuth] = useState(() => (initialAuth ? {
+    loading: false,
+    user: initialAuth.user || null,
+    hasUsers: Boolean(initialAuth.hasUsers),
+    authConfig: initialAuth.authConfig || null,
+  } : { loading: true, user: null, hasUsers: true, authConfig: null }));
   const [activePage, setActivePage] = useState(resolvePageFromLocation);
 
   const authRevision = useRef(0);
@@ -738,6 +784,11 @@ export default function ODAIApp() {
     document.title = `${pageTitles[activePage] || 'ODAI'} - ODAI`;
   }, [user, activePage, canVisitPage, canRead, navigate]);
 
+  const preloadPage = useCallback((key) => {
+    const loader = PAGE_LOADERS[key];
+    if (loader) preloadLazy(loader);
+  }, []);
+
   const menuItems = useMemo(() => {
     const toItem = (page) => ({
       ...page,
@@ -745,6 +796,8 @@ export default function ODAIApp() {
         <a
           className="nav-link"
           href={PAGE_PATHS[page.key]}
+          onMouseEnter={() => preloadPage(page.key)}
+          onFocus={() => preloadPage(page.key)}
           onClick={(e) => {
             if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
               e.stopPropagation();
@@ -773,7 +826,7 @@ export default function ODAIApp() {
       { type: 'group', label: '工作空间', children: visiblePages },
       ...(isSuperadmin ? [{ type: 'group', label: '系统管理', children: adminPages.map(toItem) }] : []),
     ];
-  }, [isSuperadmin, canManageKeys, user?.avatar]);
+  }, [isSuperadmin, canManageKeys, user?.avatar, preloadPage]);
 
   const menu = <nav aria-label="主导航" className="console-nav">
     <Menu mode="inline" inlineIndent={10} selectedKeys={[activePage]} items={menuItems}
@@ -783,7 +836,8 @@ export default function ODAIApp() {
   const balance = Number(user?.balance_od || 0);
   const headerBalance = (value) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-  const wallet = <div className="sidebar-wallet"><Button type="text" className="wallet-link" onClick={() => navigate('redeem')}>
+  const wallet = <div className="sidebar-wallet"><Button type="text" className="wallet-link" onClick={() => navigate('redeem')}
+                onMouseEnter={() => preloadPage('redeem')} onFocus={() => preloadPage('redeem')}>
                 <span className="wallet-icon" aria-hidden="true"><WalletIcon /></span>
                 <span className="sr-only">OD币余额</span>
                 <NumberTicker
@@ -957,7 +1011,9 @@ export default function ODAIApp() {
             )}
             <Flex align="center" gap={8} className="header-account">
               {activePage === 'accounts' && <>
-                <AccountFilters icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} groups={[...new Map([...groupsByAccount.values()].flat().map(g=>[g.id,g])).values()]} />
+                <Suspense fallback={<button type="button" className="account-filter-button" aria-label="筛选账户" disabled><UnorderedListOutlined aria-hidden /></button>}>
+                  <AccountFilters icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} groups={[...new Map([...groupsByAccount.values()].flat().map(g=>[g.id,g])).values()]} />
+                </Suspense>
                 <HoverDropdown trigger={['click']} placement="bottomRight"
                   open={sortOpen} onOpenChange={(next) => setSortOpen(Boolean(next))}
                   menu={{ items: sortItems, selectable: true, selectedKeys: [order], onClick: ({key}) => setOrder(key) }}>
@@ -969,7 +1025,9 @@ export default function ODAIApp() {
                   </Tooltip>
                 </HoverDropdown>
               </>}
-              <Inbox key={user.id} admin={isSuperadmin} reload={loadAuth}/>
+              <Suspense fallback={<button type="button" className="account-filter-button" aria-label="通知中心" disabled aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></svg></button>}>
+                <Inbox key={user.id} admin={isSuperadmin} reload={loadAuth}/>
+              </Suspense>
             </Flex>
           </Layout.Header>
         )}

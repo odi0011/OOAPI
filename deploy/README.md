@@ -33,7 +33,7 @@
 
 `release.sh publish` 在保留依赖锁校验后、创建 candidate 并 reload 之前，会运行目标 release 内的 `deploy/check_release.py --root "$dest"`。门禁失败以退出码 1 中止发布，不会 reload 服务，也不会修改 active。`stage` 与 `init` 不运行门禁。门禁依次执行：
 
-1. 前端一致性：按 `deploy/frontend_fingerprint.py` 的规则重算 `frontend` 源码指纹并与 `static/app/build-manifest.json` 比对，同时检查 `static/app/index.html` 引用的 `/static/app/assets/*` 文件均存在。指纹覆盖 `frontend/src` 全部文件以及 `package.json`、`package-lock.json`、`vite.config.js`、`index.html`（相对 frontend 根目录的 POSIX 路径按 UTF-8 排序、原始字节计算）；Vite 构建通过 `frontend/build-manifest.mjs` 用相同算法写入 manifest。
+1. 前端一致性：按 `deploy/frontend_fingerprint.py` 的规则重算 `frontend` 源码指纹并与 `static/app/build-manifest.json` 比对，同时检查 `static/app/index.html` 引用的 `/static/app/assets/*` 文件均存在。指纹覆盖 `frontend/src` 全部文件以及 `package.json`、`package-lock.json`、`vite.config.js`、`index.html`（相对 frontend 根目录的 POSIX 路径按 UTF-8 排序、原始字节计算）；Vite 构建通过 `frontend/build-manifest.mjs` 用相同算法写入 manifest。随后由 `deploy/check_bundle_budget.py` 检查首屏 JS（index.html 的 script + modulepreload JS）合计与单个 JS/CSS chunk 体积上限；单个 chunk 只统计 `static/app/build-manifest.json` 的 assets 列表中的当前构建文件（manifest 缺失或无法解析时回退扫描 assets 全量），避免发布时保留的旧版 chunk 造成误杀；超限时失败并打印各文件大小。
 2. 后端全量测试：使用 `ODAI_GATE_PYTHON` 指定的解释器（默认当前门禁解释器）运行 `-m pytest tests -q`，子进程使用临时 `SIGNIN_PANEL_DATA_DIR` 与临时 `HOME`，超时 `ODAI_GATE_TIMEOUT_SEC` 默认 900 秒。
 3. 快速导入检查：在同一临时数据目录下执行 `python -c "import app.main"`。
 

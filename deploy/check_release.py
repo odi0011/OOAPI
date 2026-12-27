@@ -26,6 +26,7 @@ DEPLOY_DIR = Path(__file__).resolve().parent
 if str(DEPLOY_DIR) not in sys.path:
     sys.path.insert(0, str(DEPLOY_DIR))
 
+from check_bundle_budget import check_bundle_budget  # noqa: E402
 from frontend_fingerprint import (  # noqa: E402
     FrontendFingerprintError,
     compute_fingerprint,
@@ -140,6 +141,9 @@ def verify_frontend(root, out=None, err=None):
         )
         return False
     print("index asset references ok: %d files" % len(refs), file=out, flush=True)
+
+    if not check_bundle_budget(root, out, err):
+        return False
     return True
 
 

@@ -22,8 +22,10 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes('/node_modules/')) return;
           if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'react-vendor';
-          // Only group components used on the dashboard. Keep panel-specific dependencies lazy.
-          if (/\/antd\/es\/(button|input|select|tooltip|typography)\//.test(id)) return 'antd-controls';
+          // Do not group antd components manually: the entry shell (ConfigProvider/App)
+          // shares antd primitives with lazily loaded AuthView/console pages, and a
+          // manual antd chunk pulled Select/Tooltip/Typography into the login first
+          // screen. Let Rollup split antd along the actual dynamic import graph.
         },
       },
     },

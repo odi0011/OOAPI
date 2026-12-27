@@ -4,7 +4,7 @@ import { App as AntApp, ConfigProvider } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import 'antd/dist/reset.css';
 import '@fontsource-variable/noto-sans-jp';
-import ODAIApp from './App.jsx';
+import Root from './Root.jsx';
 import ErrorBoundary from './ErrorBoundary.jsx';
 import './styles.css';
 import './hoverIntent.css';
@@ -62,7 +62,7 @@ createRoot(document.getElementById('root')).render(
       <AntApp notification={{ top: 68, maxCount: 3 }} message={{ maxCount: 3, duration: 2.6, top: 18 }}>
         <NetworkStatusNotice />
         <ErrorBoundary>
-          <ODAIApp />
+          <Root />
         </ErrorBoundary>
       </AntApp>
     </ConfigProvider>

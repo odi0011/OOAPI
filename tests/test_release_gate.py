@@ -15,6 +15,7 @@ DEPLOY = ROOT / "deploy"
 if str(DEPLOY) not in sys.path:
     sys.path.insert(0, str(DEPLOY))
 
+import check_bundle_budget  # noqa: E402
 import check_release  # noqa: E402
 import frontend_fingerprint  # noqa: E402
 import rolling  # noqa: E402
@@ -185,6 +186,24 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("index.html references missing assets", err.getvalue())
         self.assertIn("/static/app/assets/index-abc.js", err.getvalue())
+
+    def test_verify_frontend_fails_when_bundle_budget_is_exceeded(self):
+        oversized = self.root / "static" / "app" / "assets" / "index-abc.js"
+        oversized.write_bytes(b"x" * (check_bundle_budget.MAX_FIRST_SCREEN_JS_BYTES + 1))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            ok = check_release.verify_frontend(self.root)
+        self.assertFalse(ok)
+        self.assertIn("bundle budget failed", err.getvalue())
+        self.assertIn("index-abc.js", err.getvalue())
+        self.assertIn(str(oversized.stat().st_size), err.getvalue())
+
+    def test_verify_frontend_passes_bundle_budget_for_sample_release(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            ok = check_release.verify_frontend(self.root)
+        self.assertTrue(ok, err.getvalue())
+        self.assertIn("bundle budget ok", out.getvalue())
 
     def test_skip_tests_success_path(self):
         result = run_check_release(self.root, "--skip-tests")

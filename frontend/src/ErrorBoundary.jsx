@@ -1,5 +1,4 @@
-import React, { Component, lazy } from 'react';
-import { Button, Modal, Result } from 'antd';
+import React, { Component, lazy, Suspense } from 'react';
 
 const CHUNK_RELOAD_KEY = 'odai_chunk_reload_at';
 
@@ -43,6 +42,27 @@ export function lazyWithRetry(loader) {
   );
 }
 
+// Keep the antd error UI out of the initial entry graph; it is only fetched
+// when an error boundary actually trips (or on rare stale-chunk fallback).
+const ErrorFallback = lazyWithRetry(() => import('./ErrorFallback'));
+
+function PlainErrorFallback({ stale, modal, onReset, onReload, onClose }) {
+  const style = modal
+    ? { position: 'fixed', inset: 0, zIndex: 1000, display: 'grid', placeItems: 'center', background: 'rgba(15, 23, 42, 0.45)' }
+    : { padding: 24 };
+  return (
+    <div role="alert" style={style}>
+      <div style={{ background: '#fff', borderRadius: 14, padding: 24, maxWidth: 420 }}>
+        <strong>{stale ? '页面资源已更新' : '界面渲染异常'}</strong>
+        <p>{stale ? '系统刚刚发布了新版本，请刷新页面后重试。' : '界面渲染出现异常，可尝试重试或刷新页面。'}</p>
+        <button type="button" onClick={onReload}>刷新页面</button>
+        {onClose && <button type="button" onClick={onClose}>关闭弹窗</button>}
+        {!stale && <button type="button" onClick={onReset}>重试</button>}
+      </div>
+    </div>
+  );
+}
+
 export default class ErrorBoundary extends Component {
   constructor(props) {
     super(props);
@@ -67,24 +87,17 @@ export default class ErrorBoundary extends Component {
   render() {
     const { error } = this.state;
     if (!error) return this.props.children;
-    const stale = isChunkLoadError(error);
-    const title = stale ? '页面资源已更新' : '界面渲染异常';
-    const subTitle = stale
-      ? '系统刚刚发布了新版本，请刷新页面后重试。'
-      : '界面渲染出现异常，可尝试重试或刷新页面。';
-    const actions = [
-      !stale && <Button key="retry" type="primary" onClick={this.reset}>重试</Button>,
-      <Button key="reload" type={stale ? 'primary' : 'default'} onClick={() => window.location.reload()}>刷新页面</Button>,
-      this.props.onReset && <Button key="close" onClick={this.reset}>关闭弹窗</Button>,
-    ].filter(Boolean);
-
-    if (this.props.modal) {
-      return (
-        <Modal open centered footer={null} onCancel={this.reset} width={440}>
-          <Result status={stale ? 'info' : 'error'} title={title} subTitle={subTitle} extra={actions} />
-        </Modal>
-      );
-    }
-    return <Result status={stale ? 'info' : 'error'} title={title} subTitle={subTitle} extra={actions} />;
+    const props = {
+      stale: isChunkLoadError(error),
+      modal: Boolean(this.props.modal),
+      onReset: this.reset,
+      onReload: () => window.location.reload(),
+      onClose: this.props.onReset ? this.reset : null,
+    };
+    return (
+      <Suspense fallback={<PlainErrorFallback {...props} />}>
+        <ErrorFallback {...props} />
+      </Suspense>
+    );
   }
 }
