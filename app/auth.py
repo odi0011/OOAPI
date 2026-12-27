@@ -83,7 +83,7 @@ def limit_attempts(request: Request, action: str, subject: str = "") -> None:
     ip_limit, subject_limit = limits[action]
     buckets = [(f"{action}:ip:{peer}", ip_limit)]
     if subject:
-        buckets.append((f"{action}:{peer}:{subject.strip().casefold()}", subject_limit))
+        buckets.append((f"{action}:subject:{subject.strip().casefold()}", subject_limit))
     now = int(time.time())
     with db.db() as conn:
         conn.execute("DELETE FROM request_limits WHERE until_ts <= ?", (now,))

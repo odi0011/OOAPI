@@ -63,6 +63,26 @@ class RequestLimitTest(unittest.TestCase):
                     auth.limit_attempts(request, action, subject)
                 self.assertEqual(ctx.exception.status_code, 429)
 
+    def test_subject_bucket_shared_across_ips(self):
+        for i in range(8):
+            auth.limit_attempts(_req(f"203.0.113.{i + 1}"), "login", "Alice")
+        with self.assertRaises(HTTPException) as ctx:
+            auth.limit_attempts(_req("198.51.100.99"), "login", "  alice ")
+        self.assertEqual(ctx.exception.status_code, 429)
+
+    def test_subject_buckets_are_independent(self):
+        for i in range(8):
+            auth.limit_attempts(_req(f"203.0.113.{i + 1}"), "login", "alice")
+        for i in range(8):
+            auth.limit_attempts(_req(f"203.0.113.{i + 20}"), "login", "bob")
+        with self.assertRaises(HTTPException) as ctx:
+            auth.limit_attempts(_req("203.0.113.200"), "login", "alice")
+        self.assertEqual(ctx.exception.status_code, 429)
+        with self.assertRaises(HTTPException) as ctx:
+            auth.limit_attempts(_req("203.0.113.201"), "login", "bob")
+        self.assertEqual(ctx.exception.status_code, 429)
+        auth.limit_attempts(_req("203.0.113.202"), "login", "charlie")
+
 
 class GatewayKeyRpmTest(unittest.TestCase):
     def setUp(self):
