@@ -9,6 +9,7 @@ from .budget import (
     SUBSCRIPTION_DAILY_BUDGET_CAP_OD,
     SUBSCRIPTION_REFERENCE_DAYS,
     SUBSCRIPTION_REFERENCE_DEFAULT_OD,
+    budget_summary,
     daily_usage,
     effective_daily_budget,
     expire_holds,
@@ -50,7 +51,7 @@ from .policy import (
     validate_policy,
 )
 from .precheck import latest_precheck, latest_prechecks, run_precheck
-from .quality import neutral_quality, quality_score, quality_scores
+from .quality import neutral_quality, quality_distribution, quality_score, quality_scores
 from .schema import ensure_schema
 from .state import (
     LEGAL_TRANSITIONS,
@@ -74,6 +75,7 @@ __all__ = [
     "SUBSCRIPTION_REFERENCE_DEFAULT_OD",
     "admin_earnings",
     "app_policy",
+    "budget_summary",
     "normalize_policy",
     "validate_policy",
     "can_transition",
@@ -96,6 +98,7 @@ __all__ = [
     "owner_summary",
     "owner_totals",
     "platform_summary",
+    "quality_distribution",
     "quality_score",
     "quality_scores",
     "recent_refunds",

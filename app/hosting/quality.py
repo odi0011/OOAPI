@@ -810,3 +810,69 @@ def quality_score(conn: sqlite3.Connection, aid, now=None) -> dict:
     if key is not None and key in result:
         return result[key]
     return neutral_quality()
+
+
+QUALITY_BUCKETS: Final = ("<60", "60-80", "80-90", "90+")
+
+
+def _bucket_for(score: float) -> str:
+    if score < 60:
+        return "<60"
+    if score < 80:
+        return "60-80"
+    if score < 90:
+        return "80-90"
+    return "90+"
+
+
+def quality_distribution(
+    conn: sqlite3.Connection,
+    aids,
+    now=None,
+    *,
+    scores: dict | None = None,
+) -> dict:
+    """Bucket quality scores for all ``aids`` (buckets exclude no-data rows).
+
+    Accounts with no 24h usage samples count as ``no_data`` even though the
+    quality module returns the neutral 70 placeholder for them. ``scores`` may
+    be passed to reuse an already-computed ``quality_scores`` result.
+    """
+    try:
+        aid_list = list(dict.fromkeys(int(aid) for aid in (aids or [])))
+    except (TypeError, ValueError):
+        aid_list = []
+    buckets = {label: 0 for label in QUALITY_BUCKETS}
+    if not aid_list:
+        return {"buckets": buckets, "no_data": 0, "total": 0}
+    if scores is None:
+        try:
+            scores = quality_scores(conn, aid_list, now=now)
+        except Exception:
+            scores = {}
+    if not isinstance(scores, dict):
+        scores = {}
+    no_data = 0
+    for aid in aid_list:
+        payload = scores.get(aid)
+        if not isinstance(payload, dict):
+            no_data += 1
+            continue
+        samples = payload.get("samples")
+        if samples is None:
+            samples = payload.get("selected_24h", 0)
+        try:
+            has_data = float(samples or 0) > 0
+        except (TypeError, ValueError):
+            has_data = False
+        if not has_data:
+            no_data += 1
+            continue
+        try:
+            score = float(payload.get("score"))
+        except (TypeError, ValueError):
+            score = NEUTRAL_SCORE
+        if not math.isfinite(score):
+            score = NEUTRAL_SCORE
+        buckets[_bucket_for(score)] += 1
+    return {"buckets": buckets, "no_data": no_data, "total": len(aid_list)}

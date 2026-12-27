@@ -716,3 +716,130 @@ def remaining_budget(
         else Decimal(0)
     )
     return _round_money(budget - used - reserved)
+
+
+def _token_number(value: Decimal) -> int | float:
+    if value == value.to_integral_value():
+        return int(value)
+    return float(value)
+
+
+def budget_summary(
+    conn: sqlite3.Connection,
+    aids,
+    *,
+    now=None,
+) -> dict:
+    """Aggregate today's effective budgets and usage across ``aids``.
+
+    OD and percent budgets reuse ``effective_daily_budget`` /
+    ``remaining_budget`` so percent snapshots and subscription derivation keep
+    the exact module semantics. Token-budget accounts are reported separately
+    (there is no OD figure for them). Missing/invalid accounts are counted as
+    unavailable instead of aborting the aggregate.
+    """
+    try:
+        aid_list = list(dict.fromkeys(int(aid) for aid in (aids or [])))
+    except (TypeError, ValueError):
+        aid_list = []
+    now_value = _normalize_now(now)
+    day = _day_for(now_value)
+    result = {
+        "day": day,
+        "used_od": 0.0,
+        "budget_od": 0.0,
+        "remaining_od": 0.0,
+        "reserved_od": 0.0,
+        "accounts": 0,
+        "unavailable": 0,
+        "tokens": {
+            "accounts": 0,
+            "used": 0,
+            "budget": 0,
+            "remaining": 0,
+            "reserved": 0,
+        },
+    }
+    if not aid_list:
+        return result
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosting_accounts'"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        exists = None
+    if exists is None:
+        result["unavailable"] = len(aid_list)
+        return result
+
+    used_od = budget_od = remaining_od = reserved_od = Decimal(0)
+    token_used = token_budget = token_remaining = token_reserved = Decimal(0)
+    token_accounts = 0
+    od_accounts = 0
+    unavailable = 0
+    for aid in aid_list:
+        try:
+            row = conn.execute(
+                "SELECT daily_budget_kind, daily_budget_value FROM hosting_accounts WHERE aid = ?",
+                (aid,),
+            ).fetchone()
+        except sqlite3.Error:
+            unavailable += 1
+            continue
+        if row is None:
+            unavailable += 1
+            continue
+        kind = row[0]
+        if kind == "tokens":
+            try:
+                usage = daily_usage(conn, aid, day=day)
+            except sqlite3.Error:
+                unavailable += 1
+                continue
+            limit = _stored_decimal(row[1])
+            used_tokens = _decimal(usage.get("tokens"), "tokens")
+            reserved_tokens = _decimal(usage.get("reserved_tokens"), "reserved_tokens")
+            token_budget += limit
+            token_used += used_tokens
+            token_reserved += reserved_tokens
+            token_remaining += limit - used_tokens - reserved_tokens
+            token_accounts += 1
+            continue
+        try:
+            budget = effective_daily_budget(conn, aid)
+            if budget is None:
+                raise HostingBudgetError("缺少日预算")
+            usage = daily_usage(conn, aid, day=day)
+            remaining = remaining_budget(conn, aid, now=now_value)
+        except (HostingBudgetError, sqlite3.Error):
+            unavailable += 1
+            continue
+        if remaining is None:
+            unavailable += 1
+            continue
+        used = _round_money(_stored_decimal(usage.get("used_od")))
+        budget_value = _round_money(budget)
+        remaining_value = _round_money(remaining)
+        reserved = _round_money(budget_value - used - remaining_value)
+        budget_od += budget_value
+        used_od += used
+        remaining_od += remaining_value
+        reserved_od += reserved
+        od_accounts += 1
+
+    result.update({
+        "used_od": _money_float(used_od),
+        "budget_od": _money_float(budget_od),
+        "remaining_od": _money_float(remaining_od),
+        "reserved_od": _money_float(reserved_od),
+        "accounts": od_accounts,
+        "unavailable": unavailable,
+        "tokens": {
+            "accounts": token_accounts,
+            "used": _token_number(token_used),
+            "budget": _token_number(token_budget),
+            "remaining": _token_number(token_remaining),
+            "reserved": _token_number(token_reserved),
+        },
+    })
+    return result

@@ -649,6 +649,256 @@ const accountState = (r) => (
             : '已启用')
 );
 
+const SUMMARY_STATE_LABELS = {
+  draft: '待设置额度',
+  pending: '待审核',
+  active: '已启用',
+  paused: '已暂停',
+  suspended: '管理停用',
+  degraded: '探测恢复中',
+  rejected: '已驳回',
+  withdrawn: '已撤回',
+};
+
+const SUMMARY_STATE_COLORS = {
+  draft: 'processing',
+  pending: 'warning',
+  active: 'success',
+  paused: 'default',
+  suspended: 'error',
+  degraded: 'error',
+  rejected: 'error',
+  withdrawn: 'default',
+};
+
+const QUALITY_BUCKET_META = [
+  ['<60', '低分 <60', 'bad'],
+  ['60-80', '60-80', 'warn'],
+  ['80-90', '80-90', 'mid'],
+  ['90+', '90+', 'good'],
+];
+
+const summaryNumber = (value) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+
+const fmtSummaryNumber = (value) => summaryNumber(value).toLocaleString('zh-CN', {
+  maximumFractionDigits: 2,
+});
+
+function QueueActionButtons({ item, manage, confirm, confirmReject }) {
+  const one = [item.aid];
+  if (item.state === 'pending') {
+    return manage ? (
+      <Space size={4}>
+        <Button size="small" type="primary" onClick={() => confirm('通过审核', 'approve', one)}>通过</Button>
+        <Button size="small" danger onClick={() => confirmReject('驳回申请', one)}>驳回</Button>
+      </Space>
+    ) : (
+      <Button size="small" danger onClick={() => confirm('撤回申请', 'withdraw', one)}>撤回</Button>
+    );
+  }
+  const paused = manage ? !!item.stopped : !!item.paused;
+  const label = manage ? (paused ? '恢复启用' : '管理停用') : (paused ? '恢复' : '暂停');
+  return (
+    <Button size="small" onClick={() => confirm(label, paused ? 'resume' : 'pause', one)}>
+      {label}
+    </Button>
+  );
+}
+
+function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }) {
+  if (!summary || typeof summary !== 'object') return null;
+  const states = summary.states && typeof summary.states === 'object' ? summary.states : {};
+  const budget = summary.budget && typeof summary.budget === 'object' ? summary.budget : {};
+  const tokens = budget.tokens && typeof budget.tokens === 'object' ? budget.tokens : {};
+  const quality = summary.quality && typeof summary.quality === 'object' ? summary.quality : {};
+  const buckets = quality.buckets && typeof quality.buckets === 'object' ? quality.buckets : {};
+  const queueData = queues && typeof queues === 'object' ? queues : {};
+
+  const totalAccounts = summaryNumber(summary.accounts);
+  const usedOd = summaryNumber(budget.used_od);
+  const budgetOd = summaryNumber(budget.budget_od);
+  const remainingOd = summaryNumber(budget.remaining_od);
+  const reservedOd = summaryNumber(budget.reserved_od);
+  const budgetPct = budgetOd > 0 ? Math.min(100, Math.max(0, (usedOd / budgetOd) * 100)) : 0;
+  const tokenAccounts = summaryNumber(tokens.accounts);
+  const budgetUnavailable = summaryNumber(budget.unavailable);
+
+  const qualityBuckets = QUALITY_BUCKET_META.map(([key, label, tone]) => ({
+    key, label, tone, count: summaryNumber(buckets[key]),
+  }));
+  const qualityNoData = summaryNumber(quality.no_data);
+  const qualityTotal = qualityBuckets.reduce((sum, item) => sum + item.count, 0) + qualityNoData;
+
+  const queueTotal = summaryNumber(summary.pending) + summaryNumber(summary.degraded) + summaryNumber(summary.review);
+  const queueGroups = [
+    {
+      key: 'pending',
+      title: '待审核队列',
+      count: summaryNumber(summary.pending),
+      items: Array.isArray(queueData.pending) ? queueData.pending.filter((item) => item && typeof item === 'object') : [],
+    },
+    {
+      key: 'degraded',
+      title: '降权 / 探测恢复队列',
+      count: summaryNumber(summary.degraded),
+      items: Array.isArray(queueData.degraded) ? queueData.degraded.filter((item) => item && typeof item === 'object') : [],
+    },
+    {
+      key: 'review',
+      title: '待复审队列',
+      count: summaryNumber(summary.review),
+      items: Array.isArray(queueData.review) ? queueData.review.filter((item) => item && typeof item === 'object') : [],
+    },
+  ].filter((group) => group.count > 0 || group.items.length > 0);
+
+  return (
+    <div className="oc-panel oc-host-summary">
+      <div className="oc-toolbar-row">
+        <span className="oc-bar-title">
+          托管运营概览
+          <span className="oc-count-badge">{totalAccounts} 个账户</span>
+        </span>
+        <div className="oc-toolbar-right">
+          <Tooltip title="汇总按当前视角全部账户计算，不受分页与列表筛选影响">
+            <span className="oc-host-scope">全量口径</span>
+          </Tooltip>
+        </div>
+      </div>
+
+      <div className="oc-host-stats">
+        <section className="oc-host-stat">
+          <div className="oc-host-stat-head">
+            <span>账号池</span>
+            <b>{totalAccounts}</b>
+          </div>
+          <div className="oc-host-state-tags">
+            {Object.entries(states).filter(([, count]) => summaryNumber(count) > 0).map(([state, count]) => (
+              <Tag key={state} bordered={false} color={SUMMARY_STATE_COLORS[state] || 'default'}>
+                {SUMMARY_STATE_LABELS[state] || state} {summaryNumber(count)}
+              </Tag>
+            ))}
+          </div>
+          <small>按账户当前状态统计</small>
+        </section>
+
+        <section className="oc-host-stat">
+          <div className="oc-host-stat-head">
+            <span>今日预算消耗</span>
+            <b>{fmtOD(usedOd)} <small>OD币</small></b>
+          </div>
+          <div className="oc-host-meter" aria-hidden="true">
+            <span style={{ width: `${budgetPct}%` }} />
+          </div>
+          <div className="oc-host-budget-line">
+            <span>预算 <b>{fmtOD(budgetOd)}</b></span>
+            <span>剩余 <b>{fmtOD(remainingOd)}</b></span>
+            {reservedOd > 0 && <span>预留 <b>{fmtOD(reservedOd)}</b></span>}
+          </div>
+          {tokenAccounts > 0 && (
+            <div className="oc-host-budget-line is-token">
+              <span>Token 已用 <b>{fmtSummaryNumber(tokens.used)}</b></span>
+              <span>预算 <b>{fmtSummaryNumber(tokens.budget)}</b></span>
+              <span>剩余 <b>{fmtSummaryNumber(tokens.remaining)}</b></span>
+            </div>
+          )}
+          {budgetUnavailable > 0 && <small>另有 {budgetUnavailable} 个账户无 OD 预算口径</small>}
+        </section>
+
+        <section className="oc-host-stat">
+          <div className="oc-host-stat-head">
+            <span>质量分分布</span>
+            <b>{qualityTotal}</b>
+          </div>
+          <div className="oc-host-quality-bar" aria-hidden="true">
+            {qualityBuckets.map((item) => item.count > 0 && (
+              <span
+                key={item.key}
+                data-tone={item.tone}
+                style={{ width: `${(item.count / Math.max(1, qualityTotal)) * 100}%` }}
+              />
+            ))}
+            {qualityNoData > 0 && (
+              <span data-tone="none" style={{ width: `${(qualityNoData / Math.max(1, qualityTotal)) * 100}%` }} />
+            )}
+          </div>
+          <div className="oc-host-quality-legend">
+            {qualityBuckets.map((item) => (
+              <span key={item.key} data-tone={item.tone}>
+                <i />{item.label} <b>{item.count}</b>
+              </span>
+            ))}
+            <span data-tone="none"><i />无数据 <b>{qualityNoData}</b></span>
+          </div>
+        </section>
+
+        <section className="oc-host-stat">
+          <div className="oc-host-stat-head">
+            <span>待处理队列</span>
+            <b>{queueTotal}</b>
+          </div>
+          <div className="oc-host-queue-counters">
+            <span className="is-pending">待审核 <b>{summaryNumber(summary.pending)}</b></span>
+            <span className="is-degraded">探测恢复中 <b>{summaryNumber(summary.degraded)}</b></span>
+            <span className="is-review">待复审 <b>{summaryNumber(summary.review)}</b></span>
+          </div>
+          <small>下方队列支持确认后一键处理</small>
+        </section>
+      </div>
+
+      {queueGroups.length > 0 ? (
+        <div className="oc-host-queues">
+          {queueGroups.map((group) => (
+            <section key={group.key} className="oc-host-queue">
+              <div className="oc-host-queue-title">
+                <span>{group.title}</span>
+                <span className="oc-count-badge">{group.count}</span>
+                {group.items.length < group.count && <small>仅显示前 {group.items.length} 个</small>}
+              </div>
+              <div className="oc-host-queue-list">
+                {group.items.length === 0 ? (
+                  <span className="oc-muted">暂无可展示账户</span>
+                ) : group.items.map((item) => (
+                  <div className="oc-host-queue-row" key={`${group.key}-${item.aid}`}>
+                    <div className="oc-host-queue-main">
+                      <span className="oc-queue-aid">#{item.aid}</span>
+                      <span className="oc-host-queue-name">{item.name || `#${item.aid}`}</span>
+                      {item.app && <span className="oc-queue-app">{item.app}</span>}
+                      <Tag bordered={false} color={SUMMARY_STATE_COLORS[item.state] || 'default'}>
+                        {item.state_label || SUMMARY_STATE_LABELS[item.state] || item.state}
+                      </Tag>
+                      {group.key === 'review' && (
+                        <Tooltip title={(Array.isArray(item.review_reasons) ? item.review_reasons : []).join('；') || undefined}>
+                          <span className="oc-host-queue-flag">待复审</span>
+                        </Tooltip>
+                      )}
+                      {group.key === 'degraded' && item.degraded_reason && (
+                        <Tooltip title={String(item.degraded_reason)}>
+                          <span className="oc-host-queue-reason">{String(item.degraded_reason)}</span>
+                        </Tooltip>
+                      )}
+                    </div>
+                    <QueueActionButtons
+                      item={item}
+                      manage={manage}
+                      confirm={confirm}
+                      confirmReject={confirmReject}
+                    />
+                  </div>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+      ) : (
+        <div className="oc-host-queues-empty">当前没有降权、待审核或待复审队列</div>
+      )}
+    </div>
+  );
+}
+
 export default function Hosting({ load: loadModels, today, setSubset, manage, settings, catalogs, apps, accounts, add, openAccount, refresh, run }) {
   const [c, , message] = usePolicy();
   const { modal } = App.useApp();
@@ -1101,6 +1351,13 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
 
   return (
     <Flex vertical gap={12} className="oc-page">
+      <HostingSummaryPanel
+        summary={d.summary}
+        queues={d.queues}
+        manage={manage}
+        confirm={confirm}
+        confirmReject={confirmReject}
+      />
       {manage ? (
         <>
           <AdminEarnings />

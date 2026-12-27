@@ -1173,6 +1173,101 @@ def _group_apps_map(c):
     return {name: list(apps.values()) for name, apps in icons.items()}
 
 
+_OVERVIEW_QUEUE_LIMIT = 100
+
+
+def _summary_scope_rows(c, conditions, args, use_new_state):
+    """Return all accounts in the summary scope (no pagination/filters)."""
+    source = """ FROM hosting h JOIN accounts a ON a.id=h.aid
+        LEFT JOIN hosting_drafts d ON d.aid=h.aid """
+    if use_new_state:
+        source += " LEFT JOIN hosting_accounts ha ON ha.aid=h.aid "
+    columns = """h.aid,h.stopped,h.paused,a.pending_by,a.app,a.name,
+        d.aid IS NOT NULL draft,
+        EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id
+               WHERE m.account_id=a.id AND m.enabled=1 AND t.enabled=1) has_group"""
+    if use_new_state:
+        columns += ",ha.state AS _new_state"
+    rows = [
+        dict(r)
+        for r in c.execute(
+            "SELECT " + columns + source + " WHERE " + " AND ".join(conditions)
+            + " ORDER BY h.aid DESC",
+            args,
+        )
+    ]
+    for row in rows:
+        try:
+            row["suspended"] = db.dispatch_paused(c, row["aid"])
+        except sqlite3.Error:
+            row["suspended"] = False
+        state = row.get("_new_state") or _legacy_account_state(row)
+        row["state"] = state
+        row["state_label"] = _state_label(state, bool(row.get("has_group")))
+    return rows
+
+
+def _queue_item(row):
+    return {
+        "aid": row.get("aid"),
+        "name": row.get("name") or "",
+        "app": row.get("app"),
+        "state": row.get("state"),
+        "state_label": row.get("state_label"),
+        "paused": bool(row.get("paused")),
+        "stopped": bool(row.get("stopped")),
+        "review_flag": bool(row.get("review_flag")),
+        "review_reasons": list(row.get("review_reasons") or []),
+        "degraded_reason": row.get("degraded_reason"),
+    }
+
+
+def _overview_summary(c, conditions, args, use_new_state):
+    """Aggregate the full account-pool summary and action queues.
+
+    Summary counts/percent budgets/quality distribution ignore pagination and
+    list filters; they describe every account visible in the current
+    perspective (manage: all submitted accounts, owner: own shared accounts).
+    """
+    from .hosting import budget as hosting_budget
+    from .hosting import quality as hosting_quality
+    from .hosting.schema import ACCOUNT_STATES
+
+    rows = _summary_scope_rows(c, conditions, args, use_new_state)
+    aids = [row["aid"] for row in rows]
+    states = {state: 0 for state in ACCOUNT_STATES}
+    for row in rows:
+        state = row.get("state")
+        states[state] = states.get(state, 0) + 1
+
+    _attach_quality(c, rows)
+    quality_scores_map = {row["aid"]: row.get("quality") for row in rows}
+    quality_summary = hosting_quality.quality_distribution(
+        c, aids, scores=quality_scores_map
+    )
+    _attach_review_flags(c, rows)
+    review_rows = [row for row in rows if row.get("review_flag")]
+    degraded_rows = [row for row in rows if row.get("state") == "degraded"]
+    pending_rows = [row for row in rows if row.get("state") == "pending"]
+
+    budget_summary = hosting_budget.budget_summary(c, aids)
+    summary = {
+        "accounts": len(rows),
+        "states": states,
+        "degraded": len(degraded_rows),
+        "pending": len(pending_rows),
+        "review": len(review_rows),
+        "budget": budget_summary,
+        "quality": quality_summary,
+    }
+    queues = {
+        "degraded": [_queue_item(row) for row in degraded_rows[:_OVERVIEW_QUEUE_LIMIT]],
+        "pending": [_queue_item(row) for row in pending_rows[:_OVERVIEW_QUEUE_LIMIT]],
+        "review": [_queue_item(row) for row in review_rows[:_OVERVIEW_QUEUE_LIMIT]],
+    }
+    return summary, queues
+
+
 @router.get("")
 def overview(
     manage:bool=False,
@@ -1289,6 +1384,13 @@ def overview(
         _attach_quality(c, accounts)
         _attach_review_flags(c, accounts)
         _attach_prechecks(c, accounts)
+        summary = queues = None
+        try:
+            summary_conditions = ["d.aid IS NULL"] if manage else ["h.owner=? AND (h.shared=1 OR ?)"]
+            summary_args = [] if manage else [uid, user["role"] == "superadmin"]
+            summary, queues = _overview_summary(c, summary_conditions, summary_args, use_new_state)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("hosting overview summary skipped: %s", exc)
         badges={}
         for gid,name,visibility,factor,app_id in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
                 FROM account_groups g JOIN account_group_members m ON m.group_id=g.id
@@ -1338,7 +1440,7 @@ def overview(
                 proxy_facets.append(dict(value="__custom__",label="独立代理",kind="custom"))
             if "__broken__" in proxy_keys:
                 proxy_facets.append(dict(value="__broken__",label="代理不可用",kind="broken"))
-            return dict(accounts=accounts,admin=True,totalRows=total,facets=dict(owners=owners,proxies=proxy_facets))
+            return dict(accounts=accounts,admin=True,totalRows=total,facets=dict(owners=owners,proxies=proxy_facets),summary=summary,queues=queues)
 
         eff_account = log_account or account
         model_icons = settings.get("model_icons") or {}
@@ -1474,7 +1576,7 @@ def overview(
                 statuses=status_facets,
                 model_icons=model_icons,
             )
-            return dict(accounts=accounts,admin=True,logs=logs,count=count,total=total,decisions=[],log_facets=log_facets)
+            return dict(accounts=accounts,admin=True,logs=logs,count=count,total=total,decisions=[],log_facets=log_facets,summary=summary,queues=queues)
 
         host_from = " FROM hosting_requests x LEFT JOIN gateway_usage_logs l ON l.id=x.log_id "
         h_conds = ["x.owner=?", "x.log_id IS NOT NULL"]
@@ -1591,7 +1693,7 @@ def overview(
             model_icons=model_icons,
         )
         decisions=[dict(r) for r in c.execute("SELECT * FROM hosting_decisions WHERE uid=? ORDER BY rowid DESC LIMIT 10",(uid,))]
-        return dict(accounts=accounts,own=bool(own and own[0]),logs=logs,count=count,total=total,decisions=decisions,log_facets=log_facets)
+        return dict(accounts=accounts,own=bool(own and own[0]),logs=logs,count=count,total=total,decisions=decisions,log_facets=log_facets,summary=summary,queues=queues)
 
 
 @router.get("/{aid}/runs")
