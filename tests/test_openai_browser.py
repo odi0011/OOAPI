@@ -1,6 +1,8 @@
 """Browser maintenance helper tests (no real browser or network needed)."""
+import base64
+import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from app import openai_browser, openai_subscription
 
@@ -108,3 +110,222 @@ class BrowserHelpers(unittest.TestCase):
                 openai_subscription.validate_login_fields(bad)
         self.assertEqual(openai_subscription.validate_login_fields({"login_password": ""}),
                          {"login_password": ""})
+
+
+class CDPContract(unittest.TestCase):
+    WS_URL = "ws://127.0.0.1:9222/devtools/page/test"
+
+    def make_cdp(self, conn=None, **kwargs):
+        conn = conn if conn is not None else MagicMock()
+        with patch.object(openai_browser, "_ws_connect", return_value=conn) as connect:
+            cdp = openai_browser._CDP(self.WS_URL, **kwargs)
+        return cdp, conn, connect
+
+    def test_connect_uses_exact_url_and_options(self):
+        cdp, conn, connect = self.make_cdp(timeout=12.5, proxy_auth=("user", "pass"))
+        connect.assert_called_once_with(self.WS_URL, max_size=None, open_timeout=15)
+        self.assertNotIn("additional_headers", connect.call_args.kwargs)
+        self.assertNotIn("headers", connect.call_args.kwargs)
+        self.assertNotIn("proxy", connect.call_args.kwargs)
+        self.assertIs(cdp.ws, conn)
+        self.assertEqual(cdp.timeout, 12.5)
+        self.assertEqual(cdp.proxy_auth, ("user", "pass"))
+
+    def test_connect_default_timeout_is_35(self):
+        cdp, _, _ = self.make_cdp()
+        self.assertEqual(cdp.timeout, 35.0)
+
+    def test_connect_requires_websockets_driver(self):
+        with patch.object(openai_browser, "_ws_connect", None):
+            with self.assertRaises(openai_browser.BrowserAuthError) as caught:
+                openai_browser._CDP(self.WS_URL)
+        self.assertEqual(caught.exception.status_code, 503)
+        self.assertEqual(caught.exception.code, "browser_unavailable")
+
+    def test_connect_failures_map_to_browser_errors(self):
+        with patch.object(openai_browser, "_ws_connect", side_effect=TimeoutError("open timed out")):
+            with self.assertRaises(openai_browser.BrowserAuthError) as caught:
+                openai_browser._CDP(self.WS_URL)
+        self.assertEqual(caught.exception.status_code, 504)
+        self.assertEqual(caught.exception.code, "browser_timeout")
+        cause = OSError("connection refused")
+        with patch.object(openai_browser, "_ws_connect", side_effect=cause):
+            with self.assertRaises(openai_browser.BrowserAuthError) as caught:
+                openai_browser._CDP(self.WS_URL)
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertEqual(caught.exception.code, "browser_disconnected")
+        self.assertIs(caught.exception.__cause__, cause)
+
+    def test_call_serializes_compact_json_and_uses_remaining_timeout(self):
+        conn = MagicMock()
+        conn.recv.return_value = json.dumps({"id": 1, "result": {"value": 7}})
+        cdp, _, _ = self.make_cdp(conn)
+        with patch.object(openai_browser.time, "monotonic", return_value=100.0):
+            result = cdp.call("Runtime.evaluate", {"expression": "3+4"}, timeout=2.5)
+        self.assertEqual(result, {"value": 7})
+        conn.send.assert_called_once_with(
+            '{"id":1,"method":"Runtime.evaluate","params":{"expression":"3+4"}}'
+        )
+        conn.recv.assert_called_once_with(timeout=2.5)
+
+    def test_call_defaults_params_and_missing_result(self):
+        conn = MagicMock()
+        conn.recv.return_value = json.dumps({"id": 1, "result": None})
+        cdp, _, _ = self.make_cdp(conn)
+        with patch.object(openai_browser.time, "monotonic", return_value=100.0):
+            result = cdp.call("Page.enable")
+        self.assertEqual(result, {})
+        conn.send.assert_called_once_with(
+            '{"id":1,"method":"Page.enable","params":{}}'
+        )
+        conn.recv.assert_called_once_with(timeout=35.0)
+
+    def test_call_skips_ignored_response_and_records_failed_loading(self):
+        conn = MagicMock()
+        conn.recv.side_effect = [
+            json.dumps({"id": 1, "result": {"ignored": True}}),
+            json.dumps({"method": "Network.loadingFailed", "params": {"errorText": "E" * 100}}),
+            json.dumps({"id": 2, "result": {"ok": True}}),
+        ]
+        cdp, _, _ = self.make_cdp(conn)
+        self.assertIsNone(cdp._send("Fetch.continueRequest", {"requestId": "r1"}, wait=False))
+        with patch.object(openai_browser.time, "monotonic", return_value=100.0):
+            result = cdp.call("Page.enable", timeout=4.0)
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(cdp.request_failed, ["E" * 80])
+        self.assertEqual(conn.send.call_args_list[0].args[0],
+                         '{"id":1,"method":"Fetch.continueRequest","params":{"requestId":"r1"}}')
+        self.assertEqual(conn.send.call_args_list[1].args[0],
+                         '{"id":2,"method":"Page.enable","params":{}}')
+
+    def test_paused_callback_request_is_fulfilled_and_recorded(self):
+        callback_url = openai_browser._CALLBACK_PREFIX + "?code=abc&state=123"
+        conn = MagicMock()
+        conn.recv.side_effect = [
+            json.dumps({"method": "Fetch.requestPaused", "params": {
+                "requestId": "req-1", "request": {"url": callback_url},
+            }}),
+            json.dumps({"id": 2, "result": {"ignored": True}}),
+            json.dumps({"id": 1, "result": {"ok": True}}),
+        ]
+        cdp, _, _ = self.make_cdp(conn)
+        with patch.object(openai_browser.time, "monotonic", return_value=100.0):
+            result = cdp.call("Page.enable", timeout=5.0)
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(cdp.callback_url, callback_url)
+        fulfill = json.loads(conn.send.call_args_list[1].args[0])
+        self.assertEqual(fulfill["id"], 2)
+        self.assertEqual(fulfill["method"], "Fetch.fulfillRequest")
+        self.assertEqual(fulfill["params"]["requestId"], "req-1")
+        self.assertEqual(fulfill["params"]["responseCode"], 200)
+        body = base64.b64decode(fulfill["params"]["body"])
+        self.assertIn(b"ODAI auth complete", body)
+
+    def test_fetch_auth_required_uses_proxy_auth_or_cancels(self):
+        conn = MagicMock()
+        cdp, _, _ = self.make_cdp(conn, proxy_auth=("user", "secret"))
+        cdp._handle_event({"method": "Fetch.authRequired", "params": {
+            "requestId": "r1", "authChallenge": {"source": "Proxy"},
+        }})
+        payload = json.loads(conn.send.call_args.args[0])
+        self.assertEqual(payload["method"], "Fetch.continueWithAuth")
+        self.assertEqual(payload["params"]["authChallengeResponse"], {
+            "response": "ProvideCredentials", "username": "user", "password": "secret",
+        })
+        cdp._handle_event({"method": "Fetch.authRequired", "params": {
+            "requestId": "r2", "authChallenge": {"source": "Browser"},
+        }})
+        payload = json.loads(conn.send.call_args.args[0])
+        self.assertEqual(payload["params"]["authChallengeResponse"], {"response": "CancelAuth"})
+
+    def test_recv_timeout_and_exhausted_deadline_map_to_browser_timeout(self):
+        conn = MagicMock()
+        conn.recv.side_effect = TimeoutError("no message")
+        cdp, _, _ = self.make_cdp(conn)
+        with patch.object(openai_browser.time, "monotonic", return_value=100.0):
+            with self.assertRaises(openai_browser.BrowserAuthError) as caught:
+                cdp.call("Page.enable", timeout=1.0)
+        self.assertEqual(caught.exception.status_code, 504)
+        self.assertEqual(caught.exception.code, "browser_timeout")
+        conn.recv.assert_called_once_with(timeout=1.0)
+        conn.recv.reset_mock()
+        with patch.object(openai_browser.time, "monotonic", side_effect=[10.0, 11.0]):
+            with self.assertRaises(openai_browser.BrowserAuthError) as caught:
+                cdp.call("Page.enable", timeout=1.0)
+        self.assertEqual(caught.exception.code, "browser_timeout")
+        conn.recv.assert_not_called()
+
+    def test_recv_send_and_poll_failures_map_to_browser_disconnected(self):
+        recv_cause = RuntimeError("recv closed")
+        conn = MagicMock()
+        conn.recv.side_effect = recv_cause
+        cdp, _, _ = self.make_cdp(conn)
+        with patch.object(openai_browser.time, "monotonic", return_value=100.0):
+            with self.assertRaises(openai_browser.BrowserAuthError) as caught:
+                cdp.call("Page.enable")
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertEqual(caught.exception.code, "browser_disconnected")
+        self.assertIs(caught.exception.__cause__, recv_cause)
+        with patch.object(openai_browser.time, "monotonic", return_value=0.0):
+            with self.assertRaises(openai_browser.BrowserAuthError) as poll_caught:
+                cdp.poll(0.5)
+        self.assertEqual(poll_caught.exception.code, "browser_disconnected")
+        self.assertIs(poll_caught.exception.__cause__, recv_cause)
+
+        send_cause = RuntimeError("send closed")
+        send_conn = MagicMock()
+        send_conn.send.side_effect = send_cause
+        send_cdp, _, _ = self.make_cdp(send_conn)
+        with self.assertRaises(openai_browser.BrowserAuthError) as send_caught:
+            send_cdp.call("Page.enable")
+        self.assertEqual(send_caught.exception.status_code, 502)
+        self.assertEqual(send_caught.exception.code, "browser_disconnected")
+        self.assertIs(send_caught.exception.__cause__, send_cause)
+        send_conn.recv.assert_not_called()
+
+    def test_poll_returns_on_receive_timeout(self):
+        conn = MagicMock()
+        conn.recv.side_effect = TimeoutError("idle")
+        cdp, _, _ = self.make_cdp(conn)
+        with patch.object(openai_browser.time, "monotonic", return_value=0.0):
+            cdp.poll(0.5)
+        self.assertEqual(conn.recv.call_count, 1)
+        self.assertAlmostEqual(conn.recv.call_args.kwargs["timeout"], 0.5)
+
+    def test_protocol_error_and_script_error_are_mapped(self):
+        conn = MagicMock()
+        conn.recv.return_value = json.dumps({"id": 1, "error": {"code": -32000, "message": "bad"}})
+        cdp, _, _ = self.make_cdp(conn)
+        with patch.object(openai_browser.time, "monotonic", return_value=100.0):
+            with self.assertRaises(openai_browser.BrowserAuthError) as caught:
+                cdp.call("Page.navigate", {"url": "https://example.invalid"})
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertEqual(caught.exception.code, "browser_protocol_error")
+        self.assertIn("Page.navigate", str(caught.exception))
+
+        conn.recv.return_value = json.dumps({"id": 2, "result": {
+            "exceptionDetails": {"text": "TypeError"}, "result": {"value": 1},
+        }})
+        with patch.object(openai_browser.time, "monotonic", return_value=100.0):
+            with self.assertRaises(openai_browser.BrowserAuthError) as script_caught:
+                cdp.evaluate("throw new Error('x')")
+        self.assertEqual(script_caught.exception.status_code, 502)
+        self.assertEqual(script_caught.exception.code, "browser_script_error")
+
+    def test_evaluate_returns_remote_value(self):
+        conn = MagicMock()
+        conn.recv.return_value = json.dumps({"id": 1, "result": {"result": {"value": "ok"}}})
+        cdp, _, _ = self.make_cdp(conn)
+        with patch.object(openai_browser.time, "monotonic", return_value=100.0):
+            self.assertEqual(cdp.evaluate("'ok'"), "ok")
+
+    def test_close_closes_websocket_and_swallows_close_errors(self):
+        conn = MagicMock()
+        cdp, _, _ = self.make_cdp(conn)
+        cdp.close()
+        conn.close.assert_called_once_with()
+        broken = MagicMock()
+        broken.close.side_effect = RuntimeError("already closed")
+        broken_cdp, _, _ = self.make_cdp(broken)
+        broken_cdp.close()
+        broken.close.assert_called_once_with()

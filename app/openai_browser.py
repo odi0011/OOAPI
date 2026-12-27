@@ -237,7 +237,12 @@ class _CDP:
     def __init__(self, ws_url: str, timeout: float = 35.0, *, proxy_auth: tuple[str, str] | None = None) -> None:
         if _ws_connect is None:
             raise BrowserAuthError("当前运行环境缺少 websockets 浏览器驱动", status_code=503, code="browser_unavailable")
-        self.ws = _ws_connect(ws_url, max_size=None, open_timeout=15)
+        try:
+            self.ws = _ws_connect(ws_url, max_size=None, open_timeout=15)
+        except TimeoutError as exc:
+            raise BrowserAuthError("浏览器响应超时", status_code=504, code="browser_timeout") from exc
+        except Exception as exc:
+            raise BrowserAuthError("浏览器连接已断开", status_code=502, code="browser_disconnected") from exc
         self.timeout = timeout
         self.proxy_auth = proxy_auth
         self._next_id = 0
@@ -255,8 +260,12 @@ class _CDP:
               timeout: float | None = None) -> Any:
         self._next_id += 1
         request_id = self._next_id
-        self.ws.send(json.dumps({"id": request_id, "method": method, "params": params or {}},
-                                separators=(",", ":")))
+        payload = json.dumps({"id": request_id, "method": method, "params": params or {}},
+                             separators=(",", ":"))
+        try:
+            self.ws.send(payload)
+        except Exception as exc:
+            raise BrowserAuthError("浏览器连接已断开", status_code=502, code="browser_disconnected") from exc
         if not wait:
             self._ignored.add(request_id)
             return None

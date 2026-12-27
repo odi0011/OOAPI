@@ -47,6 +47,15 @@
 
 `release.sh stage` 对活动版本与新版 `requirements.txt` 的差异已改为打印警告并继续，不再阻断依赖升级发布；实际依赖门禁由 publish 阶段 `check_lock.py --lock ... --requirements ...` 对目标 venv 与目标 lock/下限做校验，并由 `check_release.py` 的全量测试和前端/导入门禁兜底，其他门禁均未削弱。
 
+### websockets 17.4 major 隔离验证与旧 venv 清理（2026-12-28）
+
+- 契约测试：`tests/test_openai_browser.py` 新增 `CDPContract`，mock `websockets.sync.client.connect` 覆盖实际连接参数（`ws_url` 原样传入、`max_size=None`、`open_timeout=15`，不传 `additional_headers`/`headers`/`proxy`）、紧凑 JSON 收发与请求 id 匹配、`wait=False` 忽略响应、CDP 事件（OAuth 回调拦截、代理认证、失败加载记录）、超时/断开/协议/脚本异常映射与关闭吞错。审查发现连接建立失败与 `ws.send` 失败会抛原始 websockets/OSError 异常而不是 `BrowserAuthError`，调用方 `chat.py` 只捕获 `BrowserAuthError`；已最小修复为映射 `TimeoutError -> 504 browser_timeout`、其余异常 -> `502 browser_disconnected`。
+- 隔离验证（本地 `/tmp` 临时 venv，未提交临时文件，未操作服务器、生产数据或密钥）：从 `wheelhouse-20261228` 安装 `requirements.lock` 的其余 22 个运行时包，`websockets` 单独安装官方 17.4 `py3-none-any` wheel（sha256 `c6bd2c9781915592b209160d0f017d4c7c82ad53075e6b0c24d2a89299e7f9e9`），另装 pytest 9.2.0。该 venv 执行 `deploy/check_lock.py --lock requirements.lock --requirements requirements.txt` 按预期仅报 `mismatch: websockets: lock requires 16.1.1, installed 17.4` 并以 1 退出。隔离环境中 `tests/test_openai_browser.py` 22 passed，后端全量 `python -m pytest tests -q` 为 988 passed、664 subtests passed、1 warning（Starlette/httpx 弃用告警，与 websockets 无关）。
+- 17.4 临时 smoke（临时脚本不提交）：用 `websockets.sync.server.serve` 在本地回环起服务、`websockets.sync.client.connect` 连接，JSON 小消息回声通过、4 MiB 大消息往返通过、客户端与服务端关闭码均为 1000；另用 `app.openai_browser._CDP` 连接本地回声服务完成一次 JSON CDP 调用与关闭，结果通过，但直接调用 `connect()` 在 17.4 触发 1 次 `DeprecationWarning`（17.1 起要求优先使用 `with connect(...)` 或显式 `legacy=True`；当前锁定的 16.1.1 无此告警，且 16.1.1 尚不接受 `legacy` 参数）。
+- 结论：`requirements.lock` 保持 `websockets==16.1.1`，不升级、不改共享 venv/wheelhouse。仍保留 16.1.1 的门槛：必须先在真实 Chrome + Xvfb 环境完成持久登录/OAuth 自动重登回归（含代理认证、回调拦截、TOTP 与 profile 复用），并处理 17.x 直接 `connect()` 的弃用告警（迁移为上下文管理或兼容层，同时保持对 16.1.1 可用），在隔离 venv 与活动/排空进程并存场景确认无回归且准备好回滚后，再单独更新 lock 与 wheelhouse。
+- 旧 venv `.venv-prev-20261227` 清理判据：`/opt/signin-panel/.venv` 符号链接已指向 `.venv-20261228` 且新 venv 通过 `deploy/check_lock.py`、发布门禁与关键接口/首页/日志检查；服务及滚动父进程已重启并稳定运行一个完整观察窗口；确认没有活动或排空 release、父进程及 worker 仍引用 `.venv-prev-20261227`（核对 `release.sh` 状态、进程打开的路径/映射），且已无待执行的旧版本回滚；清理前确认离线 wheelhouse 保留重建旧组合与当前组合所需的全部 wheel（旧组合为 `fastapi==0.168.1`、`starlette==1.10.0`、`uvicorn==0.57.0`、`qrcode==8.2`、`opentelemetry-api==1.46.1`、`websockets==16.1.1`，其余按旧 lock；2026-12-28 已补齐旧组合 wheelhouse（服务器 `/root/wheelhouse-old-20261227`，含旧 5 包+其余锁定包共 28 个 wheel，与当前组合 wheelhouse 并存）后才清理旧 venv），同时保留数据库与配置备份。
+- 清理旧 venv 后的回滚办法：若旧 venv 已删除但需回滚，使用离线 wheelhouse 按旧 release 的 `requirements.lock` 重建旧组合到新的版本化目录（如 `/opt/signin-panel/.venv-rebuild-<日期>`），用重建 venv 执行 `deploy/check_lock.py --lock <旧rev目录>/requirements.lock` 确认版本一致；把 `/opt/signin-panel/.venv` 符号链接切到该目录（或设置 `ODAI_VENV_PYTHON`），在维护窗口 `systemctl restart signin-panel.service` 让滚动父进程改用旧解释器，再执行 `bash deploy/release.sh publish <旧提交号>` 切回旧 release，最后核对首页、接口、日志与旧 lock；禁止直接在线覆盖或原地降级共享 venv。
+
 隔离测试用 .venv/bin/python deploy/check_rolling.py，使用临时目录和本机随机端口。
 
 ## 发布门禁
