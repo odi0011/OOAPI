@@ -30,6 +30,10 @@ case ${1:-stage} in
     systemctl reload signin-panel.service
     for ((i=0;i<750;i++)); do
       if [[ $(readlink "$base/active") == "$dest" ]]; then
+        python3 deploy/cleanup_releases.py --base "$base" --keep "${ODAI_RELEASE_KEEP:-10}" || {
+          echo "Warning: release cleanup failed; publish succeeded" >&2
+          true
+        }
         echo "active $rev"
         exit 0
       fi
