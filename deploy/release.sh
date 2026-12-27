@@ -18,6 +18,12 @@ if [[ ! -d "$dest" ]]; then
     cp -an "$base/active/static/app/assets/." "$stage/static/app/assets/"
   fi
   mv "$stage" "$dest"
+  if id odai >/dev/null 2>&1; then
+    if ! chown -R odai:odai "$dest"; then
+      echo "Failed to chown release $dest to odai:odai; publish aborted." >&2
+      exit 1
+    fi
+  fi
 fi
 case ${1:-stage} in
   stage) echo "$dest" ;;

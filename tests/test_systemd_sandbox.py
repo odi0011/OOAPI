@@ -84,11 +84,23 @@ class SystemdSandboxTests(unittest.TestCase):
             "PrivateUsers",
             "MemoryDenyWriteExecute",
             "SystemCallFilter",
-            "User",
-            "Group",
         ):
             with self.subTest(key=key):
                 self.assertNotIn(key, self.service)
+
+    def test_unprivileged_user_and_writable_home(self):
+        self.assert_single_value("User", "odai")
+        self.assert_single_value("Group", "odai")
+        self.assert_single_value("Environment", "HOME=/opt/signin-panel/data/home")
+
+        rw_paths = []
+        for value in self.values("ReadWritePaths"):
+            rw_paths.extend(value.split())
+        home = "/opt/signin-panel/data/home"
+        self.assertTrue(
+            any(home == path or home.startswith(path.rstrip("/") + "/") for path in rw_paths),
+            f"HOME {home} must be inside ReadWritePaths {rw_paths}",
+        )
 
 
 if __name__ == "__main__":

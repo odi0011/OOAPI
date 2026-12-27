@@ -31,12 +31,26 @@
 
 ## systemd 沙箱
 
-`deploy/signin-panel-sandbox.conf` 是可选的 systemd drop-in，在保持当前 `User=root` 不变的前提下收缩服务权限：`ProtectSystem=strict` 只允许写 `/opt/signin-panel/data` 与 `/opt/signin-panel-releases`，隔离 `/tmp` 和 `/dev`，清空 capability，并禁止提权、内核/时钟/主机名修改和实时调度。共享 venv 与 release 代码只读访问；Chromium 启动参数已包含 `--no-sandbox --disable-setuid-sandbox --disable-gpu --disable-dev-shm-usage`，profile 位于可写的 `data/chatgpt-profiles`，因此不禁用这些功能。未启用 `PrivateUsers`、`MemoryDenyWriteExecute`、`SystemCallFilter`，避免破坏 Chromium/V8 JIT、cffi 或造成难排查的浏览器登录失败。`EnvironmentFile=/etc/odai/openai.env` 由 systemd 在进入服务沙箱前读取，不受影响。
+`deploy/signin-panel-sandbox.conf` 是可选的 systemd drop-in，以专用系统用户 `odai:odai` 运行服务（`User=odai`、`Group=odai`），并用 `ProtectSystem=strict` 限制只允许写 `/opt/signin-panel/data` 与 `/opt/signin-panel-releases`，隔离 `/tmp` 和 `/dev`，清空 capability，并禁止提权、内核/时钟/主机名修改和实时调度。Chromium/Xvfb 需要可写 HOME，drop-in 设置 `Environment=HOME=/opt/signin-panel/data/home`（位于可写数据目录内）；`ProtectHome=true` 下 `/root`、`/home` 和 `/run/user` 不可见。共享 venv 与 release 代码只读访问；Chromium 启动参数已包含 `--no-sandbox --disable-setuid-sandbox --disable-gpu --disable-dev-shm-usage`，profile 位于可写的 `data/chatgpt-profiles`，因此不禁用这些功能。未启用 `PrivateUsers`、`MemoryDenyWriteExecute`、`SystemCallFilter`，避免破坏 Chromium/V8 JIT、cffi 或造成难排查的浏览器登录失败。`EnvironmentFile=/etc/odai/openai.env` 由 systemd 在进入服务沙箱前读取，不受影响。`release.sh` 暂存目录 `mv` 为 release 后若系统存在 `odai` 用户会 `chown -R odai:odai` 新 release，保证降权服务可读；本地无该用户时跳过。
 
 ### 安装与生效
 
 1. 确认 `/opt/signin-panel/data` 与 `/opt/signin-panel-releases` 存在，并在维护窗口操作。
-2. 安装 drop-in 并重载、重启：
+2. 在服务器创建无登录 shell 的系统用户与组（若已存在可跳过）：
+
+   ```sh
+   sudo useradd --system --no-create-home --shell /usr/sbin/nologin odai
+   ```
+
+3. 调整数据目录、发布目录所有权并准备可写 HOME：
+
+   ```sh
+   sudo chown -R odai:odai /opt/signin-panel/data /opt/signin-panel-releases
+   sudo install -d -m 0700 -o odai -g odai /opt/signin-panel/data/home
+   ```
+
+   确认共享 `/opt/signin-panel/.venv` 及 `/opt/signin-panel` 父目录对 `odai` 可遍历、可读、可执行（例如 `chmod o+rx` 或按组授权，避免放开写权限）。`/opt/signin-panel-releases` 顶层需要 `odai` 可写以更新 `active`/`.draining` 等符号链接，已有文件由 `release.sh` 在新建时 `chown` 给 `odai`。
+4. 安装 drop-in 并重载、重启：
 
    ```sh
    sudo install -d -m 0755 /etc/systemd/system/signin-panel.service.d
@@ -52,7 +66,7 @@
 systemctl status signin-panel.service --no-pager
 systemctl cat signin-panel.service
 systemctl show signin-panel.service \
-  -p User -p NoNewPrivileges -p PrivateTmp -p ProtectSystem -p ProtectHome \
+  -p User -p Group -p Environment -p NoNewPrivileges -p PrivateTmp -p ProtectSystem -p ProtectHome \
   -p PrivateDevices -p ProtectKernelTunables -p ProtectKernelModules \
   -p ProtectControlGroups -p ProtectHostname -p ProtectClock -p RestrictSUIDSGID \
   -p LockPersonality -p RestrictRealtime -p SystemCallArchitectures \
@@ -65,30 +79,21 @@ curl -fsS http://127.0.0.1:18081/ >/dev/null && echo 'health ok'
 sudo journalctl -u signin-panel.service -n 100 --no-pager
 ```
 
-核对 `NoNewPrivs: 1`、`CapEff`/`CapPrm`/`CapBnd` 为全 0（或 `systemctl show` 中 `CapabilityBoundingSet=` 为空）、`ProtectSystem=strict`、`ReadWritePaths` 包含 data 与 releases、`UMask=0077`，并检查首页、接口和日志。使用浏览器自动重登时，在维护窗口验证一次 profile 写入与登录流程；发布流程也应在窗口内试跑 `bash deploy/release.sh publish <提交号>` 并确认 active 切换、排空和清理正常。若需检查服务命名空间内的挂载，可在 root shell 执行 `nsenter -t "$pid" -m -- grep -E ' /opt/signin-panel/(data|releases) ' /proc/self/mountinfo`。
+核对 `User=odai`、`Group=odai`、`Environment` 中 `HOME=/opt/signin-panel/data/home`、`NoNewPrivs: 1`、`CapEff`/`CapPrm`/`CapBnd` 为全 0（或 `systemctl show` 中 `CapabilityBoundingSet=` 为空）、`ProtectSystem=strict`、`ReadWritePaths` 包含 data 与 releases、`UMask=0077`，并检查首页、接口和日志。使用浏览器自动重登时，在维护窗口验证一次 profile 写入与登录流程；发布流程也应在窗口内试跑 `bash deploy/release.sh publish <提交号>` 并确认 active 切换、排空和清理正常。若需检查服务命名空间内的挂载，可在 root shell 执行 `nsenter -t "$pid" -m -- grep -E ' /opt/signin-panel/(data|releases) ' /proc/self/mountinfo`。
 
 ### 回滚
 
-删除 drop-in 后重载并重启：
+移除 `User=`/`Group=`/`Environment=HOME=...` 三行恢复 root 运行，或删除整个 drop-in 后重载并重启：
 
 ```sh
 sudo rm -f /etc/systemd/system/signin-panel.service.d/sandbox.conf
 sudo systemctl daemon-reload
 sudo systemctl restart signin-panel.service
-systemctl show signin-panel.service -p ProtectSystem -p ReadWritePaths -p UMask
+systemctl show signin-panel.service -p User -p Group -p ProtectSystem -p ReadWritePaths -p UMask
 ```
 
-确认输出恢复默认值，检查服务状态、首页、接口与日志。
+若只回滚降权，可编辑 drop-in 删除 `User=`、`Group=` 与 `Environment=HOME=...` 三行后重载重启；`data` 与 releases 文件属主为 `odai` 不影响 root 服务读写。确认输出恢复默认值（`User=root` 或空），检查服务状态、首页、接口与日志。
 
-### User 降权评估
+### 降权说明
 
-**结论：本轮不写 `User=`，先以 root 加沙箱 drop-in 上线并验证；降权作为后续单独变更评估和灰度，不混入本 drop-in。**
-
-前置条件：
-
-1. **建系统用户与组。** 例如创建无登录 shell 的系统用户 `signin-panel`（`useradd --system --user-group --no-create-home --shell /usr/sbin/nologin signin-panel`），不要复用交互用户。
-2. **数据目录所有权。** `chown -R signin-panel:signin-panel /opt/signin-panel/data`，并确认数据库、WAL、`chatgpt-profiles` 等现有文件均为该用户可读写；其中敏感目录保持 `0700`、文件保持 `0600`。`odai-backup.service` 仍以 root 运行，可继续读取这些文件。
-3. **发布目录与共享 venv。** `/opt/signin-panel-releases` 必须允许服务用户在顶层创建/替换 `.next`、`active`、`.draining`，并能读取所有活动、候选与排空中的 release 文件；共享 `/opt/signin-panel/.venv` 与 `/opt/signin-panel` 父目录只需对该用户可遍历、可读、可执行（例如 `chmod o+rx` 或按组授权，避免放开写权限）。
-4. **HOME。** `ProtectHome=true` 下 `/root`、`/home` 和 `/run/user` 均不可见，不能依赖默认家目录。创建 `chown signin-panel:signin-panel /opt/signin-panel/data/home`（`0700`）并在降权 drop-in 中设置 `Environment=HOME=/opt/signin-panel/data/home`，保证 Chromium/Xvfb 及临时缓存有可写 HOME；`EnvironmentFile` 仍由 systemd 以 root 读取。
-5. **publish 以 root 运行的兼容性。** `deploy/release.sh publish` 当前以 root 执行且脚本内 `umask 077`，`git archive | tar` 解出的 release 目录及文件为 root 所有且通常不可被非 root 读取，`.publish` 锁文件也由 root 独占；同时滚动进程需要非 root 身份改写 releases 顶层符号链接。降权前必须调整发布流程（例如让发布归档对服务组可读/可执行、为 releases 顶层配置共享组写权限并处理 `.publish` 锁，或调整发布工具的运行身份与权限），并在隔离环境与维护窗口验证 `publish`、回滚、排空、清理以及失败候选不破坏活动服务。不能只在一次安装后 `chown` 了事，因为每次发布都会生成新目录和文件。
-6. **其余核对。** 监听 127.0.0.1:18081 是非特权端口，`CapabilityBoundingSet=` 空集可保持；确认降权后 `PrivateUsers` 仍不启用，验证 Chromium 自动重登、SQLite 写入、滚动发布和备份恢复。满足以上条件后，再新增单独的用户降权配置并在维护窗口切换。
+降权已启用：服务以 `User=odai`/`Group=odai` 运行，`HOME=/opt/signin-panel/data/home` 位于 `ReadWritePaths` 内。发布脚本以 root 执行时会对新建 release 执行 `chown -R odai:odai`（失败中止发布；本地不存在 `odai` 用户时跳过），确保新 release 对降权服务可读；原有清理与旧 release 保留逻辑不变。后续如需调整，应保持 data/releases 属主一致并在维护窗口验证发布、回滚、排空、清理、Chromium 重登与 SQLite 写入。
