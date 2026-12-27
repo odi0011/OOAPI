@@ -1,5 +1,6 @@
 fastapi>=0.169
 uvicorn>=0.58
 httpx[socks]>=0.28
+httpx2>=2.18.2
 cryptography>=42
 qrcode>=8.3

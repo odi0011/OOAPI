@@ -1,5 +1,6 @@
 # 生产依赖完整锁定，包含全部传递依赖；requirements.txt 保留下限声明。
-# 生成来源：2026-12-28 根据离线 wheelhouse 在新建隔离 venv（Python 3.12.3）中安装的运行时包版本生成。
+# 生成来源：2026-12-28 根据离线 wheelhouse 在新建隔离 venv（Python 3.12.3）中安装的运行时包版本生成；
+# 2026-12-28 新增 httpx2/httpcore2/truststore（供 starlette.testclient 使用，生产代码仍使用 httpx）。
 # 更新流程：修改 requirements.txt 后，在服务器新建/升级 venv，按实际安装的全量运行时版本
 # 重新生成本文件（排除 pip/setuptools/wheel 及 pytest 等开发工具），用
 # deploy/check_lock.py --lock requirements.lock 验证通过后再提交。
@@ -14,7 +15,9 @@ cryptography==51.0.1
 fastapi==0.169.0
 h11==0.16.0
 httpcore==1.0.9
+httpcore2==2.18.2
 httpx==0.29.0
+httpx2==2.18.2
 idna==3.22
 opentelemetry-api==1.46.2
 pycparser==3.12
@@ -23,6 +26,7 @@ pydantic_core==2.50.5
 qrcode==8.3.1
 socksio==1.0.0
 starlette==1.11.2
+truststore==0.10.5
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 uvicorn==0.58.0

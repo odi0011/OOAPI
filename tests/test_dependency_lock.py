@@ -23,7 +23,9 @@ PRODUCTION_VERSIONS = {
     "fastapi": "0.169.0",
     "h11": "0.16.0",
     "httpcore": "1.0.9",
+    "httpcore2": "2.18.2",
     "httpx": "0.29.0",
+    "httpx2": "2.18.2",
     "idna": "3.22",
     "opentelemetry-api": "1.46.2",
     "pycparser": "3.12",
@@ -32,6 +34,7 @@ PRODUCTION_VERSIONS = {
     "qrcode": "8.3.1",
     "socksio": "1.0.0",
     "starlette": "1.11.2",
+    "truststore": "0.10.5",
     "typing-inspection": "0.4.5",
     "typing-extensions": "4.16.0",
     "uvicorn": "0.58.0",
@@ -74,6 +77,18 @@ class DependencyLockTests(unittest.TestCase):
     def test_production_lock_contains_exact_versions(self):
         locked = self.check_lock.parse_lock(LOCK_PATH)
         self.assertEqual(locked, PRODUCTION_VERSIONS)
+
+    def test_httpx2_and_transitive_dependencies_are_locked_for_testclient(self):
+        locked = self.check_lock.parse_lock(LOCK_PATH)
+        self.assertEqual(locked["httpx2"], "2.18.2")
+        self.assertEqual(locked["httpcore2"], "2.18.2")
+        self.assertEqual(locked["truststore"], "0.10.5")
+        # Production code still keeps httpx[socks] while TestClient uses httpx2.
+        self.assertEqual(locked["httpx"], "0.29.0")
+        self.assertEqual(locked["socksio"], "1.0.0")
+        direct = self.check_lock.parse_requirements(REQUIREMENTS_PATH)
+        self.assertIn("httpx2", direct)
+        self.assertIn("httpx", direct)
 
     def test_parse_lock_supports_comments_blank_lines_and_name_normalization(self):
         path = self.write_lock(
@@ -218,7 +233,7 @@ class DependencyLockTests(unittest.TestCase):
         direct = self.check_lock.parse_requirements(REQUIREMENTS_PATH)
         self.assertEqual(
             set(direct),
-            {"fastapi", "uvicorn", "httpx", "cryptography", "qrcode"},
+            {"fastapi", "uvicorn", "httpx", "httpx2", "cryptography", "qrcode"},
         )
         for name in direct:
             self.assertIn(name, locked)
@@ -357,6 +372,37 @@ class DependencyLockTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("dependency lock ok", result.stdout)
         self.assertIn("dependency requirements ok", result.stdout)
+
+    def test_testclient_uses_httpx2_without_deprecation_warning(self):
+        if importlib.util.find_spec("httpx2") is None:
+            self.skipTest(
+                "httpx2 not installed in this interpreter; install requirements.lock "
+                "in an isolated venv to run the TestClient no-warning assertion"
+            )
+        code = (
+            "import warnings\n"
+            "from starlette.exceptions import StarletteDeprecationWarning\n"
+            "warnings.simplefilter('error', StarletteDeprecationWarning)\n"
+            "warnings.simplefilter('error', DeprecationWarning)\n"
+            "from starlette.applications import Starlette\n"
+            "from starlette.responses import PlainTextResponse\n"
+            "from starlette.routing import Route\n"
+            "from starlette.testclient import TestClient\n"
+            "import starlette.testclient as testclient_module\n"
+            "assert testclient_module.httpx.__name__ == 'httpx2'\n"
+            "async def home(request):\n"
+            "    return PlainTextResponse('ok')\n"
+            "with TestClient(Starlette(routes=[Route('/', home)])) as client:\n"
+            "    response = client.get('/')\n"
+            "    assert response.status_code == 200\n"
+            "    assert response.text == 'ok'\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-W", "error::DeprecationWarning", "-c", code],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_release_script_warns_on_stage_requirements_diff_and_checks_lower_bounds(self):
         script = (ROOT / "deploy" / "release.sh").read_text(encoding="utf-8")

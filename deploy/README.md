@@ -47,6 +47,49 @@
 
 `release.sh stage` 对活动版本与新版 `requirements.txt` 的差异已改为打印警告并继续，不再阻断依赖升级发布；实际依赖门禁由 publish 阶段 `check_lock.py --lock ... --requirements ...` 对目标 venv 与目标 lock/下限做校验，并由 `check_release.py` 的全量测试和前端/导入门禁兜底，其他门禁均未削弱。
 
+### httpx2 / TestClient 弃用告警治理（2026-12-28）
+
+- 方案决策：采用共存的最小安全方案，不做生产代码 `httpx -> httpx2` 全量迁移。`app/` 有 15 个文件、125 处 `httpx` 引用，覆盖同步/异步客户端、`codebuddy_proxy` 自定义 `HTTPTransport`/`BaseTransport` 连接池、流式响应、socks5/socks5h 代理及异常分类；全量迁移需要单独完成 API 差异与全量回归验证，风险较大。本次生产代码保持 `httpx[socks]==0.29.0`、`httpcore==1.0.9`、`socksio==1.0.0` 不变，仅新增 `httpx2==2.18.2`（`requirements.txt` 下限 `httpx2>=2.18.2`）、`httpcore2==2.18.2`、`truststore==0.10.5` 供 `starlette.testclient` 使用，lock 由 23 个包增至 26 个包；既有 `anyio==4.16.0`、`h11==0.16.0`、`idna==3.22`、`typing_extensions==4.16.0`、`socksio==1.0.0` 已满足新依赖与 socks extra，无需升级。
+- 测试更新：`tests/test_dependency_lock.py` 更新 lock 精确版本表与直接依赖集合，新增断言确认 `httpx2`/`httpcore2`/`truststore` 已进入 lock 且生产 `httpx` 保留；新增 `test_testclient_uses_httpx2_without_deprecation_warning`，在当前解释器安装 `httpx2` 时用子进程将 `StarletteDeprecationWarning`/`DeprecationWarning` 转为错误，验证导入 `TestClient` 及应用请求无告警且实际使用 `httpx2`；本地 `.venv` 未安装 `httpx2` 时该测试 skip，不产生新增失败。
+- 本地隔离验证（临时 venv 位于 `/tmp/opencode`，未提交临时文件，未改服务器、生产数据或密钥）：
+  - 最小 venv `venv-httpx2-minimal`：安装 `starlette==1.11.2`、`httpx2[socks]==2.18.2` 及其依赖（`httpcore2 2.18.2`、`truststore 0.10.5`、`anyio 4.16.0`、`idna 3.22`、`h11 0.16.0`、`typing_extensions 4.16.0`、`socksio 1.0.0`）。验证 `starlette.testclient.httpx is httpx2`，同步 GET 请求与 WebSocket echo 均通过，`warnings.catch_warnings` 无告警，且在 `-W error::DeprecationWarning` 与 `-W error::UserWarning` 下均通过（`StarletteDeprecationWarning` 继承 `UserWarning`，需显式捕获/过滤 `UserWarning` 类别）。
+  - 完整 venv `venv-lock-httpx2`：按更新后的 `requirements.lock` 离线安装全部 26 个运行时包并另装 pytest 9.2.0。`deploy/check_lock.py --lock requirements.lock --requirements requirements.txt` 输出 `dependency lock ok: 26 packages match`、`dependency requirements ok: 6 lower bounds satisfied`，退出码 0；`pytest tests/test_dependency_lock.py tests/test_healthz.py -q -W error::starlette.exceptions.StarletteDeprecationWarning -W error::DeprecationWarning` 为 `53 passed, 14 subtests passed`；含 `TestClient` WebSocket 用法的 `tests/test_model_adapters.py` 为 `11 passed`；`tests/test_dependency_lock.py` 与 4 个 `TestClient` 测试文件（`test_healthz`、`test_security_headers`、`test_api_contract`、`test_openai_subscription`）合计 `124 passed, 86 subtests passed`。
+  - 对照本地 `.venv`（无 `httpx2`）：同两个测试文件为 `52 passed, 1 skipped, 14 subtests passed`，跳过的即上述 httpx2 用例，另有 1 条原有 Starlette 弃用告警；本地 `.venv` 对更新后的 lock 执行 `check_lock.py` 因缺少 `httpx2`/`httpcore2`/`truststore` 以及既有 `fastapi`/`websockets` 漂移而失败（退出码 1），属预期，需以隔离/目标 venv 校验为准。
+
+服务器部署前离线 wheel 准备与安装步骤（不直接在线覆盖共享 venv）：
+
+1. 在联网构建机下载新增三个包的 wheel 并记录校验和（三者均为纯 Python wheel，目标 Python 3.11+ 可用）：
+   ```sh
+   mkdir -p wheelhouse-add-httpx2-20261228
+   python3 -m pip download --only-binary=:all: --dest wheelhouse-add-httpx2-20261228 \
+     httpx2==2.18.2 httpcore2==2.18.2 truststore==0.10.5
+   sha256sum wheelhouse-add-httpx2-20261228/*.whl > wheelhouse-add-httpx2-20261228/SHA256SUMS
+   ```
+   同时核对服务器现有离线 wheelhouse 保留 lock 中其余 23 个包的对应 wheel（特别是 `anyio 4.16.0`、`h11 0.16.0`、`idna 3.22`、`typing_extensions 4.16.0`、`socksio 1.0.0`，以及 `httpx 0.29.0`、`httpcore 1.0.9`）。将新 wheel 目录传到服务器并核对 `SHA256SUMS`；旧 wheelhouse 保持完整不覆盖，供回滚使用。
+2. 在服务器用 `python3 -m venv` 创建独立版本化 venv（例如 `/opt/signin-panel/.venv-YYYYMMDD`），仅从离线 wheel 安装完整 lock（同时指定旧 wheelhouse 与新增目录）：
+   ```sh
+   OLD_WHEELHOUSE=/path/to/existing-wheelhouse
+   NEW_WHEELHOUSE=/path/to/wheelhouse-add-httpx2-20261228
+   NEW_VENV=/opt/signin-panel/.venv-YYYYMMDD
+   python3 -m venv "$NEW_VENV"
+   "$NEW_VENV/bin/python" -m pip install --no-index \
+     --find-links "$OLD_WHEELHOUSE" --find-links "$NEW_WHEELHOUSE" \
+     --only-binary=:all: -r requirements.lock
+   ```
+3. 在新 venv 验证新包、lock/下限一致性、TestClient 无告警与关键测试后再切换：
+   ```sh
+   "$NEW_VENV/bin/python" -m pip show httpx2 httpcore2 truststore
+   "$NEW_VENV/bin/python" deploy/check_lock.py --lock requirements.lock --requirements requirements.txt
+   "$NEW_VENV/bin/python" -W error::DeprecationWarning -W error::UserWarning \
+     -c "import starlette.testclient as tc; assert tc.httpx.__name__ == 'httpx2'"
+   PYTHONPATH=/opt/signin-panel/.gate-packages "$NEW_VENV/bin/python" \
+     -m pytest tests/test_dependency_lock.py tests/test_healthz.py -q
+   ```
+   `check_lock.py` 应输出 26 个包匹配、6 个直接依赖下限满足并以 0 退出；`pytest` 应无 `StarletteDeprecationWarning` 且 httpx2 用例不被 skip。随后按上文标准流程把 `/opt/signin-panel/.venv` 符号链接（或 `ODAI_VENV_PYTHON`）指向新 venv，在维护窗口重启服务，再执行 `bash deploy/release.sh publish <提交号>` 并核对首页、接口、日志。
+4. 回滚：
+   - 首选：保留旧版本化 venv 与旧 wheelhouse，把 `/opt/signin-panel/.venv` 符号链接（或 `ODAI_VENV_PYTHON`）切回旧 venv，在维护窗口重启服务并 `bash deploy/release.sh publish <旧提交号>`；旧 release 的 23 包 lock 与旧 venv 匹配，无需卸载任何包。不要删除仍可能被活动或排空进程引用的旧 venv。
+   - 若不得已已向某个现有 venv 原地装入新包（不推荐，仅可在确认无活动/排空进程引用或维护窗口停止进程后执行）：先切回旧 release/旧 lock，再仅卸载本次新增的三个包 `"$VENV/bin/python" -m pip uninstall -y httpx2 httpcore2 truststore`（不要卸载共享的 `httpx`、`httpcore`、`socksio`、`anyio`、`idna`、`h11`、`typing_extensions`），并可用旧 wheelhouse 按旧 `requirements.lock` 重建/校验：`"$VENV/bin/python" -m pip install --no-index --find-links "$OLD_WHEELHOUSE" --only-binary=:all: -r <旧 requirements.lock>`，再运行旧版 `deploy/check_lock.py --lock <旧 requirements.lock> --requirements <旧 requirements.txt>` 确认退出码 0。卸载 `httpx2` 后 Starlette TestClient 会回退到 `httpx` 并恢复弃用告警，但生产代码不依赖 `httpx2`，业务运行不受影响；新 lock 与旧 venv 不匹配时 `release.sh publish` 会按预期拒绝，须同步回退代码与 lock。
+
 ### websockets 17.4 major 隔离验证与旧 venv 清理（2026-12-28）
 
 - 契约测试：`tests/test_openai_browser.py` 新增 `CDPContract`，mock `websockets.sync.client.connect` 覆盖实际连接参数（`ws_url` 原样传入、`max_size=None`、`open_timeout=15`，不传 `additional_headers`/`headers`/`proxy`）、紧凑 JSON 收发与请求 id 匹配、`wait=False` 忽略响应、CDP 事件（OAuth 回调拦截、代理认证、失败加载记录）、超时/断开/协议/脚本异常映射与关闭吞错。审查发现连接建立失败与 `ws.send` 失败会抛原始 websockets/OSError 异常而不是 `BrowserAuthError`，调用方 `chat.py` 只捕获 `BrowserAuthError`；已最小修复为映射 `TimeoutError -> 504 browser_timeout`、其余异常 -> `502 browser_disconnected`。
