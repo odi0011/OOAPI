@@ -23,6 +23,16 @@ case ${1:-stage} in
   stage) echo "$dest" ;;
   init) ln -sT "$dest" "$base/active" ;;
   publish)
+    lock_python="${ODAI_VENV_PYTHON:-/opt/signin-panel/.venv/bin/python}"
+    if [[ -x "$lock_python" ]]; then
+      if ! "$lock_python" "$dest/deploy/check_lock.py" --lock "$dest/requirements.lock"; then
+        echo "Dependency lock check failed for $dest with $lock_python; publish aborted." >&2
+        echo "Update requirements.lock or restore the matching venv before publishing." >&2
+        exit 1
+      fi
+    else
+      echo "Warning: venv python not found at $lock_python; skipping dependency lock check" >&2
+    fi
     test -L "$base/active"
     if [[ -e "$base/.draining" ]]; then echo "Previous worker draining" >&2; exit 1; fi
     [[ $(readlink "$base/active") != "$dest" ]] || exit 0

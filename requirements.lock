@@ -1,0 +1,29 @@
+# 生产依赖完整锁定，包含全部传递依赖；requirements.txt 保留下限声明。
+# 生成来源：生产服务器 /opt/signin-panel/.venv（Python 3.12.3）已验证可用的已安装版本。
+# 更新流程：修改 requirements.txt 后，在服务器新建/升级 venv，按实际安装的全量运行时版本
+# 重新生成本文件（排除 pip/setuptools/wheel 及 pytest 等开发工具），用
+# deploy/check_lock.py --lock requirements.lock 验证通过后再提交。
+# 格式：每行一个包，名称==版本；支持空行和 # 注释。
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+cffi==2.1.1
+click==8.5.1
+cryptography==51.0.1
+fastapi==0.168.1
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+idna==3.22
+opentelemetry-api==1.46.1
+pycparser==3.12
+pydantic==2.14.4
+pydantic_core==2.50.5
+qrcode==8.2
+socksio==1.0.0
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+uvicorn==0.57.0
+websockets==16.1.1
