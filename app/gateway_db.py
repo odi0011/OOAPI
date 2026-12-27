@@ -1455,14 +1455,18 @@ def reserve_charge(request_id: str, key: dict[str, Any], amount: float, aid=None
                         VALUES (?,?,?,?,?,?)""", (request_id, key["id"], key["user_id"], key["group_id"], amount, now + 1200))
 
 
+def _clear_request_holds(conn: sqlite3.Connection, request_id: str) -> None:
+    conn.execute("DELETE FROM hosting_requests WHERE rid=? AND log_id IS NULL",(request_id,))
+    conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
+    try:
+        conn.execute("DELETE FROM hosting_budget_holds WHERE request_id=?", (request_id,))
+    except sqlite3.OperationalError:
+        pass
+
+
 def release_charge(request_id: str) -> None:
     with db.db() as conn:
-        conn.execute("DELETE FROM hosting_requests WHERE rid=? AND log_id IS NULL",(request_id,))
-        conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
-        try:
-            conn.execute("DELETE FROM hosting_budget_holds WHERE request_id=?", (request_id,))
-        except sqlite3.OperationalError:
-            pass
+        _clear_request_holds(conn, request_id)
 
 
 def record_usage(
@@ -1514,9 +1518,11 @@ def record_usage(
         if rid:
             done = conn.execute("SELECT id FROM gateway_usage_logs WHERE request_id=?", (rid,)).fetchone()
             if done:
+                _clear_request_holds(conn, rid)
                 return int(done[0])
             done = conn.execute("SELECT log_id FROM hosting_requests WHERE rid=? AND log_id IS NOT NULL", (rid,)).fetchone()
             if done:
+                _clear_request_holds(conn, rid)
                 return int(done[0])
             conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (rid,))
         if cost_val > 0:
@@ -1595,7 +1601,7 @@ def record_usage(
             if rid:
                 existing = conn.execute("SELECT id FROM gateway_usage_logs WHERE request_id=?", (rid,)).fetchone()
                 if existing:
-                    conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (rid,))
+                    _clear_request_holds(conn, rid)
                     return int(existing[0])
             raise
         usage_id = int(cur.lastrowid)

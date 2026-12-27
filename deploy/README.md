@@ -131,3 +131,15 @@ systemctl show signin-panel.service -p User -p Group -p ProtectSystem -p ReadWri
 ### 降权说明
 
 降权已启用：服务以 `User=odai`/`Group=odai` 运行，`HOME=/opt/signin-panel/data/home` 位于 `ReadWritePaths` 内。发布脚本以 root 执行时会对新建 release 执行 `chown -R odai:odai`（失败中止发布；本地不存在 `odai` 用户时跳过），确保新 release 对降权服务可读；原有清理与旧 release 保留逻辑不变。后续如需调整，应保持 data/releases 属主一致并在维护窗口验证发布、回滚、排空、清理、Chromium 重登与 SQLite 写入。
+
+## 计费一致性只读对账
+
+`deploy/reconcile_billing.py` 以 `mode=ro` + `PRAGMA query_only=ON` 打开本地或生产副本 `panel.db`，只输出聚合计数/金额/状态，不输出用户明细、Key 或凭据：
+
+```sh
+python deploy/reconcile_billing.py --db /path/to/panel.db
+python deploy/reconcile_billing.py --db /path/to/panel.db --format json
+python deploy/reconcile_billing.py --db /path/to/panel.db --format both
+```
+
+默认输出人读摘要；`--format json` / `--json` 输出结构化报告；`--now <epoch>` 可固定过期/到期判定时间。退出码：`0` 全部 ok，`1` 有 warn 无 fail，`2` 有 fail，`3` 文件/读取错误。可在 Python 中调用 `app.billing_audit.collect_report(db_path, now=...)` 获取同一结构化报告。核查范围包括预扣 hold 与结算、usage_logs、退款冲正、hosting_ledger（状态合计/到期未入账/分成比例与 usage 扣费/冲正对应）以及钱包余额与可观测流水守恒（历史无流水等不可对平原因会在报告 `caveats` 与 `reason` 中明确标注）。
