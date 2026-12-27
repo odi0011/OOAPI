@@ -26,7 +26,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import route_checks, notices, test_feed, auth, chat, db, dot_bridge, gateway_api, gateway_db, gateway_router, login, model_registry, openai_subscription, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
+from . import route_checks, notices, test_feed, auth, chat, db, db_maintenance, dot_bridge, gateway_api, gateway_db, gateway_router, login, model_registry, openai_subscription, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
 
 logging.basicConfig(
     level=logging.INFO,
@@ -431,18 +431,33 @@ def healthz() -> JSONResponse:
     scheduler_ok = scheduler.scheduler_healthy(status=scheduler_state)
     encryption_ok = db.credential_encryption_enabled()
     backup_ok, backup_age = _backup_freshness()
+    try:
+        integrity = db_maintenance.integrity_status()
+    except Exception:
+        integrity = {
+            "ok": None,
+            "last_check_at": None,
+            "failures": [],
+            "detail": None,
+            "wal_size_bytes": 0,
+        }
     checks: dict[str, Any] = {
         "db": {"ok": db_ok},
         "schema": {"ok": bool(schema_ok), "version": schema_version},
         "scheduler": {"ok": bool(scheduler_ok), "last_tick_age_sec": scheduler_age},
         "encryption": {"ok": bool(encryption_ok)},
         "backup": {"ok": backup_ok, "age_sec": backup_age},
+        "integrity": integrity,
     }
     if not db_ok:
         checks["db"]["detail"] = "db_unavailable"
     critical_ok = db_ok and schema_ok and scheduler_ok
     if critical_ok:
-        status = "ok" if encryption_ok and backup_ok is not False else "degraded"
+        status = (
+            "ok"
+            if encryption_ok and backup_ok is not False and integrity.get("ok") is not False
+            else "degraded"
+        )
         status_code = 200
     else:
         status = "error"

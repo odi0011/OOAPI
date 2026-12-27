@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import db, retention, service
+from . import db, db_maintenance, retention, service
 from .db import TZ
 from .hosting import degraded as hosting_degraded
 from .hosting import ledger as hosting_ledger
@@ -16,6 +16,8 @@ from .hosting import ledger as hosting_ledger
 log = logging.getLogger("signin_panel.scheduler")
 
 DEGRADED_EVAL_INTERVAL = 600.0
+WAL_CHECKPOINT_INTERVAL = db_maintenance.WAL_CHECKPOINT_INTERVAL
+INTEGRITY_CHECK_INTERVAL = db_maintenance.INTEGRITY_CHECK_INTERVAL
 HEARTBEAT_STALE_SEC = 60.0
 HEARTBEAT_GRACE_SEC = 30.0
 process_started_at = time.time()
@@ -26,6 +28,8 @@ _thread: threading.Thread | None = None
 _last_cleanup = 0.0
 _last_minute: datetime | None = None
 _last_degraded_eval = 0.0
+_last_wal_checkpoint = 0.0
+_last_integrity_check = 0.0
 _loop_lock = threading.Lock()
 
 
@@ -193,6 +197,39 @@ def _evaluate_degraded_throttled(
     return _run_degraded_evaluation(now)
 
 
+def _run_wal_checkpoint() -> dict[str, Any]:
+    """Best-effort bounded WAL checkpoint for the main/community databases."""
+    results: dict[str, Any] = {}
+    try:
+        results = db_maintenance.checkpoint_all_wals()
+    except Exception as exc:
+        log.warning("WAL checkpoint 失败: %s", type(exc).__name__)
+        return {"ok": False}
+    for label, result in results.items():
+        if isinstance(result, dict) and not result.get("ok"):
+            log.warning(
+                "WAL checkpoint 未完成: %s busy=%s",
+                label,
+                result.get("busy", 0),
+            )
+    return results
+
+
+def _run_integrity_check(now: datetime | None = None) -> dict[str, Any]:
+    """Run daily integrity/foreign-key checks, cache result and never raise."""
+    try:
+        result = db_maintenance.run_integrity_check(now)
+    except Exception as exc:
+        log.warning("数据库完整性检查失败: %s", type(exc).__name__)
+        return {"ok": False, "failures": ["check_failed"]}
+    if not result.get("ok"):
+        log.warning(
+            "数据库完整性检查发现异常: %s",
+            "; ".join(str(item) for item in result.get("failures") or [])[:300],
+        )
+    return result
+
+
 def tick(now: datetime | None = None) -> None:
     """Run due slots for the current minute plus recently missed minutes.
 
@@ -201,6 +238,7 @@ def tick(now: datetime | None = None) -> None:
     atomic schedule_marks table, so a slot can still fire at most once.
     """
     global _last_cleanup, _last_minute, last_tick_at, last_tick_ok_at
+    global _last_wal_checkpoint, _last_integrity_check
     last_tick_at = time.time()
     now = now or db.now_cn()
     _mature_pending(now)
@@ -229,6 +267,19 @@ def tick(now: datetime | None = None) -> None:
         except Exception as exc:
             log.warning("数据保留清理失败: %s", exc)
         _last_cleanup = time.time()
+    maintenance_now = time.time()
+    if maintenance_now - _last_wal_checkpoint >= WAL_CHECKPOINT_INTERVAL:
+        try:
+            _run_wal_checkpoint()
+        except Exception as exc:
+            log.warning("WAL checkpoint 失败: %s", type(exc).__name__)
+        _last_wal_checkpoint = maintenance_now
+    if maintenance_now - _last_integrity_check >= INTEGRITY_CHECK_INTERVAL:
+        try:
+            _run_integrity_check(now)
+        except Exception as exc:
+            log.warning("数据库完整性检查失败: %s", type(exc).__name__)
+        _last_integrity_check = maintenance_now
     last_tick_ok_at = time.time()
 
 

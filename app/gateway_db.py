@@ -162,6 +162,14 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_gw_logs_account_time ON gateway_usage_logs(account_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_gw_logs_model_time ON gateway_usage_logs(model, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_gw_logs_status_time ON gateway_usage_logs(status_code, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_user_id ON gateway_usage_logs(user_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_group_id ON gateway_usage_logs(group_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_key_id ON gateway_usage_logs(key_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_time_id ON gateway_usage_logs(created_at, id);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_user_time_id ON gateway_usage_logs(user_id, created_at, id);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_account_tokens ON gateway_usage_logs(
+            account_id, id DESC, prompt_tokens, completion_tokens
+        ) WHERE account_id IS NOT NULL;
         """
     )
     if 'model_routes' not in {r['name'] for r in conn.execute('PRAGMA table_info(account_group_members)')}:

@@ -98,6 +98,10 @@ _STATEMENTS: Final = (
     "CREATE INDEX IF NOT EXISTS idx_hosting_ledger_aid ON hosting_ledger(aid, id)",
     "CREATE INDEX IF NOT EXISTS idx_hosting_ledger_owner ON hosting_ledger(owner, id)",
     "CREATE INDEX IF NOT EXISTS idx_hosting_ledger_state_available ON hosting_ledger(state, available_at)",
+    "CREATE INDEX IF NOT EXISTS idx_hosting_ledger_owner_day "
+    "ON hosting_ledger(owner, substr(created_at, 1, 10)) WHERE state <> 'voided'",
+    "CREATE INDEX IF NOT EXISTS idx_hosting_ledger_refund_id "
+    "ON hosting_ledger(id DESC) WHERE kind = 'refund'",
     """
     CREATE TABLE IF NOT EXISTS hosting_quota_snapshots (
       aid INTEGER NOT NULL,

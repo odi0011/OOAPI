@@ -90,9 +90,14 @@ class HealthzBasicsTests(HealthzTestBase):
         )
         checks = body["checks"]
         self.assertEqual(
-            set(checks), {"db", "schema", "scheduler", "encryption", "backup"}
+            set(checks),
+            {"db", "schema", "scheduler", "encryption", "backup", "integrity"},
         )
         self.assertEqual(checks["db"], {"ok": True})
+        self.assertIsNone(checks["integrity"]["ok"])
+        self.assertIsNone(checks["integrity"]["last_check_at"])
+        self.assertEqual(checks["integrity"]["failures"], [])
+        self.assertGreaterEqual(checks["integrity"]["wal_size_bytes"], 0)
         self.assertEqual(
             checks["schema"], {"ok": True, "version": db.SCHEMA_VERSION}
         )

@@ -13,6 +13,7 @@ import re
 import secrets
 import sqlite3
 from . import history
+from .sqlite_utils import connect as sqlite_connect
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -1383,7 +1384,7 @@ def db() -> Iterator[sqlite3.Connection]:
         os.chmod(DATA_DIR, 0o700)
     except OSError:
         pass
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn = sqlite_connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 15000")
@@ -1669,6 +1670,11 @@ def init_db() -> None:
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS health_cache (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS schedule_marks (
                 account_id INTEGER NOT NULL,
                 kind TEXT NOT NULL,
@@ -1849,7 +1855,7 @@ def health_probe(timeout_sec: float = HEALTH_DB_TIMEOUT_SEC) -> dict[str, Any]:
     try:
         timeout = max(0.05, float(timeout_sec))
         uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+        conn = sqlite_connect(uri, uri=True, timeout=timeout)
         conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
         conn.execute("PRAGMA query_only = ON")
         row = conn.execute("SELECT 1").fetchone()

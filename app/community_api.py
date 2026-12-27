@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from time import monotonic as _monotonic, sleep as _sleep
 from fastapi import APIRouter, Body, Depends, HTTPException, Header, Response
 from . import auth, db
+from .sqlite_utils import connect as sqlite_connect
 from . import community_games as g
 
 def current_actor(user=Depends(auth.get_current_user),
@@ -77,7 +78,7 @@ def schema(c):
 def _connect(path,deadline):
     remaining=deadline-_monotonic()
     if remaining<=0:raise HTTPException(503,"牌桌忙，请稍后重试")
-    c=sqlite3.connect(path,timeout=max(0.001,min(_LOCK_RETRY_ATTEMPT,remaining)))
+    c=sqlite_connect(path,timeout=max(0.001,min(_LOCK_RETRY_ATTEMPT,remaining)),slow_query=False)
     c.row_factory=sqlite3.Row
     return c
 
@@ -257,7 +258,7 @@ def own_tokens(uid,day,*,through=None):
         hit=_own_read(key)
         if hit is not None:return hit
         end=(datetime.fromisoformat(day)+timedelta(days=1)).date().isoformat()
-        with closing(sqlite3.connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as c:
+        with closing(sqlite_connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1,slow_query=False)) as c:
             query="""SELECT coalesce(sum(prompt_tokens+completion_tokens),0)
              FROM gateway_usage_logs WHERE user_id=? AND created_at>=? AND created_at<?
              AND status_code BETWEEN 200 AND 299 AND error=''"""
@@ -275,7 +276,7 @@ def public_profiles(seats):
     """Return only safe on-site identity for people actually seated, never wallet or email."""
     ids=[uid for uid in seats if uid>0]
     if not ids:return {}
-    with closing(sqlite3.connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as conn:
+    with closing(sqlite_connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1,slow_query=False)) as conn:
         rows=conn.execute("SELECT id,username,avatar FROM users WHERE enabled=1 AND id IN ("
                           +",".join("?" for _ in ids)+")",ids).fetchall()
     out={}
@@ -313,7 +314,7 @@ def day_leaders(day):
         key,dt,stamp,as_of,(cached,through)=_rank_cache
         if key==db.DB_PATH and dt==day and time.monotonic()-stamp<15:return cached,as_of,through
         end=(datetime.fromisoformat(day)+timedelta(days=1)).date().isoformat()
-        with closing(sqlite3.connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as c:
+        with closing(sqlite_connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1,slow_query=False)) as c:
             # Log IDs only advance; successful token counts are set at insert.
             # Pin the row watermark and grouped board to one read transaction.
             c.execute("BEGIN")
