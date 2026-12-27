@@ -18,7 +18,6 @@ import { useWalletLive } from './wallet';
 import NumberTicker from './NumberTicker';
 import { AccountCard, AccountSkeleton, Tools } from './Dashboard';
 import { useModels } from './Models';
-import AuthView from './AuthView';
 import ErrorBoundary, { lazyWithRetry } from './ErrorBoundary';
 
 const QuickGroup = lazyWithRetry(() => import('./GatewayAdmin').then(m => ({ default: m.GroupSettings })));
@@ -36,6 +35,9 @@ const RedeemPage = lazyWithRetry(() => import('./RedeemPage').then((m) => ({ def
 const AdminRedeemPage = lazyWithRetry(() => import('./AdminRedeemPage').then((m) => ({ default: m.AdminRedeemPage })));
 const AdminGroupsPage = lazyWithRetry(() => import('./AdminGroupsPage').then((m) => ({ default: m.AdminGroupsPage })));
 const UserPermissions = lazyWithRetry(() => import('./UserPermissions'));
+const Hosting = lazyWithRetry(() => import('./Hosting'));
+const Invite = lazyWithRetry(() => import('./Hosting').then((m) => ({ default: m.Invite })));
+const AuthView = lazyWithRetry(() => import('./AuthView'));
 
 const NavIcon = ({ children, className = '', ...rest }) => (
   <span className={`nav-icon${className ? ` ${className}` : ''}`} aria-hidden="true" {...rest}>
@@ -139,7 +141,6 @@ const navIcons = {
   ),
 };
 
-import Hosting,{Invite} from './Hosting';
 const pages = [
   { key: 'start', icon: navIcons.start, label: '开始使用' },
   { key: 'accounts', icon: navIcons.accounts, label: '可用账户' },
@@ -839,7 +840,7 @@ export default function ODAIApp() {
               canManageAccount={canManageAccount && (!account.pending || isSuperadmin)} canExecute={canExecute && (!account.pending || isSuperadmin)}
               onOpen={(tab, model) => openAccount(account, tab, model)} />
           ))}
-          {!isSuperadmin&&canRead&&<Invite uid={user.id} go={navigate}/>}
+          {!isSuperadmin&&canRead&&<Suspense fallback={null}><Invite uid={user.id} go={navigate}/></Suspense>}
         </div>
       </Flex>
     );
@@ -1009,15 +1010,19 @@ export default function ODAIApp() {
         </Layout.Content>
       </Layout>
 
-      {!auth.loading && !user && <AuthView
-        open
-        hasUsers={auth.hasUsers}
-        authConfig={auth.authConfig}
-        onAuth={(loggedInUser) => {
-          setAuth((prev) => ({ ...prev, loading: false, user: loggedInUser, hasUsers: true }));
-          loadAuth();
-        }}
-      />}
+      {!auth.loading && !user && (
+        <Suspense fallback={<Spin fullscreen delay={150} />}>
+          <AuthView
+            open
+            hasUsers={auth.hasUsers}
+            authConfig={auth.authConfig}
+            onAuth={(loggedInUser) => {
+              setAuth((prev) => ({ ...prev, loading: false, user: loggedInUser, hasUsers: true }));
+              loadAuth();
+            }}
+          />
+        </Suspense>
+      )}
 
       <ErrorBoundary modal onReset={close}>
         <Suspense fallback={<Spin fullscreen delay={150} />}>
