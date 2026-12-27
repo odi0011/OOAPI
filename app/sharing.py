@@ -798,19 +798,54 @@ def finish(c,rid,log_id,now,split,charge,archive):
             pass
 
 def decision(c,row,approve,reason=None):
-    h=c.execute(BASE+" WHERE h.aid=?",(row["id"],)).fetchone()
-    if c.execute("SELECT 1 FROM hosting_drafts WHERE aid=?",(row["id"],)).fetchone():
+    aid=row["id"]
+    h=c.execute(BASE+" WHERE h.aid=?",(aid,)).fetchone()
+    owner=h["owner"] if h is not None else row["pending_by"]
+    if c.execute("SELECT 1 FROM hosting_drafts WHERE aid=?",(aid,)).fetchone():
         raise HTTPException(409,"账户尚未提交审核")
     if not approve:
         text=str(reason).strip() if reason is not None else ""
-        c.execute("INSERT INTO hosting_decisions VALUES(?,?,?,?,?,?)",(h["owner"],h["aid"],row["app"],row["name"],text or "已驳回",db.now_str()))
+        c.execute("INSERT INTO hosting_decisions VALUES(?,?,?,?,?,?)",(owner,aid,row["app"],row["name"],text or "已驳回",db.now_str()))
         return
     from .main import _require_new_proxy
     from .hosting.policy import app_policy
     _require_new_proxy(row["app"],json.loads(row["profile"]).get("proxy_id"))
     cfg=policy(c)
-    if not h["active"] or not app_policy(cfg,row["app"])["enabled"]:
+    active=h["active"] if h is not None else bool(
+        owner is not None and c.execute(
+            "SELECT 1 FROM users WHERE id=? AND enabled=1",(owner,)
+        ).fetchone()
+    )
+    if not active or not app_policy(cfg,row["app"])["enabled"]:
         raise HTTPException(409,"用户或应用已停用")
+
+
+def apply_review_decision(c,row,actor,approve,reason=None):
+    """Apply an account review decision consistently for every entry point."""
+    aid=row["id"]
+    applicant=row["pending_by"]
+    if approve:
+        decision(c,row,True)
+        c.execute("UPDATE accounts SET pending_by=NULL WHERE id=?",(aid,))
+        try:
+            _auto_assign_group(c,aid,row["app"])
+        except sqlite3.OperationalError:
+            logging.getLogger(__name__).warning("托管自动分组失败：aid=%s",aid,exc_info=True)
+        _safe_transition(c,aid,"active",actor["id"],"admin",expected_from="pending")
+    else:
+        text=str(reason).strip()[:500] if reason is not None else ""
+        text=text or "已驳回"
+        decision(c,row,False,text)
+        c.execute("UPDATE accounts SET pending_by=NULL WHERE id=?",(aid,))
+        c.execute("UPDATE hosting SET percent=0 WHERE aid=?",(aid,))
+        hosting=c.execute("SELECT owner FROM hosting WHERE aid=?",(aid,)).fetchone()
+        owner=hosting["owner"] if hosting is not None else applicant
+        if owner is not None:
+            c.execute("""INSERT INTO notices(recipient,kind,title,body)
+                VALUES(?,?,?,?)""",(owner,"hosting","托管申请已驳回",
+                f'{row["app"]} 账户 #{aid} 托管申请已被驳回，理由：{text}'))
+        _safe_transition(c,aid,"rejected",actor["id"],"admin",text,expected_from="pending")
+    db.review_log(c,actor,"approve" if approve else "reject",aid,row["name"],row["app"],applicant)
 
 
 read=auth.require_permission("accounts:read")
@@ -1688,27 +1723,14 @@ def change(body:dict,user=Depends(read)):
         removed=[]
         invalidated=[]
         for aid in set(ids):
-            r=c.execute("SELECT a.*,h.shared,h.owner FROM accounts a JOIN hosting h ON a.id=h.aid WHERE a.id=?",(aid,)).fetchone()
+            source=" LEFT JOIN hosting h ON a.id=h.aid " if action in ("approve","reject") else " JOIN hosting h ON a.id=h.aid "
+            r=c.execute("SELECT a.*,h.shared,h.owner FROM accounts a"+source+"WHERE a.id=?",(aid,)).fetchone()
             if not r or (user["role"]!="superadmin" and (r["owner"]!=user["id"] or not r["shared"])):
                 raise HTTPException(403,"无权管理此账户")
             if action in ("approve","reject"):
                 if not r["pending_by"]:
                     raise HTTPException(409,"请只选择待审核账户")
-                decision(c,r,action=="approve",reason)
-                c.execute("UPDATE accounts SET pending_by=NULL WHERE id=?",(aid,))
-                if action=="approve":
-                    try:
-                        _auto_assign_group(c,aid,r["app"])
-                    except sqlite3.OperationalError:
-                        logging.getLogger(__name__).warning("托管自动分组失败：aid=%s",aid,exc_info=True)
-                    _safe_transition(c,aid,"active",user["id"],"admin",expected_from="pending")
-                else:
-                    c.execute("UPDATE hosting SET percent=0 WHERE aid=?",(aid,))
-                    if r["owner"] is not None:
-                        c.execute("""INSERT INTO notices(recipient,kind,title,body)
-                            VALUES(?,?,?,?)""",(r["owner"],"hosting","托管申请已驳回",
-                            f'{r["app"]} 账户 #{aid} 托管申请已被驳回，理由：{reason}'))
-                    _safe_transition(c,aid,"rejected",user["id"],"admin",reason,expected_from="pending")
+                apply_review_decision(c,r,user,action=="approve",reason)
             elif action in ("pause","resume"):
                 field="stopped" if user["role"]=="superadmin" else "paused"
                 c.execute(f"UPDATE hosting SET {field}=? WHERE aid=?",(int(action=="pause"),aid))
@@ -1756,7 +1778,8 @@ def change(body:dict,user=Depends(read)):
                 raise HTTPException(422,"操作无效")
             if action=="delete":
                 removed.append(aid)
-            db.review_log(c,user,action,aid,r["name"],r["app"],r["owner"])
+            if action not in ("approve","reject"):
+                db.review_log(c,user,action,aid,r["name"],r["app"],r["owner"])
     if removed or invalidated:
         from . import chat
         for aid in removed:

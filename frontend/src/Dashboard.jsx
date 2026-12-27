@@ -1,7 +1,7 @@
 import { LockKeyhole } from 'lucide-react';
 import { TestLine } from './TestLine';
 import React from 'react';
-import { Popconfirm, Button, Card, Empty, Flex, Input, Select, Space, Tag, Typography } from 'antd';
+import { Button, Card, Empty, Flex, Input, Select, Space, Tag, Typography } from 'antd';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import {
   LockFilled, AppstoreOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled,
@@ -184,7 +184,7 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
       </Flex>
       {account.pending ? <Flex className="pending-actions" align="center" justify="center" gap={10}>
         {onReview ? <>
-          <Popconfirm title="驳回并删除此申请？" onConfirm={()=>onReview(false)}><Button size="small" danger>驳回</Button></Popconfirm>
+          <Button size="small" danger onClick={()=>onReview(false)}>驳回</Button>
           <Button size="small" type="primary" onClick={()=>onReview(true)}>通过</Button>
         </> : <Text type="secondary">{account.name}</Text>}
       </Flex> : <AccountGroups groups={groups} onGroup={onGroup} />}

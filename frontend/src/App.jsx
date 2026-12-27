@@ -9,7 +9,7 @@ import AccountFilters from './AccountFilters';
 import { accountStats, availability, matches, overall } from './accountFilterUtils';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App as AntApp, Avatar, Button, Card, Drawer, Empty, Flex, Grid, Layout, Menu, Result, Skeleton, Spin,
+  Alert, App as AntApp, Avatar, Button, Card, Drawer, Empty, Flex, Grid, Input, Layout, Menu, Result, Skeleton, Spin,
 } from 'antd';
 import { MenuOutlined, PlusOutlined, UserOutlined } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
@@ -347,7 +347,7 @@ function useDashboard(enabled, active, scope) {
 }
 
 export default function ODAIApp() {
-  const { message } = AntApp.useApp();
+  const { message, modal } = AntApp.useApp();
   const { lg: desktop } = Grid.useBreakpoint();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const pageTitle = useRef(null);
@@ -588,12 +588,47 @@ export default function ODAIApp() {
     finally { setBatch(null); }
   }
 
-  async function review(id, approve) {
+  async function submitReview(id, action, reason) {
     try {
-      await api('/api/accounts/'+id+(approve?'/approve':'/reject'), {method:'POST'});
-      message.success(approve?'账户已通过':'申请已驳回');
+      const body = { action, ids: [id] };
+      if (action === 'reject') body.reason = reason;
+      await api('/api/hosting/action', { method: 'POST', body });
+      message.success(action === 'approve' ? '账户已通过' : '申请已驳回');
     } catch (err) { message.error(err.message); }
     await refresh(true);
+  }
+
+  async function review(id, approve) {
+    if (approve) {
+      await submitReview(id, 'approve');
+      return;
+    }
+    let reason = '';
+    modal.confirm({
+      title: '驳回托管申请？',
+      okText: '驳回',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      content: (
+        <Input.TextArea
+          autoFocus
+          rows={3}
+          maxLength={500}
+          showCount
+          placeholder="请填写驳回理由（必填）"
+          style={{ marginTop: 12 }}
+          onChange={(e) => { reason = e.target.value; }}
+        />
+      ),
+      onOk: async () => {
+        const text = reason.trim();
+        if (!text) {
+          message.error('请填写驳回理由');
+          return Promise.reject(new Error('请填写驳回理由'));
+        }
+        await submitReview(id, 'reject', text);
+      },
+    });
   }
 
   async function saved(account, updated, created = [account]) {

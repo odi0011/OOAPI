@@ -1534,28 +1534,7 @@ def review_account(aid, actor, approve, reason=None):
         if not row:
             return False
         from . import sharing
-        if approve:
-            sharing.decision(conn,row,True)
-            review_log(conn,actor,"approve",aid,row["name"],row["app"],row["pending_by"])
-            conn.execute("UPDATE accounts SET pending_by=NULL WHERE id=?", (aid,))
-            try:
-                sharing._auto_assign_group(conn,aid,row["app"])
-            except sqlite3.OperationalError:
-                logging.getLogger(__name__).warning("托管自动分组失败：aid=%s",aid,exc_info=True)
-            sharing._safe_transition(conn,aid,"active",actor["id"],"admin",expected_from="pending")
-        else:
-            text = str(reason).strip()[:500] if reason is not None else ""
-            text = text or "已驳回"
-            sharing.decision(conn,row,False,text)
-            review_log(conn,actor,"reject",aid,row["name"],row["app"],row["pending_by"])
-            conn.execute("UPDATE accounts SET pending_by=NULL WHERE id=?", (aid,))
-            conn.execute("UPDATE hosting SET percent=0 WHERE aid=?", (aid,))
-            owner = conn.execute("SELECT owner FROM hosting WHERE aid=?", (aid,)).fetchone()
-            if owner and owner[0] is not None:
-                conn.execute("""INSERT INTO notices(recipient,kind,title,body)
-                    VALUES(?,?,?,?)""",(owner[0],"hosting","托管申请已驳回",
-                    f'{row["app"]} 账户 #{aid} 托管申请已被驳回，理由：{text}'))
-            sharing._safe_transition(conn,aid,"rejected",actor["id"],"admin",text,expected_from="pending")
+        sharing.apply_review_decision(conn,row,actor,approve,reason)
         return True
 
 
