@@ -19,7 +19,7 @@ from datetime import timedelta
 from typing import Any
 
 from .gateway_errors import redact_log
-from . import client_detect, history
+from . import client_detect, history, usage as usage_meter
 from . import db, model_registry as registry
 
 VALID_VISIBILITY = ("public", "exclusive")
@@ -135,6 +135,7 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
 
         CREATE TABLE IF NOT EXISTS gateway_usage_logs (
             id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id         TEXT,
             key_id             INTEGER,
             user_id            INTEGER,
             group_id           INTEGER,
@@ -173,7 +174,7 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
     if "model_price_prefs" not in key_cols:
         conn.execute("ALTER TABLE gateway_keys ADD COLUMN model_price_prefs TEXT NOT NULL DEFAULT '{}'")
     log_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_usage_logs)")}
-    for column, kind in (("price_snapshot","TEXT"), ("native_model","TEXT"), ("native_app","TEXT"), ("endpoint","TEXT"), ("is_stream","INTEGER"), ("reasoning_effort","TEXT")):
+    for column, kind in (("request_id","TEXT"), ("price_snapshot","TEXT"), ("native_model","TEXT"), ("native_app","TEXT"), ("endpoint","TEXT"), ("is_stream","INTEGER"), ("reasoning_effort","TEXT")):
         if column not in log_cols:
             conn.execute(f"ALTER TABLE gateway_usage_logs ADD COLUMN {column} {kind}")
     if "upstream_cost_od" not in log_cols:
@@ -184,6 +185,7 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE gateway_usage_logs ADD COLUMN pricing_source TEXT NOT NULL DEFAULT 'optimal'")
     if "billing_mode" not in log_cols:
         conn.execute("ALTER TABLE gateway_usage_logs ADD COLUMN billing_mode TEXT NOT NULL DEFAULT 'standard'")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_gw_logs_request_id ON gateway_usage_logs(request_id) WHERE request_id IS NOT NULL AND request_id != ''")
 
 
 _tables_ready: set[str] = set()
@@ -1476,15 +1478,25 @@ def record_usage(
     cost_val = round(max(0.0, float(cost_od)), 8)
     up_cost_val = round(max(0.0, float(upstream_cost_od)), 8)
     profit_val = round(float(profit_od if profit_od is not None else (cost_val - up_cost_val)), 8)
+    prompt_tokens = usage_meter.count(prompt_tokens)
+    completion_tokens = usage_meter.count(completion_tokens)
+    cache_read_tokens = usage_meter.count(cache_read_tokens)
+    cache_write_tokens = usage_meter.count(cache_write_tokens)
+    rid = request_id or None
+    if isinstance(rid, str) and not rid.strip():
+        rid = None
     rejected = None
     with db.db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         now = db.now_str()
-        if request_id:
-            done=conn.execute("SELECT log_id FROM hosting_requests WHERE rid=? AND log_id IS NOT NULL",(request_id,)).fetchone()
+        if rid:
+            done = conn.execute("SELECT id FROM gateway_usage_logs WHERE request_id=?", (rid,)).fetchone()
             if done:
-                return done[0]
-            conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
+                return int(done[0])
+            done = conn.execute("SELECT log_id FROM hosting_requests WHERE rid=? AND log_id IS NOT NULL", (rid,)).fetchone()
+            if done:
+                return int(done[0])
+            conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (rid,))
         if cost_val > 0:
             try:
                 _check_charge(conn, key_id, user_id, group_id, cost_val)
@@ -1515,11 +1527,56 @@ def record_usage(
                     cost_val, profit_val = 0.0, -up_cost_val
                     status_code, error = exc.status_code, str(exc)
         archive = history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured,client=client)
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO gateway_usage_logs(
+                    request_id, key_id, user_id, group_id, account_id, protocol, model,
+                    prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
+                    cost_od, upstream_cost_od, profit_od, pricing_source, billing_mode,
+                    latency_ms, ttft_ms, status_code, error, client_ip, created_at, endpoint, is_stream, reasoning_effort, native_model, native_app, price_snapshot, archive_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    rid,
+                    key_id,
+                    user_id,
+                    group_id,
+                    account_id,
+                    protocol[:24],
+                    model[:160],
+                    prompt_tokens,
+                    completion_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cost_val,
+                    up_cost_val,
+                    profit_val,
+                    str(pricing_source or "optimal")[:32],
+                    str(billing_mode or "standard")[:32],
+                    max(0, int(latency_ms)),
+                    max(0, int(ttft_ms)),
+                    int(status_code),
+                    str(error or "")[:300],
+                    str(client_ip or "")[:64],
+                    now, endpoint[:256], is_stream, reasoning_effort[:20], native_model[:256], native_app[:64], None,
+                    history.encode(archive),
+                ),
+            )
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            if rid:
+                existing = conn.execute("SELECT id FROM gateway_usage_logs WHERE request_id=?", (rid,)).fetchone()
+                if existing:
+                    conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (rid,))
+                    return int(existing[0])
+            raise
+        usage_id = int(cur.lastrowid)
         from . import sharing
         price_snapshot=dict(price_snapshot or {})
         split=sharing.settle(
-            conn,request_id,account_id,user_id,cost_val,price_snapshot,archive,now,
-            tokens=max(0,int(prompt_tokens))+max(0,int(completion_tokens)),
+            conn,rid,account_id,user_id,cost_val,price_snapshot,archive,now,
+            tokens=prompt_tokens+completion_tokens,
             images=1 if protocol=="openai_images" else 0,
         )
         if split:
@@ -1531,38 +1588,14 @@ def record_usage(
                 archive["group_factor"] = row[0]
         if type(native_multiplier) in (int,float) and 0 <= native_multiplier < float("inf"):
             archive["native_multiplier"] = native_multiplier
-        cur = conn.execute(
-            """
-            INSERT INTO gateway_usage_logs(
-                key_id, user_id, group_id, account_id, protocol, model,
-                prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
-                cost_od, upstream_cost_od, profit_od, pricing_source, billing_mode,
-                latency_ms, ttft_ms, status_code, error, client_ip, created_at, endpoint, is_stream, reasoning_effort, native_model, native_app, price_snapshot, archive_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
+        conn.execute(
+            "UPDATE gateway_usage_logs SET profit_od=?, billing_mode=?, price_snapshot=?, archive_json=? WHERE id=?",
             (
-                key_id,
-                user_id,
-                group_id,
-                account_id,
-                protocol[:24],
-                model[:160],
-                max(0, int(prompt_tokens)),
-                max(0, int(completion_tokens)),
-                max(0, int(cache_read_tokens)),
-                max(0, int(cache_write_tokens)),
-                cost_val,
-                up_cost_val,
                 profit_val,
-                str(pricing_source or "optimal")[:32],
                 str(billing_mode or "standard")[:32],
-                max(0, int(latency_ms)),
-                max(0, int(ttft_ms)),
-                int(status_code),
-                str(error or "")[:300],
-                str(client_ip or "")[:64],
-                now, endpoint[:256], is_stream, reasoning_effort[:20], native_model[:256], native_app[:64], json.dumps(price_snapshot) if price_snapshot else None,
+                json.dumps(price_snapshot) if price_snapshot else None,
                 history.encode(archive),
+                usage_id,
             ),
         )
         if key_id is not None:
@@ -1575,9 +1608,8 @@ def record_usage(
                 "UPDATE users SET balance_od = MAX(0, ROUND(balance_od - ?, 8)) WHERE id = ?",
                 (cost_val, user_id),
             )
-        usage_id = int(cur.lastrowid)
         from . import reconciliation
-        sharing.finish(conn,request_id,usage_id,now,split,cost_val,archive)
+        sharing.finish(conn,rid,usage_id,now,split,cost_val,archive)
         if not split:
             reconciliation.enqueue(conn,usage_id,price_snapshot)
     if cost_val > 0 and user_id:

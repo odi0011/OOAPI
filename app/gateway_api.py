@@ -566,6 +566,35 @@ def _fill_missing_usage(usage, req, output):
         usage["completion_tokens"] = proto.estimate_tokens(output)
 
 
+def _completion_limit(req, native=None):
+    limits = []
+    for source in (req, native):
+        limit = getattr(source, "max_tokens", None)
+        if type(limit) is int and limit > 0:
+            limits.append(limit)
+    return min(limits) if limits else None
+
+
+def _normalize_settlement_usage(usage, req=None, native=None):
+    for field in ("prompt_tokens", "completion_tokens", "cache_read_tokens", "cache_write_tokens"):
+        usage[field] = usage_meter.count(usage.get(field))
+    limit = _completion_limit(req, native)
+    if limit is not None:
+        usage["completion_tokens"] = min(usage["completion_tokens"], limit)
+    usage["cache_read_tokens"] = min(usage["prompt_tokens"], usage["cache_read_tokens"])
+    usage["cache_write_tokens"] = min(
+        max(0, usage["prompt_tokens"] - usage["cache_read_tokens"]),
+        usage["cache_write_tokens"],
+    )
+    return usage
+
+
+def _stream_has_output(chunks, calls, reasoning=None):
+    # Reasoning-only streams are rejected as upstream_empty and must not be billed.
+    del reasoning
+    return bool(calls or any(chunks))
+
+
 def _note_usage_source(bill, usage):
     if isinstance(usage, openai_provider.UsageCounts):
         bill.setdefault("price_snapshot", {})["usage_source"] = dict(usage.sources)
@@ -578,13 +607,14 @@ def _market_kw(key):
 
 def _failed_usage(req, key, aid, native, usage, credits):
     # Never estimate missing tokens on a failed call. Only account for reported usage.
-    result = dict(_extract_usage(usage), cost_od=0.0)
+    counts = _normalize_settlement_usage(_extract_usage(usage), req, native)
+    result = dict(counts, cost_od=0.0)
     if any(result.values()) or credits:
         try:
             quote = pricing.calculate_request_billing(
                 key["group_id"], aid, req.model, upstream_model=native.model,
                 key_prefs=key.get("model_price_prefs"), price_at=key.get("_price_time"),
-                upstream_credits=credits, **_market_kw(key), **_extract_usage(usage))
+                upstream_credits=credits, **_market_kw(key), **counts)
             result["upstream_cost_od"] = quote["upstream_cost_od"]
         except Exception:
             key["_route"]["steps"].append(dict(account=aid, reason="上游成本待核算"))
@@ -1032,6 +1062,7 @@ async def _execute_nonstream(
             latency_ms = int((time.monotonic() - t0) * 1000)
             if not official:
                 _fill_missing_usage(usage, req, reasoning + text + (json.dumps(tool_calls) if tool_calls else ''))
+            _normalize_settlement_usage(usage, req, native)
 
             bill = await asyncio.to_thread(
                 pricing.calculate_request_billing,
@@ -1185,15 +1216,14 @@ def _settle_stream(
     allow_partial: bool = True,
 ) -> dict[str, Any]:
     usage = dict(usage or {})
-    for field in ("prompt_tokens", "completion_tokens", "cache_read_tokens", "cache_write_tokens"):
-        if type(usage.get(field)) is not int:
-            usage[field] = 0
+    _normalize_settlement_usage(usage)
     calls = list(calls or [])
     output_text = output_text or ""
     fill_output = estimate_output
     if fill_output is None:
         fill_output = output_text + (json.dumps(calls, ensure_ascii=False) if calls else "")
     _fill_missing_usage(usage, req, fill_output)
+    _normalize_settlement_usage(usage, req, native)
     bill = pricing.calculate_request_billing(
         key_info["group_id"], aid, req.model,
         key_prefs=key_info.get("model_price_prefs"), upstream_credits=credits,
@@ -1269,7 +1299,7 @@ async def _execute_stream(
             usage_in: dict[str, Any], credits_in: Any, chunks_in: list[str],
             calls_in: dict[int, dict[str, Any]], reasoning_in: list[str], finish_in: str,
             started_at: float, ttft: int, status_code: int, error: str, dot_route_in: bool,
-        ) -> None:
+        ) -> bool:
             output = "".join(chunks_in)
             estimate = (
                 "".join(reasoning_in) + output
@@ -1284,8 +1314,9 @@ async def _execute_stream(
                     ttft_ms=ttft, status_code=status_code, error=error,
                     dot_route=dot_route_in, estimate_output=estimate, allow_partial=True,
                 )
+                return True
             except Exception:
-                pass
+                return False
 
         for member in candidates:
             aid = member["account_id"]
@@ -1415,17 +1446,17 @@ async def _execute_stream(
                                     new_chars // 3 + 256, upstream_model=native.model,
                                 )
                             except gateway_db.SettlementError as exc:
-                                if not started:
+                                if not started or not _stream_has_output(chunks, calls, reasoning_parts):
                                     raise
-                                await _partial_stream_settle(
+                                if await _partial_stream_settle(
                                     aid=aid, req_in=req, native_in=native, secret_in=secret,
                                     native_mult_in=native_mult, req_id=req_id, usage_in=usage,
                                     credits_in=credits, chunks_in=chunks, calls_in=calls,
                                     reasoning_in=reasoning_parts, finish_in=_normalize_finish(finish),
                                     started_at=t0, ttft=ttft_ms, status_code=exc.status_code,
                                     error=str(exc), dot_route_in=dot_route,
-                                )
-                                pending = False
+                                ):
+                                    pending = False
                                 yield _sse_err(str(exc), exc.status_code)
                                 return
                         reserved_tokens = new_reserved
@@ -1457,17 +1488,17 @@ async def _execute_stream(
                                     new_chars // 3 + 256, upstream_model=native.model,
                                 )
                             except gateway_db.SettlementError as exc:
-                                if not started:
+                                if not started or not _stream_has_output(chunks, calls, reasoning_parts):
                                     raise
-                                await _partial_stream_settle(
+                                if await _partial_stream_settle(
                                     aid=aid, req_in=req, native_in=native, secret_in=secret,
                                     native_mult_in=native_mult, req_id=req_id, usage_in=usage,
                                     credits_in=credits, chunks_in=chunks, calls_in=calls,
                                     reasoning_in=reasoning_parts, finish_in=_normalize_finish(finish),
                                     started_at=t0, ttft=ttft_ms, status_code=exc.status_code,
                                     error=str(exc), dot_route_in=dot_route,
-                                )
-                                pending = False
+                                ):
+                                    pending = False
                                 yield _sse_err(str(exc), exc.status_code)
                                 return
                         reserved_tokens = new_reserved
@@ -1498,6 +1529,7 @@ async def _execute_stream(
                     raise router.GatewayError('上游未返回正文或工具调用，本次未扣费', status_code=502, code='upstream_empty')
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 if official:
+                    _normalize_settlement_usage(usage, req, native)
                     bill = await asyncio.to_thread(
                         pricing.calculate_request_billing,
                         key_info["group_id"], aid, req.model,
@@ -1570,23 +1602,16 @@ async def _execute_stream(
                             endpoint=req.endpoint, protocol=req.protocol, model=req.model, is_stream=True,
                             latency_ms=int((time.monotonic()-t0)*1000), ttft_ms=ttft_ms, client_ip=client_ip,
                             price_snapshot=_failure_price_snapshot(key_info), status_code=499, error="客户端取消")
-                    elif started and (chunks or calls):
-                        try:
-                            await asyncio.to_thread(
-                                _settle_stream,
-                                key_info, aid, req, native, secret, native_mult, dict(usage), credits,
-                                ''.join(chunks), list(calls.values()), _normalize_finish(finish),
-                                request_id=req_id,
-                                latency_ms=int((time.monotonic()-t0)*1000), ttft_ms=ttft_ms,
-                                status_code=499, error="客户端取消", dot_route=dot_route,
-                                estimate_output=(
-                                    ''.join(reasoning_parts) + ''.join(chunks)
-                                    + (json.dumps(list(calls.values()), ensure_ascii=False) if calls else '')
-                                ),
-                                allow_partial=True,
-                            )
-                        except Exception:
-                            pass
+                    elif _stream_has_output(chunks, calls, reasoning_parts):
+                        if await _partial_stream_settle(
+                            aid=aid, req_in=req, native_in=native, secret_in=secret,
+                            native_mult_in=native_mult, req_id=req_id, usage_in=usage,
+                            credits_in=credits, chunks_in=chunks, calls_in=calls,
+                            reasoning_in=reasoning_parts, finish_in=_normalize_finish(finish),
+                            started_at=t0, ttft=ttft_ms, status_code=499,
+                            error="客户端取消", dot_route_in=dot_route,
+                        ):
+                            pending = False
                     else:
                         await asyncio.to_thread(
                             gateway_db.record_usage,
@@ -1644,22 +1669,17 @@ async def _execute_stream(
                 if started:
                     status = exc.status_code if isinstance(exc, router.GatewayError) else 502
                     err_msg = exc.message if isinstance(exc, router.GatewayError) else str(exc)
-                    if not official and (chunks or calls):
-                        try:
-                            await asyncio.to_thread(
-                                _settle_stream, key_info, aid, req, native, secret, native_mult,
-                                dict(usage), credits, ''.join(chunks), list(calls.values()),
-                                _normalize_finish(finish), request_id=req_id,
-                                latency_ms=int((time.monotonic()-t0)*1000), ttft_ms=ttft_ms,
-                                status_code=status, error=err_msg, dot_route=dot_route,
-                                estimate_output=(
-                                    ''.join(reasoning_parts) + ''.join(chunks)
-                                    + (json.dumps(list(calls.values()), ensure_ascii=False) if calls else '')
-                                ),
-                                allow_partial=True,
-                            )
+                    if not official and _stream_has_output(chunks, calls, reasoning_parts):
+                        if await _partial_stream_settle(
+                            aid=aid, req_in=req, native_in=native, secret_in=secret,
+                            native_mult_in=native_mult, req_id=req_id, usage_in=usage,
+                            credits_in=credits, chunks_in=chunks, calls_in=calls,
+                            reasoning_in=reasoning_parts, finish_in=_normalize_finish(finish),
+                            started_at=t0, ttft=ttft_ms, status_code=status,
+                            error=err_msg, dot_route_in=dot_route,
+                        ):
                             pending = False
-                        except Exception:
+                        else:
                             key_info["_log_id"] = await asyncio.to_thread(
                                 gateway_db.record_usage,
                                 endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,

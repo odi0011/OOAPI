@@ -1,11 +1,16 @@
 """Normalize cumulative usage before pricing or rendering a downstream protocol."""
 
+MAX_COUNT = 2_000_000
+
 
 def count(value):
+    if isinstance(value, bool):
+        return 0
     try:
-        return max(0,int(value))
+        number = int(value)
     except (ValueError,TypeError,OverflowError):
         return 0
+    return max(0,min(MAX_COUNT,number))
 
 
 def _first_count(*values):
@@ -44,6 +49,7 @@ def extract(raw):
         pt = read + count(u.get("prompt_cache_miss_tokens"))
     elif not pt and written:
         pt = read + written
+    pt = min(MAX_COUNT,max(0,pt))
     return dict(prompt_tokens=pt,completion_tokens=ct,cache_read_tokens=min(pt,read),
                 cache_write_tokens=min(max(0,pt-read),written))
 
