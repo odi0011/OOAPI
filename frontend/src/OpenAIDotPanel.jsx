@@ -4,6 +4,7 @@ import {
 } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { formatDateTime } from './formatters.mjs';
 
 export default function OpenAIDotPanel({ account, onRefresh, disabled = false }) {
   const { message } = AntApp.useApp();
@@ -65,7 +66,7 @@ export default function OpenAIDotPanel({ account, onRefresh, disabled = false })
   const lastEvent = info?.last_event;
   const status = enabled
     ? (subscription.active
-      ? <Alert type="success" showIcon message={`Dot 已订阅任务事件${subscription.expires_at ? ` · 有效至 ${subscription.expires_at.replace('T', ' ').replace('Z', ' UTC')}` : ''}`}
+      ? <Alert type="success" showIcon message={`Dot 已订阅任务事件${subscription.expires_at ? ` · 有效至 ${formatDateTime(subscription.expires_at)}` : ''}`}
           description={`模型 ID 为 dot，调用会记录在账户「${account.name}」下并参与网关调度。事件订阅到期后需要让 Dot 重新订阅。`} />
       : <Alert type="warning" showIcon message="Dot 尚未连接或未订阅任务事件"
           description="请先在 ChatGPT Plugins → Add → Create custom MCP server 中添加下方接入地址（选择无 OAuth 鉴权），再让 Dot 订阅 task.available 事件并粘贴指令。" />)
@@ -100,7 +101,7 @@ export default function OpenAIDotPanel({ account, onRefresh, disabled = false })
       action={<Button size="small" onClick={load}>重试</Button>} />}
     {!error && status}
     {enabled && showUrl && info?.mcp_url && <>
-      <Alert type="warning" showIcon message="接入地址包含 Dot 访问令牌，请勿分享或提交到公开仓库"
+      <Alert type="warning" showIcon message="接入地址包含 Dot 访问 Token，请勿分享或提交到公开仓库"
         description="仅粘贴到 ChatGPT 的自定义 MCP 连接器；可在本页随时重置地址使旧地址失效。" />
       <Input.TextArea readOnly value={info.mcp_url} autoSize={{ minRows: 2, maxRows: 4 }}
         aria-label="Dot MCP 接入地址" spellCheck={false} />
@@ -110,7 +111,7 @@ export default function OpenAIDotPanel({ account, onRefresh, disabled = false })
         {typeof info.pending_tasks === 'number' && <Typography.Text type="secondary">队列任务 {info.pending_tasks}</Typography.Text>}
       </Flex>
       {lastEvent && <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-        最近事件投递：{lastEvent.status} · HTTP {lastEvent.http_status || '—'}{lastEvent.failure ? ` · ${lastEvent.failure}` : ''} · {lastEvent.updated_at?.replace('T', ' ').replace('Z', ' UTC')}
+        最近事件投递：{lastEvent.status} · HTTP {lastEvent.http_status || '—'}{lastEvent.failure ? ` · ${lastEvent.failure}` : ''} · {lastEvent.updated_at ? formatDateTime(lastEvent.updated_at) : '—'}
       </Typography.Text>}
     </>}
     {enabled && info?.instructions && <Collapse size="small" items={[{

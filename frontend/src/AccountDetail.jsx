@@ -41,7 +41,7 @@ function RelayKeyManager({ account, app, onRefresh, onReload, stream }) {
         method: 'POST',
         ...(sync ? { timeout: 120000 } : { body: { key_ids: selected } }),
       });
-      message.success(sync ? `已同步 ${result.account.keys.length} 个可用 Key` : '已更新绑定 Key');
+      message.success(sync ? `已同步 ${result.account.keys.length} 个可用 API Key` : '已更新绑定 API Key');
       await onRefresh();
       onReload(true);
     } catch (err) { setError(err.message); }
@@ -52,11 +52,11 @@ function RelayKeyManager({ account, app, onRefresh, onReload, stream }) {
       <Flex align="center" gap={8} wrap><Typography.Text strong>API Key</Typography.Text>
         <Typography.Text type="secondary">已绑定 {boundIds.length} / {keys.length}</Typography.Text></Flex>
       <Button size="small" icon={<SyncOutlined aria-hidden />} loading={pending === 'sync'} disabled={busy || changed}
-        onClick={() => save(true)}>同步 Key</Button>
+        onClick={() => save(true)}>同步 API Key</Button>
     </Flex>
     {(error || account.key_sync_error)
       ? <Alert type="error" showIcon message={error || account.key_sync_error} />
-      : !keys.length && <Typography.Text type="secondary">请先在站点创建可用 Key，再点击同步。</Typography.Text>}
+      : !keys.length && <Typography.Text type="secondary">请先在站点创建可用 API Key，再点击同步。</Typography.Text>}
     {!!keys.length && <RelayKeyTags keys={keys} selected={selected} disabled={busy}
       fallbackIcon={app?.icon} label={`${account.name} API Key`} onChange={setSelected} />}
     {!!keys.length && <Typography.Text type="secondary" className="relay-keys-hint">
@@ -64,7 +64,7 @@ function RelayKeyManager({ account, app, onRefresh, onReload, stream }) {
     </Typography.Text>}
     {changed && <Flex justify="flex-end">
       <Button size="small" type="primary" disabled={!!stream} loading={pending === 'save'} onClick={() => save(false)}>
-        保存 Key 绑定（不勾选默认首个）
+        保存 API Key 绑定（不勾选默认首个）
       </Button>
     </Flex>}
   </Flex>;
@@ -90,7 +90,7 @@ function AccountRule({ kind, account, app, settings, catalog }) {
         `每日 ${rule.start} 起，每 ${rule.interval} 分钟`) : '定时已关闭'}</Typography.Text>
       {rule.enabled && <Typography.Text>执行日：{rule.weekdays.length === 7 ? '每天' : rule.weekdays.map((n) => `周${'一二三四五六日'[n - 1]}`).join('、')}</Typography.Text>}
       {kind === 'test' ? <>
-        <Typography.Text>定时与批量测试：{rule.test_type === 'model' ? '模型连接测试' : '账号状态查询'}</Typography.Text>
+        <Typography.Text>定时与批量测试：{rule.test_type === 'model' ? '模型连接测试' : '账户状态查询'}</Typography.Text>
         <Typography.Text>
           <span className="entity-cell">
             <span>测试模型：</span>

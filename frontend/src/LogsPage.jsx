@@ -85,10 +85,10 @@ function GroupDetail({ group }) {
   return (
     <span className="cal-group-detail">
 
-      <span className="cal-kv"><small>密钥</small><Tooltip title={keys}><b>{keys}</b></Tooltip></span>
+      <span className="cal-kv"><small>API Key</small><Tooltip title={keys}><b>{keys}</b></Tooltip></span>
       <span className="cal-kv"><small>模型</small><Tooltip title={models}><b>{models}</b></Tooltip></span>
       <span className="cal-kv-pair">
-        <span><small>总词元</small><b>{formatTokens(group.tokens)}</b></span>
+        <span><small>总 Token</small><b>{formatTokens(group.tokens)}</b></span>
         <span><small>消耗（OD币）</small><Tooltip title={`${fmtOD(group.cost)} OD币`}><b>{fmtOD(group.cost)}</b></Tooltip></span>
       </span>
     </span>
@@ -301,8 +301,8 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     col('时间',time,99,'left'),
     ...(isAdminView ? [col('用户 / IP',user,163)] : []),
     col('模型 / 上游 ID',model,224),
-    col('账户所有',r=>r.owner?.username?<span><LoadingIcon size={22} src={r.owner.avatar} fallback={r.owner.username}/> {r.owner.username}</span>:'—',130),
-    col('KEY',key,168),
+    col('账户所有者',r=>r.owner?.username?<span><LoadingIcon size={22} src={r.owner.avatar} fallback={r.owner.username}/> {r.owner.username}</span>:'—',130),
+    col('API Key',key,168),
     col(showSensitive?'分组 / 上游':'分组',group,145),
     col('用量',r=>r.protocol==='openai_images'?<span>{r.status_code===200?1:0} 张</span>:<Tokens row={r}/>,188),
     col('扣费 (OD币)', fee, showSensitive ? 132 : 115),
@@ -341,7 +341,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
             style={{ width: '100%' }}
             contributions={contributions}
             repos={modelRepos}
-            heading={`模型用量 · ${formatTokens(modelTokenTotal, true)} 词元`}
+            heading={`模型用量 · ${formatTokens(modelTokenTotal, true)} Token`}
             label="模型排行"
             cellSize={11}
             showMonths months={8}
@@ -368,7 +368,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
             size="small"
             allowClear
             prefix={<SearchOutlined aria-hidden />}
-            placeholder={activeTab === 'usage' ? '模型、KEY、分组、客户端、IP' : '搜索动作或摘要'}
+            placeholder={activeTab === 'usage' ? '模型、API Key、分组、客户端、IP' : '搜索动作或摘要'}
             aria-label="搜索日志"
             value={q}
             onChange={(e) => setQ(e.target.value)}
@@ -400,7 +400,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       </Flex>
 
       {activeTab==='usage' && <Flex wrap gap={7} align="center" className="log-facets">
-        {Object.entries({group:'分组',app:'应用',key:'Key',model:'模型',native:'上游模型',
+        {Object.entries({group:'分组',app:'应用',key:'API Key',model:'模型',native:'上游模型',
           client:'客户端',type:'请求类型',endpoint:'端点',effort:'推理强度',status:'状态',...(isAdminView ? {user:'用户'}:{})})
           .map(([field,label])=><Select key={field} size="small" showSearch allowClear
             aria-label={'筛选'+label} placeholder={label} optionFilterProp="search"

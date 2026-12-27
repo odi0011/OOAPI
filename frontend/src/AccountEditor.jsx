@@ -32,7 +32,7 @@ function siteError(value) {
   let parsed;
   try { parsed = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`); } catch { return '站点地址格式无效'; }
   if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname) return '请填写有效的 http:// 或 https:// 站点地址';
-  if (parsed.username || parsed.password) return '站点地址不能包含账号密码';
+  if (parsed.username || parsed.password) return '站点地址不能包含账户密码';
   if (parsed.port === '0' || !parsed.hostname.includes('.') && !parsed.hostname.startsWith('[') ||
       /^(?:localhost\.?$|.*\.localhost\.?$|0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|\[(?:::1\]|f[cd]|fe[89ab]))/i.test(parsed.hostname)) {
     return '请填写公网中转站地址';
@@ -59,7 +59,7 @@ function loginModeMeta(app) {
   const loginMode = app.login_mode;
   if (loginMode === 'qr') return { label: '一键扫码登录', category: 'oauth', color: 'blue' };
   if (loginMode === 'callback') return { label: '一键回调登录', category: 'oauth', color: 'cyan' };
-  if (loginMode === 'relay') return { label: 'Key / 密码登录', category: 'relay', color: 'purple' };
+  if (loginMode === 'relay') return { label: 'API Key / 密码登录', category: 'relay', color: 'purple' };
   return { label: 'Cookie / 凭据', category: 'manual', color: 'default' };
 }
 
@@ -239,7 +239,7 @@ export default function AccountEditor({ host, apps, account, initialApp, proxies
     ...(apps.some(isOfficialOpenAI) ? [{ value: 'official', label: '官方 API' }] : []),
     { value: 'oauth', label: '一键登录' },
     { value: 'relay', label: '中转站' },
-    { value: 'manual', label: 'Cookie/凭据' },
+    { value: 'manual', label: 'Cookie / 凭据' },
   ];
 
   function pickApp(id) {
@@ -337,9 +337,9 @@ export default function AccountEditor({ host, apps, account, initialApp, proxies
     if (finished.current) return;
     const updated = result.updated ?? !!account;
     if (result.account?.key_sync_error) message.warning(`登录成功，${result.account.key_sync_error}。可在账户详情中重试。`);
-    else if (result.mode === 'relay' && !result.keys?.length) message.info('登录成功，站点没有可用 Key。创建后可在账户详情中同步。');
+    else if (result.mode === 'relay' && !result.keys?.length) message.info('登录成功，站点没有可用 API Key。创建后可在账户详情中同步。');
     if (!account && !result.account?.pending && result.keys?.length) {
-      if (!result.account?.key_sync_error) message.success(`已获取 ${result.keys.length} 个可用 Key`);
+      if (!result.account?.key_sync_error) message.success(`已获取 ${result.keys.length} 个可用 API Key`);
       setKeyChoice({
         account: result.account,
         keys: result.keys,
@@ -507,7 +507,7 @@ export default function AccountEditor({ host, apps, account, initialApp, proxies
         } else {
           const payloadValues = officialAllowed ? values : { ...values, dots_enabled: undefined };
           const payload = officialAccountPayload(payloadValues, Boolean(account), {account});
-          if (!officialAllowed && (!allowOfficialRename || payload.api_key || Object.hasOwn(payload, 'proxy_id'))) throw new Error('当前管理入口不接收官方项目密钥');
+          if (!officialAllowed && (!allowOfficialRename || payload.api_key || Object.hasOwn(payload, 'proxy_id'))) throw new Error('当前管理入口不接收官方项目 API Key');
           const result = await api(account ? `/api/accounts/${account.id}` : '/api/accounts', {
             method: account ? 'PATCH' : 'POST', body: payload,
           });
@@ -712,7 +712,7 @@ export default function AccountEditor({ host, apps, account, initialApp, proxies
               <Form.Item label="添加方式">
                 <Segmented block aria-label="中转站添加方式" value={mode} onChange={switchMode} options={[
                   { value: 'relay-key', label: '仅 API Key' },
-                  ...(app.id !== 'voapi' ? [{ value: 'relay-password', label: '账号密码登录' }] : []),
+                  ...(app.id !== 'voapi' ? [{ value: 'relay-password', label: '账户密码登录' }] : []),
                   { value: 'manual', label: 'JSON 凭据' },
                 ]} />
               </Form.Item>

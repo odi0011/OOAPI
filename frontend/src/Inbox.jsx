@@ -2,6 +2,7 @@ import React,{useState,useEffect,useRef,useCallback} from 'react'
 import {App,Button,Modal,Empty,Form,Input,Flex,Tag,Spin,Segmented} from 'antd'
 import {NotificationBell} from './NotificationBell'
 import {api} from './api'
+import {formatDateTime, formatRelativeTime} from './formatters.mjs'
 import './inbox.css'
 
 const PAGE_SIZE=20, PAGE_STEP=50
@@ -70,7 +71,7 @@ export default function Inbox({admin,reload}) {
             </Flex>
             <p>{x.body}</p>
             <Flex align="center" gap={8} wrap>
-              <time>{new Date(x.created*1000).toLocaleString('zh-CN',{hour12:false})}</time>
+              <time title={formatRelativeTime(x.created)}>{formatDateTime(x.created)}</time>
               {!!x.unread&&<Button type="link" size="small" disabled={busy} onClick={()=>run('/api/notices/read/'+x.id)}>标为已读</Button>}
               {admin&&x.kind==='hosting'&&<Button size="small" disabled={busy} onClick={async()=>{
                 if(x.unread) await run('/api/notices/read/'+x.id)

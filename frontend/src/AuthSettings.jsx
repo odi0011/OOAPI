@@ -146,7 +146,7 @@ function OAuthProviderBlock({ provider, title, icon, hasSecret, callbackUrl, hin
         </Form.Item>
         <Form.Item name={['auth', 'oauth', provider, 'client_secret']} label="Client Secret" style={{ flex: 1, minWidth: 200, marginBottom: 10 }}>
           <Input.Password
-            placeholder={hasSecret ? '已保存密钥，留空保持不变' : `输入 ${title} Client Secret`}
+            placeholder={hasSecret ? '已保存 Client Secret，留空保持不变' : `输入 ${title} Client Secret`}
             autoComplete="new-password"
           />
         </Form.Item>
@@ -293,7 +293,7 @@ export function SmtpSettings({ hasPassword }) {
         </Form.Item>
       </Flex>
       <Flex gap={12} wrap>
-        <Form.Item name={['smtp', 'username']} label="SMTP 账号" style={{ flex: 1, minWidth: 200 }}>
+        <Form.Item name={['smtp', 'username']} label="SMTP 账户" style={{ flex: 1, minWidth: 200 }}>
           <Input placeholder="noreply@example.com" autoComplete="off" />
         </Form.Item>
         <Form.Item name={['smtp', 'password']} label="SMTP 密码 / 授权码" style={{ flex: 1, minWidth: 200 }}>
@@ -308,7 +308,7 @@ export function SmtpSettings({ hasPassword }) {
           <Input placeholder="ODAI" />
         </Form.Item>
         <Form.Item name={['smtp', 'from_email']} label="发件人邮箱" style={{ flex: 1, minWidth: 200 }}>
-          <Input placeholder="留空默认使用 SMTP 账号" />
+          <Input placeholder="留空默认使用 SMTP 账户" />
         </Form.Item>
       </Flex>
       <Divider style={{ margin: '4px 0' }} />

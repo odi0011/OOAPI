@@ -92,7 +92,7 @@ export function GroupRail({groups,groupApps,icons,loading,selected,setSelected,c
       <h2>分组列表 <span>{groups.length || '–'}</span></h2>
       {groups.some(g=>g.id===selected)
         ? <button type="button" onClick={()=>setSelected(null)}>清除筛选</button>
-        : groups.length ? <span>筛选 Key</span> : null}
+        : groups.length ? <span>筛选 API Key</span> : null}
     </header>
     <div className="rail-list">
     {!groups.length && (loadingGroups

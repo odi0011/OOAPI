@@ -201,7 +201,7 @@ function SettingsHistory({ canRollback, onRolledBack }) {
   const rollback = (record) => {
     modal.confirm({
       title: `确认回滚到历史记录 #${record.id}？`,
-      content: '将恢复该条记录保存前的系统设置；密钥字段保持当前值，不会被脱敏占位覆盖。',
+      content: '将恢复该条记录保存前的系统设置；凭据字段保持当前值，不会被脱敏占位覆盖。',
       okText: '确认回滚',
       cancelText: '取消',
       okButtonProps: { danger: true },
@@ -247,7 +247,7 @@ function SettingsHistory({ canRollback, onRolledBack }) {
 
   return <Flex vertical gap={10}>
     <Typography.Text type="secondary">
-      每次保存系统设置都会保留脱敏快照（仅保留最近 50 条）；回滚不会覆盖当前密钥字段。
+      每次保存系统设置都会保留脱敏快照（仅保留最近 50 条）；回滚不会覆盖当前凭据字段。
     </Typography.Text>
     <Flex><Button size="small" onClick={load} loading={loading}>刷新历史</Button></Flex>
     <Table

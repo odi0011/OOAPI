@@ -83,7 +83,7 @@ export default function AccountFilters({ icons, rows, value, apply, groups }) {
             <Checkbox checked={!!draft.noHit} onChange={e=>update({noHit:e.target.checked,hitRange:null})}>仅无记录</Checkbox>
           </Flex>
         </Form.Item>
-        {[['calls','今日调用次数'],['tokens','今日总词元'],['cached','今日缓存读写量']].map(([key,label])=>
+        {[['calls','今日调用次数'],['tokens','今日总 Token'],['cached','今日缓存读写量']].map(([key,label])=>
           <Form.Item key={key} label={label}><Flex gap={6} align="center">
             {['Min','Max'].map((edge,i)=><InputNumber key={edge} aria-label={label+(i?'上限':'下限')} min={0} precision={0}
               style={{width:'50%'}} placeholder={i?'最高':'最低'} value={draft[key+edge]??null}

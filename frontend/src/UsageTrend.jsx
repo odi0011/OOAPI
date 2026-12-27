@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { fmtOD } from './shared';
+import { formatNumber } from './formatters.mjs';
 import { buildTodayTrendSeries, formatLatency, formatTokens, summarizeUsage } from './logAnalytics';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
@@ -227,7 +228,7 @@ export default function UsageTrend({ data = null, rows = [] }) {
         </div>
         <div className="usage-metric">
           <small>今日用量</small>
-          <Tooltip title={`${formatTokens(summary.tokens)} 词元`}><b>{formatTokens(summary.tokens, true)}</b></Tooltip>
+          <Tooltip title={`${formatTokens(summary.tokens)} Token`}><b>{formatTokens(summary.tokens, true)}</b></Tooltip>
           <span>缓存读 {formatTokens(summary.cacheRead, true)}</span>
         </div>
         <div className="usage-metric">
@@ -237,7 +238,7 @@ export default function UsageTrend({ data = null, rows = [] }) {
         </div>
         <div className="usage-metric">
           <small>今日请求</small>
-          <b>{summary.requests.toLocaleString('zh-CN')}</b>
+          <b>{formatNumber(summary.requests)}</b>
           <span className={summary.failed > 0 ? 'is-err' : undefined}>
             {summary.failed > 0 ? `失败 ${summary.failed} 次` : summary.requests ? '全部成功' : '今日 0 次'}
           </span>

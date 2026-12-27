@@ -150,6 +150,8 @@ class OpenApiContractTest(BaseContractTest):
                 self.assertNotIn("paths", body)
                 self.assertNotIn("openapi", body)
                 self.assertEqual(body["code"], "not_found")
+                self.assertEqual(body["detail"], "请求的资源不存在")
+                self.assertEqual(body["message"], "请求的资源不存在")
         # The authenticated schema is still generated for tooling/tests only.
         self.assertTrue(schema["paths"])
 

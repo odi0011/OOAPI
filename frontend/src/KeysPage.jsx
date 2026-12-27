@@ -251,7 +251,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
         method: 'PUT',
         body: { model_price_prefs: draftPrefs },
       });
-      message.success('该 Key 的路线偏好已保存');
+      message.success('该 API Key 的路线偏好已保存');
       setPrefKey(null);
       load();
     } catch (err) {
@@ -345,7 +345,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
                 <Space size={4}>
                   <Button type="text" size="small" icon={<EditOutlined aria-hidden />} aria-label={`编辑 ${r.name}`}
                     onClick={() => { setEditing(r); setCreateOpen(true); }} />
-                  <Tooltip title="查看分组模型计价并设置该 Key 的路线偏好">
+                  <Tooltip title="查看分组模型计价并设置该 API Key 的路线偏好">
                     <Button type="text" size="small" aria-label="模型路线与计价" icon={<DollarOutlined aria-hidden />} onClick={() => openPricePrefs(r)} />
                   </Tooltip>
                   <Popconfirm title="确认删除此 API Key？" onConfirm={() => deleteKey(r.id)}>
@@ -467,7 +467,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
         <Form form={form} layout="vertical" onFinish={handleCreate} clearOnDestroy
           initialValues={editing ? { ...editing, quota_limit_od:editing.quota_limit_od ?? 0, rpm_limit:editing.rpm_limit ?? 0 }
             : { smart_adapt:true, group_id: railGroup?.id ?? groups[0]?.id, allowed_models:[], quota_limit_od: 0, rpm_limit: 0 }}>
-          <Form.Item label="Key 名称" name="name" rules={[{ required: true, whitespace: true, message: '请输入名称' }]}>
+          <Form.Item label="API Key 名称" name="name" rules={[{ required: true, whitespace: true, message: '请输入 API Key 名称' }]}>
             <Input placeholder="例如：开发机 / Cursor" maxLength={60} />
           </Form.Item>
           <Form.Item label="绑定分组" name="group_id" rules={[{required:true,message:'请选择分组'}]}>
@@ -517,7 +517,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
         <Flex align="center" justify="space-between" wrap gap={10} style={{marginBottom:14}}>
           <Input allowClear placeholder="搜索模型" aria-label="搜索计价模型" style={{width:210}}
             value={modelQuery} onChange={e=>setModelQuery(e.target.value)}/>
-          <Text type="secondary">近 24 小时参考 · 单价为 OD币 / 百万词元</Text>
+          <Text type="secondary">近 24 小时参考 · 单价为 OD币/百万 Token</Text>
         </Flex>
         <Table size="small" rowKey="model_id" loading={catalogLoading}
           dataSource={catalog.filter(r=>r.model_id.toLowerCase().includes(modelQuery.trim().toLowerCase()))}
@@ -546,7 +546,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
                 return <Flex justify="space-between" align="center">{label}<Text type="secondary" style={{fontSize:11}}>{hint[value]}</Text></Flex>;
               }}/>},
             {title:'分组单价',width:204,render:(_,r)=>{
-              if(r.unit_price_od!=null)return r.unit_price_od+' OD / 次';
+              if(r.unit_price_od!=null)return fmtOD(r.unit_price_od)+' OD币/次';
               const x=r.routes?.[draftPrefs[r.model_id] || 'price'];
               return <div className="route-pair"><b>{routeSummary(x)}</b>
                 {x && <small>读 {x.sale.cache_read_per_m} · 写 {x.sale.cache_write_per_m}</small>}
@@ -606,18 +606,18 @@ function Prices({groups,cards,apps,icons}){
       byId.get(id).push({...quote,group:g.name,app:apps[g.id]?.find(a=>a.id===c.models[id])||{id:c.models[id]}});
     }
   }
-  const line=q=>q.unit_price_od!=null?q.unit_price_od+' OD / 次':'入 '+q.sale.input_per_m+' · 出 '+q.sale.output_per_m;
+  const line=q=>q.unit_price_od!=null?fmtOD(q.unit_price_od)+' OD币/次':'入 '+q.sale.input_per_m+' · 出 '+q.sale.output_per_m;
   if(!byId.size)return null;
-  return <div ref={rail} className="key-prices" tabIndex={0} aria-label="分组报价，每百万 Token 或每次，单位 OD 币">
+  return <div ref={rail} className="key-prices" tabIndex={0} aria-label="分组报价，每百万 Token 或每次，单位 OD币">
     {[...byId].map(([id,list])=>{
       list.sort((a,b)=>(a.unit_price_od??a.sale.input_per_m)-(b.unit_price_od??b.sale.input_per_m));
       const q=list[0],mixed=list.some(x=>line(x)!==line(q)||JSON.stringify(x.sale)!==JSON.stringify(q.sale));
       return <Tooltip key={id} trigger={['hover','focus','click']} title={<div style={{maxHeight:300,overflowY:'auto'}}>
         {list.map(x=><div key={x.group}><b>{x.group} <GroupFactor value={x.factor}/></b><div>{line(x)}</div>
-          {x.sale&&<small>缓存读 {x.sale.cache_read_per_m} · 写 {x.sale.cache_write_per_m||x.sale.input_per_m} OD / 百万</small>}</div>)}
+          {x.sale&&<small>缓存读 {x.sale.cache_read_per_m} · 写 {x.sale.cache_write_per_m||x.sale.input_per_m} OD币/百万</small>}</div>)}
       </div>}>
         <button type="button" className="key-price"><b><ModelIcon app={q.app} model={{id,name:id}} icons={icons} size={17}/>{id}</b>
-          <span>{line(q)+(q.sale?' OD / 百万':'')+(mixed?' 起':'')}{q.market?.source==='fallback'?' · 兜底':''}</span></button>
+          <span>{line(q)+(q.sale?' OD币/百万':'')+(mixed?' 起':'')}{q.market?.source==='fallback'?' · 兜底':''}</span></button>
       </Tooltip>
     })}
   </div>

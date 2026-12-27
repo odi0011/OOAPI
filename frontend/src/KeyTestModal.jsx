@@ -13,7 +13,8 @@ import {
 import GridReveal from './GridReveal';
 import { GroupIcon } from './GroupIcon';
 import { ModelIcon } from './Models';
-import { api } from './api';
+import { api, errorMessage } from './api';
+import { formatCompactNumber, formatNumber } from './formatters.mjs';
 import { fmtDuration, fmtOD } from './shared';
 
 const { Text } = Typography;
@@ -35,22 +36,14 @@ const EFFORT_LABELS = {
 
 function fmtCtx(n) {
   if (!n || n <= 0) return '—';
-  if (n >= 1000000) {
-    const m = n / 1000000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
-  }
-  if (n >= 1000) {
-    const k = Math.round(n / 1000);
-    return `${k}K`;
-  }
-  return String(n);
+  return formatCompactNumber(n);
 }
 
 function fmtPriceSummary(pricing) {
   if (!pricing) return { main: '—', tip: '暂无参考报价' };
   if (pricing.mode === 'per_call') {
     if (pricing.per_call_od == null) return { main: '待核价', tip: '暂未配置按次单价' };
-    return { main: `${fmtOD(pricing.per_call_od)} OD/张`, tip: `按成功出图计费 · ${fmtOD(pricing.per_call_od)} OD币 / 张` };
+    return { main: `${fmtOD(pricing.per_call_od)} OD币/张`, tip: `按成功出图计费 · ${fmtOD(pricing.per_call_od)} OD币/张` };
   }
   const inp = pricing.input_per_m;
   const out = pricing.output_per_m;
@@ -96,7 +89,7 @@ function ModelSpecCard({ spec, mode, effort, thinkingDisabled, onSelectEffort, o
         </div>
         <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{price.tip}</span>}>
           <div className="model-spec-cell">
-            <small>{isImage ? '生图单价' : '单价 (OD/1M)'}</small>
+            <small>{isImage ? '生图单价' : '单价 (OD币/1M)'}</small>
             <b>{price.main}</b>
           </div>
         </Tooltip>
@@ -377,7 +370,7 @@ export default function KeyTestModal({
       });
       if (!resp.ok) {
         const data = await resp.json().catch(() => ({}));
-        throw new Error(data.detail || data.error?.message || `HTTP ${resp.status}`);
+        throw new Error(errorMessage(data, resp.status));
       }
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
@@ -491,7 +484,7 @@ export default function KeyTestModal({
   const metrics = result ? [
     result.ttft_ms > 0 && `首字 ${fmtDuration(result.ttft_ms)}`,
     result.latency_ms != null && `耗时 ${fmtDuration(result.latency_ms)}`,
-    result.total_tokens > 0 && `${result.total_tokens.toLocaleString('zh-CN')} Token`,
+    result.total_tokens > 0 && `${formatNumber(result.total_tokens)} Token`,
     result.cost_od != null && `实扣 ${fmtOD(result.cost_od)} OD币`,
   ].filter(Boolean) : [];
 
@@ -569,7 +562,7 @@ export default function KeyTestModal({
       <Flex vertical gap={12} className="key-test-body">
         <Segmented
           block
-          aria-label="Key 测试模式"
+          aria-label="API Key 测试模式"
           value={mode}
           disabled={running}
           options={modeOptions}
@@ -598,7 +591,7 @@ export default function KeyTestModal({
                 virtual={false}
                 loading={loading}
                 disabled={running || loading || !modeModels.length}
-                placeholder={loading ? '加载可用模型…' : '当前 Key 无该模式可用模型'}
+                placeholder={loading ? '加载可用模型…' : '当前 API Key 无该模式可用模型'}
                 value={activeModel?.model_id}
                 optionFilterProp="keywords"
                 onChange={v => { setSelectedModel(v); setResult(null); setImageResult(null); }}

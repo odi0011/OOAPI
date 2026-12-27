@@ -2,7 +2,9 @@ import {useEffect,useState} from 'react';
 import {App,Modal,Form,InputNumber,Segmented,Progress,Select,Skeleton,Flex,Alert} from 'antd';
 
 import {api} from './api';
-const fmt = v=>v==null?'—':v.toLocaleString('zh-CN',{maximumFractionDigits:8});
+import {fmtOD} from './shared';
+import {formatNumber} from './formatters.mjs';
+const fmt = v => formatNumber(v, { maximumFractionDigits: 8 });
 const required=[{required:true,message:'请填写'}];
 
 export function AccountBillingModal({account,open,onClose}) {
@@ -53,14 +55,14 @@ export function AccountBillingModal({account,open,onClose}) {
           </Form.Item>)}
         </Flex>
       </Form>
-      {mode==='balance'&&data.billing.mode==='balance'&&<p>每 1 上游额度折合 {fmt(data.billing.amount/data.billing.units)} OD 币</p>}
+      {mode==='balance'&&data.billing.mode==='balance'&&<p>每 1 上游额度折合 {fmtOD(data.billing.amount/data.billing.units)} OD币</p>}
       {mode==='subscription'&&data.periods.length>0?<Select aria-label="计费周期" style={{width:'100%'}} value={period} options={data.periods.map(x=>({value:x.start,label:x.start+' 至 '+x.end}))}
         onChange={v=>{choose(v);form.setFieldsValue(data.periods.find(x=>x.start===v))}}/>:<b>累计用量</b>}
       <div className="cost-summary">{[['调用',row.calls],['总 Token',row.tokens],['成功生图',row.images],['收入 · OD',row.income],['成本 · OD',cost],['毛利 · OD',profit]].map(([k,v])=>
         <div key={k}><small>{k}</small><strong style={{color:k.startsWith('毛利')&&v!=null?(v<0?'#c03a48':'#07825e'):undefined}}>{fmt(v)}</strong></div>)}</div>
-      {mode==='subscription'&&p&&<><b>{profit>=0?'已回本':'距回本还差 '+fmt(-profit)+' OD 币'}</b>
+      {mode==='subscription'&&p&&<><b>{profit>=0?'已回本':'距回本还差 '+fmtOD(-profit)+' OD币'}</b>
         <Progress percent={cost?Math.min(100,Math.floor(100*row.income/cost)):100} size="small"/></>}
-      {mode==='balance'&&row.missing>0&&<Alert type="info" message={'已核成本 '+fmt(row.verified)+' OD · 已核毛利 '+fmt(row.verified_profit)+' OD · '+row.missing+' 条待核实'}/>}
+      {mode==='balance'&&row.missing>0&&<Alert type="info" message={'已核成本 '+fmtOD(row.verified)+' OD币 · 已核毛利 '+fmtOD(row.verified_profit)+' OD币 · '+row.missing+' 条待核实'}/>}
     </>}
   </Modal>
 }

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef } from 'react';
+import { formatNumber } from './formatters.mjs';
 import { formatTokens } from './logAnalytics';
 
 const VERT_SRC = `
@@ -122,12 +123,14 @@ const MILESTONES = [
 function describeTokenMilestone(tokens) {
   const n = Math.max(0, Number(tokens) || 0);
   if (n <= 0) {
-    return { prefix: '发第一条请求，点亮你的', work: '词元里程碑', suffix: '' };
+    return { prefix: '发第一条请求，点亮你的', work: 'Token 里程碑', suffix: '' };
   }
   const hit = MILESTONES.find((m) => n >= m.min) || MILESTONES[MILESTONES.length - 1];
   if (hit.multi) {
     const ratio = n / hit.unit;
-    const label = ratio >= 10 ? Math.round(ratio).toLocaleString('zh-CN') : ratio.toFixed(1).replace(/\.0$/, '');
+    const label = ratio >= 10
+      ? formatNumber(Math.round(ratio))
+      : formatNumber(ratio, { maximumFractionDigits: 1 });
     if (hit.unitName) {
       return { prefix: `${hit.prefix} ${label} ${hit.unitName}`, work: hit.work, suffix: '' };
     }
@@ -312,7 +315,7 @@ export default function TokenMilestoneCard({ data = null }) {
     <section
       ref={cardRef}
       className="logs-widget token-shader-card"
-      aria-label="累计词元里程碑"
+      aria-label="累计 Token 里程碑"
       onPointerMove={handlePointerMove}
       onPointerLeave={handlePointerLeave}
     >
@@ -320,13 +323,13 @@ export default function TokenMilestoneCard({ data = null }) {
 
       <div className="token-shader-inner">
         <div className="token-shader-head">
-          <span className="token-shader-kicker">累计消耗词元</span>
+          <span className="token-shader-kicker">累计消耗 Token</span>
         </div>
 
         <div className="token-shader-body">
           <div className="token-shader-metric">
             <b>{formatTokens(totalTokens, true)}</b>
-            <small>tokens</small>
+            <small>Token</small>
           </div>
           <p className="token-shader-metaphor">
             <span>{metaphor.prefix}</span>

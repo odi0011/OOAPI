@@ -14,6 +14,7 @@ import { brandFor, brandImage, brands } from './modelIcons';
 import { Avatar } from 'antd';
 import { UserOutlined } from '@ant-design/icons';
 import { AppIcon, fmtOD } from './shared';
+import { formatNumber } from './formatters.mjs';
 
 const STRATEGY_OPTIONS = [
   { value: 'smart', label: '智能综合（健康分+延迟+权重）' },
@@ -215,7 +216,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
           </Form.Item>
           <Flex gap={12}>
             <Form.Item name="visibility" label="可见性" style={{ flex: 1 }}>
-              <Select options={[{ value: 'public', label: '公开（所有用户可建 Key）' }, { value: 'exclusive', label: '专属（仅指定用户/超管）' }]} />
+              <Select options={[{ value: 'public', label: '公开（所有用户可建 API Key）' }, { value: 'exclusive', label: '专属（仅指定用户/超管）' }]} />
             </Form.Item>
             <Form.Item name="strategy" label="调度策略" style={{ flex: 1 }}>
               <Select options={STRATEGY_OPTIONS} />
@@ -520,8 +521,8 @@ export function PricingSettings({ apps = [], icons = {} }) {
               </span>
             ),
           },
-          { title: '输入 (OD/1M)', dataIndex: 'input_per_m', width: 110 },
-          { title: '输出 (OD/1M)', dataIndex: 'output_per_m', width: 110 },
+          { title: '输入 (OD币/1M)', dataIndex: 'input_per_m', width: 110 },
+          { title: '输出 (OD币/1M)', dataIndex: 'output_per_m', width: 110 },
           { title:'缓存读 / 写',width:126,render:(_,r)=>r.cache_read_per_m+' / '+r.cache_write_per_m },
           { title:'价格来源',width:158,render:(_,r)=><Tag bordered={false} color={r.rate_band?'blue':undefined}>
             {r.rate_band?'DeepSeek · '+(r.rate_band==='peak'?'高峰':'低峰'):({manual:'手动',litellm:'LiteLLM',openrouter:'OpenRouter',fallback:'兜底'})[r.source]||r.source}
@@ -704,7 +705,7 @@ export function GatewayHealthPanel() {
             />
             <HealthMetric
               label="请求数"
-              value={Number(current.total || 0).toLocaleString('zh-CN')}
+              value={formatNumber(current.total || 0)}
               hint={current.failed ? `失败 ${current.failed}` : (current.total ? '全部成功' : '窗口内无调用')}
             />
             <HealthMetric
@@ -742,7 +743,7 @@ export function GatewayHealthPanel() {
             </Tag>
             {health?.accounts != null && (
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                监控账号 {health.accounts}
+                监控账户 {health.accounts}
               </Typography.Text>
             )}
           </Flex>
@@ -852,21 +853,21 @@ export function DataRetentionPanel() {
               label="DB 文件大小"
               value={formatDataSize(dbInfo?.size_bytes)}
               hint={dbInfo
-                ? `${Number(dbInfo.page_count || 0).toLocaleString('zh-CN')} 页 · 每页 ${formatDataSize(dbInfo.page_size)}`
+                ? `${formatNumber(dbInfo.page_count || 0)} 页 · 每页 ${formatDataSize(dbInfo.page_size)}`
                 : undefined}
             />
             <HealthMetric
               label="空闲页（freelist）"
               value={formatDataSize(dbInfo?.freelist_bytes)}
               hint={dbInfo
-                ? `${Number(dbInfo.freelist_count || 0).toLocaleString('zh-CN')} / ${Number(dbInfo.page_count || 0).toLocaleString('zh-CN')} 页`
+                ? `${formatNumber(dbInfo.freelist_count || 0)} / ${formatNumber(dbInfo.page_count || 0)} 页`
                 : undefined}
             />
             <HealthMetric
               label="最近清理"
               value={lastCleanup?.at || '尚未运行'}
               hint={lastCleanup
-                ? `本次删除 ${Number(lastCleanup.total || 0).toLocaleString('zh-CN')} 行`
+                ? `本次删除 ${formatNumber(lastCleanup.total || 0)} 行`
                 : '每 6 小时随调度器检查'}
             />
           </Flex>
@@ -911,7 +912,7 @@ export function DataRetentionPanel() {
                       {name}
                     </span>
                     <span role="cell" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
-                      {info?.exists ? Number(info.rows || 0).toLocaleString('zh-CN') : '—'}
+                      {info?.exists ? formatNumber(info.rows || 0) : '—'}
                     </span>
                     <span role="cell" style={{ textAlign: 'right' }}>
                       <Tag

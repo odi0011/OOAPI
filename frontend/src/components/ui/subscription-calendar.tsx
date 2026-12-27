@@ -16,6 +16,7 @@ import {
   type Transition,
 } from "motion/react";
 import { cn } from "@/lib/utils";
+import { formatMonthDay } from "../../formatters.mjs";
 
 export type Subscription = {
   id?: string;
@@ -617,7 +618,7 @@ export function SubscriptionCalendar({
                                     {onCancel && (
                                       <span className="mt-0.5 block truncate text-[12px] tabular-nums text-black/45 dark:text-white/45">
                                         {state === "cancelled"
-                                          ? "Cancelled, won't renew"
+                                          ? "已取消，不再续费"
                                           : renewal.price}
                                       </span>
                                     )}
@@ -633,7 +634,7 @@ export function SubscriptionCalendar({
                                           }}
                                           className="relative h-7 shrink-0 rounded-full bg-black/[0.05] px-3 text-[12px] font-semibold text-black/60 outline-none transition-[background-color,color,scale] duration-150 ease-out before:absolute before:-inset-x-1 before:-inset-y-1.5 hover:bg-[#ff3b30]/10 hover:text-[#e5281e] focus-visible:ring-2 focus-visible:ring-black/20 active:scale-[0.97] dark:bg-white/[0.07] dark:text-white/65 dark:hover:bg-[#ff453a]/15 dark:hover:text-[#ff6961] dark:focus-visible:ring-white/25"
                                         >
-                                          Cancel
+                                          取消
                                         </button>
                                       )
                                     : renewal.price && (
@@ -655,7 +656,7 @@ export function SubscriptionCalendar({
                                 >
                                   <span className="min-w-0 flex-1">
                                     <span className="block truncate text-[13px] font-semibold tracking-[-0.01em]">
-                                      Cancel plan?
+                                      取消订阅？
                                     </span>
                                     <span
                                       aria-live="polite"
@@ -667,8 +668,8 @@ export function SubscriptionCalendar({
                                       )}
                                     >
                                       {failed === rowKey
-                                        ? "Couldn't cancel"
-                                        : `Ends ${expanded.toLocaleDateString("zh-CN", { month: "short", day: "numeric" })}`}
+                                        ? "取消失败"
+                                        : `到期 ${formatMonthDay(expanded)}`}
                                     </span>
                                   </span>
                                   <button
@@ -681,7 +682,7 @@ export function SubscriptionCalendar({
                                     }}
                                     className="h-7 shrink-0 rounded-full px-2.5 text-[12px] font-semibold text-black/55 outline-none transition-[background-color,color,opacity,scale] duration-150 ease-out hover:bg-black/[0.06] hover:text-black focus-visible:ring-2 focus-visible:ring-black/20 active:scale-[0.97] disabled:opacity-40 dark:text-white/60 dark:hover:bg-white/[0.08] dark:hover:text-white dark:focus-visible:ring-white/25"
                                   >
-                                    Keep
+                                    保留
                                   </button>
                                   <button
                                     type="button"
@@ -699,7 +700,7 @@ export function SubscriptionCalendar({
                                         state === "cancelling" && "opacity-0",
                                       )}
                                     >
-                                      Cancel
+                                      取消
                                     </span>
                                     <motion.svg
                                       aria-hidden

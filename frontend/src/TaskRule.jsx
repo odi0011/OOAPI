@@ -93,11 +93,11 @@ export default function TaskRule({ kind, account, app, settings, catalog, disabl
     </Form.Item>
     {kind === 'checkin' ? <Toggle name={[...path, 'skip_checked']} disabled={inactive} label="当日已签则跳过" /> : <>
       <Form.Item label="定时与批量测试方式" name={[...path, 'test_type']}>
-        <Select disabled={disabled} options={[{ value: 'status', label: '账号状态查询' }, { value: 'model', label: '模型连接测试' }]} />
+        <Select disabled={disabled} options={[{ value: 'status', label: '账户状态查询' }, { value: 'model', label: '模型连接测试' }]} />
       </Form.Item>
       {account && <>
         <Form.Item label="测试模型" name={[kind, 'model']}>
-          <Select disabled={disabled} showSearch optionFilterProp="keywords" allowClear placeholder="使用账号默认模型"
+          <Select disabled={disabled} showSearch optionFilterProp="keywords" allowClear placeholder="使用账户默认模型"
             options={[...(catalog?.models || []), ...(catalog?.hiddenModels || [])].filter(m => m.kind !== 'image' && !/(^|\/)gpt-image-/i.test(m.id) && (account.app !== 'openai' || m.id !== 'dot')).map((m) => ({
               value: m.id,
               keywords: `${m.name || ''} ${m.id}`,

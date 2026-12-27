@@ -1,6 +1,7 @@
 // Ported from Spectrum UI Number Ticker (Apache-2.0) / beUI (MIT).
 // Tailwind + Motion are replaced with CSS transitions + Web Animations API.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { formatNumber } from './formatters.mjs';
 
 const DIGIT_HEIGHT_EM = 1.1;
 const DIGITS = Array.from({ length: 10 }, (_, n) => n);
@@ -71,7 +72,12 @@ export function NumberTicker({
     const formatted = format
       ? format(value)
       : locale
-        ? value.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals })
+        ? formatNumber(value, {
+          locale: typeof locale === 'string' ? locale : undefined,
+          minimumFractionDigits: decimals,
+          maximumFractionDigits: decimals,
+          fallback: '0',
+        })
         : decimals
           ? value.toFixed(decimals)
           : rounded.toString();

@@ -43,7 +43,7 @@ const OAUTH_ERROR_TEXT = {
   state_expired: '授权会话已过期，请重新点击登录',
   exchange_failed: '第三方授权验证失败，请检查配置或稍后重试',
   registration_closed: '管理员已关闭新用户注册',
-  account_disabled: '该账号已被停用，请联系管理员',
+  account_disabled: '该账户已被停用，请联系管理员',
   invalid_callback: '授权回调参数不完整',
   oauth_failed: '第三方登录失败，请重试',
 };
@@ -207,13 +207,13 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
         <div className="auth-card">
           <div className="auth-head">
             <AuthLogoParticles size={isRegister ? 56 : 64} triggerKey={mode} />
-            <h2>{isRegister ? '创建 ODAI 账号' : '登录 ODAI'}</h2>
+            <h2>{isRegister ? '创建 ODAI 账户' : '登录 ODAI'}</h2>
             <p>
               {isRegister
                 ? '填写以下信息开始使用'
                 : isEmailLogin
                   ? '输入已绑定邮箱并验证登录'
-                  : '欢迎回来，请登录您的账号'}
+                  : '欢迎回来，请登录您的账户'}
             </p>
           </div>
 
@@ -222,7 +222,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
               type="info"
               showIcon
               className="auth-alert"
-              message="当前暂无用户，首个注册账号将成为超级管理员"
+              message="当前暂无用户，首个注册账户将成为超级管理员"
             />
           )}
 
@@ -311,7 +311,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
                         disabled={busy}
                         onClick={() => switchLoginMethod('password')}
                       >
-                        改用账号密码登录
+                        改用账户密码登录
                       </button>
                     </span>
                   )}
@@ -501,7 +501,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
 
         {hasUsers && canRegister && (
           <div className="auth-tray">
-            <span>{isRegister ? '已有账号？' : '还没有账号？'}</span>
+            <span>{isRegister ? '已有账户？' : '还没有账户？'}</span>
             <button
               type="button"
               className="auth-switch-link"

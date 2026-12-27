@@ -12,6 +12,7 @@ import {
 import { MenuOutlined, PlusOutlined, UnorderedListOutlined, UserOutlined } from '@ant-design/icons';
 import { api, consumeSSE, setUnauthorizedHandler } from './api';
 import { AppIcon, DEFAULT_PROMPT } from './shared';
+import { formatNumber } from './formatters.mjs';
 import { useWalletLive } from './wallet';
 import NumberTicker from './NumberTicker';
 import { AccountCard, AccountSkeleton, Tools } from './Dashboard';
@@ -197,7 +198,7 @@ const pages = [
   { key: 'accounts', icon: navIcons.accounts, label: '可用账户' },
   { key: 'hosting', icon: navIcons['admin-groups'], label: '我的托管' },
   { key: 'profile', icon: navIcons.profile, label: '个人中心' },
-  { key: 'keys', icon: navIcons.keys, label: 'KEY 管理' },
+  { key: 'keys', icon: navIcons.keys, label: 'API Key 管理' },
   { key: 'logs', icon: navIcons.logs, label: '日志记录' },
   { key: 'community', icon: navIcons.community, label: '社区中心' },
   { key: 'redeem', icon: navIcons.redeem, label: '兑换' },
@@ -400,7 +401,7 @@ function useDashboard(enabled, active, scope) {
     if (reason?.sessionExpired) return;
     if (overview.status === 'fulfilled') setData(overview.value);
     if (history.status === 'fulfilled') setStatus(history.value);
-    setError(reason?.name === 'AbortError' ? '请求超时' : reason?.message || '');
+    setError(reason?.name === 'AbortError' ? '请求超时，请稍后重试' : reason?.message || '');
   }, [enabled,scope]);
 
   useEffect(() => {
@@ -572,7 +573,7 @@ export default function ODAIApp({ initialAuth } = {}) {
   });
   const defaultOrder = '综合推荐:desc';
   const [order, setOrder] = useState(defaultOrder);
-  const fields = ['可用率','缓存命中率','今日调用','今日词元','今日缓存', '点数', '额度剩余', '积分', '余额', '余额（额度）'];
+  const fields = ['可用率','缓存命中率','今日调用','今日 Token','今日缓存', '额度剩余', '积分', '余额', '余额（额度）'];
   const sortItems = [{key:defaultOrder,label:'综合推荐'},...fields
     .filter(field => field !== '余额（额度）' || rows.some(r => r.amount[0] === field) || order.startsWith(field))
     .flatMap(field => ['desc', 'asc'].map(dir => ({
@@ -582,7 +583,7 @@ export default function ODAIApp({ initialAuth } = {}) {
   const peak = rows.reduce((max,r)=>Math.max(max,r.calls),0);
   const metric = row => {
     if (field==='综合推荐') return overall(row,peak);
-    const prop = {可用率:'rate',缓存命中率:'hit',今日调用:'calls',今日词元:'tokens',今日缓存:'cached'}[field];
+    const prop = {可用率:'rate',缓存命中率:'hit',今日调用:'calls','今日 Token':'tokens',今日缓存:'cached'}[field];
     return prop ? row[prop] : row.amount[0] === field ? row.amount[1] : null;
   };
   const filtered = rows.filter(row => matches(row, fine));
@@ -851,7 +852,7 @@ export default function ODAIApp({ initialAuth } = {}) {
   </nav>;
   const isStartPage = Boolean(user && activePage === 'start');
   const balance = Number(user?.balance_od || 0);
-  const headerBalance = (value) => value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const headerBalance = (value) => formatNumber(value, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
   const wallet = <div className="sidebar-wallet"><Button type="text" className="wallet-link" onClick={() => navigate('redeem')}
                 onMouseEnter={() => preloadPage('redeem')} onFocus={() => preloadPage('redeem')}>

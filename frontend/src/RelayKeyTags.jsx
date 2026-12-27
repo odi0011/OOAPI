@@ -44,7 +44,7 @@ function groupMeta(item, fallbackIcon) {
   return { icon: brandImage(brand), color: BRAND_COLORS[brand] || FALLBACK_COLORS[brand.length % FALLBACK_COLORS.length] };
 }
 
-export default function RelayKeyTags({ keys = [], selected = [], onChange, disabled = false, fallbackIcon, label = '绑定 Key' }) {
+export default function RelayKeyTags({ keys = [], selected = [], onChange, disabled = false, fallbackIcon, label = '绑定 API Key' }) {
   function toggle(id) {
     if (disabled) return;
     onChange?.(selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]);

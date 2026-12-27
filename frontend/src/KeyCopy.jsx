@@ -27,7 +27,7 @@ export function KeyCopy({ item, address }) {
   const { message } = App.useApp();
   const [busy, setBusy] = useState(false);
   const label = address ? '复制网关地址' : '复制 API Key';
-  if (item && !item.can_copy) return <Tooltip title="旧 Key 未保存原文，无法复制">
+  if (item && !item.can_copy) return <Tooltip title="旧 API Key 未保存原文，无法复制">
     <code className="legacy-prefix">{item.key_prefix}</code>
   </Tooltip>;
   async function copy() {

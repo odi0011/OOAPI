@@ -11,12 +11,13 @@ import { CheckinTag } from './Dashboard';
 import { QuotaRing } from './StatusBars';
 import { accountBalance } from './AccountFacts';
 import { fmtOD, runState } from './shared';
+import { formatCompactNumber, formatNumber } from './formatters.mjs';
 import { ModelRow, ModelIcon } from './Models';
 import { NativeModel } from './LogDetail';
 import { ProxyTag, regionColor } from './proxyTags';
 import './owner-cards.css';
 
-const compactNum = (n) => Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n || 0);
+const compactNum = (n) => formatCompactNumber(n || 0);
 
 const STATUS_COLORS = {
   已启用: 'success',
@@ -52,7 +53,7 @@ function Balance({ a, c, app }) {
   const hasImg = Number.isInteger(v.image_gen_remaining) && v.image_gen_remaining >= 0;
   return (
     <div className="oc-quota">
-      {(!hasWindows || label === '点数') && (
+      {(!hasWindows || label === '积分') && (
         <Tag bordered={false} color={value === '—' ? 'default' : 'cyan'}>
           {label} {value}
         </Tag>
@@ -493,10 +494,10 @@ export default function OwnerCards({
                 <Tooltip title={`今日调用 ${r.calls || 0} 次`}>
                   <span><Activity size={13} />{compactNum(r.calls)} 次</span>
                 </Tooltip>
-                <Tooltip title={`今日总词元 ${(r.tokens || 0).toLocaleString('zh-CN')}`}>
+                <Tooltip title={`今日总 Token ${formatNumber(r.tokens || 0)}`}>
                   <span><Layers size={13} />{compactNum(r.tokens)}</span>
                 </Tooltip>
-                <Tooltip title={`今日缓存读取 ${(r.cached || 0).toLocaleString('zh-CN')}`}>
+                <Tooltip title={`今日缓存读取 ${formatNumber(r.cached || 0)}`}>
                   <span><Database size={13} />{compactNum(r.cached)}</span>
                 </Tooltip>
                 <Tooltip title={`缓存命中率 ${rate == null ? '—' : `${rate.toFixed(1)}%`}`}>

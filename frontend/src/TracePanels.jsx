@@ -1,11 +1,12 @@
 import React, {useState} from 'react';
 import LoadingIcon from './LoadingIcon';
 import { clientIcon, clients as clientCatalogMap } from './clientIcons';
+import { formatNumber } from './formatters.mjs';
 import './trace-panels.css';
 
 const list = x => Array.isArray(x) ? x : x == null ? [] : [x];
 const str = x => typeof x === 'string' || typeof x === 'number' ? String(x) : '';
-const num = x => x == null ? '—' : Number(x).toLocaleString('en-US',{maximumFractionDigits:10});
+const num = x => x == null ? '—' : formatNumber(x, { maximumFractionDigits: 10 });
 function Raw({data,label='原始 JSON'}) {
   const [open,set] = useState(false);
   if(data == null) return null;
@@ -16,7 +17,7 @@ function Raw({data,label='原始 JSON'}) {
 
 export function Billing({r}) {
   const s=r.price_snapshot, m=s?.meter, rates=s?.cost;
-  if(s?.sharing)return <div>托管收益 {num(s.sharing.income)} OD 币 · 平台毛利 {num(s.sharing.fee)} OD 币（手续费 {s.sharing.rate}%）</div>;
+  if(s?.sharing)return <div>托管收益 {num(s.sharing.income)} OD币 · 平台毛利 {num(s.sharing.fee)} OD币（手续费 {s.sharing.rate}%）</div>;
   if(s?.version===2) {
     const a=s.sale, n=Math.max(0,r.prompt_tokens), cr=Math.min(n,r.cache_read_tokens||0);
     const cw=a?.cache_write_per_m?Math.min(n-cr,r.cache_write_tokens||0):0;
@@ -60,7 +61,7 @@ export function Billing({r}) {
     <div className="od-math">
       {m?.basis==='receipt' ? <><b>消费流水 · 已匹配</b><p>{num(m.receipt.raw)} {m.receipt.unit} ÷ {num(m.receipt.divisor)} = {num(r.upstream_cost_od)} OD币</p><p>原估算 {num(m.estimated_od)} · 差额 {num(r.upstream_cost_od-m.estimated_od)} OD币</p></>
        : m?.basis==='calibrated' ? <><b>同账户、模型及时段 · {m.samples} 笔积分样本</b><p>{num(m.token_estimate_od)} × {num(m.factor)} = {num(r.upstream_cost_od)} OD币</p></>
-       : m?.basis==='credits' ? <><b>积分折算</b><p>{num(m.credits)} 积分 × {num(m.unit_credit_cost_od)} OD币 / 积分 = {num(r.upstream_cost_od)} OD币</p></>
+       : m?.basis==='credits' ? <><b>积分折算</b><p>{num(m.credits)} 积分 × {num(m.unit_credit_cost_od)} OD币/积分 = {num(r.upstream_cost_od)} OD币</p></>
        : tokenMatch && terms.length ? <><b>{m?'按用量估算':'按历史单价复核'} · 每百万 Token</b>
         <p>（{terms.map(([label,n,k])=>label+' '+num(n)+' × '+num(k)).join(' + ')}）÷ 1,000,000 = {num(r.upstream_cost_od)} OD币</p></>
        : <p>{!rates && r.status_code>=400?'未生成计费明细':'缺少可核对的成本明细'}</p>}

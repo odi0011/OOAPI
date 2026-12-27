@@ -3,6 +3,7 @@ import { Badge, Button, Descriptions, Flex, Modal, Popover, Typography } from 'a
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { HOVER_TIMING, createHoverTimer } from './hoverIntent.js';
 import { fmtCredits, fmtDuration } from './shared';
+import { formatDateTime, formatNumber } from './formatters.mjs';
 import { Activity, Database, Image as ImageIcon, Layers } from 'lucide-react';
 import CacheRing from './CacheRing';
 import { formatTokens } from './logAnalytics';
@@ -68,7 +69,7 @@ function RunDetail({ run, name, app, catalog, icons }) {
     ['任务', taskLabel(run)],
     ['模型', run.model ? <ModelValue {...{ app, catalog, icons }} modelKey={run.model} /> : null],
     ['耗时', fmtDuration(run.duration_ms)],
-    ['Token', run.tokens?.toLocaleString()],
+    ['Token', run.tokens != null ? formatNumber(run.tokens) : null],
     ['积分', run.credits != null ? fmtCredits(run.credits) : null],
     ['提示词', run.description && run.description !== result ? run.description : null],
     ['恢复', run.recovery],
@@ -92,7 +93,7 @@ export function DailyUsage({ usage = {}, showDetails = true }) {
   const ratio = input ? Math.min(100, 100 * read / input) : null;
   const hit = ratio == null ? '—' : ratio.toFixed(1)+'%';
   const tone = ratio == null ? undefined : ratio < 30 ? 'bad' : ratio < 80 ? 'warn' : 'good';
-  const detail = `今日调用 ${formatTokens(calls)} 次 · 总词元 ${formatTokens(input+output)} · 输入 ${formatTokens(input)} · 输出 ${formatTokens(output)} · 缓存读取 ${formatTokens(read)} · 写入 ${formatTokens(write)} · 命中率 ${hit}`;
+  const detail = `今日调用 ${formatTokens(calls)} 次 · 总 Token ${formatTokens(input+output)} · 输入 ${formatTokens(input)} · 输出 ${formatTokens(output)} · 缓存读取 ${formatTokens(read)} · 写入 ${formatTokens(write)} · 命中率 ${hit}`;
   const metrics = (
     <span role={showDetails ? undefined : 'group'} tabIndex={showDetails ? 0 : undefined} aria-label={detail} className="daily-usage">
       <span><Activity size={13} aria-hidden="true"/>{formatTokens(calls,true)}次</span>
@@ -112,7 +113,7 @@ export function QuotaRing({ period }) {
     : seconds % 3600 === 0 ? seconds / 3600 + 'h'
     : seconds % 60 === 0 ? seconds / 60 + 'm' : seconds + 's';
   const color = periodColors[label] || '#537195';
-  const reset = reset_at ? '，重置于 ' + new Date(reset_at * 1000).toLocaleString('zh-CN') : '';
+  const reset = reset_at ? '，重置于 ' + formatDateTime(reset_at) : '';
   const title = label + ' 剩余 ' + Number(remaining.toFixed(2)) + '%' + reset;
   return <Tooltip title={title} trigger={['hover', 'focus', 'click']}>
     <span className="quota-period" tabIndex={0} aria-label={title}>
@@ -206,7 +207,7 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
   let imageResetText = '';
   if (typeof imageResetAt === 'string' && imageResetAt) {
     const resetTime = Date.parse(imageResetAt);
-    if (Number.isFinite(resetTime)) imageResetText = new Date(resetTime).toLocaleString('zh-CN');
+    if (Number.isFinite(resetTime)) imageResetText = formatDateTime(resetTime);
   }
   const imageQuotaTitle = hasImageQuota
     ? `生图剩余 ${imageRemaining} 次${imageResetText ? ` · 重置于 ${imageResetText}` : ''}`

@@ -1,3 +1,5 @@
+import { formatDuration, formatNumber } from './formatters.mjs';
+
 function trimZero(value) {
   return value.replace(/\.0+$/, '').replace(/(\.\d*?)0+$/, '$1');
 }
@@ -9,13 +11,13 @@ export function formatTokens(value, compact = false) {
     if (n >= 1e6) return `${trimZero((n / 1e6).toFixed(2))}M`;
     if (n >= 1e3) return `${trimZero((n / 1e3).toFixed(1))}K`;
   }
-  return n.toLocaleString('zh-CN');
+  return formatNumber(n, { fallback: '0' });
 }
 
 export function formatLatency(ms) {
   const n = Number(ms) || 0;
   if (!n) return '—';
-  return n < 1000 ? `${Math.round(n)} ms` : `${(n / 1000).toFixed(n < 10000 ? 2 : 1)} s`;
+  return formatDuration(n, { precision: n < 10000 ? 2 : 1 });
 }
 
 function tokenTotal(row) {

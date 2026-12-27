@@ -4,7 +4,7 @@ import { api } from './api';
 import { GroupIcon } from './GroupIcon';
 import LoadingIcon from './LoadingIcon';
 import { ModelIcon } from './Models';
-import { fmtOD, fmtFactor, factorClass } from './shared';
+import { fmtOD, fmtFactor, factorClass, fmtDuration } from './shared';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
 import { Billing, Client, Conversation } from './TracePanels';
@@ -39,17 +39,17 @@ export default function LogDetail({row:r, clientIcons = {}, onClose}) {
   const fields = [
     ['用户',<><LoadingIcon className="trace-user" size={22} src={r.avatar} fallback={r.username}/>{r.username}</>],
     ['分组',<>{!!r.group_apps?.length && <GroupIcon apps={r.group_apps} size={23}/>}{r.group_name || '—'}</>],
-    ['上游账户',<><LoadingIcon size={20} src={r.native_icon} fallback={r.native_label || r.native_app}/>{r.account_name || r.native_label || '—'}</>],['KEY',[r.key_name,r.key_prefix].filter(Boolean).join(' · ') || '历史未留存'],
+    ['上游账户',<><LoadingIcon size={20} src={r.native_icon} fallback={r.native_label || r.native_app}/>{r.account_name || r.native_label || '—'}</>],['API Key',[r.key_name,r.key_prefix].filter(Boolean).join(' · ') || '历史未留存'],
     ['模型',<><ModelIcon app={{id:r.native_app,icon:r.native_icon}} model={{id:r.model || ''}} icons={r.model_icons}/>{r.model}{r.native_model&&r.native_model!==r.model&&<div><NativeModel row={r}/></div>}</>],
     ...(r.error ? [['失败原因',r.status_hint || r.error]] : []),
-    ['账户拥有者',r.owner?.username?<><LoadingIcon size={22} src={r.owner.avatar} fallback={r.owner.username}/>{r.owner.username}</>:'—'],
+    ['账户所有者',r.owner?.username?<><LoadingIcon size={22} src={r.owner.avatar} fallback={r.owner.username}/>{r.owner.username}</>:'—'],
   ];
   const tabs = [
     ['meta','调用信息',<div className="trace-grid">{[
       ...(r.backfilled ? [['身份信息','按迁移时可查信息补录']] : []),
       ['时间',r.created_at],['端点',r.endpoint],['协议',r.protocol],['推理强度',r.effective_effort ? r.reasoning_effort+' → '+(r.effective_effort==='default'?'上游默认':r.effective_effort) : r.reasoning_effort],
       ...(r.protocol==='openai_images' ? [['出图数量',r.status_code===200?'1 张':'0 张']] : [['输入 / 输出',r.prompt_tokens+' / '+r.completion_tokens],['缓存读 / 写',(r.legacy_cache_unverified?'未知（旧记录为 0）':r.cache_read_tokens)+' / '+r.cache_write_tokens]]),
-      ['总耗时',r.latency_ms == null?'—': r.latency_ms>=1000?(r.latency_ms/1000).toFixed(2)+' 秒':r.latency_ms+' ms'],['扣费',fmtOD(r.cost_od)+' OD币'],['IP',r.client_ip]
+      ['总耗时',fmtDuration(r.latency_ms)],['扣费',fmtOD(r.cost_od)+' OD币'],['IP',r.client_ip]
     ].map(([k,v])=><div key={k}><small>{k}</small><div>{v || '—'}</div></div>)}</div>],
     ...(r.price_snapshot?.route?.steps ? [['route','调度过程',<ol>{r.price_snapshot.route.steps.map((step,i)=>
       <li key={i} style={{paddingBlock:6}}>账户 #{step.account} · {step.reason} {step.app || step.model || ''}</li>)}</ol>]] : []),

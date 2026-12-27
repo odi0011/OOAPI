@@ -2,18 +2,19 @@ import React from 'react';
 import { Descriptions, Flex, Typography } from 'antd';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { factorClass, fmtFactor } from './shared';
+import { formatNumber } from './formatters.mjs';
 import { ProxyTag } from './proxyTags';
 
 const { Text } = Typography;
-const amount = (value, precision = 6) => value == null ? '—' : Number(value).toLocaleString('zh-CN', { maximumFractionDigits: precision });
+const amount = (value, precision = 6) => formatNumber(value, { maximumFractionDigits: precision });
 const numeric = (value) => typeof value === 'number' && Number.isFinite(value);
 
 export function accountBalance(account, relay, snapshot, format = amount) {
   if (account.app === 'openai') {
     if (account.profile?.official_auth_mode !== 'chatgpt_oauth') return ['API 余额', '—'];
     const v = snapshot?.values || {};
-    if (v.unlimited) return ['点数', '不限'];
-    if (numeric(v.credit_balance)) return ['点数', format(v.credit_balance)];
+    if (v.unlimited) return ['积分', '不限'];
+    if (numeric(v.credit_balance)) return ['积分', format(v.credit_balance)];
     if (numeric(v.remaining_percent)) {
       const label = ({ 86400: '日剩余', 604800: '周剩余', 2592000: '30天剩余' })[v.window_seconds] || '额度剩余';
       return [format === Number ? '额度剩余' : label, format === Number ? v.remaining_percent : format(v.remaining_percent, 1) + '%'];
@@ -73,12 +74,12 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
   const credential = account.app === 'openai'
     ? (profile.official_auth_mode === 'chatgpt_oauth'
       ? (profile.has_refresh_token === false ? 'ChatGPT 订阅（仅 AT，已加密）' : 'ChatGPT 订阅（已加密）')
-      : '项目密钥（不显示）')
+      : '项目 API Key（不显示）')
     : (account.credential_hint || '—');
-  const credentialValue = multiKey ? '多key调度' : credential;
+  const credentialValue = multiKey ? '多 API Key 调度' : credential;
   const [balanceLabel, balanceValue] = accountBalance(account, relay, catalog?.balance);
   const keyValue = !account.key_bound
-    ? <Text type="danger">未绑定 Key</Text>
+    ? <Text type="danger">未绑定 API Key</Text>
     : <FactorList values={keyFactors} ellipsis={!detailed} />;
   const identity = <Text className="account-id" ellipsis={detailed ? false : { tooltip: String(id) }} copyable={{ text: String(id) }}>{String(id)}</Text>;
   const credentialNode = relay && !multiKey && credential.startsWith('尾号 ')
@@ -87,11 +88,11 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
 
   if (detailed) {
     const entries = [
-      ['账号', identity],
+      ['账户', identity],
       ['凭据', credentialNode],
       ...(account.app === 'openai' && profile.plan_type ? [['订阅套餐', String(profile.plan_type).toLowerCase()]] : []),
       ...(account.app === 'openai' && profile.official_auth_mode === 'chatgpt_oauth' ? [['Dot 模型', profile.dots_enabled ? '已启用（dot）' : '未启用']] : []),
-      relay ? ['Key 倍率', keyValue] : ['到期时间', profile.expires_at || '—'],
+      relay ? ['API Key 倍率', keyValue] : ['到期时间', profile.expires_at || '—'],
       [balanceLabel, <Flex wrap gap={6}>{balanceValue}{catalog?.balanceWarning && <Text type="warning">{catalog.balanceWarning}</Text>}</Flex>],
       ...(relay ? [['站点', profile.site || profile.base_url || '—']] : []),
       ['网络', account.proxy ? <ProxyTag proxy={account.proxy} /> : (account.proxy_route || '直连')],
@@ -109,7 +110,7 @@ export default function AccountFacts({ account, app, catalog, detailed = false }
         : <Text ellipsis={{ tooltip: credentialValue }}>{credentialValue}</Text>,
     },
     relay
-      ? { label: 'Key 倍率', node: keyValue }
+      ? { label: 'API Key 倍率', node: keyValue }
       : { label: '到期时间', node: <Tooltip title={profile.expires_at || '—'}><Text ellipsis>{profile.expires_at || '—'}</Text></Tooltip> },
     { label: balanceLabel, node: <Tooltip title={catalog?.balanceWarning || balanceValue}><Text ellipsis>{balanceValue}</Text></Tooltip> },
   ];

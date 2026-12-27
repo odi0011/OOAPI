@@ -2,36 +2,39 @@ import LoadingIcon from './LoadingIcon';
 import React from 'react';
 import { Badge, Flex, Tag, Typography } from 'antd';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
+import {
+  formatAmount,
+  formatClock,
+  formatCredits,
+  formatDateTime,
+  formatDuration,
+  formatFactor,
+} from './formatters.mjs';
 
 export const DEFAULT_PROMPT = 'ciallo~';
 
 export function fmtOD(value) {
-  return Number(value ?? 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 8 });
+  return formatAmount(value == null ? 0 : value, { minimumFractionDigits: 2, maximumFractionDigits: 8 });
 }
 
 export function fmtTime(value) {
-  return value?.slice(0, 16) || '—';
+  return formatDateTime(value, { seconds: false });
 }
 
 export function fmtClock(epoch) {
-  return new Date(epoch * 1000).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+  return formatClock(epoch);
 }
 
 export function fmtDuration(ms) {
-  if (ms == null) return '—';
-  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
+  return formatDuration(ms);
 }
 
 export function fmtCredits(value) {
-  const number = Number(value);
-  if (value == null || !Number.isFinite(number)) return null;
-  return Number(number.toPrecision(4)).toLocaleString('zh-CN', { maximumFractionDigits: 6 });
+  return formatCredits(value);
 }
 
 export function fmtFactor(value) {
-  const number = Number(value);
-  if (value == null || !Number.isFinite(number)) return '—';
-  return `${number}×`;
+  return formatFactor(value);
 }
 
 export function factorClass(value) {

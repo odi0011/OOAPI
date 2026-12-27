@@ -10,6 +10,7 @@ import {
   type Transition,
 } from "motion/react";
 import { cn } from "@/lib/utils";
+import { formatDate, formatNumber } from "../../formatters.mjs";
 
 export type ContributionLevel = 0 | 1 | 2 | 3 | 4;
 
@@ -28,7 +29,7 @@ export type RepoContribution = {
 
 const DEFAULT_ACCENT = "#39d353";
 const DEFAULT_CELL_SIZE = 11;
-const DEFAULT_LABEL = "Top contributions in:";
+const DEFAULT_LABEL = "Token 排行";
 const DEFAULT_MONTHS = 12;
 const WEEKS_PER_MONTH = 365.25 / 12 / 7;
 const STACK_LIMIT = 3;
@@ -90,15 +91,8 @@ type LevelStyle = { backgroundColor: string; opacity: number };
 
 type HoveredDay = { day: Contribution; x: number; y: number };
 
-const DATE_FORMAT = new Intl.DateTimeFormat("zh-CN", {
-  month: "short",
-  day: "numeric",
-  year: "numeric",
-});
-
 function describeDay({ count, date }: Contribution) {
-  const noun = "词元";
-  return `${count.toLocaleString()} ${noun} · ${DATE_FORMAT.format(new Date(`${date}T00:00:00`))}`;
+  return `${formatNumber(count)} Token · ${formatDate(date)}`;
 }
 
 const CALENDAR_API = "https://github-contributions-api.jogruber.de/v4";
@@ -440,7 +434,7 @@ const RepoRow = ({
         {repo.name}
       </span>
       <span className="text-sm tabular-nums text-foreground/70">
-        {Number(repo.count).toLocaleString("zh-CN")}
+        {formatNumber(Number(repo.count))}
       </span>
     </>
   );
@@ -554,7 +548,7 @@ const GitHubActivity = ({
 
   const parsedYear = Number(contributions.at(-1)?.date.slice(0, 4));
   const displayYear = year ?? (Number.isFinite(parsedYear) ? parsedYear : null);
-  const heading = headingProp ?? `${total} contributions${displayYear ? ` in ${displayYear}` : ""}`;
+  const heading = headingProp ?? `${formatNumber(total)} Token${displayYear ? ` · ${displayYear} 年` : ""}`;
 
   const gap = gapFor(cellSize);
   const columns = Math.min(

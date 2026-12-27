@@ -7,21 +7,88 @@ const ERROR_MESSAGES = {
   network: '连接服务器失败，请检查网络后重试',
 };
 const ERROR_CODES = new Set(['timeout', 'offline', 'network', 'http']);
+// Mirrors app/api_errors.py STATUS_MESSAGES so the new additive envelope
+// (code/message) has a readable Chinese fallback even if message is absent.
+const ERROR_CODE_MESSAGES = {
+  invalid_request: '请求参数无效',
+  unauthorized: '请先登录',
+  payment_required: '需要完成支付或充值',
+  forbidden: '无权执行此操作',
+  not_found: '请求的资源不存在',
+  method_not_allowed: '请求方法不允许',
+  not_acceptable: '无法接受请求的响应格式',
+  timeout: '请求超时，请稍后重试',
+  conflict: '资源状态冲突，请刷新后重试',
+  gone: '请求的资源已不存在',
+  payload_too_large: '请求内容过大',
+  unsupported_media_type: '不支持的媒体类型',
+  validation_error: '请求参数无效',
+  rate_limited: '操作过于频繁，请稍后重试',
+  internal_error: '服务器内部错误，请稍后重试',
+  not_implemented: '功能尚未实现',
+  bad_gateway: '服务响应异常，请稍后重试',
+  service_unavailable: '服务暂不可用，请稍后重试',
+  gateway_timeout: '请求超时，请稍后重试',
+};
+
+function displayText(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : '';
+}
+
+const ENGLISH_MESSAGE_PATTERNS = [
+  [/^Field required$/i, () => '该字段必填'],
+  [/^Input should be a valid string$/i, () => '请输入有效的文本'],
+  [/^Input should be a valid integer(?:, unable to parse string as an integer)?$/i, () => '请输入有效的整数'],
+  [/^Input should be a valid number(?:, unable to parse string as a number)?$/i, () => '请输入有效的数字'],
+  [/^Input should be a valid boolean(?:, unable to parse string as a boolean)?$/i, () => '请输入有效的布尔值'],
+  [/^Input should be a valid (?:dictionary|object)(?: to extract fields from)?$/i, () => '请输入有效的对象'],
+  [/^Input should be a valid list$/i, () => '请输入有效的列表'],
+  [/^Input should be a valid email address$/i, () => '请输入有效的邮箱地址'],
+  [/^String should have at least (\d+) characters?$/i, (count) => `至少需要 ${count} 个字符`],
+  [/^String should have at most (\d+) characters?$/i, (count) => `最多 ${count} 个字符`],
+  [/^String should match pattern .+$/i, () => '格式不正确'],
+  [/^String is too short$/i, () => '内容过短'],
+  [/^String is too long$/i, () => '内容过长'],
+  [/^Invalid JSON$/i, () => 'JSON 格式无效'],
+  [/^JSON decode error$/i, () => 'JSON 格式无效'],
+  [/^Input should be greater than or equal to (-?\d+(?:\.\d+)?)$/i, (limit) => `不能小于 ${limit}`],
+  [/^Input should be greater than (-?\d+(?:\.\d+)?)$/i, (limit) => `需大于 ${limit}`],
+  [/^Input should be less than or equal to (-?\d+(?:\.\d+)?)$/i, (limit) => `不能大于 ${limit}`],
+  [/^Input should be less than (-?\d+(?:\.\d+)?)$/i, (limit) => `需小于 ${limit}`],
+  [/^Input should be one of .+$/i, () => '取值不在允许范围'],
+  [/^Invalid value$/i, () => '输入无效'],
+  [/^Not Found$/i, () => '请求的资源不存在'],
+];
+
+export function localizeErrorMessage(text) {
+  const value = displayText(text);
+  if (!value) return '';
+  for (const [pattern, translate] of ENGLISH_MESSAGE_PATTERNS) {
+    const match = pattern.exec(value);
+    if (match) return translate(match[1] || '');
+  }
+  return value;
+}
 
 export function setUnauthorizedHandler(handler) {
   onUnauthorized = handler;
 }
 
 export function errorMessage(body, status) {
+  // New additive envelope fields first: top-level message is directly displayable.
+  const message = localizeErrorMessage(body?.message);
+  if (message) return message;
   const detail = body?.detail;
   if (Array.isArray(detail)) {
-    const joined = detail.map((item) => item?.msg).filter(Boolean).join('；');
+    const joined = detail.map((item) => localizeErrorMessage(item?.msg)).filter(Boolean).join('；');
     if (joined) return joined;
   } else if (typeof detail === 'string') {
-    if (detail) return detail;
-  } else if (detail?.message) {
-    return detail.message;
+    if (detail.trim()) return localizeErrorMessage(detail);
+  } else if (localizeErrorMessage(detail?.message)) {
+    return localizeErrorMessage(detail.message);
   }
+  const codeMessage = ERROR_CODE_MESSAGES[body?.code];
+  if (codeMessage) return codeMessage;
   return `请求失败（${status}）`;
 }
 
@@ -117,6 +184,8 @@ async function request(path, options = {}, parseResponse) {
       const err = new Error(errorMessage(data, response.status));
       err.code = 'http';
       err.status = response.status;
+      err.errorCode = data?.code;
+      err.requestId = data?.request_id;
       err.field = data?.detail?.field;
       err.sessionExpired = response.status === 401 &&
         response.headers.get('X-ODAI-Session') === 'invalid' && path !== '/api/auth/me';

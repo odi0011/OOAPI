@@ -9,6 +9,7 @@ import {
   MessageOutlined, ReloadOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
 import { fmtCredits, AppIcon, factorClass, fmtDuration, fmtFactor } from './shared';
+import { formatNumber } from './formatters.mjs';
 import { api } from './api';
 import { ModelIcon } from './Models';
 
@@ -30,7 +31,7 @@ function ProbeResult({ running, test, compact, error, loading, path }) {
     failure ? ['error', CloseCircleFilled, error ? '模型加载失败' : compact ? '压缩未通过' : '对话失败'] :
       test ? ['success', CheckCircleFilled, compact ? '压缩验证通过' : '对话成功'] :
         ['idle', ClockCircleOutlined, loading ? '加载模型中…' : '等待测试'];
-  const metrics = [fmtDuration(test?.duration_ms), test?.tokens > 0 && `${test.tokens.toLocaleString()} Token`,
+  const metrics = [fmtDuration(test?.duration_ms), test?.tokens > 0 && `${formatNumber(test.tokens)} Token`,
     test?.credits != null && `${fmtCredits(test.credits)} 积分`].filter(Boolean);
   return <Flex className={`probe-result is-${state}`} vertical gap={8}>
     <Flex align="center" justify="space-between" gap={6} wrap role="status">
@@ -125,10 +126,10 @@ export default function ConnectionTest({ chatPool, imagePool, imageRule, account
       {<Segmented block aria-label="测试方式" value={mode} options={imageModels.length ? [...modes,{value:'image', label:'生图测试', icon:<PictureOutlined aria-hidden/>}] : modes} disabled={busy}
         onChange={(value) => { setMode(value); setImageResult(null); onReset(); }} />}
       {unsupported ? <Alert type="info" showIcon message={`${app.short} 的当前接口不提供 Responses 压缩`}
-        description="Compact 需要支持 Responses 的中转站。请在 Sub2API 或 New API 账户中选择 OpenAI 分组的 Key 测试。" /> : <>
+        description="Compact 需要支持 Responses 的中转站。请在 Sub2API 或 New API 账户中选择 OpenAI 分组的 API Key 测试。" /> : <>
         {relay && account.key_bound && <Flex align="center" justify="space-between" gap={8} wrap className="probe-field">
           <Text type="secondary">
-            已绑定 {keyCount} 个 Key · 同模型自动选择最低倍率，失败自动切换
+            已绑定 {keyCount} 个 API Key · 同模型自动选择最低倍率，失败自动切换
           </Text>
           {onManageKeys && <Button type="link" disabled={busy} onClick={onManageKeys}>管理绑定</Button>}
         </Flex>}

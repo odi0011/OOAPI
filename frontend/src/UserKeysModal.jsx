@@ -5,6 +5,7 @@ import {
 } from 'antd';
 import { DeleteOutlined, EditOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { fmtDuration, fmtOD } from './shared';
 import { dateTimeError, keyQuotaError, odLimitError, rpmLimitError } from './formValidation.mjs';
 
 const validationRule = (check) => ({
@@ -123,22 +124,22 @@ export default function UserKeysModal({ open, onClose }) {
     {
       key: 'openai',
       label: 'OpenAI 端',
-      code: `curl -X POST "${endpointBase}/chat/completions" \\\n  -H "Authorization: Bearer sk-od-你的密钥" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"你好"}]}'`,
+      code: `curl -X POST "${endpointBase}/chat/completions" \\\n  -H "Authorization: Bearer sk-od-你的API-Key" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"你好"}]}'`,
     },
     {
       key: 'claude',
       label: 'Claude 端',
-      code: `curl -X POST "${endpointBase}/messages" \\\n  -H "x-api-key: sk-od-你的密钥" \\\n  -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"claude-sonnet-4","max_tokens":1024,"messages":[{"role":"user","content":"你好"}]}'`,
+      code: `curl -X POST "${endpointBase}/messages" \\\n  -H "x-api-key: sk-od-你的API-Key" \\\n  -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"claude-sonnet-4","max_tokens":1024,"messages":[{"role":"user","content":"你好"}]}'`,
     },
     {
       key: 'gemini',
       label: 'Google Gemini 端',
-      code: `curl -X POST "${endpointBase}/models/gemini-2.5-pro:generateContent" \\\n  -H "x-goog-api-key: sk-od-你的密钥" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"你好"}]}]}'`,
+      code: `curl -X POST "${endpointBase}/models/gemini-2.5-pro:generateContent" \\\n  -H "x-goog-api-key: sk-od-你的API-Key" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"你好"}]}]}'`,
     },
     {
       key: 'plain',
       label: '普通通用端',
-      code: `curl -X POST "${endpointBase}/chat" \\\n  -H "Authorization: Bearer sk-od-你的密钥" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"gpt-4o","prompt":"你好"}'`,
+      code: `curl -X POST "${endpointBase}/chat" \\\n  -H "Authorization: Bearer sk-od-你的API-Key" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"gpt-4o","prompt":"你好"}'`,
     },
   ];
 
@@ -147,7 +148,7 @@ export default function UserKeysModal({ open, onClose }) {
       open={open}
       centered
       width={860}
-      title={<Space><KeyOutlined aria-hidden /><span>API 密钥与四端统一网关（1 OD币 = 1 USD）</span></Space>}
+      title={<Space><KeyOutlined aria-hidden /><span>API Key 与四端统一网关（1 OD币 = 1 USD）</span></Space>}
       footer={null}
       onCancel={onClose}
       destroyOnHidden
@@ -184,7 +185,7 @@ export default function UserKeysModal({ open, onClose }) {
                   pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
                   columns={[
                     {
-                      title: '名称 / 密钥',
+                      title: '名称 / API Key',
                       render: (_, k) => (
                         <Flex vertical gap={2}>
                           <Space size={6}>
@@ -198,7 +199,7 @@ export default function UserKeysModal({ open, onClose }) {
                     },
                     {
                       title: 'OD币用量 / 总额度',
-                      render: (_, k) => `${Number(k.used_od || 0).toFixed(4)} / ${k.quota_limit_od ?? '不限'}`,
+                      render: (_, k) => `${fmtOD(k.used_od)} / ${k.quota_limit_od == null ? '不限' : fmtOD(k.quota_limit_od)}`,
                     },
                     {
                       title: 'IP / 模型限制',
@@ -261,8 +262,8 @@ export default function UserKeysModal({ open, onClose }) {
                   { title: '协议', dataIndex: 'protocol', width: 90, render: (p) => <Tag bordered={false}>{p}</Tag> },
                   { title: '模型', dataIndex: 'model', ellipsis: true },
                   { title: 'Token (入/出)', width: 120, render: (_, r) => `${r.prompt_tokens} / ${r.completion_tokens}` },
-                  { title: '消耗 (OD币)', dataIndex: 'cost_od', width: 110, render: (v) => Number(v || 0).toFixed(6) },
-                  { title: '耗时', dataIndex: 'latency_ms', width: 80, render: (ms) => `${ms}ms` },
+                  { title: '消耗 (OD币)', dataIndex: 'cost_od', width: 110, render: (v) => fmtOD(v) },
+                  { title: '耗时', dataIndex: 'latency_ms', width: 80, render: (ms) => fmtDuration(ms) },
                   { title: '状态', dataIndex: 'status_code', width: 70, render: (c) => <Tag color={Number(c) === 200 ? 'green' : 'red'} bordered={false}>{c}</Tag> },
                 ]}
               />
@@ -281,7 +282,7 @@ export default function UserKeysModal({ open, onClose }) {
         destroyOnHidden
       >
         <Form form={form} layout="vertical" requiredMark={false}>
-          <Form.Item name="name" label="Key 名称" rules={[{ required: true, message: '请输入 Key 名称' }]}>
+          <Form.Item name="name" label="API Key 名称" rules={[{ required: true, message: '请输入 API Key 名称' }]}>
             <Input maxLength={64} placeholder="例如：Claude Code 专用 / 本地测试" />
           </Form.Item>
           {!editing?.id && (
@@ -320,7 +321,7 @@ export default function UserKeysModal({ open, onClose }) {
             <Input.TextArea rows={2} placeholder="例如：\ngpt-4o\nclaude-*" spellCheck={false} />
           </Form.Item>
           {editing?.id && (
-            <Form.Item name="enabled" label="启用此 Key" valuePropName="checked">
+            <Form.Item name="enabled" label="启用此 API Key" valuePropName="checked">
               <Switch />
             </Form.Item>
           )}

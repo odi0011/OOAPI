@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { App, Avatar, Button, Col, Form, Input, Row, Typography } from 'antd';
 import { LockOutlined, LogoutOutlined, SaveOutlined, UserOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { formatDateTime, formatRelativeTime } from './formatters.mjs';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import AvatarPicker from './AvatarPicker';
 
@@ -59,13 +60,7 @@ export function ProfilePage({
   const formatSessionTime = (value) => {
     if (value === undefined || value === null || value === '') return '—';
     const text = String(value);
-    if (/^\d+$/.test(text)) {
-      const date = new Date(Number(text) * 1000);
-      if (!Number.isNaN(date.getTime())) {
-        return date.toLocaleString('zh-CN', { hour12: false });
-      }
-    }
-    return text;
+    return formatDateTime(value, { fallback: text });
   };
 
   const handleRevokeSession = async (sessionId) => {
@@ -135,7 +130,7 @@ export function ProfilePage({
   };
 
   const u = user || {};
-  const createdDate = u.created_at ? String(u.created_at).slice(0, 10) : '—';
+  const createdDate = u.created_at ? formatDateTime(u.created_at).slice(0, 10) : '—';
   const previewAvatar = selectedAvatar || u.avatar || undefined;
 
   const profileDirty = Boolean(
@@ -241,7 +236,7 @@ export function ProfilePage({
 
         <section className="profile-surface profile-panel" aria-labelledby="profile-security-title">
           <div className="profile-panel-head">
-            <h3 id="profile-security-title" className="profile-panel-title">账号安全</h3>
+            <h3 id="profile-security-title" className="profile-panel-title">账户安全</h3>
             <span className="profile-panel-sub">修改登录密码</span>
           </div>
           <Form
@@ -364,7 +359,7 @@ export function ProfilePage({
                       <span style={{ fontSize: 12, color: '#8c98aa' }}>
                         IP：{session.ip_masked || '未知'}
                       </span>
-                      <span style={{ fontSize: 12, color: '#8c98aa' }}>
+                      <span style={{ fontSize: 12, color: '#8c98aa' }} title={formatRelativeTime(session.last_seen_at)}>
                         最近活跃：{formatSessionTime(session.last_seen_at)}
                       </span>
                       <span style={{ fontSize: 12, color: '#8c98aa' }}>

@@ -162,7 +162,7 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
               {profile.plan_type ? String(profile.plan_type).toLowerCase() : '订阅'}
             </Tag>
           )}
-          {(!windows.length || label === '点数') && (
+          {(!windows.length || label === '积分') && (
             <Tag bordered={false} color="cyan" title={catalog?.balanceWarning || `${label} ${value}`}>{label} {value}</Tag>
           )}
         </Flex>

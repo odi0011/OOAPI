@@ -39,7 +39,7 @@ export default function OpenAIOfficialFields({
   const sessionError = failed ? <Alert type="error" showIcon message={session.message || '授权失败，请重新发起'} /> : null;
 
   const gateWarning = !allowed && <Alert type="warning" showIcon message={browserSecure ? '当前入口未开放官方 OpenAI 凭据录入' : '请通过 HTTPS 管理入口添加或更换凭据'}
-    description={browserSecure ? '请通过已启用官方接入的受信 HTTPS 入口操作。' : '当前页面不接收 OpenAI 密钥或订阅令牌。'} />;
+    description={browserSecure ? '请通过已启用官方接入的受信 HTTPS 入口操作。' : '当前页面不接收 OpenAI API Key 或订阅 Token。'} />;
 
   const dotField = allowed && <>
     <Form.Item name="dots_enabled" valuePropName="checked" label="Dot 模型">
@@ -140,14 +140,14 @@ export default function OpenAIOfficialFields({
     </Form.Item>
     {allowed && proxyField}
     {allowed && editing && !rotating && <Flex align="center" gap={12}>
-      <Typography.Text type="secondary">保留现有密钥</Typography.Text>
-      <Button size="small" onClick={() => setRotating(true)}>更换密钥</Button>
+      <Typography.Text type="secondary">保留现有 API Key</Typography.Text>
+      <Button size="small" onClick={() => setRotating(true)}>更换 API Key</Button>
     </Flex>}
     {allowed && (!editing || rotating) && <Form.Item name="api_key" label="项目 API Key" preserve={false} validateFirst
       rules={[{ required: true, whitespace: true, message: '请输入新的项目 API Key' }, validateKey]}>
       <Input.Password autoComplete="new-password" visibilityToggle={false} spellCheck={false} placeholder="输入项目 API Key" />
     </Form.Item>}
     {allowed && rotating && <Button type="link" size="small" style={{ alignSelf: 'flex-start', padding: 0 }}
-      onClick={() => setRotating(false)}>取消更换，保留现有密钥</Button>}
+      onClick={() => setRotating(false)}>取消更换，保留现有 API Key</Button>}
   </Flex>;
 }

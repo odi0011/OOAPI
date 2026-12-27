@@ -26,6 +26,28 @@ test('errorMessage handles array details, strings, messages and fallback', () =>
   assert.equal(errorMessage(null, 502), '请求失败（502）');
 });
 
+test('errorMessage prefers the additive error envelope message/code', () => {
+  assert.equal(errorMessage({
+    detail: '旧 detail',
+    code: 'forbidden',
+    message: '无权执行此操作',
+    request_id: 'req_123',
+  }, 403), '无权执行此操作');
+  assert.equal(errorMessage({ detail: { message: '旧对象' }, message: '新消息' }, 400), '新消息');
+  assert.equal(errorMessage({ code: 'rate_limited' }, 429), '操作过于频繁，请稍后重试');
+  assert.equal(errorMessage({ code: 'not_found', detail: '' }, 404), '请求的资源不存在');
+  assert.equal(errorMessage({ code: 'unknown_code' }, 418), '请求失败（418）');
+});
+
+test('errorMessage localizes exposed English validation and not-found text', () => {
+  assert.equal(errorMessage({ detail: [{ msg: 'Field required' }] }, 422), '该字段必填');
+  assert.equal(errorMessage({ message: 'Input should be a valid integer' }, 422), '请输入有效的整数');
+  assert.equal(errorMessage({ detail: { message: "String should have at most 12 characters" } }, 422), '最多 12 个字符');
+  assert.equal(errorMessage({ detail: 'Invalid JSON' }, 422), 'JSON 格式无效');
+  assert.equal(errorMessage({ detail: 'Not Found' }, 404), '请求的资源不存在');
+  assert.equal(errorMessage({ detail: 'Input should be a valid string' }, 422), '请输入有效的文本');
+});
+
 test('classifyFetchError separates timeout, offline, http and network', () => {
   assert.equal(classifyFetchError(new TypeError('fetch failed'), { timedOut: true, online: true }), 'timeout');
   assert.equal(classifyFetchError(new TypeError('fetch failed'), { online: false }), 'offline');
@@ -130,6 +152,28 @@ test('http errors retain status, field, sessionExpired and unauthorized handler 
   } finally {
     setUnauthorizedHandler(null);
   }
+});
+
+test('http errors retain additive envelope code/message/request id metadata', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: false,
+    status: 403,
+    headers: { get: () => null },
+    json: async () => ({
+      detail: '旧文案',
+      code: 'forbidden',
+      message: '无权执行此操作',
+      request_id: 'req_abc123',
+    }),
+  }));
+  await assert.rejects(api('/api/keys'), (error) => {
+    assert.equal(error.code, 'http');
+    assert.equal(error.errorCode, 'forbidden');
+    assert.equal(error.message, '无权执行此操作');
+    assert.equal(error.requestId, 'req_abc123');
+    assert.equal(error.status, 403);
+    return true;
+  });
 });
 
 test('consumeSSE keeps connection error classification without a total timeout', async (t) => {

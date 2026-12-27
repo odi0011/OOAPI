@@ -2,9 +2,10 @@ import {GroupIcon,GroupFactor} from './GroupIcon'
 import { ArrowDownOutlined, ArrowUpOutlined } from '@ant-design/icons';
 import { Database } from 'lucide-react';
 import CacheRing from './CacheRing';
+import { formatDuration, formatNumber } from './formatters.mjs';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
-const number = n => Number(n || 0).toLocaleString('zh-CN');
-const duration = ms => !ms ? '—' : ms < 1000 ? ms + ' ms' : (Math.round(ms / 10) / 100).toFixed(2) + ' s';
+const number = n => formatNumber(n || 0);
+const duration = ms => !ms ? '—' : formatDuration(ms);
 export function Tokens({row:r}) {
   const read = r.cache_read_tokens || 0, write = r.cache_write_tokens || 0;
   const ratio = r.prompt_tokens && !r.legacy_cache_unverified ? Math.min(100, read * 100 / r.prompt_tokens) : null;

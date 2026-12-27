@@ -3460,7 +3460,7 @@ async def dynamic_gateway_catchall(request: Request, full_path: str) -> Response
     norm = "/" + full_path.strip("/")
     if request.method == "GET" and norm in SPA_ROUTES:
         return index()
-    raise HTTPException(status_code=404, detail="Not Found")
+    raise HTTPException(status_code=404, detail=api_errors.STATUS_MESSAGES[404])
 
 
 # Keep HTTP /docs, /redoc and /openapi.json disabled (safe default): the schema

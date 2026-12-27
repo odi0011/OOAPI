@@ -5,6 +5,7 @@ import { Button, Flex, Input, Popconfirm, Tag, Typography } from 'antd';
 import { HoverPreview, HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { EllipsisOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { formatDateTime } from './formatters.mjs';
 import { factorClass, fmtFactor } from './shared';
 import { modelIcon } from './modelIcons';
 
@@ -100,9 +101,7 @@ export function ModelIcon({ app, model, icons, size = 16 }) {
 
 export function ModelTag({ app, model, icons, hold, onResume }) {
   const label = model.name || model.id;
-  const time = hold && new Date(hold.until * 1000).toLocaleString('zh-CN', {
-    month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'
-  });
+  const time = hold && formatDateTime(hold.until, { seconds: false });
   const title = hold ? `${label} · ${hold.reason} · ${time} 恢复` : `${label} · ${model.id}`;
   const tag = <Tag className={`model-tag${hold ? ' is-cooling' : ''}`} title={title}>
     <ModelIcon app={model.iconApp || app} model={model} icons={icons} />

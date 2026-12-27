@@ -19,7 +19,8 @@ import HostingLimits from './HostingLimits';
 import AccountBatch from './AccountBatch';
 import LoadingIcon from './LoadingIcon';
 import { api } from './api';
-import { fmtOD } from './shared';
+import { fmtOD, fmtTime } from './shared';
+import { formatNumber } from './formatters.mjs';
 import ErrorBoundary from './ErrorBoundary';
 import { HOSTING_CARD_INCREMENT, growLimit, incrementalSlice } from './pagination.mjs';
 import { nonNegativeIntegerError, numberRangeError } from './formValidation.mjs';
@@ -134,7 +135,7 @@ function AccountHealthInfo({ row }) {
           )}
           {hasSelected && (
             <span className="oc-health-metric">
-              近24h被选中 <b>{rawSelected.toLocaleString('zh-CN')}</b> 次
+              近24h被选中 <b>{formatNumber(rawSelected)}</b> 次
             </span>
           )}
           {rate && (
@@ -153,7 +154,7 @@ function AccountHealthInfo({ row }) {
             {precheck.checked_at && (
               <Tooltip title={String(precheck.checked_at)}>
                 <span className="oc-health-time">
-                  {String(precheck.checked_at).slice(0, 16)}
+                  {fmtTime(precheck.checked_at)}
                 </span>
               </Tooltip>
             )}
@@ -334,7 +335,7 @@ export function Policy({ apps }) {
 const LEDGER_KIND_LABELS = { earn: '收益', refund: '冲正', fee: '手续费', adjust: '调整' };
 const LEDGER_STATE_LABELS = { pending: '待结算', available: '已入账', voided: '已作废' };
 const LEDGER_STATE_COLORS = { pending: 'warning', available: 'success', voided: 'default' };
-const shortTime = (value) => (value ? String(value).slice(0, 16) : '—');
+const shortTime = (value) => fmtTime(value);
 
 function EarningsStat({ label, value, tone }) {
   return (
@@ -642,8 +643,8 @@ export function Invite({ uid, go }) {
     <Modal open centered width={420} footer={null} onCancel={close}>
       <div style={{ background: 'radial-gradient(ellipse at top,#e0ebff,transparent 75%)', textAlign: 'center', padding: '32px 12px 12px' }}>
         <Avatar size={56} style={{ background: '#355ce6' }} icon={<CloudUploadOutlined aria-hidden />} />
-        <h2>让闲置额度变成 OD 币</h2>
-        <p>托管账户通过审核后，每收到 100 OD 币调用费，<br />你可获得 <b>{amount(100 - c.fee)} OD 币</b>，平台收取 {c.fee}%。</p>
+        <h2>让闲置额度变成 OD币</h2>
+        <p>托管账户通过审核后，每收到 100 OD币调用费，<br />你可获得 <b>{amount(100 - c.fee)} OD币</b>，平台收取 {c.fee}%。</p>
         <Button type="primary" onClick={() => { close(); go('hosting'); }}>查看我的托管</Button>
         <Button type="text" onClick={() => { close(); localStorage.setItem(key, '9999999999999'); }}>不再提醒</Button>
       </div>
@@ -694,7 +695,7 @@ const summaryNumber = (value) => {
   return Number.isFinite(n) ? n : 0;
 };
 
-const fmtSummaryNumber = (value) => summaryNumber(value).toLocaleString('zh-CN', {
+const fmtSummaryNumber = (value) => formatNumber(summaryNumber(value), {
   maximumFractionDigits: 2,
 });
 
@@ -782,7 +783,7 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
       <div className="oc-host-stats">
         <section className="oc-host-stat">
           <div className="oc-host-stat-head">
-            <span>账号池</span>
+            <span>账户池</span>
             <b>{totalAccounts}</b>
           </div>
           <div className="oc-host-state-tags">
@@ -815,7 +816,7 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
               <span>剩余 <b>{fmtSummaryNumber(tokens.remaining)}</b></span>
             </div>
           )}
-          {budgetUnavailable > 0 && <small>另有 {budgetUnavailable} 个账户无 OD 预算口径</small>}
+          {budgetUnavailable > 0 && <small>另有 {budgetUnavailable} 个账户无 OD币预算口径</small>}
         </section>
 
         <section className="oc-host-stat">
@@ -1565,7 +1566,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
             page={page}
             P={setPage}
             totalRows={d.totalRows}
-            emptyText={hasAdminFilter ? '没有符合筛选条件的账户' : '暂无托管账号'}
+            emptyText={hasAdminFilter ? '没有符合筛选条件的账户' : '暂无托管账户'}
           />
           </div>
         </>
@@ -1677,7 +1678,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               onReopen={reopen}
               who={who}
               stripRef={stripRef}
-              emptyText={hasCardFilter ? '没有符合筛选条件的托管账号' : '暂无托管账号，点击「添加账户」开始托管'}
+              emptyText={hasCardFilter ? '没有符合筛选条件的托管账户' : '暂无托管账户，点击「添加账户」开始托管'}
               open={(r) => {
                 if (r.draft) { setQueue([r]); return; }
                 const a = accounts.find((item) => item.id === r.aid);
@@ -1698,7 +1699,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               <div className="oc-decisions">
                 {d.decisions.map((r, i) => (
                   <span key={i} className="oc-decision-item">
-                    <span>{r.created_at?.slice(0, 16)}</span>
+                    <span>{fmtTime(r.created_at)}</span>
                     <b>{r.name}</b>
                     <span>{r.reason}</span>
                   </span>
@@ -1737,7 +1738,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               )}
               <div className="oc-toolbar-right">
                 <span className="oc-summary-pill">
-                  <span>{(d.count || 0).toLocaleString('zh-CN')} 条</span>
+                  <span>{formatNumber(d.count || 0)} 条</span>
                   <span className="oc-summary-sep" />
                   <span>{admin ? '累计扣费' : '累计收益'} <b>{fmtOD(d.total)}</b> OD币</span>
                 </span>
