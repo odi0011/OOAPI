@@ -18,11 +18,18 @@ import {
 import { api } from './api';
 import { fmtOD } from './shared';
 import PixelPromptButton from './PixelButton';
+import { keyQuotaError, rpmLimitError } from './formValidation.mjs';
 
 const { Text } = Typography;
 const routes = [['balanced','综合推荐'],['cache','缓存优先'],['speed','速度优先'],['stable','稳定优先']];
 const percent = n => n == null ? '—' : (n*100).toFixed(1)+'%';
 const routeSummary = x => x ? `入 ${x.sale.input_per_m} · 出 ${x.sale.output_per_m}` : '暂无可用报价';
+const validationRule = (check) => ({
+  validator: (_, value) => {
+    const error = check(value);
+    return error ? Promise.reject(new Error(error)) : Promise.resolve();
+  },
+});
 
 function modelMatchesRules(mid, rules) {
   if (!Array.isArray(rules) || !rules.length) return true;
@@ -480,10 +487,12 @@ export function KeysPage({ icons, isSuperadmin = false }) {
             tooltip="优先原样调用。必要时下调最大输出，或将上游不支持的推理档位改为模型默认档。输入超限仍需客户端处理。">
             <Switch aria-label="智能适配" />
           </Form.Item>
-          <Form.Item label="OD币额度上限（0 表示不限，受个人账户余额约束）" name="quota_limit_od">
+          <Form.Item label="OD币额度上限（0 表示不限，受个人账户余额约束）" name="quota_limit_od"
+            rules={[validationRule(keyQuotaError)]}>
             <InputNumber min={0} max={1000000000} step={5} precision={6} style={{ width: '100%' }} />
           </Form.Item>
-          <Form.Item label="每分钟请求限制 RPM（0 表示不限）" name="rpm_limit">
+          <Form.Item label="每分钟请求限制 RPM（0 表示不限）" name="rpm_limit"
+            rules={[validationRule(rpmLimitError)]}>
             <InputNumber min={0} max={100000} precision={0} style={{ width: '100%' }} />
           </Form.Item>
         </Form>

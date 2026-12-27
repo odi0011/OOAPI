@@ -3,6 +3,7 @@ import { App, Button, Collapse, Flex, InputNumber, Modal, Popconfirm, Progress, 
 import { ReloadOutlined } from '@ant-design/icons'
 import LoadingIcon from './LoadingIcon'
 import { api } from './api'
+import { hostingLimitsError } from './formValidation.mjs'
 
 const format = value => Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 8 })
 function period(seconds) {
@@ -41,10 +42,11 @@ export default function HostingLimits({account, app, onClose, onDone}) {
   const canScale = quota?.kind==='subscription'||(quota?.kind==='amount'&&base>0)
   const update = (key,value) => setLimits(prev=>({...prev,[key]:value}))
   const daily = [['calls','调用次数'],['tokens','Token 数'],['images','生图次数']]
-  const invalid = !snapshot || loading || !!error || limits.percent==null ||
-    (!canScale && limits.percent>0 && limits.percent<100)
+  const limitsError = snapshot && !loading && !error ? hostingLimitsError(limits, { canScale }) : ''
+  const invalid = !snapshot || loading || !!error || limits.percent==null || Boolean(limitsError)
   async function save(action) {
-    if (saving) return
+    if (saving || invalid) return
+    if (limitsError) { message.error(limitsError); return }
     setSaving(true)
     try {
       const {percent,calls,tokens,images}=limits
@@ -117,10 +119,11 @@ export default function HostingLimits({account, app, onClose, onDone}) {
         <Collapse ghost size="small" defaultActiveKey={!canScale||daily.some(([k])=>limits[k])?['daily']:[]}
           items={[{key:'daily',label:'每日上限',children:<Flex vertical gap={8}>
             {daily.map(([k,label])=><Flex key={k} align="center" justify="space-between">
-              {label}<InputNumber aria-label={label} min={0} precision={0} placeholder="不限" style={{width:148}}
+              {label}<InputNumber aria-label={label} min={0} max={1e15} precision={0} placeholder="不限" style={{width:148}}
                 value={limits[k]||null} onChange={v=>update(k,v??0)}/>
             </Flex>)}
           </Flex>}]}/>
+        {limitsError && <Typography.Text type="danger" role="alert">{limitsError}</Typography.Text>}
         {draft&&<Typography.Text type="secondary">平台手续费 {snapshot.fee}% · 审核通过后自动启用</Typography.Text>}
       </>}
     </Flex>

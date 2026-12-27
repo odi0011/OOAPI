@@ -220,7 +220,10 @@ export function ProfilePage({
                 <Form.Item
                   label="绑定邮箱"
                   name="email"
-                  rules={[{ type: 'email', max: 200, message: '请输入有效的邮箱地址' }]}
+                  rules={[
+                    { type: 'email', message: '请输入有效的邮箱地址' },
+                    { max: 200, message: '邮箱地址最多 200 个字符' },
+                  ]}
                 >
                   <Input placeholder="name@example.com（选填）" autoComplete="email" />
                 </Form.Item>
@@ -251,7 +254,10 @@ export function ProfilePage({
             <Form.Item
               label="当前密码"
               name="current_password"
-              rules={[{ required: true, message: '请输入当前密码' }]}
+              rules={[
+                { required: true, message: '请输入当前密码' },
+                { max: 128, message: '当前密码最多 128 个字符' },
+              ]}
             >
               <Input.Password placeholder="输入当前登录密码" autoComplete="current-password" />
             </Form.Item>

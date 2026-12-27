@@ -87,6 +87,7 @@ export default class ErrorBoundary extends Component {
   render() {
     const { error } = this.state;
     if (!error) return this.props.children;
+    if (Object.prototype.hasOwnProperty.call(this.props, 'fallback')) return this.props.fallback;
     const props = {
       stale: isChunkLoadError(error),
       modal: Boolean(this.props.modal),

@@ -3,6 +3,7 @@ import { Button, Checkbox, Flex, Form, Input, InputNumber, Segmented, Select, Sw
 import { CloseOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { ModelIcon } from './Models';
+import { riskValueError } from './formValidation.mjs';
 
 export const riskFields = [
   ['max_retries', '最大重试次数', 0, 10, 1], ['retry_base_sec', '初始等待 (秒)', 0, 60, 0.1],
@@ -14,7 +15,12 @@ export const riskFields = [
 export function RiskFields({ path, defaults }) {
   return <div className="risk-grid">
     {riskFields.map(([key, label, min, max, step]) => (
-      <Form.Item key={key} label={label} name={[...path, key]}>
+      <Form.Item key={key} label={label} name={[...path, key]} rules={[{
+        validator: (_, value) => {
+          const error = riskValueError(value, label, min, max, { integer: key === 'max_retries' });
+          return error ? Promise.reject(new Error(error)) : Promise.resolve();
+        },
+      }]}>
         <InputNumber min={min} max={max} step={step} precision={key === 'max_retries' ? 0 : undefined}
           placeholder={defaults ? `继承 ${defaults[key]}` : undefined} />
       </Form.Item>

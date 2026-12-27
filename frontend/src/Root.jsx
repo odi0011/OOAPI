@@ -1,7 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Spin } from 'antd';
 import { api } from './api';
-import { lazyWithRetry } from './ErrorBoundary';
+import ErrorBoundary, { lazyWithRetry } from './ErrorBoundary';
 
 const AuthView = lazyWithRetry(() => import('./AuthView'));
 const ConsoleApp = lazyWithRetry(() => import('./App'));
@@ -37,22 +37,26 @@ export default function Root() {
   if (!auth.user) {
     return (
       <div className="shell ant-layout">
-        <Suspense fallback={splash}>
-          <AuthView
-            open
-            hasUsers={auth.hasUsers}
-            authConfig={auth.authConfig}
-            onAuth={(loggedInUser) => {
-              setAuth((prev) => ({ ...prev, loading: false, user: loggedInUser, hasUsers: true }));
-            }}
-          />
-        </Suspense>
+        <ErrorBoundary>
+          <Suspense fallback={splash}>
+            <AuthView
+              open
+              hasUsers={auth.hasUsers}
+              authConfig={auth.authConfig}
+              onAuth={(loggedInUser) => {
+                setAuth((prev) => ({ ...prev, loading: false, user: loggedInUser, hasUsers: true }));
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       </div>
     );
   }
   return (
-    <Suspense fallback={splash}>
-      <ConsoleApp initialAuth={auth} />
-    </Suspense>
+    <ErrorBoundary>
+      <Suspense fallback={splash}>
+        <ConsoleApp initialAuth={auth} />
+      </Suspense>
+    </ErrorBoundary>
   );
 }

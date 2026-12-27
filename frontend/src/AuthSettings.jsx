@@ -6,6 +6,7 @@ import { CopyOutlined, DeleteOutlined, PlusOutlined, SendOutlined, UndoOutlined,
 import { api } from './api';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { GitHubMark, GiteeMark, GoogleMark } from './AuthView';
+import { emailError } from './formValidation.mjs';
 
 const DEFAULT_AVATARS = Array.from({ length: 24 }, (_, idx) => `/static/avatars/lorelei-${String(idx + 1).padStart(2, '0')}.svg`);
 const VALID_AVATAR_RE = /^(\/static\/|https?:\/\/|data:image\/)/i;
@@ -245,6 +246,10 @@ export function SmtpSettings({ hasPassword }) {
     if (testing) return;
     if (!testEmail.trim()) {
       message.warning('请输入测试收件邮箱');
+      return;
+    }
+    if (emailError(testEmail)) {
+      message.warning('请输入有效的测试收件邮箱');
       return;
     }
     setTesting(true);

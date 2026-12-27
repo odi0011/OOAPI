@@ -318,6 +318,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
                   rules={[
                     { required: true, message: '请输入邮箱地址' },
                     { type: 'email', message: '请输入有效的邮箱地址' },
+                    { max: 200, message: '邮箱地址最多 200 个字符' },
                   ]}
                 >
                   <Input
@@ -391,6 +392,7 @@ export default function AuthView({ open, hasUsers, authConfig, onAuth }) {
                       rules={[
                         { required: true, message: '请输入邮箱地址' },
                         { type: 'email', message: '请输入有效的邮箱地址' },
+                        { max: 200, message: '邮箱地址最多 200 个字符' },
                       ]}
                     >
                       <Input

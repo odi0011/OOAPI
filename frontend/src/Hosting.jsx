@@ -20,6 +20,9 @@ import AccountBatch from './AccountBatch';
 import LoadingIcon from './LoadingIcon';
 import { api } from './api';
 import { fmtOD } from './shared';
+import ErrorBoundary from './ErrorBoundary';
+import { HOSTING_CARD_INCREMENT, growLimit, incrementalSlice } from './pagination.mjs';
+import { nonNegativeIntegerError, numberRangeError } from './formValidation.mjs';
 
 const OwnerDetail = React.lazy(() => import('./AccountDetail'));
 const url = '/api/hosting';
@@ -302,6 +305,14 @@ function usePolicy() {
 export function Policy({ apps }) {
   const [c, set, message] = usePolicy();
   if (!c) return <div role="status" aria-label="正在加载托管策略" aria-busy="true"><Skeleton active /></div>;
+  const savePolicy = () => {
+    const problem = numberRangeError(c.fee, '托管手续费百分比', 0, 100)
+      || nonNegativeIntegerError(c.limit, '每人托管账户上限');
+    if (problem) { message.error(problem); return; }
+    api(`${url}/policy`, { method: 'PUT', body: c })
+      .then(() => message.success('托管设置已保存'))
+      .catch((e) => message.error(e.message));
+  };
   return (
     <Flex vertical gap={14} style={{ maxWidth: 640 }}>
       <strong>账户托管</strong>
@@ -312,7 +323,7 @@ export function Policy({ apps }) {
         每人上限 <InputNumber aria-label="每人托管账户上限" min={0} precision={0} value={c.limit} onChange={(limit) => set({ limit })} /> 0 不限，含待审核
       </Space>
       <div>
-        <Button type="primary" onClick={() => api(`${url}/policy`, { method: 'PUT', body: c }).then(() => message.success('托管设置已保存')).catch((e) => message.error(e.message))}>
+        <Button type="primary" onClick={savePolicy}>
           保存托管设置
         </Button>
       </div>
@@ -957,6 +968,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
   const [page, setPage] = useState(1);
   const [ids, setIds] = useState([]);
   const [batch, setBatch] = useState(false);
+  const [cardLimit, setCardLimit] = useState(HOSTING_CARD_INCREMENT);
 
   // Account filters (card-only on /hosting; server-side table filters on /admin/accounts)
   const [q, setQ] = useState('');
@@ -1044,6 +1056,10 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
   useEffect(() => {
     if (!manage) setPage(1);
   }, [manage, logQ, logAccount, logUser, logGroup, logModel, logStatus, logDates]);
+
+  useEffect(() => {
+    setCardLimit(HOSTING_CARD_INCREMENT);
+  }, [q, appFilter, statusFilter, groupFilter, sortBy]);
 
   if (!c || !d) return <HostingSkeleton manage={manage} />;
 
@@ -1137,6 +1153,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
         return [...filtered].sort((a, b) => (b[sortBy] || 0) - (a[sortBy] || 0));
       })();
 
+  const { visible: visibleCardRows, remaining: remainingCardRows } = incrementalSlice(cardRows, cardLimit);
   const hasCardFilter = Boolean(q.trim() || appFilter || statusFilter || groupFilter || sortBy !== 'default');
   const resetCardFilters = () => {
     setQ('');
@@ -1651,7 +1668,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               openAccount={openAccount}
               catalogs={catalogs}
               settings={settings}
-              rows={cardRows}
+              rows={visibleCardRows}
               accounts={accounts}
               apps={apps}
               admin={admin}
@@ -1668,6 +1685,14 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
                 else setFocus(r);
               }}
             />
+
+            {remainingCardRows > 0 && (
+              <Flex justify="center" style={{ marginTop: 12 }}>
+                <Button onClick={() => setCardLimit((limit) => growLimit(limit, HOSTING_CARD_INCREMENT, cardRows.length))}>
+                  显示更多（剩余 {remainingCardRows} 个账户）
+                </Button>
+              </Flex>
+            )}
 
             {!!d.decisions?.length && (
               <div className="oc-decisions">
@@ -1807,19 +1832,21 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
       )}
 
       {focus && (
-        <OwnerDetail
-          key={focus.aid}
-          account={{ profile: {}, rules: {}, ...accounts.find((a) => a.id === focus.aid), id: focus.aid, name: focus.name, app: focus.app }}
-          app={apps.find((a) => a.id === focus.app) || { id: focus.app, short: focus.app }}
-          settings={settings}
-          catalog={catalogs[focus.aid]}
-          onReload={() => refresh(true)}
-          onClose={() => setFocus(null)}
-          canUpdate={false}
-          canExecute={false}
-          canDelete={false}
-          ownerActions={ownerActions(focus)}
-        />
+        <ErrorBoundary modal onReset={() => setFocus(null)}>
+          <OwnerDetail
+            key={focus.aid}
+            account={{ profile: {}, rules: {}, ...accounts.find((a) => a.id === focus.aid), id: focus.aid, name: focus.name, app: focus.app }}
+            app={apps.find((a) => a.id === focus.app) || { id: focus.app, short: focus.app }}
+            settings={settings}
+            catalog={catalogs[focus.aid]}
+            onReload={() => refresh(true)}
+            onClose={() => setFocus(null)}
+            canUpdate={false}
+            canExecute={false}
+            canDelete={false}
+            ownerActions={ownerActions(focus)}
+          />
+        </ErrorBoundary>
       )}
 
       {queue.length > 0 && (

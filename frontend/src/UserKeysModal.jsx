@@ -5,6 +5,14 @@ import {
 } from 'antd';
 import { DeleteOutlined, EditOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { dateTimeError, keyQuotaError, odLimitError, rpmLimitError } from './formValidation.mjs';
+
+const validationRule = (check) => ({
+  validator: (_, value) => {
+    const error = check(value);
+    return error ? Promise.reject(new Error(error)) : Promise.resolve();
+  },
+});
 
 export default function UserKeysModal({ open, onClose }) {
   const { message } = AntApp.useApp();
@@ -173,7 +181,7 @@ export default function UserKeysModal({ open, onClose }) {
                   rowKey="id"
                   loading={loading}
                   dataSource={keys}
-                  pagination={false}
+                  pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
                   columns={[
                     {
                       title: '名称 / 密钥',
@@ -287,21 +295,21 @@ export default function UserKeysModal({ open, onClose }) {
             </Form.Item>
           )}
           <Flex gap={12}>
-            <Form.Item name="quota_limit_od" label="总额度 (OD币)" style={{ flex: 1 }}>
+            <Form.Item name="quota_limit_od" label="总额度 (OD币)" style={{ flex: 1 }} rules={[validationRule(keyQuotaError)]}>
               <InputNumber min={0} step={1} style={{ width: '100%' }} placeholder="留空不限" />
             </Form.Item>
-            <Form.Item name="daily_limit_od" label="日限额 (OD币)" style={{ flex: 1 }}>
+            <Form.Item name="daily_limit_od" label="日限额 (OD币)" style={{ flex: 1 }} rules={[validationRule((value) => odLimitError(value, '日限额'))]}>
               <InputNumber min={0} step={0.5} style={{ width: '100%' }} placeholder="留空不限" />
             </Form.Item>
-            <Form.Item name="weekly_limit_od" label="周限额 (OD币)" style={{ flex: 1 }}>
+            <Form.Item name="weekly_limit_od" label="周限额 (OD币)" style={{ flex: 1 }} rules={[validationRule((value) => odLimitError(value, '周限额'))]}>
               <InputNumber min={0} step={2} style={{ width: '100%' }} placeholder="留空不限" />
             </Form.Item>
           </Flex>
           <Flex gap={12}>
-            <Form.Item name="rpm_limit" label="RPM 频率限制" style={{ flex: 1 }}>
-              <InputNumber min={1} precision={0} style={{ width: '100%' }} placeholder="留空不限" />
+            <Form.Item name="rpm_limit" label="RPM 频率限制" style={{ flex: 1 }} rules={[validationRule(rpmLimitError)]}>
+              <InputNumber min={0} precision={0} style={{ width: '100%' }} placeholder="留空不限" />
             </Form.Item>
-            <Form.Item name="expires_at" label="过期时间（可选）" style={{ flex: 1 }}>
+            <Form.Item name="expires_at" label="过期时间（可选）" style={{ flex: 1 }} rules={[validationRule((value) => dateTimeError(value, '过期时间'))]}>
               <Input placeholder="2027-01-01 00:00:00" spellCheck={false} />
             </Form.Item>
           </Flex>

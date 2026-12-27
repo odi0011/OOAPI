@@ -155,7 +155,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
         loading={loading}
         dataSource={groups}
         scroll={{ x: 'max-content' }}
-        pagination={false}
+        pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
         columns={[
           { title: '图标', width: 62, render: (_, g) => <GroupIcon apps={(g.members || []).map(m => byAccount.get(m.account_id) || byApp.get(m.app))} /> },
           {

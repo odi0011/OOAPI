@@ -18,6 +18,7 @@ import { AccountCard, AccountSkeleton, Tools } from './Dashboard';
 import { useModels } from './Models';
 import ErrorBoundary, { lazyWithRetry } from './ErrorBoundary';
 import { preloadLazy } from './lazyPreload';
+import { ACCOUNT_INCREMENT, growLimit, incrementalSlice } from './pagination.mjs';
 
 const loadHostingModule = () => import('./Hosting');
 const lazyImports = {
@@ -544,6 +545,8 @@ export default function ODAIApp({ initialAuth } = {}) {
   }, [data, accounts, appById]);
   const [quickGroup, setQuickGroup] = useState(null);
   const [fine, setFine] = useState({});
+  const [accountLimit, setAccountLimit] = useState(ACCOUNT_INCREMENT);
+  useEffect(() => { setAccountLimit(ACCOUNT_INCREMENT); }, [activeGroup, selected, query, order, fine]);
 
   const scoped = accounts.filter((account) => {
     if(account.host_stopped || account.pending)return false;
@@ -589,6 +592,7 @@ export default function ODAIApp({ initialAuth } = {}) {
     return direction === 'asc' ? x - y : y - x;
   });
   const shown = filtered.map(row => row.account);
+  const { visible: visibleAccounts, remaining: remainingAccounts } = incrementalSlice(shown, accountLimit);
   const close = () => setPanel(null);
   const add = host => { if (canCreate) setPanel({ type: 'editor',host }); };
   const clearFilters = () => { setFine({}); setGroup('all'); setFilter('all'); setQuery(''); };
@@ -897,7 +901,7 @@ export default function ODAIApp({ initialAuth } = {}) {
             onSaved={() => { setQuickGroup(null); refresh(true); }} />
         </Suspense>}
         <div className="account-grid">
-          {shown.map((account) => (
+          {visibleAccounts.map((account) => (
             <AccountCard onResume={isSuperadmin ? async (model, until) => {
               try {
                 await api(`/api/accounts/${account.id}/resume-model`, {method:'POST',body:{model,until}});
@@ -913,6 +917,11 @@ export default function ODAIApp({ initialAuth } = {}) {
           ))}
           {!isSuperadmin&&canRead&&<Suspense fallback={null}><Invite uid={user.id} go={navigate}/></Suspense>}
         </div>
+        {remainingAccounts > 0 && <Flex justify="center">
+          <Button onClick={() => setAccountLimit((limit) => growLimit(limit, ACCOUNT_INCREMENT, shown.length))}>
+            显示更多（剩余 {remainingAccounts} 个账户）
+          </Button>
+        </Flex>}
       </Flex>
     );
   };
@@ -922,16 +931,22 @@ export default function ODAIApp({ initialAuth } = {}) {
     if (!user) return null;
     if (activePage === 'start') {
       return (
-        <ErrorBoundary onReset={() => navigate('accounts')}>
+        <ErrorBoundary key="start" onReset={() => navigate('accounts')}>
           <Suspense fallback={pageLoadingFallback}>
             <StartPage />
           </Suspense>
         </ErrorBoundary>
       );
     }
-    if (activePage === 'accounts') return renderAccountsView();
+    if (activePage === 'accounts') {
+      return (
+        <ErrorBoundary key="accounts" onReset={() => { setPanel(null); clearFilters(); refresh(true); }}>
+          {renderAccountsView()}
+        </ErrorBoundary>
+      );
+    }
     return (
-      <ErrorBoundary onReset={() => navigate('accounts')}>
+      <ErrorBoundary key={activePage} onReset={() => navigate('accounts')}>
         <Suspense fallback={pageLoadingFallback}>
           {activePage === 'profile' && (
             <ProfilePage
@@ -973,26 +988,28 @@ export default function ODAIApp({ initialAuth } = {}) {
     <Layout className={`shell${isStartPage ? ' shell-start' : ''}`} hasSider={!!user && !!desktop && !isStartPage}>
       {isStartPage && (
         <div className="start-bg-layer" aria-hidden="true">
-          <Suspense fallback={null}>
-            <BlackHole
-              backgroundColor="#ffffff"
-              colors={['#0f1f54', '#315fde']}
-              speed={1}
-              zoom={1.8}
-              particleCount={13}
-              orbSize={0.75}
-              glow={0.08}
-              contrast={3}
-              mirrorSplits={2}
-              warpEnabled
-              distanceFade={0.35}
-              bloom={1}
-              ringIntensity={1}
-              cursorInteraction
-              cursorIntensity={1}
-              intro
-            />
-          </Suspense>
+          <ErrorBoundary fallback={null}>
+            <Suspense fallback={null}>
+              <BlackHole
+                backgroundColor="#ffffff"
+                colors={['#0f1f54', '#315fde']}
+                speed={1}
+                zoom={1.8}
+                particleCount={13}
+                orbSize={0.75}
+                glow={0.08}
+                contrast={3}
+                mirrorSplits={2}
+                warpEnabled
+                distanceFade={0.35}
+                bloom={1}
+                ringIntensity={1}
+                cursorInteraction
+                cursorIntensity={1}
+                intro
+              />
+            </Suspense>
+          </ErrorBoundary>
         </div>
       )}
       {user && desktop && (
@@ -1028,9 +1045,11 @@ export default function ODAIApp({ initialAuth } = {}) {
             )}
             <Flex align="center" gap={8} className="header-account">
               {activePage === 'accounts' && <>
-                <Suspense fallback={<button type="button" className="account-filter-button" aria-label="筛选账户" disabled><UnorderedListOutlined aria-hidden /></button>}>
-                  <AccountFilters icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} groups={[...new Map([...groupsByAccount.values()].flat().map(g=>[g.id,g])).values()]} />
-                </Suspense>
+                <ErrorBoundary fallback={null}>
+                  <Suspense fallback={<button type="button" className="account-filter-button" aria-label="筛选账户" disabled><UnorderedListOutlined aria-hidden /></button>}>
+                    <AccountFilters icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} groups={[...new Map([...groupsByAccount.values()].flat().map(g=>[g.id,g])).values()]} />
+                  </Suspense>
+                </ErrorBoundary>
                 <HoverDropdown trigger={['click']} placement="bottomRight"
                   open={sortOpen} onOpenChange={(next) => setSortOpen(Boolean(next))}
                   menu={{ items: sortItems, selectable: true, selectedKeys: [order], onClick: ({key}) => setOrder(key) }}>
@@ -1042,9 +1061,11 @@ export default function ODAIApp({ initialAuth } = {}) {
                   </Tooltip>
                 </HoverDropdown>
               </>}
-              <Suspense fallback={<button type="button" className="account-filter-button" aria-label="通知中心" disabled aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></svg></button>}>
-                <Inbox key={user.id} admin={isSuperadmin} reload={loadAuth}/>
-              </Suspense>
+              <ErrorBoundary fallback={null}>
+                <Suspense fallback={<button type="button" className="account-filter-button" aria-label="通知中心" disabled aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></svg></button>}>
+                  <Inbox key={user.id} admin={isSuperadmin} reload={loadAuth}/>
+                </Suspense>
+              </ErrorBoundary>
             </Flex>
           </Layout.Header>
         )}
@@ -1087,17 +1108,19 @@ export default function ODAIApp({ initialAuth } = {}) {
       </Layout>
 
       {!auth.loading && !user && (
-        <Suspense fallback={<Spin fullscreen delay={150} />}>
-          <AuthView
-            open
-            hasUsers={auth.hasUsers}
-            authConfig={auth.authConfig}
-            onAuth={(loggedInUser) => {
-              setAuth((prev) => ({ ...prev, loading: false, user: loggedInUser, hasUsers: true }));
-              loadAuth();
-            }}
-          />
-        </Suspense>
+        <ErrorBoundary key="auth-view">
+          <Suspense fallback={<Spin fullscreen delay={150} />}>
+            <AuthView
+              open
+              hasUsers={auth.hasUsers}
+              authConfig={auth.authConfig}
+              onAuth={(loggedInUser) => {
+                setAuth((prev) => ({ ...prev, loading: false, user: loggedInUser, hasUsers: true }));
+                loadAuth();
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       <ErrorBoundary modal onReset={close}>

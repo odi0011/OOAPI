@@ -6,6 +6,7 @@ import {
 import { UserOutlined, WalletOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { fmtOD } from './shared';
+import { balanceDeltaError } from './formValidation.mjs';
 
 export default function UserPermissions({ currentUserId, onAuditChange, asPage = false, onBalanceChanged }) {
   const { message } = AntApp.useApp();
@@ -51,6 +52,8 @@ export default function UserPermissions({ currentUserId, onAuditChange, asPage =
 
   async function submitBalance() {
     if (!balUser) return;
+    const problem = balanceDeltaError(balDelta);
+    if (problem) { message.error(problem); return; }
     setBalSaving(true);
     try {
       const res = await api(`/api/admin/users/${balUser.id}/balance`, {
@@ -177,7 +180,7 @@ export default function UserPermissions({ currentUserId, onAuditChange, asPage =
         loading={loading}
         dataSource={users}
         columns={columns}
-        pagination={false}
+        pagination={{ pageSize: 20, showSizeChanger: false, hideOnSinglePage: true, showTotal: (total) => `共 ${total} 个用户` }}
         scroll={{ x: 'max-content' }}
       />
       <Modal

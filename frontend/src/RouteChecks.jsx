@@ -50,6 +50,7 @@ export default function RouteChecks({ apps = [], icons = {} }) {
       <Button loading={busy} onClick={()=>load(true)}>刷新模型目录</Button>
     </Flex>
     <Table size="small" rowKey={key} loading={busy} scroll={{x:900}}
+      pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
       dataSource={data.items.filter(r=>[r.app,appFor(r.app).short,r.account_name,r.model,r.native_id].join(' ').toLowerCase().includes(query))}
       columns={[
         {

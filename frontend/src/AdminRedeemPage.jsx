@@ -7,8 +7,18 @@ import { DeleteOutlined, PlusOutlined, ReloadOutlined, StopOutlined } from '@ant
 import { api } from './api';
 import LoadingIcon from './LoadingIcon';
 import { fmtOD } from './shared';
+import {
+  dateTimeError, redeemAmountError, redeemCountError, redeemCustomCodeError,
+  redeemMaxUsesError, redeemPrefixError,
+} from './formValidation.mjs';
 
 const { Text } = Typography;
+const validationRule = (check) => ({
+  validator: (_, value) => {
+    const error = check(value);
+    return error ? Promise.reject(new Error(error)) : Promise.resolve();
+  },
+});
 
 export function AdminRedeemPage() {
   const { message, modal } = App.useApp();
@@ -290,19 +300,19 @@ export function AdminRedeemPage() {
           initialValues={{ amount_od: 10, max_uses: 1, count: 1, prefix: 'OD' }}>
           <Row gutter={12}>
             <Col span={12}>
-              <Form.Item label="单次面额 (OD币)" name="amount_od" rules={[{ required: true }]}>
+              <Form.Item label="单次面额 (OD币)" name="amount_od" rules={[validationRule(redeemAmountError)]}>
                 <InputNumber min={0.000001} max={10000000} precision={6} step={1} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col span={12}>
-              <Form.Item label="生成张数 (1–100)" name="count" rules={[{ required: true }]}>
+              <Form.Item label="生成张数 (1–100)" name="count" rules={[validationRule(redeemCountError)]}>
                 <InputNumber min={1} max={100} precision={0} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
           </Row>
           <Row gutter={12}>
             <Col span={12}>
-              <Form.Item label="每码最大使用次数" name="max_uses" rules={[{ required: true }]}>
+              <Form.Item label="每码最大使用次数" name="max_uses" rules={[validationRule(redeemMaxUsesError)]}>
                 <InputNumber min={1} max={100000} precision={0} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
@@ -312,14 +322,15 @@ export function AdminRedeemPage() {
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item label="自定义完整兑换码（仅生成 1 张时有效，留空自动随机）" name="code"
-            rules={[{ pattern: /^[a-zA-Z0-9_-]{12,48}$/, message: '请输入 12–48 位字母、数字、横线或下划线' }]}>
+          <Form.Item label="自定义完整兑换码（仅生成 1 张时有效，留空自动随机）" name="code" dependencies={['count']}
+            rules={[validationRule((value) => redeemCustomCodeError(value, form.getFieldValue('count')))]}>
             <Input placeholder="留空自动生成" maxLength={48} />
           </Form.Item>
           <Form.Item label="批次名（可选）" name="batch_label">
             <Input placeholder="例如 双十二活动 / 渠道A" maxLength={80} />
           </Form.Item>
-          <Form.Item label="过期时间（留空永不过期，格式 YYYY-MM-DD HH:MM:SS）" name="expires_at">
+          <Form.Item label="过期时间（留空永不过期，格式 YYYY-MM-DD HH:MM:SS）" name="expires_at"
+            rules={[validationRule((value) => dateTimeError(value, '过期时间'))]}>
             <Input placeholder="例如 2027-01-01 00:00:00" />
           </Form.Item>
           <Form.Item label="备注" name="note">

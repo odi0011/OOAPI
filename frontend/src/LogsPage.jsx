@@ -434,7 +434,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
                 columns={usageColumns}
                 onRow={showSensitive ? row=>({tabIndex:0,className:'trace-row','aria-haspopup':'dialog',
                   onClick:()=>{if (!window.getSelection()?.toString()) setDetail(row);},
-                  onKeyDown:e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();setDetail(row);}}
+                  onKeyDown:e=>{if(e.target!==e.currentTarget)return;if(e.key==='Enter'||e.key===' '){e.preventDefault();setDetail(row);}}
                 }) : undefined}
                 scroll={{x:usageWidth}}
                 pagination={{ pageSize: 20, showSizeChanger: false, hideOnSinglePage:true }}

@@ -3,7 +3,7 @@ import { App as AntApp, AutoComplete, Button, Card, Empty, Flex, Form, Grid, Inp
 import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, HistoryOutlined, LaptopOutlined, MailOutlined, PictureOutlined, PlusOutlined, RollbackOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { appOptions } from './shared';
-import TaskRule, { RiskFields, ruleError, systemRule, Toggle } from './TaskRule';
+import TaskRule, { RiskFields, riskFields, ruleError, systemRule, Toggle } from './TaskRule';
 import {Policy} from './Hosting';
 import CommunitySettings from './CommunitySettings';
 import IconSettings from './IconSettings';
@@ -12,6 +12,7 @@ import UserPermissions from './UserPermissions';
 import { RegistrationSettings, SmtpSettings } from './AuthSettings';
 import { GatewaySettings, GroupSettings, PricingSettings } from './GatewayAdmin';
 import { parseProxyPort, ProxyTag, REGION_PRESETS } from './proxyTags';
+import { integerRangeError, positiveIntegerError, riskValueError } from './formValidation.mjs';
 
 function Scope({ apps, children }) {
   const [scope, setScope] = useState('all');
@@ -288,9 +289,29 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
       }
     }
     const image = values.image_rule;
-    if (!image?.prompt?.trim() || !Number.isInteger(image.interval) || image.interval < 1 || image.interval > 10080 || !image.model) {
-      setTab('image'); message.error('请检查生图模型、间隔和提示词'); return;
+    const intervalError = positiveIntegerError(image?.interval, '生图间隔（分钟）', 10080);
+    if (!image?.prompt?.trim() || intervalError || !image.model) {
+      setTab('image'); message.error(intervalError || '请检查生图模型、间隔和提示词'); return;
     }
+    const checkRisk = (risk) => {
+      for (const [key, label, min, max] of riskFields) {
+        const problem = riskValueError(risk?.[key], label, min, max, { integer: key === 'max_retries' });
+        if (problem) return problem;
+      }
+      return '';
+    };
+    const riskProblem = checkRisk(values.risk) || Object.entries(values.app_risk || {})
+      .map(([appId, risk]) => [appId, checkRisk(risk)])
+      .find(([, problem]) => problem);
+    if (riskProblem) {
+      setTab('risk');
+      message.error(Array.isArray(riskProblem) ? `${riskProblem[0]}：${riskProblem[1]}` : riskProblem);
+      return;
+    }
+    const avatarError = integerRangeError(values.auth?.avatar_choice_count, '头像展示数量', 1, 24, { allowEmpty: false });
+    if (avatarError) { setTab('auth'); message.error(avatarError); return; }
+    const portError = integerRangeError(values.smtp?.port, 'SMTP 端口', 1, 65535, { allowEmpty: false });
+    if (portError) { setTab('smtp'); message.error(portError); return; }
     delete values.image_models;
     setSaving(true);
     try {
