@@ -179,7 +179,8 @@ class BadDataDetectionTests(AuditBase):
                 ("dup-1", 10, 5, 0.1, 200, None),
                 ("dup-1", 10, 5, 0.2, 200, None),
                 ("neg-1", -5, 0, -1.0, 400, None),
-                ("zero-1", 10, 5, 0.0, 200, None),
+                ("zero-1", 10, 5, 0.0, 200,
+                 '{"sale":{"input_per_m":1,"output_per_m":2}}'),
                 ("failpos-1", 10, 5, 0.5, 500, None),
                 ("partial-1", 10, 5, 0.1, 499,
                  '{"stream_failure":{"status_code":499}}'),
@@ -442,6 +443,121 @@ class BadDataDetectionTests(AuditBase):
         self.assertEqual(
             json.dumps(second, sort_keys=True), first_json
         )
+
+
+class SuccessZeroCostClassificationTests(AuditBase):
+    @staticmethod
+    def _insert_usage(conn, request_id, *, prompt, completion, cost, status,
+                      snapshot, model="m"):
+        conn.execute(
+            """INSERT INTO gateway_usage_logs(
+                 request_id, key_id, user_id, group_id, account_id, protocol,
+                 model, prompt_tokens, completion_tokens, cost_od,
+                 upstream_cost_od, profit_od, status_code, created_at,
+                 price_snapshot)
+               VALUES(?, 1, 1, 1, 1, 'openai', ?, ?, ?, ?, 0, 0, ?,
+                      '2026-01-01 00:00:00', ?)""",
+            (request_id, model, prompt, completion, cost, status, snapshot),
+        )
+
+    def test_positive_price_snapshot_zero_cost_fails(self):
+        self._user(1, 0.0)
+        snapshot = json.dumps({
+            "version": 2,
+            "factor": 1,
+            "market": {"input_per_m": 1, "output_per_m": 2,
+                       "cache_read_per_m": 0, "cache_write_per_m": 0},
+            "sale": {"input_per_m": 1, "output_per_m": 2,
+                     "cache_read_per_m": 0, "cache_write_per_m": 0},
+        })
+        with db.db() as conn:
+            self._insert_usage(
+                conn, "positive-zero", prompt=10, completion=5, cost=0.0,
+                status=200, snapshot=snapshot,
+            )
+        report = self._report()
+        sub = self._subs(self._checks(report)["usage_logs"])["success_with_zero_cost"]
+        self.assertEqual(sub["status"], "fail")
+        self.assertEqual(sub["metrics"]["positive_price_rows"], 1)
+        self.assertEqual(sub["metrics"]["zero_cost_no_snapshot_rows"], 0)
+        self.assertEqual(report["overall_status"], "fail")
+        self.assertEqual(report["exit_code"], 2)
+
+    def test_missing_snapshot_zero_cost_warns_as_historical_gap(self):
+        self._user(1, 0.0)
+        with db.db() as conn:
+            self._insert_usage(
+                conn, "historical-zero", prompt=10, completion=5, cost=0.0,
+                status=200, snapshot=None,
+            )
+            # Keep missing price_snapshot ratio at 1/11 (~9%) so the separate
+            # snapshot-presence check only warns instead of failing.
+            for index in range(10):
+                self._insert_usage(
+                    conn, f"dummy-{index}", prompt=0, completion=0, cost=0.0,
+                    status=400, snapshot="{}",
+                )
+        report = self._report()
+        usage = self._checks(report)["usage_logs"]
+        sub = self._subs(usage)["success_with_zero_cost"]
+        self.assertEqual(sub["status"], "warn")
+        self.assertEqual(sub["metrics"]["rows"], 1)
+        self.assertEqual(sub["metrics"]["zero_cost_no_snapshot_rows"], 1)
+        self.assertEqual(sub["metrics"]["positive_price_rows"], 0)
+        note_text = " ".join(usage["notes"])
+        self.assertIn("historical pricing gap", note_text)
+        self.assertIn("manual confirmation", note_text)
+        self.assertIn("not evidence of a current undercharge", note_text)
+        self.assertEqual(report["overall_status"], "warn")
+        self.assertEqual(report["exit_code"], 1)
+
+    def test_zero_cost_zero_tokens_ok_and_counted_separately(self):
+        self._user(1, 0.0)
+        snapshot = json.dumps({
+            "sale": {"input_per_m": 1, "output_per_m": 2,
+                     "cache_read_per_m": 0, "cache_write_per_m": 0},
+        })
+        with db.db() as conn:
+            self._insert_usage(
+                conn, "no-token-zero", prompt=0, completion=0, cost=0.0,
+                status=200, snapshot=snapshot,
+            )
+        report = self._report()
+        sub = self._subs(self._checks(report)["usage_logs"])["success_with_zero_cost"]
+        self.assertEqual(sub["status"], "ok")
+        self.assertEqual(sub["metrics"]["zero_cost_no_token_rows"], 1)
+        self.assertEqual(sub["metrics"]["positive_price_rows"], 0)
+        self.assertEqual(sub["metrics"]["zero_cost_no_snapshot_rows"], 0)
+        self.assertEqual(report["overall_status"], "ok")
+        self.assertEqual(report["exit_code"], 0)
+
+    def test_zero_cost_free_snapshot_and_free_model_ok(self):
+        self._user(1, 0.0)
+        free_snapshot = json.dumps({
+            "version": 2,
+            "factor": 0,
+            "market": {"input_per_m": 1, "output_per_m": 2,
+                       "cache_read_per_m": 0, "cache_write_per_m": 0},
+            "sale": {"input_per_m": 0, "output_per_m": 0,
+                     "cache_read_per_m": 0, "cache_write_per_m": 0},
+        })
+        with db.db() as conn:
+            self._insert_usage(
+                conn, "free-factor-zero", prompt=10, completion=5, cost=0.0,
+                status=200, snapshot=free_snapshot,
+            )
+            self._insert_usage(
+                conn, "free-model", prompt=10, completion=5, cost=0.0,
+                status=200, snapshot="{}", model="deepseek-v4-flash-free",
+            )
+        report = self._report()
+        sub = self._subs(self._checks(report)["usage_logs"])["success_with_zero_cost"]
+        self.assertEqual(sub["status"], "ok")
+        self.assertEqual(sub["metrics"]["zero_cost_free_snapshot_rows"], 2)
+        self.assertEqual(sub["metrics"]["positive_price_rows"], 0)
+        self.assertEqual(sub["metrics"]["zero_cost_no_snapshot_rows"], 0)
+        self.assertEqual(report["overall_status"], "ok")
+        self.assertEqual(report["exit_code"], 0)
 
 
 if __name__ == "__main__":

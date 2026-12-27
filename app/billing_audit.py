@@ -172,6 +172,78 @@ def _int_value(value: Any) -> int | None:
     return None
 
 
+_RATE_FIELDS = ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m")
+
+
+def _snapshot_price_signal(raw: Any, *, model: Any = None) -> str:
+    """Classify a frozen price_snapshot as positive, zero, missing or unpriced.
+
+    ``sale`` rates describe what the customer should be charged, so they take
+    precedence over ``market`` rates: a 0-factor/free group still carries a
+    non-zero market price in its snapshot while its sale price is zero.
+    """
+    if raw is None:
+        return "missing"
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return "unpriced"
+    if isinstance(raw, str):
+        if not raw.strip():
+            return "missing"
+        try:
+            obj = json.loads(raw)
+        except (TypeError, ValueError):
+            return "unpriced"
+    elif isinstance(raw, dict):
+        obj = raw
+    else:
+        return "unpriced"
+    if not isinstance(obj, dict):
+        return "unpriced"
+
+    # Per-call image snapshots charge the customer-facing unit_price_od;
+    # base_per_call is only the pre-factor base price.
+    if "unit_price_od" in obj:
+        unit_price = _d(obj.get("unit_price_od"))
+        if unit_price > 0:
+            return "positive"
+        if unit_price == 0:
+            return "zero"
+        return "unpriced"
+
+    for field in ("sale", "sale_rates"):
+        rates = obj.get(field)
+        if isinstance(rates, dict) and any(name in rates for name in _RATE_FIELDS):
+            if any(_d(rates.get(name)) > 0 for name in _RATE_FIELDS):
+                return "positive"
+            return "zero"
+    if any(name in obj for name in _RATE_FIELDS):
+        if any(_d(obj.get(name)) > 0 for name in _RATE_FIELDS):
+            return "positive"
+        return "zero"
+
+    model_names = [str(obj.get("model") or ""), str(model or "")]
+    if any(name.strip().lower().endswith(("-free", ":free")) for name in model_names):
+        return "zero"
+    if "factor" in obj and _d(obj.get("factor")) == 0:
+        return "zero"
+
+    market = obj.get("market")
+    if isinstance(market, dict) and any(name in market for name in _RATE_FIELDS):
+        if any(_d(market.get(name)) > 0 for name in _RATE_FIELDS):
+            return "positive"
+        return "zero"
+    if "base_per_call" in obj:
+        base_price = _d(obj.get("base_per_call"))
+        if base_price > 0:
+            return "positive"
+        if base_price == 0:
+            return "zero"
+    return "unpriced"
+
+
 # ---------------------------------------------------------------------------
 # Holds vs settlement
 # ---------------------------------------------------------------------------
@@ -480,20 +552,61 @@ def _audit_usage_logs(conn: sqlite3.Connection) -> dict[str, Any]:
         )
     )
 
-    success_zero_count = conn.execute(
-        """SELECT COUNT(*)
-             FROM gateway_usage_logs
-            WHERE status_code BETWEEN 200 AND 299
-              AND (cost_od IS NULL OR ABS(cost_od) < 0.0000000001)"""
-    ).fetchone()[0]
-    success_zero_count = int(success_zero_count or 0)
+    success_zero_count = 0
+    zero_positive_price_rows = 0
+    zero_free_snapshot_rows = 0
+    zero_no_token_rows = 0
+    zero_no_snapshot_rows = 0
+    zero_unpriced_snapshot_rows = 0
+    snapshot_col = "price_snapshot" if "price_snapshot" in cols else "NULL"
+    for row in conn.execute(
+        f"""SELECT prompt_tokens, completion_tokens, cache_read_tokens,
+                   cache_write_tokens, {snapshot_col}, model
+              FROM gateway_usage_logs
+             WHERE status_code BETWEEN 200 AND 299
+               AND (cost_od IS NULL OR ABS(cost_od) < 0.0000000001)"""
+    ):
+        success_zero_count += 1
+        has_tokens = any(
+            _d(row[index]) != 0 for index in (0, 1, 2, 3)
+        )
+        if not has_tokens:
+            zero_no_token_rows += 1
+            continue
+        signal = _snapshot_price_signal(row[4], model=row[5])
+        if signal == "positive":
+            zero_positive_price_rows += 1
+        elif signal == "zero":
+            zero_free_snapshot_rows += 1
+        elif signal == "missing":
+            zero_no_snapshot_rows += 1
+        else:
+            zero_unpriced_snapshot_rows += 1
+
     metrics["success_zero_cost_rows"] = success_zero_count
+    success_zero_metrics = {
+        "rows": success_zero_count,
+        "positive_price_rows": zero_positive_price_rows,
+        "zero_cost_no_snapshot_rows": zero_no_snapshot_rows,
+        "zero_cost_no_token_rows": zero_no_token_rows,
+        "zero_cost_free_snapshot_rows": zero_free_snapshot_rows,
+        "zero_cost_unpriced_snapshot_rows": zero_unpriced_snapshot_rows,
+    }
+    if zero_positive_price_rows > 0:
+        success_zero_status = "fail"
+    elif zero_no_snapshot_rows > 0 or zero_unpriced_snapshot_rows > 0:
+        success_zero_status = "warn"
+    else:
+        success_zero_status = "ok"
     subchecks.append(
         _sub(
             "success_with_zero_cost",
-            "ok" if success_zero_count == 0 else "fail",
-            "ok: rows=0; fail: any 2xx row with cost_od == 0",
-            {"rows": success_zero_count},
+            success_zero_status,
+            "ok: no 2xx zero-cost row with token usage and a positive price_snapshot; "
+            "warn: zero_cost_no_snapshot_rows (historical missing snapshot) or unpriced snapshot rows > 0; "
+            "fail: any row with token usage, cost_od == 0 and a positive price_snapshot; "
+            "zero-token and zero/free-price snapshot rows are counted separately and stay ok",
+            success_zero_metrics,
         )
     )
 
@@ -565,7 +678,14 @@ def _audit_usage_logs(conn: sqlite3.Connection) -> dict[str, Any]:
             snapshot_metrics,
         )
     )
-    return _section("usage_logs", "Usage logs consistency", subchecks, metrics=metrics)
+    notes = [
+        "success_with_zero_cost treats 2xx zero-cost rows with token usage and a positive price_snapshot as current undercharge failures.",
+        "Rows counted in zero_cost_no_snapshot_rows are historical pricing gaps without a price_snapshot: they require manual confirmation and are not evidence of a current undercharge.",
+        "2xx zero-cost rows with zero token usage or a zero/free price_snapshot are counted separately and do not alert.",
+    ]
+    return _section(
+        "usage_logs", "Usage logs consistency", subchecks, metrics=metrics, notes=notes
+    )
 
 
 # ---------------------------------------------------------------------------
