@@ -493,5 +493,60 @@ class IntegrityHealthzTests(unittest.TestCase):
         self.assertTrue(health["checks"]["integrity"]["ok"])
 
 
+class PlatformTablesMigrationTests(unittest.TestCase):
+    def test_legacy_redeem_schema_migrates_before_batch_index_and_is_idempotent(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript(
+            """
+            CREATE TABLE redeem_codes (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                code        TEXT    NOT NULL UNIQUE,
+                name        TEXT    NOT NULL DEFAULT '',
+                amount_od   REAL    NOT NULL DEFAULT 0,
+                max_uses    INTEGER NOT NULL DEFAULT 1,
+                used_count  INTEGER NOT NULL DEFAULT 0,
+                expires_at  TEXT,
+                enabled     INTEGER NOT NULL DEFAULT 1,
+                note        TEXT    NOT NULL DEFAULT '',
+                created_by  INTEGER,
+                created_at  TEXT    NOT NULL,
+                updated_at  TEXT    NOT NULL
+            );
+            INSERT INTO redeem_codes(code, name, created_at, updated_at)
+            VALUES('legacy-code', 'legacy', '2026-01-01 00:00:00', '2026-01-01 00:00:00');
+            """
+        )
+
+        platform_db.init_platform_tables(conn)
+        platform_db.init_platform_tables(conn)
+
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(redeem_codes)")
+        }
+        self.assertTrue({"code_hash", "batch_label"} <= columns, columns)
+
+        indexes = {
+            row[0]: row[1]
+            for row in conn.execute(
+                "SELECT name, sql FROM sqlite_master "
+                "WHERE type='index' AND tbl_name='redeem_codes'"
+            )
+        }
+        for name in (
+            "idx_redeem_codes_enabled",
+            "idx_redeem_codes_batch",
+            "idx_redeem_codes_code_hash",
+        ):
+            self.assertIn(name, indexes)
+        self.assertIn("UNIQUE", str(indexes["idx_redeem_codes_code_hash"]).upper())
+        self.assertIn("batch_label", indexes["idx_redeem_codes_batch"])
+
+        legacy = conn.execute(
+            "SELECT code_hash, batch_label FROM redeem_codes WHERE code='legacy-code'"
+        ).fetchone()
+        self.assertEqual(tuple(legacy), (None, ""))
+
+
 if __name__ == "__main__":
     unittest.main()

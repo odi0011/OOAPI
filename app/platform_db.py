@@ -77,7 +77,6 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
             updated_at  TEXT    NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_redeem_codes_enabled ON redeem_codes(enabled, id DESC);
-        CREATE INDEX IF NOT EXISTS idx_redeem_codes_batch ON redeem_codes(batch_label, id DESC);
 
         CREATE TABLE IF NOT EXISTS redeem_logs (
             id             INTEGER PRIMARY KEY AUTOINCREMENT,
