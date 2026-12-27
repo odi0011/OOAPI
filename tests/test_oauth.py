@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -202,7 +203,9 @@ class OAuthAndEmailLoginTest(unittest.TestCase):
             self.assertEqual(row["provider"], "github")
             self.assertNotEqual(row["state_hash"], state)
             verifier_row = row["code_verifier"]
-            self.assertEqual(row["expires_at"] - int(__import__("time").time()), 600)
+            remaining = row["expires_at"] - int(time.time())
+            self.assertGreater(remaining, 540)
+            self.assertLessEqual(remaining, 600)
             self.assertIsNone(conn.execute("SELECT 1 FROM oauth_states WHERE state_hash=?", (state,)).fetchone())
         self.assertEqual(qs["code_challenge"][0], oauth._pkce_challenge(verifier_row))
         self.assertEqual(qs["code_challenge_method"][0], "S256")
