@@ -527,6 +527,59 @@ def api_auth_logout(request: Request, response: Response) -> dict[str, Any]:
     return {"ok": True}
 
 
+@app.get("/api/auth/sessions")
+def api_auth_sessions(
+    request: Request,
+    user: dict[str, Any] = Depends(auth.get_current_user),
+) -> dict[str, Any]:
+    sessions = auth.list_sessions(user["id"], auth.extract_token(request))
+    platform_db.log_audit(
+        user_id=user["id"], username=user["username"], category="auth", action="session_list",
+        target_type="user", target_id=user["id"], summary=f"用户 {user['username']} 查看登录会话（{len(sessions)} 个）",
+        ip=gateway_router.extract_client_ip(request.headers, request.client.host if request.client else ""),
+    )
+    return {"sessions": sessions}
+
+
+@app.delete("/api/auth/sessions/{session_id}")
+def api_auth_session_revoke(
+    session_id: str,
+    request: Request,
+    response: Response,
+    user: dict[str, Any] = Depends(auth.get_current_user),
+) -> dict[str, Any]:
+    current_token = auth.extract_token(request)
+    if not auth.revoke_session(user["id"], session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    is_current = bool(
+        current_token and auth._token_hash(current_token).startswith(session_id.strip().lower())
+    )
+    if is_current:
+        auth.clear_session_cookie(response)
+    platform_db.log_audit(
+        user_id=user["id"], username=user["username"], category="auth", action="session_revoke",
+        target_type="user", target_id=user["id"],
+        summary=f"用户 {user['username']} 踢出{'当前' if is_current else '一个'}登录会话",
+        ip=gateway_router.extract_client_ip(request.headers, request.client.host if request.client else ""),
+    )
+    return {"ok": True}
+
+
+@app.post("/api/auth/sessions/revoke-others")
+def api_auth_sessions_revoke_others(
+    request: Request,
+    user: dict[str, Any] = Depends(auth.get_current_user),
+) -> dict[str, Any]:
+    revoked = auth.revoke_other_sessions(user["id"], auth.extract_token(request))
+    platform_db.log_audit(
+        user_id=user["id"], username=user["username"], category="auth", action="session_revoke_others",
+        target_type="user", target_id=user["id"],
+        summary=f"用户 {user['username']} 踢出其他 {revoked} 个登录会话",
+        ip=gateway_router.extract_client_ip(request.headers, request.client.host if request.client else ""),
+    )
+    return {"revoked": revoked}
+
+
 @app.post("/api/auth/audit-notice")
 def acknowledge_audit(notice_id: int, user: dict = Depends(auth.get_current_user)):
     uid = user['id']

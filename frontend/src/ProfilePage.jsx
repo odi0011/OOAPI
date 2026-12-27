@@ -18,11 +18,27 @@ export function ProfilePage({
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
   const [selectedAvatar, setSelectedAvatar] = useState(user?.avatar || '');
+  const [sessions, setSessions] = useState([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [revokingSessionId, setRevokingSessionId] = useState('');
+  const [revokingOthers, setRevokingOthers] = useState(false);
   const [profileForm] = Form.useForm();
   const [passwordForm] = Form.useForm();
 
   const watchedUsername = Form.useWatch('username', profileForm);
   const watchedEmail = Form.useWatch('email', profileForm);
+
+  const loadSessions = async () => {
+    setLoadingSessions(true);
+    try {
+      const res = await api('/api/auth/sessions', { cache: 'no-store' });
+      setSessions(Array.isArray(res?.sessions) ? res.sessions : []);
+    } catch (err) {
+      message.error(err.message || '加载登录会话失败');
+    } finally {
+      setLoadingSessions(false);
+    }
+  };
 
   useEffect(() => {
     setSelectedAvatar(user?.avatar || '');
@@ -31,6 +47,53 @@ export function ProfilePage({
       email: user?.email || '',
     });
   }, [user?.id, user?.username, user?.email, user?.avatar, profileForm]);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setSessions([]);
+      return;
+    }
+    loadSessions();
+  }, [user?.id]);
+
+  const formatSessionTime = (value) => {
+    if (value === undefined || value === null || value === '') return '—';
+    const text = String(value);
+    if (/^\d+$/.test(text)) {
+      const date = new Date(Number(text) * 1000);
+      if (!Number.isNaN(date.getTime())) {
+        return date.toLocaleString('zh-CN', { hour12: false });
+      }
+    }
+    return text;
+  };
+
+  const handleRevokeSession = async (sessionId) => {
+    setRevokingSessionId(sessionId);
+    try {
+      await api(`/api/auth/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+      message.success('该设备已退出登录');
+      await loadSessions();
+    } catch (err) {
+      message.error(err.message || '踢出会话失败');
+    } finally {
+      setRevokingSessionId('');
+    }
+  };
+
+  const handleRevokeOthers = async () => {
+    setRevokingOthers(true);
+    try {
+      const res = await api('/api/auth/sessions/revoke-others', { method: 'POST' });
+      const revoked = Number(res?.revoked) || 0;
+      message.success(revoked > 0 ? `已踢出 ${revoked} 个其他会话` : '没有其他登录会话');
+      await loadSessions();
+    } catch (err) {
+      message.error(err.message || '踢出其他设备失败');
+    } finally {
+      setRevokingOthers(false);
+    }
+  };
 
   const handleSaveProfile = async (values) => {
     setSavingProfile(true);
@@ -63,6 +126,7 @@ export function ProfilePage({
       if (res?.user && onUserUpdated) onUserUpdated(res.user);
       passwordForm.resetFields();
       message.success('密码已更新，其他设备需重新登录');
+      await loadSessions();
     } catch (err) {
       message.error(err.message);
     } finally {
@@ -231,6 +295,86 @@ export function ProfilePage({
               </Button>
             </div>
           </Form>
+
+          <section
+            aria-labelledby="profile-sessions-title"
+            style={{
+              marginTop: 18,
+              paddingTop: 16,
+              borderTop: '1px solid var(--hairline)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px 14px', flexWrap: 'wrap' }}>
+              <div style={{ minWidth: 0 }}>
+                <h4 id="profile-sessions-title" style={{ margin: 0, fontSize: 14, fontWeight: 600, color: 'var(--ink)' }}>
+                  登录会话
+                </h4>
+                <Text type="secondary" className="profile-panel-note">查看已登录设备，可踢出不再使用的会话</Text>
+              </div>
+              <Button
+                className="profile-logout-btn"
+                icon={<LogoutOutlined aria-hidden />}
+                loading={revokingOthers}
+                disabled={loadingSessions}
+                onClick={handleRevokeOthers}
+              >
+                踢出其他所有设备
+              </Button>
+            </div>
+
+            {loadingSessions && sessions.length === 0 ? (
+              <Text type="secondary" className="profile-panel-note">正在加载登录会话…</Text>
+            ) : sessions.length === 0 ? (
+              <Text type="secondary" className="profile-panel-note">暂无登录会话</Text>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {sessions.map((session) => (
+                  <div
+                    key={session.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      background: '#f8fafc',
+                      border: '1px solid rgba(15, 23, 42, .055)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink)' }}>
+                          会话 {String(session.id || '').slice(0, 8)}
+                        </span>
+                        {session.current && <span className="profile-dirty-tag">当前会话</span>}
+                      </div>
+                      <span style={{ fontSize: 12, color: '#8c98aa' }}>
+                        创建时间：{formatSessionTime(session.created_at)}
+                      </span>
+                      <span style={{ fontSize: 12, color: '#8c98aa' }}>
+                        过期时间：{formatSessionTime(session.expires_at)}
+                      </span>
+                    </div>
+                    {!session.current && (
+                      <Button
+                        danger
+                        className="profile-logout-btn"
+                        loading={revokingSessionId === session.id}
+                        disabled={Boolean(revokingSessionId) && revokingSessionId !== session.id}
+                        onClick={() => handleRevokeSession(session.id)}
+                      >
+                        踢出
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </section>
       </div>
     </div>

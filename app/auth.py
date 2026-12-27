@@ -545,6 +545,67 @@ def delete_session(token: str | None) -> None:
         conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))
 
 
+def list_sessions(user_id: int, current_token: str | None) -> list[dict[str, Any]]:
+    """List a user's unexpired sessions without exposing full token hashes."""
+    now_ts = int(time.time())
+    current_hash = _token_hash(current_token) if current_token else None
+    with db.db() as conn:
+        rows = conn.execute(
+            """
+            SELECT token_hash, created_at, expires_at
+            FROM sessions
+            WHERE user_id = ? AND expires_at >= ?
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (user_id, now_ts),
+        ).fetchall()
+    sessions: list[dict[str, Any]] = []
+    for row in rows:
+        token_hash = str(row["token_hash"])
+        sessions.append({
+            "id": token_hash[:16],
+            "created_at": row["created_at"],
+            "expires_at": int(row["expires_at"]),
+            "current": bool(current_hash and hmac.compare_digest(token_hash, current_hash)),
+        })
+    return sessions
+
+
+def revoke_session(user_id: int, session_id: str) -> bool:
+    """Delete one user-owned session by a non-ambiguous hash prefix (>=8 hex chars)."""
+    if not isinstance(session_id, str):
+        return False
+    sid = session_id.strip().lower()
+    if len(sid) < 8 or not re.fullmatch(r"[0-9a-f]+", sid):
+        return False
+    with db.db() as conn:
+        rows = conn.execute(
+            "SELECT token_hash FROM sessions WHERE user_id = ? AND substr(token_hash, 1, ?) = ?",
+            (user_id, len(sid), sid),
+        ).fetchall()
+        if len(rows) != 1:
+            return False
+        target = rows[0]["token_hash"]
+        deleted = conn.execute(
+            "DELETE FROM sessions WHERE token_hash = ? AND user_id = ?",
+            (target, user_id),
+        )
+        return deleted.rowcount > 0
+
+
+def revoke_other_sessions(user_id: int, current_token: str | None) -> int:
+    """Delete all sessions for a user except the one identified by current_token."""
+    with db.db() as conn:
+        if current_token:
+            deleted = conn.execute(
+                "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+                (user_id, _token_hash(current_token)),
+            )
+        else:
+            deleted = conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        return int(deleted.rowcount or 0)
+
+
 def get_user_by_token(token: str | None) -> dict[str, Any] | None:
     if not token:
         return None
