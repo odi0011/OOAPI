@@ -9,13 +9,16 @@ current interpreter) with temporary data/HOME directories.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
+import py_compile
 import re
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -32,6 +35,10 @@ DEFAULT_GATE_TIMEOUT_SEC = 900
 IMPORT_TIMEOUT_SEC = 60
 SHARD_KILL_GRACE_SEC = 5.0
 MAX_GATE_WORKERS = 16
+DEFAULT_SHARDS_PER_WORKER = 4
+MAX_SHARDS_PER_WORKER = 16
+PRECOMPILE_DIRS = ("app", "deploy", "tests")
+PRECOMPILE_WARN_LIMIT = 5
 INDEX_ASSET_RE = re.compile(
     r"""(?:src|href)\s*=\s*["'](/static/app/assets/[^"'<>\s]+)["']"""
 )
@@ -173,6 +180,87 @@ def gate_workers():
     return min(value, MAX_GATE_WORKERS)
 
 
+def gate_shards_per_worker():
+    """Parse ODAI_GATE_SHARDS_PER_WORKER; invalid values fall back to 4."""
+    raw = os.environ.get("ODAI_GATE_SHARDS_PER_WORKER")
+    if raw is None:
+        return DEFAULT_SHARDS_PER_WORKER
+    try:
+        value = int(raw.strip())
+    except (AttributeError, ValueError):
+        return DEFAULT_SHARDS_PER_WORKER
+    if value < 1:
+        return DEFAULT_SHARDS_PER_WORKER
+    return min(value, MAX_SHARDS_PER_WORKER)
+
+
+def precompile_bytecode(root, out=None, err=None):
+    """Best-effort one-time bytecode precompile for gate source trees.
+
+    Returns True when every source file compiled cleanly.  Failures (including
+    read-only release directories or syntax errors) are reported as warnings
+    and deliberately do not fail the gate by themselves; the subsequent
+    pytest/import steps remain authoritative.
+    """
+    out = out or sys.stdout
+    err = err or sys.stderr
+    root = Path(root)
+    started = time.monotonic()
+    files = []
+    for dirname in PRECOMPILE_DIRS:
+        base = root / dirname
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if name != "__pycache__" and not name.startswith(".")
+            )
+            current = Path(dirpath)
+            for name in sorted(filenames):
+                if name.endswith(".py"):
+                    files.append(current / name)
+    compiled = 0
+    failures = []
+    for path in files:
+        relpath = path.relative_to(root).as_posix()
+        try:
+            py_compile.compile(str(path), doraise=True, quiet=1)
+            compiled += 1
+        except Exception as exc:  # best-effort: warn and keep going
+            failures.append((relpath, exc))
+    elapsed = time.monotonic() - started
+    if failures:
+        for relpath, exc in failures[:PRECOMPILE_WARN_LIMIT]:
+            print(
+                "[gate] warning: precompile failed for %s: %s" % (relpath, exc),
+                file=err,
+                flush=True,
+            )
+        remaining = len(failures) - PRECOMPILE_WARN_LIMIT
+        if remaining > 0:
+            print(
+                "[gate] warning: precompile failed for %d more files" % remaining,
+                file=err,
+                flush=True,
+            )
+        print(
+            "[gate] warning: precompile failed for %d/%d files in %.1fs "
+            "(continuing; tests/import will validate sources)"
+            % (len(failures), len(files), elapsed),
+            file=err,
+            flush=True,
+        )
+        return False
+    print(
+        "[gate] precompile ok: %d files in %.1fs" % (compiled, elapsed),
+        file=out,
+        flush=True,
+    )
+    return True
+
+
 def discover_test_files(root):
     """Return sorted test file paths relative to ``root`` under tests/."""
     root = Path(root)
@@ -193,13 +281,13 @@ def discover_test_files(root):
     return sorted(found)
 
 
-def shard_test_files(root, test_files, workers):
-    """Greedily partition test files by size into ``workers`` balanced shards."""
+def shard_test_files(root, test_files, shard_count):
+    """Greedily partition test files by size into up to ``shard_count`` shards."""
     root = Path(root)
     files = list(test_files)
     if not files:
         return []
-    count = max(1, min(int(workers), len(files)))
+    count = max(1, min(int(shard_count), len(files)))
     sizes = {}
     for relpath in files:
         try:
@@ -224,6 +312,7 @@ def _shard_env(base_env, shard_root):
     env = dict(base_env)
     env["SIGNIN_PANEL_DATA_DIR"] = str(data_dir)
     env["HOME"] = str(home_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
@@ -278,6 +367,7 @@ def _gate_env(temp_root):
     env = dict(os.environ)
     env["SIGNIN_PANEL_DATA_DIR"] = str(data_dir)
     env["HOME"] = str(home_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
@@ -300,7 +390,24 @@ def check_pytest_available(python, root, env):
     return True, ""
 
 
+def _print_backend_total(total_started, workers, shard_count, file_count, out, serial=False):
+    mode = ", serial" if serial else ""
+    print(
+        "[gate] backend tests total %.1fs (workers=%d%s, shards=%d, files=%d)"
+        % (
+            time.monotonic() - total_started,
+            workers,
+            mode,
+            shard_count,
+            file_count,
+        ),
+        file=out,
+        flush=True,
+    )
+
+
 def _run_backend_tests_serial(root, python, env, timeout, out, err):
+    file_count = len(discover_test_files(root))
     print(
         "[gate] running %s -m pytest tests -q (timeout %ss)" % (python, timeout),
         file=out,
@@ -320,6 +427,7 @@ def _run_backend_tests_serial(root, python, env, timeout, out, err):
             file=err,
             flush=True,
         )
+        _print_backend_total(started, 1, 1, file_count, out, serial=True)
         return False
     except OSError as exc:
         print(
@@ -327,25 +435,17 @@ def _run_backend_tests_serial(root, python, env, timeout, out, err):
             file=err,
             flush=True,
         )
+        _print_backend_total(started, 1, 1, file_count, out, serial=True)
         return False
-    elapsed = time.monotonic() - started
     if result.returncode != 0:
         print(
             "backend test gate failed: pytest exited with %d" % result.returncode,
             file=err,
             flush=True,
         )
-        print(
-            "[gate] backend tests total %.1fs (workers=1, serial)" % elapsed,
-            file=out,
-            flush=True,
-        )
+        _print_backend_total(started, 1, 1, file_count, out, serial=True)
         return False
-    print(
-        "[gate] backend tests total %.1fs (workers=1, serial)" % elapsed,
-        file=out,
-        flush=True,
-    )
+    _print_backend_total(started, 1, 1, file_count, out, serial=True)
     print("backend tests ok", file=out, flush=True)
     return True
 
@@ -354,18 +454,31 @@ def _run_backend_tests_parallel(root, python, env, timeout, workers, out, err):
     test_files = discover_test_files(root)
     if not test_files:
         return _run_backend_tests_serial(root, python, env, timeout, out, err)
-    shards = shard_test_files(root, test_files, workers)
+    shards_per_worker = gate_shards_per_worker()
+    shards = shard_test_files(root, test_files, workers * shards_per_worker)
+    total_shards = len(shards)
     total_started = time.monotonic()
     deadline = total_started + timeout
     print(
         "[gate] running %d shards with %s -m pytest -q -p no:cacheprovider "
-        "(workers=%d, timeout %ss)" % (len(shards), python, workers, timeout),
+        "(workers=%d, files=%d, shards/worker=%d, timeout %ss)"
+        % (
+            total_shards,
+            python,
+            workers,
+            len(test_files),
+            shards_per_worker,
+            timeout,
+        ),
         file=out,
         flush=True,
     )
-    entries = []
-    with tempfile.TemporaryDirectory(prefix="odai-gate-shards-") as shard_tmp:
-        for index, shard_files in enumerate(shards, 1):
+    pending = list(enumerate(shards, 1))
+    active = []
+
+    def fill_slots():
+        while len(active) < workers and pending:
+            index, shard_files = pending[0]
             shard_env = _shard_env(env, Path(shard_tmp) / ("shard-%d" % index))
             cmd = [
                 python,
@@ -384,124 +497,157 @@ def _run_backend_tests_parallel(root, python, env, timeout, workers, out, err):
                     start_new_session=True,
                 )
             except OSError as exc:
-                _terminate_processes(entries)
-                print(
-                    "backend test gate failed: shard %d/%d failed to start: %s "
-                    "(files: %s)"
-                    % (index, len(shards), exc, " ".join(shard_files)),
-                    file=err,
-                    flush=True,
-                )
-                print(
-                    "[gate] backend tests total %.1fs (workers=%d, shards=%d, files=%d)"
-                    % (
-                        time.monotonic() - total_started,
-                        workers,
-                        len(shards),
-                        len(test_files),
-                    ),
-                    file=out,
-                    flush=True,
-                )
-                return False
-            entries.append(
-                {
-                    "index": index,
-                    "proc": proc,
-                    "files": shard_files,
-                    "started": time.monotonic(),
-                    "finished": None,
-                }
-            )
+                pending.pop(0)
+                return (index, shard_files, exc)
+            pending.pop(0)
+            entry = {
+                "index": index,
+                "proc": proc,
+                "files": shard_files,
+                "started": time.monotonic(),
+                "finished": None,
+                "timed_out": False,
+            }
+            active.append(entry)
+        return None
 
-        timed_out = False
-        while True:
-            now = time.monotonic()
-            for entry in entries:
-                if entry["finished"] is None and entry["proc"].poll() is not None:
-                    entry["finished"] = now
-            if all(entry["finished"] is not None for entry in entries):
-                break
-            remaining = deadline - now
-            if remaining <= 0:
-                timed_out = True
-                break
-            time.sleep(min(0.05, remaining))
-
-        if timed_out:
-            for entry in entries:
-                if entry["proc"].poll() is None:
-                    entry["timed_out"] = True
-            _terminate_processes(entries)
-            finished_at = time.monotonic()
-            for entry in entries:
-                if entry["finished"] is None:
-                    entry["finished"] = finished_at
-
-        failed = False
-        for entry in entries:
-            rc = entry["proc"].poll()
-            duration = entry["finished"] - entry["started"]
-            files_text = " ".join(entry["files"])
-            if entry.get("timed_out"):
-                failed = True
-                print(
-                    "backend test gate failed: shard %d/%d timed out after %ss "
-                    "in %.1fs (files: %s)"
-                    % (
-                        entry["index"],
-                        len(shards),
-                        timeout,
-                        duration,
-                        files_text,
-                    ),
-                    file=err,
-                    flush=True,
-                )
-                continue
-            if rc is None:
-                rc = entry["proc"].returncode
-            if rc != 0:
-                failed = True
-                print(
-                    "backend test gate failed: shard %d/%d exited with %s in %.1fs "
-                    "(files: %s)"
-                    % (
-                        entry["index"],
-                        len(shards),
-                        rc,
-                        duration,
-                        files_text,
-                    ),
-                    file=err,
-                    flush=True,
-                )
-                continue
-            print(
-                "[gate] shard %d/%d ok in %.1fs (%d files)"
-                % (entry["index"], len(shards), duration, len(entry["files"])),
-                file=out,
-                flush=True,
-            )
-
+    def report_startup_failure(startup_error):
+        index, shard_files, exc = startup_error
+        _terminate_processes(active)
+        now = time.monotonic()
+        for entry in active:
+            if entry["finished"] is None:
+                entry["finished"] = now
         print(
-            "[gate] backend tests total %.1fs (workers=%d, shards=%d, files=%d)"
-            % (
-                time.monotonic() - total_started,
-                workers,
-                len(shards),
-                len(test_files),
-            ),
-            file=out,
+            "backend test gate failed: shard %d/%d failed to start: %s "
+            "(files: %s)"
+            % (index, total_shards, exc, " ".join(shard_files)),
+            file=err,
             flush=True,
         )
-        if failed:
-            print(
-                "backend test gate failed: one or more pytest shards failed",
-                file=err,
-                flush=True,
+
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="odai-gate-shards-") as shard_tmp:
+        startup_error = fill_slots()
+        if startup_error is not None:
+            report_startup_failure(startup_error)
+            _print_backend_total(
+                total_started, workers, total_shards, len(test_files), out
             )
             return False
+
+        while True:
+            now = time.monotonic()
+            finished_entries = []
+            for entry in list(active):
+                if entry["proc"].poll() is not None:
+                    entry["finished"] = now
+                    active.remove(entry)
+                    finished_entries.append(entry)
+
+            abort = False
+            for entry in finished_entries:
+                duration = entry["finished"] - entry["started"]
+                rc = entry["proc"].poll()
+                files_text = " ".join(entry["files"])
+                if rc != 0:
+                    failed = True
+                    abort = True
+                    print(
+                        "backend test gate failed: shard %d/%d exited with %s "
+                        "in %.1fs (files: %s)"
+                        % (
+                            entry["index"],
+                            total_shards,
+                            rc,
+                            duration,
+                            files_text,
+                        ),
+                        file=err,
+                        flush=True,
+                    )
+                else:
+                    print(
+                        "[gate] shard %d/%d ok in %.1fs (%d files)"
+                        % (
+                            entry["index"],
+                            total_shards,
+                            duration,
+                            len(entry["files"]),
+                        ),
+                        file=out,
+                        flush=True,
+                    )
+            if abort:
+                _terminate_processes(active)
+                finished_at = time.monotonic()
+                for entry in active:
+                    if entry["finished"] is None:
+                        entry["finished"] = finished_at
+                active.clear()
+                break
+
+            if not active and not pending:
+                break
+
+            if time.monotonic() >= deadline:
+                timed_out_entries = list(active)
+                for entry in timed_out_entries:
+                    entry["timed_out"] = True
+                _terminate_processes(timed_out_entries)
+                finished_at = time.monotonic()
+                for entry in timed_out_entries:
+                    if entry["finished"] is None:
+                        entry["finished"] = finished_at
+                for entry in timed_out_entries:
+                    duration = entry["finished"] - entry["started"]
+                    print(
+                        "backend test gate failed: shard %d/%d timed out after "
+                        "%ss in %.1fs (files: %s)"
+                        % (
+                            entry["index"],
+                            total_shards,
+                            timeout,
+                            duration,
+                            " ".join(entry["files"]),
+                        ),
+                        file=err,
+                        flush=True,
+                    )
+                if pending:
+                    print(
+                        "backend test gate failed: %d shard(s) not started "
+                        "before timeout" % len(pending),
+                        file=err,
+                        flush=True,
+                    )
+                active.clear()
+                failed = True
+                break
+
+            if len(active) < workers and pending:
+                startup_error = fill_slots()
+                if startup_error is not None:
+                    report_startup_failure(startup_error)
+                    failed = True
+                    break
+                continue
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            time.sleep(min(0.05, remaining))
+
+        _print_backend_total(
+            total_started, workers, total_shards, len(test_files), out
+        )
+    if failed:
+        print(
+            "backend test gate failed: one or more pytest shards failed",
+            file=err,
+            flush=True,
+        )
+        return False
     print("backend tests ok", file=out, flush=True)
     return True
 
@@ -521,6 +667,7 @@ def run_backend_tests(root, python, env, timeout, out=None, err=None):
             flush=True,
         )
         return False
+    precompile_bytecode(root, out, err)
     workers = gate_workers()
     if workers <= 1:
         return _run_backend_tests_serial(root, python, env, timeout, out, err)
@@ -531,11 +678,13 @@ def run_import_check(root, python, env, out=None, err=None):
     out = out or sys.stdout
     err = err or sys.stderr
     print("[gate] 3/3 import app.main", file=out, flush=True)
+    import_env = dict(env)
+    import_env["PYTHONDONTWRITEBYTECODE"] = "1"
     try:
         result = subprocess.run(
             [python, "-c", "import app.main"],
             cwd=root,
-            env=env,
+            env=import_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -582,13 +731,54 @@ def run_gate(root, skip_tests=False, out=None, err=None):
     python = gate_python()
     with tempfile.TemporaryDirectory(prefix="odai-gate-") as tmp:
         temp_root = Path(tmp)
-        env = _gate_env(temp_root)
+        import_env = _gate_env(temp_root / "import")
         if skip_tests:
             print("[gate] 2/3 backend tests skipped (--skip-tests)", file=out, flush=True)
-        elif not run_backend_tests(root, python, env, gate_timeout(), out, err):
-            return 1
-        if not run_import_check(root, python, env, out, err):
-            return 1
+            if not run_import_check(root, python, import_env, out, err):
+                return 1
+        else:
+            tests_env = _gate_env(temp_root / "tests")
+            timeout = gate_timeout()
+            if gate_workers() <= 1:
+                if not run_backend_tests(root, python, tests_env, timeout, out, err):
+                    return 1
+                if not run_import_check(root, python, import_env, out, err):
+                    return 1
+            else:
+                import_out = io.StringIO()
+                import_err = io.StringIO()
+                import_result = {}
+
+                def check_import():
+                    try:
+                        import_result["ok"] = run_import_check(
+                            root, python, import_env, import_out, import_err
+                        )
+                    except Exception as exc:
+                        import_result["ok"] = False
+                        print(
+                            "import gate failed: unexpected error: %s" % exc,
+                            file=import_err,
+                            flush=True,
+                        )
+
+                import_thread = threading.Thread(
+                    target=check_import,
+                    name="odai-gate-import",
+                )
+                import_thread.start()
+                try:
+                    tests_ok = run_backend_tests(
+                        root, python, tests_env, timeout, out, err
+                    )
+                finally:
+                    import_thread.join()
+                out.write(import_out.getvalue())
+                out.flush()
+                err.write(import_err.getvalue())
+                err.flush()
+                if not tests_ok or not import_result.get("ok", False):
+                    return 1
     print("[gate] PASS", file=out, flush=True)
     return 0
 
