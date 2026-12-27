@@ -57,6 +57,9 @@ def schema(c):
     c.execute("BEGIN IMMEDIATE")
     try:
         c.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL)")
+        # Idempotent migration for existing installs; every table read in the
+        # lobby/room polling path resolves by key, never a full table scan.
+        c.execute("CREATE INDEX IF NOT EXISTS idx_community_kv_key ON kv(k)")
         for key,val in (("salt",secrets.token_hex(32)),("cfg",json.dumps(g.DEFAULT_CFG))):
             c.execute("INSERT OR IGNORE INTO kv VALUES(?,?)",(key,val))
         # Version the table state: preserve existing seats on upgrade without modifying
@@ -159,11 +162,17 @@ def advance(c,s,now,cfg):
             changed |= s["seats"]!=seats
             if not s["seats"]:s["matched_at"]=0
         queue=s["queue"][:]
-        s["queue"]=[u for u in queue if s["seen"].get(str(u),0)>now-75]
+        unique=[]
+        for u in queue:
+            if u not in unique and s["seen"].get(str(u),0)>now-75:
+                unique.append(u)
+        s["queue"]=unique
         changed |= s["queue"]!=queue and s["phase"]=="waiting"
         if s["phase"]=="waiting":
             while s["queue"] and len(s["seats"])<3:
-                s["seats"].append(s["queue"].pop(0));changed=True
+                u=s["queue"].pop(0);changed=True
+                if u not in s["seats"]:
+                    s["seats"].append(u)
             if s["seats"] and not s.get("matched_at"):s["matched_at"]=now;changed=True
             if s["seats"] and (len(s["seats"])==3 or (cfg["enabled"] and now>=s["matched_at"]+cfg["fill_seconds"])):
                 names=g.RNG.sample(cfg["names"],min(len(cfg["names"]),2))
