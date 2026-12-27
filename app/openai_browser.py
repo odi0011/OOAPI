@@ -237,11 +237,26 @@ class _CDP:
     def __init__(self, ws_url: str, timeout: float = 35.0, *, proxy_auth: tuple[str, str] | None = None) -> None:
         if _ws_connect is None:
             raise BrowserAuthError("当前运行环境缺少 websockets 浏览器驱动", status_code=503, code="browser_unavailable")
+        self._ws_context = None
+        self.ws = None
+        connection = None
         try:
-            self.ws = _ws_connect(ws_url, max_size=None, open_timeout=15)
+            connection = _ws_connect(ws_url, max_size=None, open_timeout=15)
+            self.ws = connection.__enter__()
+            self._ws_context = connection
         except TimeoutError as exc:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
             raise BrowserAuthError("浏览器响应超时", status_code=504, code="browser_timeout") from exc
         except Exception as exc:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
             raise BrowserAuthError("浏览器连接已断开", status_code=502, code="browser_disconnected") from exc
         self.timeout = timeout
         self.proxy_auth = proxy_auth
@@ -251,8 +266,11 @@ class _CDP:
         self.request_failed: list[str] = []
 
     def close(self) -> None:
+        context, self._ws_context = self._ws_context, None
+        if context is None:
+            return
         try:
-            self.ws.close()
+            context.__exit__(None, None, None)
         except Exception:
             pass
 

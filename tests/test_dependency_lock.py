@@ -38,7 +38,7 @@ PRODUCTION_VERSIONS = {
     "typing-inspection": "0.4.5",
     "typing-extensions": "4.16.0",
     "uvicorn": "0.58.0",
-    "websockets": "16.1.1",
+    "websockets": "17.4",
 }
 
 
@@ -159,13 +159,13 @@ class DependencyLockTests(unittest.TestCase):
         self.assertIn("1 mismatched", err.getvalue())
 
     def test_missing_package_fails_with_diff(self):
-        path = self.write_lock("fastapi==0.168.1\nwebsockets==16.1.1\n")
+        path = self.write_lock("fastapi==0.168.1\nwebsockets==17.4\n")
         fake = [FakeDistribution("fastapi", "0.168.1")]
         out = io.StringIO()
         err = io.StringIO()
         code = self.check_lock.run_check(path, fake, out=out, err=err)
         self.assertEqual(code, 1)
-        self.assertIn("missing: websockets==16.1.1", err.getvalue())
+        self.assertIn("missing: websockets==17.4", err.getvalue())
         self.assertIn("1 missing", err.getvalue())
 
     def test_missing_and_mismatched_both_reported(self):

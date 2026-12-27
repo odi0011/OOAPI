@@ -90,7 +90,7 @@
    - 首选：保留旧版本化 venv 与旧 wheelhouse，把 `/opt/signin-panel/.venv` 符号链接（或 `ODAI_VENV_PYTHON`）切回旧 venv，在维护窗口重启服务并 `bash deploy/release.sh publish <旧提交号>`；旧 release 的 23 包 lock 与旧 venv 匹配，无需卸载任何包。不要删除仍可能被活动或排空进程引用的旧 venv。
    - 若不得已已向某个现有 venv 原地装入新包（不推荐，仅可在确认无活动/排空进程引用或维护窗口停止进程后执行）：先切回旧 release/旧 lock，再仅卸载本次新增的三个包 `"$VENV/bin/python" -m pip uninstall -y httpx2 httpcore2 truststore`（不要卸载共享的 `httpx`、`httpcore`、`socksio`、`anyio`、`idna`、`h11`、`typing_extensions`），并可用旧 wheelhouse 按旧 `requirements.lock` 重建/校验：`"$VENV/bin/python" -m pip install --no-index --find-links "$OLD_WHEELHOUSE" --only-binary=:all: -r <旧 requirements.lock>`，再运行旧版 `deploy/check_lock.py --lock <旧 requirements.lock> --requirements <旧 requirements.txt>` 确认退出码 0。卸载 `httpx2` 后 Starlette TestClient 会回退到 `httpx` 并恢复弃用告警，但生产代码不依赖 `httpx2`，业务运行不受影响；新 lock 与旧 venv 不匹配时 `release.sh publish` 会按预期拒绝，须同步回退代码与 lock。
 
-### websockets 17.4 major 隔离验证与旧 venv 清理（2026-12-28）
+### websockets 17.4 major 隔离验证与旧 venv 清理（2026-12-28，历史记录；升级已于下一节完成）
 
 - 契约测试：`tests/test_openai_browser.py` 新增 `CDPContract`，mock `websockets.sync.client.connect` 覆盖实际连接参数（`ws_url` 原样传入、`max_size=None`、`open_timeout=15`，不传 `additional_headers`/`headers`/`proxy`）、紧凑 JSON 收发与请求 id 匹配、`wait=False` 忽略响应、CDP 事件（OAuth 回调拦截、代理认证、失败加载记录）、超时/断开/协议/脚本异常映射与关闭吞错。审查发现连接建立失败与 `ws.send` 失败会抛原始 websockets/OSError 异常而不是 `BrowserAuthError`，调用方 `chat.py` 只捕获 `BrowserAuthError`；已最小修复为映射 `TimeoutError -> 504 browser_timeout`、其余异常 -> `502 browser_disconnected`。
 - 隔离验证（本地 `/tmp` 临时 venv，未提交临时文件，未操作服务器、生产数据或密钥）：从 `wheelhouse-20261228` 安装 `requirements.lock` 的其余 22 个运行时包，`websockets` 单独安装官方 17.4 `py3-none-any` wheel（sha256 `c6bd2c9781915592b209160d0f017d4c7c82ad53075e6b0c24d2a89299e7f9e9`），另装 pytest 9.2.0。该 venv 执行 `deploy/check_lock.py --lock requirements.lock --requirements requirements.txt` 按预期仅报 `mismatch: websockets: lock requires 16.1.1, installed 17.4` 并以 1 退出。隔离环境中 `tests/test_openai_browser.py` 22 passed，后端全量 `python -m pytest tests -q` 为 988 passed、664 subtests passed、1 warning（Starlette/httpx 弃用告警，与 websockets 无关）。
@@ -98,6 +98,73 @@
 - 结论：`requirements.lock` 保持 `websockets==16.1.1`，不升级、不改共享 venv/wheelhouse。仍保留 16.1.1 的门槛：必须先在真实 Chrome + Xvfb 环境完成持久登录/OAuth 自动重登回归（含代理认证、回调拦截、TOTP 与 profile 复用），并处理 17.x 直接 `connect()` 的弃用告警（迁移为上下文管理或兼容层，同时保持对 16.1.1 可用），在隔离 venv 与活动/排空进程并存场景确认无回归且准备好回滚后，再单独更新 lock 与 wheelhouse。
 - 旧 venv `.venv-prev-20261227` 清理判据：`/opt/signin-panel/.venv` 符号链接已指向 `.venv-20261228` 且新 venv 通过 `deploy/check_lock.py`、发布门禁与关键接口/首页/日志检查；服务及滚动父进程已重启并稳定运行一个完整观察窗口；确认没有活动或排空 release、父进程及 worker 仍引用 `.venv-prev-20261227`（核对 `release.sh` 状态、进程打开的路径/映射），且已无待执行的旧版本回滚；清理前确认离线 wheelhouse 保留重建旧组合与当前组合所需的全部 wheel（旧组合为 `fastapi==0.168.1`、`starlette==1.10.0`、`uvicorn==0.57.0`、`qrcode==8.2`、`opentelemetry-api==1.46.1`、`websockets==16.1.1`，其余按旧 lock；2026-12-28 已补齐旧组合 wheelhouse（服务器 `/root/wheelhouse-old-20261227`，含旧 5 包+其余锁定包共 28 个 wheel，与当前组合 wheelhouse 并存）后才清理旧 venv），同时保留数据库与配置备份。
 - 清理旧 venv 后的回滚办法：若旧 venv 已删除但需回滚，使用离线 wheelhouse 按旧 release 的 `requirements.lock` 重建旧组合到新的版本化目录（如 `/opt/signin-panel/.venv-rebuild-<日期>`），用重建 venv 执行 `deploy/check_lock.py --lock <旧rev目录>/requirements.lock` 确认版本一致；把 `/opt/signin-panel/.venv` 符号链接切到该目录（或设置 `ODAI_VENV_PYTHON`），在维护窗口 `systemctl restart signin-panel.service` 让滚动父进程改用旧解释器，再执行 `bash deploy/release.sh publish <旧提交号>` 切回旧 release，最后核对首页、接口、日志与旧 lock；禁止直接在线覆盖或原地降级共享 venv。
+
+### websockets 17.4 真实回归与升级（2026-12-28）
+
+本节完成上节暂缓的 `websockets 16.1.1 -> 17.4` 升级，只改本地代码、测试、lock 与文档，未提交、未部署、未操作服务器/生产/真实账号凭据。
+
+- 代码修复：`app/openai_browser.py` 的 `_CDP` 不再把 `connect()` 返回值直接当普通连接对象使用；连接时保存上下文管理器并调用其 `__enter__()` 取得连接，`close()` 调用 `__exit__(None, None, None)` 关闭并继续吞掉关闭异常。`websockets 16.1.1` 与 `17.4` 的 `ClientConnection` 均实现相同的 `__enter__/__exit__`（`__enter__` 返回自身，`__exit__` 调用 `close()`），17.4 的 `__enter__()` 会清除 `pending_legacy_warning`，因此 17.1+ 不再发“connect() must be used as a context manager”弃用告警；同时不传 `legacy` 参数（16.1.1 不接受该参数），连接调用仍精确为 `_ws_connect(ws_url, max_size=None, open_timeout=15)`。连接失败映射保持 `TimeoutError -> BrowserAuthError(504, browser_timeout)`、其余异常 -> `BrowserAuthError(502, browser_disconnected)`。全仓其他 websockets 引用仅为 FastAPI/Starlette 服务端 WebSocket 与前端原生 WebSocket，无其他 `websockets` 客户端用法。
+- 新增真实 mock CDP 回归：`tests/test_openai_browser_cdp_mock.py` 使用 `websockets.sync.server.serve` 在 `127.0.0.1:0` 起本地 WebSocket 服务模拟 CDP；未安装 `websockets` 时整个测试类自动 skip。覆盖：
+  - `Runtime.evaluate` / `Page.navigate` 请求 id 匹配、穿插 `Network.loadingFailed` 事件与无关 id/被忽略响应、`Fetch.requestPaused` 非回调请求的 `Fetch.continueRequest`、OAuth 回调的 `Fetch.fulfillRequest`（含响应体校验）；
+  - `Fetch.authRequired` 真实线协议路径：配置 `proxy_auth` 且 `source=Proxy` 返回 `ProvideCredentials`，`source=Browser` 以及未配置凭据的 Proxy 均返回 `CancelAuth`；
+  - 双向 >=1MiB 大消息：服务端返回 >1MiB 的 evaluate 结果，客户端发送 >1MiB 的 evaluate 表达式，验证 `max_size=None`；
+  - 服务端主动 `ws.close(code=1011)`（请求处理中及 `poll()` 期间）与直接关闭底层 socket 的断连，均映射为 `BrowserAuthError(502, browser_disconnected)`；
+  - 在 `DeprecationWarning -> error` 下建立、调用、关闭 `_CDP` 无告警。
+- 本地验证证据（临时 venv 均位于 `/tmp/opencode`，未提交临时文件）：
+  - 本地 `.venv` 安装 `websockets==17.4` 后：`.venv/bin/python -W error::DeprecationWarning -m pytest tests/test_openai_browser.py tests/test_openai_browser_cdp_mock.py -q` -> `28 passed`。
+  - 隔离 venv `venv-lock-ws174`（Python 3.12.3，按更新后的 `requirements.lock` 从离线 wheel 安装 26 个运行时包，另装 pytest 9.2.0）：
+    - `deploy/check_lock.py --lock requirements.lock --requirements requirements.txt` -> `dependency lock ok: 26 packages match (requirements.lock)`、`dependency requirements ok: 6 lower bounds satisfied (requirements.txt)`，退出码 0；
+    - `-W error::DeprecationWarning` 跑 `tests/test_openai_browser.py tests/test_openai_browser_cdp_mock.py tests/test_dependency_lock.py tests/test_openai_subscription.py tests/test_model_adapters.py` -> `115 passed, 4 subtests passed`；
+    - `-W error::DeprecationWarning` 跑 `tests/test_openai_app_contract.py tests/test_openai_app_e2e.py tests/test_openai_app_protocol.py tests/test_openai_router_contract.py tests/test_healthz.py` -> `86 passed, 52 subtests passed`。
+  - 16.1.1 兼容验证：隔离 venv `venv-lock-httpx2`（`websockets==16.1.1`）运行同一 `-W error::DeprecationWarning` 的 `tests/test_openai_browser.py tests/test_openai_browser_cdp_mock.py -q` -> `28 passed`；两版 `ClientConnection.__enter__/__exit__` 签名与行为一致，新代码未使用 17.x 专有参数。
+  - 全量后端 `tests` 参考：同一隔离 venv 运行 `pytest tests -q` 为 `1016 passed, 734 subtests passed`，另有 3 个与本改动无关的 SQLite 大夹具用例因本机 `/tmp` tmpfs 仅 512M 且已被其他临时 profile 占用而报 `database or disk is full` / `disk I/O error`；将 `TMPDIR` 指到 `/home/hatch` 下临时目录单独复跑这 3 个用例 -> `3 passed`。
+- 依赖声明：`requirements.txt` 没有 `websockets` 直接下限（浏览器自动重登是可选运行时能力，由完整 lock 固定版本即可），本次不新增直接依赖行，直接依赖集合仍为 6 项；`requirements.lock` 由 `websockets==16.1.1` 更新为 `websockets==17.4`，`tests/test_dependency_lock.py` 的精确版本表同步为 `17.4`。
+- 服务器离线 wheel 安装与回滚（以下为待执行步骤，本次未登录服务器、未改共享 venv/wheelhouse）：
+  1. 在联网构建机下载并核对 `websockets-17.4-cp312-cp312-manylinux` wheel，放入独立新增目录，保留旧 wheelhouse 不动（旧 wheelhouse 中的 `websockets-16.1.1-cp312-cp312-manylinux...whl` 供回滚）：
+     ```sh
+     mkdir -p wheelhouse-add-ws174-20261228
+     python3 -m pip download --no-deps --only-binary=:all: \
+       --dest wheelhouse-add-ws174-20261228 websockets==17.4
+     ls wheelhouse-add-ws174-20261228
+     # 目标文件：websockets-17.4-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl
+     sha256sum wheelhouse-add-ws174-20261228/websockets-17.4-*.whl
+     # 校验值：9ae1429ee9e52b139167ed0169757806a27ed7307e942e8c62037a9184e9843b
+     ```
+     将新增目录传到服务器并再次核对 sha256；旧 wheelhouse 保持完整（含 `websockets-16.1.1` cp312 manylinux wheel 及 lock 中其余旧包）。
+  2. 在服务器创建独立版本化 venv，仅从离线 wheel 安装新 `requirements.lock`（旧 wheelhouse 提供其余锁定包，新增目录提供 17.4 wheel）：
+     ```sh
+     OLD_WHEELHOUSE=/root/wheelhouse-20261228   # 按服务器实际路径，保留 websockets-16.1.1
+     NEW_WHEELHOUSE=/root/wheelhouse-add-ws174-20261228
+     NEW_VENV=/opt/signin-panel/.venv-YYYYMMDD
+     python3 -m venv "$NEW_VENV"
+     "$NEW_VENV/bin/python" -m pip install --no-index \
+       --find-links "$OLD_WHEELHOUSE" --find-links "$NEW_WHEELHOUSE" \
+       --only-binary=:all: -r requirements.lock
+     ```
+  3. 在切换前用新 venv 验证 lock、版本与回归测试（pytest 可从 `.gate-packages` 提供）：
+     ```sh
+     "$NEW_VENV/bin/python" deploy/check_lock.py --lock requirements.lock --requirements requirements.txt
+     "$NEW_VENV/bin/python" -c "import importlib.metadata; print(importlib.metadata.version('websockets'))"
+     PYTHONPATH=/opt/signin-panel/.gate-packages "$NEW_VENV/bin/python" -W error::DeprecationWarning \
+       -m pytest tests/test_openai_browser.py tests/test_openai_browser_cdp_mock.py -q
+     ```
+     预期 `websockets` 输出 `17.4`，`check_lock.py` 输出 26 个包匹配、6 个直接依赖下限满足并以 0 退出，两个测试文件无弃用告警通过。
+  4. 通过后按标准流程把 `/opt/signin-panel/.venv` 符号链接（或 `ODAI_VENV_PYTHON`）指向 `$NEW_VENV`，在维护窗口重启 `signin-panel.service`，再执行 `bash deploy/release.sh publish <新提交号>`，核对首页、接口与日志。
+  5. 回滚：
+     - 首选：保留上一版本化 venv 与旧 wheelhouse，把 `/opt/signin-panel/.venv` 符号链接（或 `ODAI_VENV_PYTHON`）切回旧 venv，在维护窗口重启服务并 `bash deploy/release.sh publish <旧提交号>`；旧 lock 要求 `websockets==16.1.1` 与旧 venv 匹配，无需卸载任何包（新代码本身也兼容 16.1.1，不会阻塞代码回滚）。
+     - 若旧 venv 已删除需要重建：用旧 wheelhouse（内含 `websockets-16.1.1` cp312 manylinux wheel）按旧 release 的 `requirements.lock` 新建版本化 venv：
+       ```sh
+       OLD_VENV=/opt/signin-panel/.venv-rebuild-YYYYMMDD
+       python3 -m venv "$OLD_VENV"
+       "$OLD_VENV/bin/python" -m pip install --no-index \
+         --find-links "$OLD_WHEELHOUSE" --only-binary=:all: \
+         -r <旧 release 目录>/requirements.lock
+       "$OLD_VENV/bin/python" deploy/check_lock.py \
+         --lock <旧 release 目录>/requirements.lock \
+         --requirements <旧 release 目录>/requirements.txt
+       "$OLD_VENV/bin/python" -c "import importlib.metadata; print(importlib.metadata.version('websockets'))"
+       ```
+       确认 `websockets` 为 `16.1.1` 且旧 lock 校验通过后，把 `/opt/signin-panel/.venv` 指回该目录，在维护窗口 `systemctl restart signin-panel.service` 并 `bash deploy/release.sh publish <旧提交号>`。不要在线覆盖或原地降级正在被活动/排空进程引用的共享 venv；若维护窗口停止所有引用后必须原地恢复旧组合，也须仅按旧 wheelhouse 重装旧 lock 并用旧 `check_lock.py` 复核通过。
 
 隔离测试用 .venv/bin/python deploy/check_rolling.py，使用临时目录和本机随机端口。
 

@@ -117,6 +117,7 @@ class CDPContract(unittest.TestCase):
 
     def make_cdp(self, conn=None, **kwargs):
         conn = conn if conn is not None else MagicMock()
+        conn.__enter__.return_value = conn
         with patch.object(openai_browser, "_ws_connect", return_value=conn) as connect:
             cdp = openai_browser._CDP(self.WS_URL, **kwargs)
         return cdp, conn, connect
@@ -127,9 +128,22 @@ class CDPContract(unittest.TestCase):
         self.assertNotIn("additional_headers", connect.call_args.kwargs)
         self.assertNotIn("headers", connect.call_args.kwargs)
         self.assertNotIn("proxy", connect.call_args.kwargs)
+        conn.__enter__.assert_called_once_with()
         self.assertIs(cdp.ws, conn)
         self.assertEqual(cdp.timeout, 12.5)
         self.assertEqual(cdp.proxy_auth, ("user", "pass"))
+
+    def test_connect_saves_context_manager_entry_result(self):
+        context = MagicMock()
+        entered = MagicMock()
+        context.__enter__.return_value = entered
+        with patch.object(openai_browser, "_ws_connect", return_value=context):
+            cdp = openai_browser._CDP(self.WS_URL)
+        context.__enter__.assert_called_once_with()
+        self.assertIs(cdp.ws, entered)
+        cdp.close()
+        context.__exit__.assert_called_once_with(None, None, None)
+        entered.close.assert_not_called()
 
     def test_connect_default_timeout_is_35(self):
         cdp, _, _ = self.make_cdp()
@@ -319,13 +333,16 @@ class CDPContract(unittest.TestCase):
         with patch.object(openai_browser.time, "monotonic", return_value=100.0):
             self.assertEqual(cdp.evaluate("'ok'"), "ok")
 
-    def test_close_closes_websocket_and_swallows_close_errors(self):
+    def test_close_exits_websocket_context_and_swallows_close_errors(self):
         conn = MagicMock()
         cdp, _, _ = self.make_cdp(conn)
         cdp.close()
-        conn.close.assert_called_once_with()
+        conn.__exit__.assert_called_once_with(None, None, None)
+        conn.close.assert_not_called()
+        cdp.close()
+        conn.__exit__.assert_called_once_with(None, None, None)
         broken = MagicMock()
-        broken.close.side_effect = RuntimeError("already closed")
+        broken.__exit__.side_effect = RuntimeError("already closed")
         broken_cdp, _, _ = self.make_cdp(broken)
         broken_cdp.close()
-        broken.close.assert_called_once_with()
+        broken.__exit__.assert_called_once_with(None, None, None)
