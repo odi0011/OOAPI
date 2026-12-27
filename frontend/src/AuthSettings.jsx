@@ -250,7 +250,7 @@ export function SmtpSettings({ hasPassword }) {
     setTesting(true);
     try {
       const smtp = form.getFieldValue('smtp') || {};
-      await api('/api/settings/smtp/test', { method: 'POST', body: { to_email: testEmail.trim(), smtp } });
+      await api('/api/settings/smtp/test', { method: 'POST', timeout: 90000, body: { to_email: testEmail.trim(), smtp } });
       message.success('测试邮件已发送');
     } catch (err) {
       message.error(err.message);

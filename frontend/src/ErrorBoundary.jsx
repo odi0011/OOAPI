@@ -71,9 +71,10 @@ export default class ErrorBoundary extends Component {
     const title = stale ? '页面资源已更新' : '界面渲染异常';
     const subTitle = stale
       ? '系统刚刚发布了新版本，请刷新页面后重试。'
-      : (error?.message || '发生未知错误，可尝试关闭重试或刷新页面。');
+      : '界面渲染出现异常，可尝试重试或刷新页面。';
     const actions = [
-      <Button key="reload" type="primary" onClick={() => window.location.reload()}>刷新页面</Button>,
+      !stale && <Button key="retry" type="primary" onClick={this.reset}>重试</Button>,
+      <Button key="reload" type={stale ? 'primary' : 'default'} onClick={() => window.location.reload()}>刷新页面</Button>,
       this.props.onReset && <Button key="close" onClick={this.reset}>关闭弹窗</Button>,
     ].filter(Boolean);
 

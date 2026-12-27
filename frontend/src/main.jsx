@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App as AntApp, ConfigProvider } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
@@ -32,10 +32,35 @@ const theme = {
   },
 };
 
+function NetworkStatusNotice() {
+  const { message } = AntApp.useApp();
+  useEffect(() => {
+    let offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const handleOffline = () => {
+      if (offline) return;
+      offline = true;
+      message.warning('当前离线，请检查网络后重试');
+    };
+    const handleOnline = () => {
+      if (!offline) return;
+      offline = false;
+      message.success('网络连接已恢复');
+    };
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [message]);
+  return null;
+}
+
 createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <ConfigProvider locale={zhCN} theme={theme} button={{ autoInsertSpace: false }}>
       <AntApp notification={{ top: 68, maxCount: 3 }} message={{ maxCount: 3, duration: 2.6, top: 18 }}>
+        <NetworkStatusNotice />
         <ErrorBoundary>
           <ODAIApp />
         </ErrorBoundary>

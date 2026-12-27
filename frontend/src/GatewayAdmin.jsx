@@ -324,7 +324,7 @@ export function PricingSettings({ apps = [], icons = {} }) {
   async function syncOfficial() {
     setSyncing(true);
     try {
-      const res = await api('/api/pricing/sync', { method: 'POST', body: { source } });
+      const res = await api('/api/pricing/sync', { method: 'POST', timeout: 120000, body: { source } });
       message.success(`已同步 ${res.synced} 条模型价格（保留 ${res.skipped_overrides} 项超管覆盖）`);
       load();
     } catch (err) {

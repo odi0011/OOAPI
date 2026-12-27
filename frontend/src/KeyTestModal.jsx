@@ -344,6 +344,7 @@ export default function KeyTestModal({
       if (mode === 'compact') {
         const res = await api(`/api/keys/${apiKey.id}/test/chat`, {
           method: 'POST',
+          timeout: 180000,
           signal: ctrl.signal,
           body: { model: activeModel.model_id, prompt, mode: 'compact' },
         });
@@ -456,6 +457,7 @@ export default function KeyTestModal({
     try {
       const res = await api(`/api/keys/${apiKey.id}/test/image`, {
         method: 'POST',
+        timeout: 300000,
         signal: ctrl.signal,
         body: {
           model: activeModel.model_id,

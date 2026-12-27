@@ -38,7 +38,8 @@ function RelayKeyManager({ account, app, onRefresh, onReload, stream }) {
     setError('');
     try {
       const result = await api(`/api/accounts/${account.id}/relay-keys${sync ? '/sync' : ''}`, {
-        method: 'POST', ...(sync ? {} : { body: { key_ids: selected } }),
+        method: 'POST',
+        ...(sync ? { timeout: 120000 } : { body: { key_ids: selected } }),
       });
       message.success(sync ? `已同步 ${result.account.keys.length} 个可用 Key` : '已更新绑定 Key');
       await onRefresh();

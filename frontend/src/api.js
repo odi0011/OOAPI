@@ -1,52 +1,165 @@
 let onUnauthorized = null;
 
+const DEFAULT_REQUEST_TIMEOUT = 60000;
+const ERROR_MESSAGES = {
+  timeout: '请求超时，请稍后重试',
+  offline: '当前离线，请检查网络后重试',
+  network: '连接服务器失败，请检查网络后重试',
+};
+const ERROR_CODES = new Set(['timeout', 'offline', 'network', 'http']);
+
 export function setUnauthorizedHandler(handler) {
   onUnauthorized = handler;
 }
 
-function errorMessage(body, status) {
+export function errorMessage(body, status) {
   const detail = body?.detail;
-  if (Array.isArray(detail)) return detail.map((item) => item.msg).filter(Boolean).join('；');
-  return (typeof detail === 'string' ? detail : detail?.message) || `请求失败（${status}）`;
+  if (Array.isArray(detail)) {
+    const joined = detail.map((item) => item?.msg).filter(Boolean).join('；');
+    if (joined) return joined;
+  } else if (typeof detail === 'string') {
+    if (detail) return detail;
+  } else if (detail?.message) {
+    return detail.message;
+  }
+  return `请求失败（${status}）`;
 }
 
-async function request(path, { body, ...options } = {}) {
-  let response;
+function currentOnline() {
+  return !(typeof navigator !== 'undefined' && navigator.onLine === false);
+}
+
+export function classifyFetchError(error, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const explicitCode = ERROR_CODES.has(error?.code) ? error.code : null;
+  if (explicitCode === 'timeout') return 'timeout';
+  if (opts.timedOut === true || opts.timeout === true || opts.didTimeout === true
+    || error?.name === 'TimeoutError') return 'timeout';
+  if (explicitCode === 'offline') return 'offline';
+  const online = Object.prototype.hasOwnProperty.call(opts, 'online')
+    ? opts.online
+    : (opts.isOnline !== undefined ? opts.isOnline
+      : (error?.online !== undefined ? error.online : currentOnline()));
+  if (online === false) return 'offline';
+  if (explicitCode === 'http' || opts.status != null || error?.status != null) return 'http';
+  return 'network';
+}
+
+function createFetchError(code, cause) {
+  const err = new Error(ERROR_MESSAGES[code] || ERROR_MESSAGES.network);
+  err.code = ERROR_MESSAGES[code] ? code : 'network';
+  if (cause !== undefined) err.cause = cause;
+  return err;
+}
+
+function abortError(reason) {
+  if (reason instanceof Error) return reason;
+  const err = new Error('请求已取消');
+  err.name = 'AbortError';
+  if (reason !== undefined) err.cause = reason;
+  return err;
+}
+
+async function request(path, options = {}, parseResponse) {
+  const { body, timeout, signal: callerSignal, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers);
+  if (body !== undefined) headers.set('Content-Type', 'application/json');
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer;
+  let abortListener;
+  const timeoutMs = timeout === undefined ? DEFAULT_REQUEST_TIMEOUT : Number(timeout);
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort(callerSignal.reason);
+    else {
+      abortListener = onCallerAbort;
+      callerSignal.addEventListener('abort', abortListener, { once: true });
+    }
+  }
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+  const cleanup = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    if (callerSignal && abortListener) callerSignal.removeEventListener('abort', abortListener);
+  };
+
   try {
-    const headers = new Headers(options.headers);
-    if (body !== undefined) headers.set('Content-Type', 'application/json');
-    response = await fetch(path, {
-      ...options, headers,
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-  } catch (error) {
-    if (error.name === 'AbortError') throw error;
-    throw new Error('连接服务器失败，请检查网络后重试');
+    if (callerSignal?.aborted) throw abortError(callerSignal.reason);
+    let response;
+    try {
+      response = await fetch(path, {
+        ...fetchOptions,
+        headers,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (callerSignal?.aborted) throw error;
+      if (timedOut) throw createFetchError('timeout', error);
+      if (error?.name === 'AbortError') throw error;
+      const code = classifyFetchError(error, { timedOut: false, online: currentOnline() });
+      throw createFetchError(code, error);
+    }
+    if (!response.ok) {
+      let data = null;
+      try {
+        data = await response.json();
+      } catch (error) {
+        if (callerSignal?.aborted) throw error;
+        if (timedOut) throw createFetchError('timeout', error);
+      }
+      const err = new Error(errorMessage(data, response.status));
+      err.code = 'http';
+      err.status = response.status;
+      err.field = data?.detail?.field;
+      err.sessionExpired = response.status === 401 &&
+        response.headers.get('X-ODAI-Session') === 'invalid' && path !== '/api/auth/me';
+      if (err.sessionExpired) onUnauthorized?.();
+      throw err;
+    }
+    if (!parseResponse) return response;
+    try {
+      return await parseResponse(response);
+    } catch (error) {
+      if (callerSignal?.aborted) throw error;
+      if (timedOut) throw createFetchError('timeout', error);
+      if (error?.name === 'AbortError') throw error;
+      throw error;
+    }
+  } finally {
+    cleanup();
   }
-  if (!response.ok) {
-    const data = await response.json().catch(() => null);
-    const err = new Error(errorMessage(data, response.status));
-    err.status = response.status;
-    err.field = data?.detail?.field;
-    err.sessionExpired = response.status === 401 &&
-      response.headers.get('X-ODAI-Session') === 'invalid' && path !== '/api/auth/me';
-    if (err.sessionExpired) onUnauthorized?.();
-    throw err;
-  }
-  return response;
 }
 
 export async function api(path, options) {
-  const response = await request(path, options);
-  if (response.status === 204) return null;
-  return response.json().catch(() => { throw new Error('服务器返回的数据格式有误，请重试'); });
+  return request(path, options, async (response) => {
+    if (response.status === 204) return null;
+    try {
+      return await response.json();
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      throw new Error('服务器返回的数据格式有误，请重试');
+    }
+  });
 }
 
 // Both panel streams send one JSON payload per SSE data line. Keep partial UTF-8
 // and unfinished lines until the next read, including a final line without LF.
 export async function consumeSSE(path, body, onEvent) {
-  const response = await request(path, { method: 'POST', body });
-  if (!response.body) throw new Error('没有收到响应');
+  // Long-lived stream: disable the request timeout, but reuse the same fetch
+  // error classification for the connection/handshake phase.
+  const response = await request(path, { method: 'POST', body, timeout: 0 });
+  if (!response.body) {
+    const err = new Error('没有收到响应');
+    err.code = 'network';
+    throw err;
+  }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
