@@ -6,6 +6,7 @@ import asyncio
 import os
 import json as json_lib
 import logging
+import re
 import secrets
 import sqlite3
 import threading
@@ -112,6 +113,33 @@ _SECURITY_HEADERS = {
 }
 _HSTS = "max-age=31536000; includeSubDomains"
 
+STATIC_CACHE_IMMUTABLE = "public, max-age=31536000, immutable"
+STATIC_CACHE_PUBLIC = "public, max-age=86400, stale-while-revalidate=604800"
+STATIC_CACHE_HTML = "no-cache"
+_HASHED_STATIC_ASSET_RE = re.compile(
+    r"^/static/app/assets/(?:.+/)?[^/]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$"
+)
+
+
+def _static_cache_control(path: str) -> str | None:
+    if not path.startswith("/static/"):
+        return None
+    if path.lower().endswith(".html"):
+        return STATIC_CACHE_HTML
+    if _HASHED_STATIC_ASSET_RE.match(path):
+        return STATIC_CACHE_IMMUTABLE
+    return STATIC_CACHE_PUBLIC
+
+
+def _apply_static_cache_headers(request: Request, response: Response) -> None:
+    if "cache-control" in response.headers:
+        return
+    if response.status_code not in (200, 304):
+        return
+    value = _static_cache_control(request.url.path)
+    if value:
+        response.headers["Cache-Control"] = value
+
 
 def _apply_security_headers(request: Request, response: Response) -> None:
     for name, value in _SECURITY_HEADERS.items():
@@ -136,6 +164,7 @@ async def check_console_origin(request: Request, call_next):
         response.headers["Cache-Control"] = "no-store"
         if "www-authenticate" in response.headers:
             del response.headers["www-authenticate"]
+    _apply_static_cache_headers(request, response)
     _apply_security_headers(request, response)
     return response
 

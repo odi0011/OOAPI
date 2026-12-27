@@ -64,8 +64,11 @@ const Invite = lazyWithRetry(lazyImports.invite);
 const AuthView = lazyWithRetry(lazyImports.auth);
 
 // Navigation intent preloads reuse the exact loader functions above.
+// `start` also owns the lazy WebGL background; `accounts` owns the lazy
+// filter/inbox widgets rendered outside the header on other routes.
 const PAGE_LOADERS = {
-  start: lazyImports.start,
+  start: [lazyImports.start, lazyImports.blackHole],
+  accounts: [lazyImports.accountFilters, lazyImports.inbox],
   hosting: lazyImports.hosting,
   'admin-accounts': lazyImports.hosting,
   profile: lazyImports.profile,
@@ -594,6 +597,8 @@ export default function ODAIApp({ initialAuth } = {}) {
   const pickPrompt = (pool, fallback) => pool?.length ? pool[Math.floor(Math.random()*pool.length)] : fallback;
 
   async function logout() {
+    // Overlap the unauthenticated AuthView chunk fetch with the logout request.
+    preloadLazy(lazyImports.auth);
     try { await api('/api/auth/logout', { method: 'POST' }); }
     catch (err) { message.error(err.message); return; }
     setPanel(null);
@@ -785,8 +790,10 @@ export default function ODAIApp({ initialAuth } = {}) {
   }, [user, activePage, canVisitPage, canRead, navigate]);
 
   const preloadPage = useCallback((key) => {
-    const loader = PAGE_LOADERS[key];
-    if (loader) preloadLazy(loader);
+    const entry = PAGE_LOADERS[key];
+    if (!entry) return;
+    const loaders = Array.isArray(entry) ? entry : [entry];
+    for (const loader of loaders) preloadLazy(loader);
   }, []);
 
   const menuItems = useMemo(() => {

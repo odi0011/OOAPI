@@ -46,3 +46,32 @@ test('nav items reuse lazy import loaders for hover/focus preloading', () => {
   assert.match(source, /onFocus=\{\(\) => preloadPage\(page\.key\)\}/);
   assert.match(source, /preloadLazy\(loader\)/);
 });
+
+test('every navigation route has scoped hover/focus preload coverage', () => {
+  const source = readFileSync(
+    fileURLToPath(new URL('../frontend/src/App.jsx', import.meta.url)),
+    'utf8',
+  );
+  assert.match(source, /start: \[lazyImports\.start, lazyImports\.blackHole\]/);
+  assert.match(source, /accounts: \[lazyImports\.accountFilters, lazyImports\.inbox\]/);
+  assert.match(source, /const loaders = Array\.isArray\(entry\) \? entry : \[entry\];/);
+  assert.match(source, /for \(const loader of loaders\) preloadLazy\(loader\);/);
+  assert.match(source, /preloadLazy\(lazyImports\.auth\)/);
+
+  const pages = source.match(/const pages = \[([\s\S]*?)\];/)?.[1] || '';
+  const adminPages = source.match(/const adminPages = \[([\s\S]*?)\];/)?.[1] || '';
+  const navKeys = [...`${pages}\n${adminPages}`.matchAll(/key:\s*'([^']+)'/g)].map((match) => match[1]);
+  const loaders = source.match(/const PAGE_LOADERS = \{([\s\S]*?)\n\};/)?.[1] || '';
+  assert.ok(navKeys.length >= 14, 'expected all user and admin nav routes');
+  for (const key of navKeys) {
+    const entry = key.includes('-')
+      ? new RegExp(`['"]${key}['"]\\s*:`)
+      : new RegExp(`\\b${key}\\s*:`);
+    assert.match(loaders, entry, `nav route ${key} must have a preload loader`);
+  }
+
+  // Modal/dialog chunks stay on demand so first-screen bandwidth is not wasted.
+  for (const onDemand of ['accountDetail', 'connectionTest', 'accountEditor', 'quickGroup']) {
+    assert.doesNotMatch(loaders, new RegExp(`lazyImports\\.${onDemand}`));
+  }
+});
