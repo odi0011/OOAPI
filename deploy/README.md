@@ -16,14 +16,14 @@
 
 ## 依赖锁定与虚拟环境升级
 
-`/opt/signin-panel/.venv` 由 active、candidate 及排空中的旧版本共享。在线执行 `pip install -U` 或覆盖包会立即影响仍在运行的旧进程，并让旧版本回滚时缺少匹配依赖；`release.sh` 对 `requirements.txt` 的 `cmp` 只防止活动版本存在时直接改动下限清单，不能发现 venv 中实际版本的漂移。`requirements.lock` 锁定生产环境全量依赖（含传递依赖）的精确版本，`deploy/check_lock.py` 用当前解释器的 `importlib.metadata` 与 lock 比对，缺失或版本不一致都会失败，额外的开发包不影响结果。`release.sh publish` 在切换前使用 `ODAI_VENV_PYTHON`（默认 `/opt/signin-panel/.venv/bin/python`）运行目标 release 目录内的 `deploy/check_lock.py`，失败会中止发布并提示；解释器路径不存在时只告警跳过，便于本地/测试环境使用，stage 与 init 不执行该校验。
+`/opt/signin-panel/.venv` 由 active、candidate 及排空中的旧版本共享。在线执行 `pip install -U` 或覆盖包会立即影响仍在运行的旧进程，并让旧版本回滚时缺少匹配依赖。`requirements.lock` 锁定生产环境全量依赖（含传递依赖）的精确版本，`deploy/check_lock.py` 用当前解释器的 `importlib.metadata` 与 lock 比对，缺失或版本不一致都会失败，额外的开发包不影响结果；传入 `--requirements requirements.txt` 时还会校验其中每个直接依赖的 `>=` 下限被 lock 中锁定版本满足（lock 缺包或版本低于下限会失败并退出 1，解析不了的行报错退出 2）。`release.sh publish` 在切换前使用 `ODAI_VENV_PYTHON`（默认 `/opt/signin-panel/.venv/bin/python`）运行目标 release 目录内的 `deploy/check_lock.py --lock "$dest/requirements.lock" --requirements "$dest/requirements.txt"`，失败会中止发布并提示；解释器路径不存在时只告警跳过，便于本地/测试环境使用，stage 与 init 不执行该校验。`release.sh stage` 在活动版本存在且新版 `requirements.txt` 与活动版不一致时只打印明确警告并继续（不再硬失败），依赖升级由 publish 阶段的 check_lock 校验和发布门禁全量测试兜底。
 
 标准升级流程：
 
-1. 只修改 `requirements.txt` 中直接依赖的下限并先提交待发布代码，不直接改动共享 venv。
-2. 在服务器新建独立 venv 目录（例如 `/opt/signin-panel/.venv-YYYYMMDD`），按 `requirements.txt` 安装并验证启动、首页和关键接口；记录该 venv 中全部运行时依赖的实际版本（可用其 `pip freeze` 后去掉 pytest 等开发/测试工具及 pip/setuptools/wheel），写入 `requirements.lock`。
-3. 用新 venv 执行 `.venv-YYYYMMDD/bin/python deploy/check_lock.py --lock requirements.lock`，确认退出码为 0 后提交新的 `requirements.lock`（`requirements.txt` 的下限声明保持不变）。
-4. 发布时通过稳定路径 `/opt/signin-panel/.venv`（指向版本化目录的符号链接，或同步设置 `ODAI_VENV_PYTHON`）指向新 venv，准备新 release；在维护窗口内重启 `signin-panel.service` 让滚动父进程也改用新解释器，再执行 `bash deploy/release.sh publish <提交号>`，由发布脚本的 lock 校验兜底，最后核对首页、接口和日志。
+1. 修改 `requirements.txt` 中直接依赖的下限与 `requirements.lock` 中对应精确版本并先提交待发布代码，不直接改动共享 venv。
+2. 在服务器新建独立版本化 venv 目录（例如 `/opt/signin-panel/.venv-YYYYMMDD`），使用离线 wheelhouse 按目标版本安装并验证启动、首页和关键接口；记录该 venv 中全部运行时依赖的实际版本（可用其 `pip freeze` 后去掉 pytest 等开发/测试工具及 pip/setuptools/wheel），写入 `requirements.lock`。
+3. 用新 venv 执行 `.venv-YYYYMMDD/bin/python deploy/check_lock.py --lock requirements.lock --requirements requirements.txt`，确认退出码为 0 后提交新的 `requirements.lock`。
+4. 发布时通过稳定路径 `/opt/signin-panel/.venv`（指向版本化目录的符号链接，或同步设置 `ODAI_VENV_PYTHON`）指向新 venv，准备新 release；在维护窗口内重启 `signin-panel.service` 让滚动父进程也改用新解释器，再执行 `bash deploy/release.sh publish <提交号>`，由发布脚本的 lock 与下限校验兜底，最后核对首页、接口和日志。
 
 回滚时保留旧 venv 目录不要删除：把 `/opt/signin-panel/.venv` 切回旧 venv 目录（或设置 `ODAI_VENV_PYTHON`），在维护窗口重启服务，并用 `release.sh publish <旧提交号>` 切回对应 release。不要删除仍可能被活动或排空进程使用的 venv；确认没有进程引用且新版本稳定后再清理旧目录。
 
@@ -31,21 +31,21 @@
 
 本次以 `requirements.lock` 的 23 个锁定包为基准：用 `pip-audit 2.10.1 -r requirements.lock` 查询 PyPI advisory 数据，未发现已知漏洞（当前网络环境无法访问 OSV API，不能声称已覆盖 OSV 数据源）；用 PyPI JSON 查询各包最新版。结果为 17 个包已是最新，5 个包存在仅涉及 patch/minor 的安全升级候选，1 个包存在 major 升级应暂缓：
 
-- 可升级候选：`fastapi 0.168.1 -> 0.169.0`（minor）、`starlette 1.10.0 -> 1.11.2`（minor）、`uvicorn 0.57.0 -> 0.58.0`（minor）、`qrcode 8.2 -> 8.3.1`（minor）、`opentelemetry-api 1.46.1 -> 1.46.2`（patch）。已用隔离临时 venv 按这 23 个包的目标组合（上述 5 项升级、其余保持锁定）验证，`deploy/check_lock.py` 通过且后端全量测试 922 passed；升级后 `starlette.testclient` 对 httpx 0.29 有弃用告警，后续需跟踪迁移到 httpx2。本地开发 `.venv` 已装有其中部分较新版本且缺少 `websockets`，与生产 lock 不一致属于本地漂移；不可为迁就本地 `.venv` 直接改 `requirements.lock`。
+- 可升级项（已升级）：`fastapi 0.168.1 -> 0.169.0`（minor）、`starlette 1.10.0 -> 1.11.2`（minor）、`uvicorn 0.57.0 -> 0.58.0`（minor）、`qrcode 8.2 -> 8.3.1`（minor）、`opentelemetry-api 1.46.1 -> 1.46.2`（patch）。已用隔离临时 venv 按这 23 个包的目标组合（上述 5 项升级、其余保持锁定）验证，`deploy/check_lock.py` 通过且后端全量测试 922 passed；升级后 `starlette.testclient` 对 httpx 0.29 有弃用告警，后续需跟踪迁移到 httpx2。本地开发 `.venv` 已装有其中部分较新版本且缺少 `websockets`，与生产 lock 不一致属于本地漂移；不可为迁就本地 `.venv` 直接改 `requirements.lock`。
 - 暂缓升级：`websockets 16.1.1 -> 17.4` 为 major，且浏览器自动重登可选路径使用 `websockets.sync.client.connect`，必须另行做 Chrome/Xvfb 环境回归，本次保持锁定 16.1.1。
 - `requirements.lock` 当前无哈希。现有 `deploy/check_lock.py` 只接受 `name==version` 行，加入 `--hash` 会直接破坏门禁解析；本次保留格式不变。如需哈希加固，应单独立项扩展解析器与测试，并同步更新生成流程与发布文档。
 
-本轮实际落地的是前端 `npm update`（`frontend/package-lock.json` 与重新构建的 `static/app`）及上述审计结论；后端 `requirements.txt`、`requirements.lock` 与生产 venv 均未改动。`requirements.txt` 下限上调与上述 5 个包升级只在维护窗口一并执行，不单独发布。
+### 本轮落地记录（2026-12-28）
 
-当前生产服务器无 pip/ensurepip，`python3 -m venv` 无法执行，因此维护窗口前需先解决建环境问题：在服务器安装 `python3-venv`（或 `ensurepip`），或改为在受控备机准备离线 wheelhouse 并带到服务器。之后按以下步骤执行，不要在线覆盖共享 venv：
+生产 venv 本身没有 pip/ensurepip，但 apt 可安装 `python3-venv`（提供 ensurepip）。本轮采用以下方案，不覆盖共享 venv：
 
-1. 完成上述 `python3-venv` 或离线 wheelhouse 准备后，在服务器以外或隔离目录创建与生产一致的 Python 3.12.3 新 venv（如 `/opt/signin-panel/.venv-YYYYMMDD`），按目标版本安装上面的 5 个升级包，其余包保持与 `requirements.lock` 一致（`websockets` 保持 16.1.1）。
-2. 在新 venv 中验证 `import app.main`、启动、首页和关键接口，并使用 `.gate-packages` 的 pytest 跑全量测试；确认真实浏览器重登等可选路径不受影响。
-3. 用新 venv 的 `pip freeze` 重新生成 `requirements.lock`（仅保留 23 个运行时包，排除 pip/setuptools/wheel 及 pytest 等开发工具），同步把 `requirements.txt` 下限上调到新锁定的最低版本，在新 venv 执行 `.venv-YYYYMMDD/bin/python deploy/check_lock.py --lock requirements.lock`，退出码为 0 后一并提交 `requirements.txt` 与 lock 变更。
-4. 通过 `/opt/signin-panel/.venv` 符号链接切换（或设置 `ODAI_VENV_PYTHON`）到新 venv，在维护窗口内重启 `signin-panel.service` 让滚动父进程改用新解释器，再执行 `bash deploy/release.sh publish <提交号>`，由发布脚本的 lock 校验兜底，最后核对首页、接口和日志。
-5. 回滚：保留旧 venv 目录，把 `/opt/signin-panel/.venv` 切回旧 venv（或改回 `ODAI_VENV_PYTHON`），维护窗口重启服务，并用 `release.sh publish <旧提交号>` 切回旧 release；确认没有活动/排空进程引用后再清理新 venv。
+1. 在服务器通过 apt 安装 `python3-venv`，并在受控环境准备含目标版本组合的离线 wheelhouse；wheelhouse 包含上述 5 个升级包的目标版本、其余锁定包原版本以及保持 16.1.1 的 `websockets`。
+2. 基于离线 wheelhouse 在服务器创建全新版本化 venv 目录（如 `/opt/signin-panel/.venv-YYYYMMDD`），按目标版本安装后验证 `import app.main`、启动、首页、关键接口，并用 `.gate-packages` 的 pytest 跑全量测试（922 passed）。
+3. 用新 venv 的 `pip freeze` 生成并核对 `requirements.lock`（仅保留 23 个运行时包，排除 pip/setuptools/wheel 及 pytest 等开发工具），同步把 `requirements.txt` 下限上调为 `fastapi>=0.169`、`uvicorn>=0.58`、`qrcode>=8.3`（`httpx` 与 `cryptography` 不变），并用新 venv 执行 `deploy/check_lock.py --lock requirements.lock --requirements requirements.txt` 验证退出码为 0。
+4. 通过 `/opt/signin-panel/.venv` 符号链接切换到新 venv 目录（或设置 `ODAI_VENV_PYTHON`），在维护窗口内重启 `signin-panel.service` 让滚动父进程改用新解释器，再执行 `bash deploy/release.sh publish <提交号>`；发布脚本的 publish 阶段会校验锁版本与下限，并运行全量门禁测试。
+5. 旧 venv 目录保留用于回滚：把 `/opt/signin-panel/.venv` 符号链接切回旧 venv 目录（或改回 `ODAI_VENV_PYTHON`），在维护窗口重启服务，并用 `release.sh publish <旧提交号>` 切回旧 release；确认没有活动/排空进程引用后再清理旧目录。
 
-注意：`release.sh stage` 会用 `cmp` 比较活动版本与新版本的 `requirements.txt`，活动版本存在时单独上调下限会导致 publish 直接失败；因此下限上调必须与上述 5 包升级、`requirements.lock` 更新及 venv 切换在维护窗口一起安排，不能单独热发布。本轮保持原下限不变。
+`release.sh stage` 对活动版本与新版 `requirements.txt` 的差异已改为打印警告并继续，不再阻断依赖升级发布；实际依赖门禁由 publish 阶段 `check_lock.py --lock ... --requirements ...` 对目标 venv 与目标 lock/下限做校验，并由 `check_release.py` 的全量测试和前端/导入门禁兜底，其他门禁均未削弱。
 
 隔离测试用 .venv/bin/python deploy/check_rolling.py，使用临时目录和本机随机端口。
 

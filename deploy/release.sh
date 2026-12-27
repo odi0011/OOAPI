@@ -14,7 +14,9 @@ if [[ ! -d "$dest" ]]; then
   test -s "$stage/static/app/index.html"
   test -s "$stage/deploy/rolling.py"
   if [[ -d "$base/active/static/app/assets" ]]; then
-    cmp "$base/active/requirements.txt" "$stage/requirements.txt"
+    if ! cmp -s "$base/active/requirements.txt" "$stage/requirements.txt"; then
+      echo "Warning: requirements.txt differs from active release; continuing (publish check_lock validates lower bounds against requirements.lock)." >&2
+    fi
     cp -an "$base/active/static/app/assets/." "$stage/static/app/assets/"
   fi
   mv "$stage" "$dest"
@@ -31,7 +33,7 @@ case ${1:-stage} in
   publish)
     lock_python="${ODAI_VENV_PYTHON:-/opt/signin-panel/.venv/bin/python}"
     if [[ -x "$lock_python" ]]; then
-      if ! "$lock_python" "$dest/deploy/check_lock.py" --lock "$dest/requirements.lock"; then
+      if ! "$lock_python" "$dest/deploy/check_lock.py" --lock "$dest/requirements.lock" --requirements "$dest/requirements.txt"; then
         echo "Dependency lock check failed for $dest with $lock_python; publish aborted." >&2
         echo "Update requirements.lock or restore the matching venv before publishing." >&2
         exit 1

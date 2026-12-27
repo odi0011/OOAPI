@@ -1,7 +1,6 @@
 import importlib.metadata
 import importlib.util
 import io
-import re
 import subprocess
 import sys
 import tempfile
@@ -21,21 +20,21 @@ PRODUCTION_VERSIONS = {
     "cffi": "2.1.1",
     "click": "8.5.1",
     "cryptography": "51.0.1",
-    "fastapi": "0.168.1",
+    "fastapi": "0.169.0",
     "h11": "0.16.0",
     "httpcore": "1.0.9",
     "httpx": "0.29.0",
     "idna": "3.22",
-    "opentelemetry-api": "1.46.1",
+    "opentelemetry-api": "1.46.2",
     "pycparser": "3.12",
     "pydantic": "2.14.4",
     "pydantic-core": "2.50.5",
-    "qrcode": "8.2",
+    "qrcode": "8.3.1",
     "socksio": "1.0.0",
-    "starlette": "1.10.0",
+    "starlette": "1.11.2",
     "typing-inspection": "0.4.5",
     "typing-extensions": "4.16.0",
-    "uvicorn": "0.57.0",
+    "uvicorn": "0.58.0",
     "websockets": "16.1.1",
 }
 
@@ -64,6 +63,11 @@ class DependencyLockTests(unittest.TestCase):
 
     def write_lock(self, text):
         path = self.tmp / "requirements.lock"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def write_requirements(self, text):
+        path = self.tmp / "requirements.txt"
         path.write_text(text, encoding="utf-8")
         return path
 
@@ -211,19 +215,159 @@ class DependencyLockTests(unittest.TestCase):
 
     def test_every_direct_requirement_is_locked(self):
         locked = self.check_lock.parse_lock(LOCK_PATH)
-        direct = []
-        for line in REQUIREMENTS_PATH.read_text(encoding="utf-8").splitlines():
-            line = line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            name = re.split(r"[<>=!~\[; ]", line, 1)[0]
-            direct.append(self.check_lock.normalize_name(name))
+        direct = self.check_lock.parse_requirements(REQUIREMENTS_PATH)
         self.assertEqual(
             set(direct),
             {"fastapi", "uvicorn", "httpx", "cryptography", "qrcode"},
         )
         for name in direct:
             self.assertIn(name, locked)
+        missing, below = self.check_lock.compare_requirement_bounds(direct, locked)
+        self.assertEqual(missing, [])
+        self.assertEqual(below, [])
+
+    def test_requirements_lower_bounds_satisfied_pass(self):
+        lock_path = self.write_lock(
+            "FastAPI==0.169.0\nuvicorn==0.58.0\nqrcode==8.3.1\n"
+        )
+        requirements_path = self.write_requirements(
+            "# direct dependencies\n"
+            "fastapi>=0.169  # inline comment\n"
+            "uvicorn>=0.58\n"
+            "qrcode>=8.3\n"
+        )
+        fake = [
+            FakeDistribution("fastapi", "0.169.0"),
+            FakeDistribution("uvicorn", "0.58.0"),
+            FakeDistribution("qrcode", "8.3.1"),
+        ]
+        out = io.StringIO()
+        err = io.StringIO()
+        code = self.check_lock.run_check(
+            lock_path,
+            fake,
+            out=out,
+            err=err,
+            requirements_path=requirements_path,
+        )
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("dependency lock ok", out.getvalue())
+        self.assertIn("dependency requirements ok", out.getvalue())
+        self.assertEqual(err.getvalue(), "")
+
+    def test_requirements_lock_below_lower_bound_fails(self):
+        lock_path = self.write_lock("fastapi==0.168.1\n")
+        requirements_path = self.write_requirements("fastapi>=0.169\n")
+        fake = [FakeDistribution("fastapi", "0.168.1")]
+        out = io.StringIO()
+        err = io.StringIO()
+        code = self.check_lock.run_check(
+            lock_path,
+            fake,
+            out=out,
+            err=err,
+            requirements_path=requirements_path,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("requirement below minimum: fastapi", err.getvalue())
+        self.assertIn("0.168.1", err.getvalue())
+        self.assertIn(">=0.169", err.getvalue())
+        self.assertIn("1 below minimum", err.getvalue())
+
+    def test_requirements_lock_missing_package_fails(self):
+        lock_path = self.write_lock("uvicorn==0.58.0\n")
+        requirements_path = self.write_requirements(
+            "uvicorn>=0.58\nfastapi>=0.169\n"
+        )
+        fake = [FakeDistribution("uvicorn", "0.58.0")]
+        out = io.StringIO()
+        err = io.StringIO()
+        code = self.check_lock.run_check(
+            lock_path,
+            fake,
+            out=out,
+            err=err,
+            requirements_path=requirements_path,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("requirement missing: fastapi>=0.169", err.getvalue())
+        self.assertIn("1 missing", err.getvalue())
+
+    def test_malformed_requirements_line_errors_with_exit_2(self):
+        lock_path = self.write_lock("fastapi==0.169.0\n")
+        requirements_path = self.write_requirements(
+            "fastapi>=0.169\nnot a valid requirement line\n"
+        )
+        out = io.StringIO()
+        err = io.StringIO()
+        code = self.check_lock.run_check(
+            lock_path,
+            [FakeDistribution("fastapi", "0.169.0")],
+            out=out,
+            err=err,
+            requirements_path=requirements_path,
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("error:", err.getvalue())
+        self.assertIn(":2: expected 'name>=minimum-version'", err.getvalue())
+        with self.assertRaises(self.check_lock.RequirementError):
+            self.check_lock.parse_requirements(requirements_path)
+
+    def test_version_comparison_boundaries(self):
+        compare = self.check_lock.compare_versions
+        self.assertEqual(compare("0.169", "0.169.0"), 0)
+        self.assertEqual(compare("0.169.0", "0.169"), 0)
+        self.assertEqual(compare("8.3", "8.3.1"), -1)
+        self.assertEqual(compare("8.3.1", "8.3"), 1)
+        self.assertEqual(compare("8.3.1", "8.3.1"), 0)
+        self.assertEqual(compare("2026.11.20", "2026.11.9"), 1)
+        self.assertEqual(compare("2026.11.20", "2026.11.20"), 0)
+        # Non-numeric segments are handled conservatively: a suffix-bearing
+        # version does not claim to satisfy the plain numeric floor.
+        self.assertLess(compare("1.0rc1", "1.0"), 0)
+        self.assertLess(compare("1.0.post1", "1.0"), 0)
+        self.assertGreater(compare("1.0beta", "1.0alpha"), 0)
+
+    def test_python_option_forwards_requirements(self):
+        installed = list(importlib.metadata.distributions())
+        if not installed:
+            self.skipTest("current interpreter has no installed distributions")
+        dist = installed[0]
+        name = dist.metadata["Name"]
+        version = dist.version
+        lock_path = self.write_lock("%s==%s\n" % (name, version))
+        requirements_path = self.write_requirements("%s>=%s\n" % (name, version))
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(CHECK_SCRIPT),
+                "--python",
+                sys.executable,
+                "--lock",
+                str(lock_path),
+                "--requirements",
+                str(requirements_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("dependency lock ok", result.stdout)
+        self.assertIn("dependency requirements ok", result.stdout)
+
+    def test_release_script_warns_on_stage_requirements_diff_and_checks_lower_bounds(self):
+        script = (ROOT / "deploy" / "release.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            '"$dest/deploy/check_lock.py" --lock "$dest/requirements.lock" '
+            '--requirements "$dest/requirements.txt"',
+            script,
+        )
+        self.assertIn("if ! cmp -s", script)
+        self.assertIn("Warning: requirements.txt differs", script)
+        self.assertNotIn("\n    cmp \"$base/active/requirements.txt\"", script)
 
 
 if __name__ == "__main__":
