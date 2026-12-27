@@ -1,6 +1,7 @@
 import LoadingIcon from './LoadingIcon';
 import React from 'react';
-import { Badge, Flex, Tag, Tooltip, Typography } from 'antd';
+import { Badge, Flex, Tag, Typography } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
 export const DEFAULT_PROMPT = 'ciallo~';
 

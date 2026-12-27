@@ -12,8 +12,9 @@ import UsageTrend from './UsageTrend';
 import { buildDailyContributions, buildGroupActivity, buildModelActivity, formatTokens } from './logAnalytics';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  App, Button, Card, DatePicker, Flex, Input, Segmented, Select, Table, Tabs, Tag, Tooltip, Typography,
+  App, Button, Card, DatePicker, Flex, Input, Segmented, Select, Table, Tabs, Tag, Typography,
 } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { fmtOD } from './shared';

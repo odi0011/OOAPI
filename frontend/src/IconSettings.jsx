@@ -1,6 +1,7 @@
 import LoadingIcon from './LoadingIcon';
 import React, { useState } from 'react';
-import { App as AntApp, Button, Flex, Input, Select, Space, Tooltip, Typography, Upload } from 'antd';
+import { App as AntApp, Button, Flex, Input, Select, Space, Typography, Upload } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { AppstoreOutlined, ReloadOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons';
 import { brandFor, brandImage, brands, modelIcon, modelKey } from './modelIcons';
 import { AppLabel } from './shared';

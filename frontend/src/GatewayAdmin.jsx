@@ -1,8 +1,9 @@
 import RouteChecks from './RouteChecks';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Alert, App as AntApp, Button, Checkbox, Flex, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tag, Tooltip, Typography,
+  Alert, App as AntApp, Button, Checkbox, Flex, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tag, Typography,
 } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { DeleteOutlined, EditOutlined, PlusOutlined, SyncOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { GroupIcon } from './GroupIcon';

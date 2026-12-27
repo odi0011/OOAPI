@@ -2,7 +2,8 @@ import { DEFAULT_IMAGE_PROMPT } from './imagePrompt';
 import GridReveal from './GridReveal';
 import { PictureOutlined } from '@ant-design/icons';
 import React, { useState, useEffect } from 'react';
-import { Alert, Button, Flex, Input, Modal, Segmented, Select, Tooltip, Typography } from 'antd';
+import { Alert, Button, Flex, Input, Modal, Segmented, Select, Typography } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import {
   CheckCircleFilled, ClockCircleOutlined, CloseCircleFilled, CompressOutlined, LoadingOutlined,
   MessageOutlined, ReloadOutlined, ThunderboltOutlined,

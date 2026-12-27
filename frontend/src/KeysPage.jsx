@@ -8,8 +8,9 @@ import { EditOutlined } from '@ant-design/icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert, App, Checkbox, Button, Card, Grid, Flex, Form, Input, InputNumber, Modal, Popconfirm,
-  Select, Space, Switch, Table, Tag, Tooltip, Typography,
+  Select, Space, Switch, Table, Tag, Typography,
 } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import {
   DeleteOutlined, DollarOutlined,
   ReloadOutlined, SettingOutlined,
@@ -264,7 +265,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
     const shown = list.slice(0, 2);
     const rest = list.length - shown.length;
     return (
-      <Tooltip title="点击查看模型参数并测试连接" mouseEnterDelay={0.35}>
+      <Tooltip title="点击查看模型参数并测试连接">
         <button
           type="button"
           className="key-models-trigger"

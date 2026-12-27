@@ -2,7 +2,7 @@ import {GroupIcon,GroupFactor} from './GroupIcon'
 import { ArrowDownOutlined, ArrowUpOutlined } from '@ant-design/icons';
 import { Database } from 'lucide-react';
 import CacheRing from './CacheRing';
-import {Tooltip} from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 const number = n => Number(n || 0).toLocaleString('zh-CN');
 const duration = ms => !ms ? '—' : ms < 1000 ? ms + ' ms' : (Math.round(ms / 10) / 100).toFixed(2) + ' s';
 export function Tokens({row:r}) {

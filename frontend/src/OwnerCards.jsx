@@ -1,5 +1,6 @@
 import { useRef, useState, useEffect } from 'react';
-import { Button, Dropdown, Empty, Table, Tag, Tooltip } from 'antd';
+import { Button, Empty, Table, Tag } from 'antd';
+import { HoverDropdown, HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { MoreOutlined } from '@ant-design/icons';
 import { Image as ImageIcon, Activity, Layers, Database } from 'lucide-react';
 import { GroupFactor, GroupIcon, GroupAccessBadge } from './GroupIcon';
@@ -180,9 +181,9 @@ export default function OwnerCards({
           {a && <Button size="small" type="link" onClick={() => openAccount(a, 'overview')}>管理</Button>}
           {a && !r.pending_by && <Button size="small" type="link" onClick={() => openAccount(a, 'test')}>测试</Button>}
           {r.pending_by && <Button size="small" type="link" onClick={() => act('approve', one)}>通过</Button>}
-          <Dropdown trigger={['click']} menu={{ items: moreItems }}>
+          <HoverDropdown trigger={['click']} menu={{ items: moreItems }}>
             <Button size="small" type="text" className="oc-row-more" aria-label="更多操作" icon={<MoreOutlined />} />
-          </Dropdown>
+          </HoverDropdown>
         </div>
       );
     };

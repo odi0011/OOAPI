@@ -2,7 +2,8 @@ import Inbox from './Inbox';
 import { useTestFeed, finishManual } from './TestLine';
 import { appGroup } from './GroupIcon';
 import { accountBalance } from './AccountFacts';
-import { Dropdown } from 'antd';
+import { HoverDropdown } from './hoverIntent.jsx';
+import { HOVER_TIMING, createHoverTimer } from './hoverIntent.js';
 import { SwapOutlined } from '@ant-design/icons';
 import AccountFilters from './AccountFilters';
 import { accountStats, availability, matches, overall } from './accountFilterUtils';
@@ -205,29 +206,63 @@ function accountGroups(accounts, apps) {
 
 function AccountApps({ accounts, apps, selected, choose }) {
   const [open, setOpen] = useState(false);
+  const hoverOpenTimer = useRef(null);
+  const hoverCloseTimer = useRef(null);
+  if (!hoverOpenTimer.current) hoverOpenTimer.current = createHoverTimer();
+  if (!hoverCloseTimer.current) hoverCloseTimer.current = createHoverTimer();
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  useEffect(() => () => {
+    hoverOpenTimer.current?.dispose();
+    hoverCloseTimer.current?.dispose();
+  }, []);
+
+  const showNow = () => {
+    hoverOpenTimer.current?.cancel();
+    hoverCloseTimer.current?.cancel();
+    setOpen(true);
+  };
+  const hideNow = () => {
+    hoverOpenTimer.current?.cancel();
+    hoverCloseTimer.current?.cancel();
+    setOpen(false);
+  };
+  const hoverEnter = () => {
+    if (!matchMedia('(hover:hover)').matches) return;
+    hoverCloseTimer.current?.cancel();
+    if (openRef.current) return;
+    hoverOpenTimer.current?.schedule(HOVER_TIMING.menuSwitchDelay, () => setOpen(true));
+  };
+  const hoverLeave = () => {
+    hoverOpenTimer.current?.cancel();
+    if (!openRef.current) return;
+    hoverCloseTimer.current?.schedule(HOVER_TIMING.hoverCardLeave, () => setOpen(false));
+  };
+
   const items = accountGroups(accounts, apps)
     .sort((a, b) => Number(b.id === selected) - Number(a.id === selected));
   if (!items.length) return null;
   return <div className="account-apps" role="group" aria-label={'\u6309\u5e94\u7528\u7b5b\u9009'}
-    onMouseEnter={() => { if (matchMedia('(hover:hover)').matches) setOpen(true); }}
-    onMouseLeave={() => setOpen(false)}
-    onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false); }}
-    onKeyDown={e => { if (e.key === 'Escape') setOpen(false); }}
+    onMouseEnter={hoverEnter}
+    onMouseLeave={hoverLeave}
+    onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) hideNow(); }}
+    onKeyDown={e => { if (e.key === 'Escape') hideNow(); }}
     data-open={open}>
     {items.map((app, index) => <button type="button" key={app.id}
       hidden={!open && index >= 4} style={{ zIndex: items.length - index }}
       title={app.name || app.short} aria-pressed={selected === app.id}
       aria-label={app.name || app.short}
-      onFocus={e => { if (e.target.matches(':focus-visible')) setOpen(true); }}
+      onFocus={e => { if (e.target.matches(':focus-visible')) showNow(); }}
       onClick={e => {
-        if (!open && e.detail && matchMedia('(hover:none)').matches) return setOpen(true);
+        if (!open && e.detail && matchMedia('(hover:none)').matches) return showNow();
         choose(selected === app.id ? 'all' : app.id);
         e.currentTarget.parentElement.scrollLeft = 0;
-        setOpen(false);
+        hideNow();
       }}>
       <AppIcon app={app} size={24} />
     </button>)}
-    {!open && items.length > 4 && <button type="button" onClick={() => setOpen(true)}>+{items.length - 4}</button>}
+    {!open && items.length > 4 && <button type="button" onClick={showNow}>+{items.length - 4}</button>}
   </div>;
 }
 
@@ -850,12 +885,12 @@ export default function ODAIApp() {
             <Flex align="center" gap={8} className="header-account">
               {activePage === 'accounts' && <>
                 <AccountFilters icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} groups={[...new Map([...groupsByAccount.values()].flat().map(g=>[g.id,g])).values()]} />
-                <Dropdown trigger={['click']} placement="bottomRight"
+                <HoverDropdown trigger={['click']} placement="bottomRight"
                   menu={{ items: sortItems, selectable: true, selectedKeys: [order], onClick: ({key}) => setOrder(key) }}>
                   <button className="account-filter-button" data-active={order !== defaultOrder} aria-label="账户排序" title="账户排序">
                     <SwapOutlined rotate={90} />
                   </button>
-                </Dropdown>
+                </HoverDropdown>
               </>}
               <Inbox key={user.id} admin={isSuperadmin} reload={loadAuth}/>
             </Flex>

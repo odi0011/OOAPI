@@ -1,5 +1,6 @@
 import React from 'react';
-import { Descriptions, Flex, Tooltip, Typography } from 'antd';
+import { Descriptions, Flex, Typography } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { factorClass, fmtFactor } from './shared';
 import { ProxyTag } from './proxyTags';
 

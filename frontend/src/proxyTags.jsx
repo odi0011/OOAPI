@@ -1,5 +1,6 @@
 import React from 'react';
-import { Button, Select, Tag, Tooltip, Typography } from 'antd';
+import { Button, Select, Tag, Typography } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { CloseOutlined } from '@ant-design/icons';
 
 export const REGION_PRESETS = [

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   HOVER_TIMING,
   TooltipGroupRegistry,
@@ -236,4 +239,82 @@ test('shouldDelayMenuSwitch delays 200ms inside the safe triangle and switches i
 
   assert.equal(shouldDelayMenuSwitch({ x: 20, y: 45 }, { x: 0, y: 50 }, submenu), false);
   assert.equal(menuSwitchDelayFor({ x: 20, y: 45 }, { x: 0, y: 50 }, submenu), 0);
+});
+
+const srcDir = fileURLToPath(new URL('../frontend/src/', import.meta.url));
+
+function loadSources() {
+  return readdirSync(srcDir)
+    .filter((name) => /\.(?:jsx?|tsx?)$/.test(name))
+    .map((name) => {
+      const source = readFileSync(join(srcDir, name), 'utf8');
+      const antdImports = [...source.matchAll(/import\s+([^;'"]+?)\s+from\s+['"]antd['"]/g)]
+        .map((match) => match[1]);
+      return { name, source, antdImports };
+    });
+}
+
+test('all app tooltips route through HoverTooltip and no file imports Tooltip from antd', () => {
+  const sources = loadSources();
+  const directTooltipImports = sources
+    .filter(({ name, antdImports }) => name !== 'hoverIntent.jsx'
+      && antdImports.some((clause) => /\bTooltip\b/.test(clause)))
+    .map(({ name }) => name);
+  assert.deepEqual(directTooltipImports, []);
+
+  const tooltipUsers = sources.filter(({ name, source }) => name !== 'hoverIntent.jsx'
+    && source.includes('<Tooltip'));
+  assert.ok(tooltipUsers.length >= 19);
+  for (const { name, source } of tooltipUsers) {
+    assert.match(
+      source,
+      /import\s*\{[^}]*\bHoverTooltip as Tooltip\b[^}]*\}\s*from\s*['"]\.\/hoverIntent\.jsx['"]/,
+      `${name} must import HoverTooltip as Tooltip from ./hoverIntent.jsx`,
+    );
+  }
+  const keysPage = sources.find(({ name }) => name === 'KeysPage.jsx');
+  assert.doesNotMatch(keysPage.source, /mouseEnterDelay\s*=/);
+});
+
+test('model-list popovers use HoverPreview while the controlled RunTip keeps Popover', () => {
+  const sources = new Map(loadSources().map((item) => [item.name, item]));
+  for (const name of ['GroupRail.jsx', 'Models.jsx']) {
+    const { source, antdImports } = sources.get(name);
+    assert.ok(antdImports.every((clause) => !/\bPopover\b/.test(clause)), `${name} must not import Popover from antd`);
+    assert.match(source, /import\s*\{[^}]*\bHoverPreview\b[^}]*\}\s*from\s*['"]\.\/hoverIntent\.jsx['"]/);
+    assert.match(source, /<HoverPreview\b/);
+  }
+  const statusBars = sources.get('StatusBars.jsx');
+  assert.ok(statusBars.antdImports.some((clause) => /\bPopover\b/.test(clause)));
+  assert.match(statusBars.source, /<Popover\b[^>]*\btrigger=\{\[\]\}/);
+});
+
+test('all Dropdown call sites use HoverDropdown and no file imports Dropdown from antd', () => {
+  const sources = loadSources();
+  const directDropdownImports = sources
+    .filter(({ name, antdImports }) => name !== 'hoverIntent.jsx'
+      && antdImports.some((clause) => /\bDropdown\b/.test(clause)))
+    .map(({ name }) => name);
+  assert.deepEqual(directDropdownImports, []);
+
+  for (const name of ['App.jsx', 'Hosting.jsx', 'OwnerCards.jsx']) {
+    const { source } = sources.find((item) => item.name === name);
+    assert.match(source, /import\s*\{[^}]*\bHoverDropdown\b[^}]*\}\s*from\s*['"]\.\/hoverIntent\.jsx['"]/);
+    assert.match(source, /<HoverDropdown\b/);
+  }
+});
+
+test('AccountApps and StatusBars centralize hover timers and clean them up', () => {
+  const sources = new Map(loadSources().map((item) => [item.name, item]));
+  const app = sources.get('App.jsx');
+  assert.match(app.source, /import\s*\{[^}]*\bcreateHoverTimer\b[^}]*\}\s*from\s*['"]\.\/hoverIntent\.js['"]/);
+  assert.match(app.source, /HOVER_TIMING\.menuSwitchDelay/);
+  assert.match(app.source, /HOVER_TIMING\.hoverCardLeave/);
+  assert.match(app.source, /\.dispose\(\)/);
+
+  const statusBars = sources.get('StatusBars.jsx');
+  assert.match(statusBars.source, /import\s*\{[^}]*\bcreateHoverTimer\b[^}]*\}\s*from\s*['"]\.\/hoverIntent\.js['"]/);
+  assert.match(statusBars.source, /HOVER_TIMING\.hoverCardDelay/);
+  assert.match(statusBars.source, /HOVER_TIMING\.hoverCardLeave/);
+  assert.match(statusBars.source, /\.dispose\(\)/);
 });

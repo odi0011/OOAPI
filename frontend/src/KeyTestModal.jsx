@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, App, Button, Flex, Input, Modal, Segmented, Select, Skeleton, Tooltip, Typography,
+  Alert, App, Button, Flex, Input, Modal, Segmented, Select, Skeleton, Typography,
 } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import {
   CheckCircleFilled, ClockCircleOutlined, CloseCircleFilled, CompressOutlined, CopyOutlined,
   LoadingOutlined, MessageOutlined, PictureOutlined, ReloadOutlined, StopOutlined, ThunderboltOutlined,

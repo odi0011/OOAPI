@@ -1,5 +1,6 @@
 import {useState,useEffect} from 'react';
-import {Popover, Skeleton} from 'antd';
+import {Skeleton} from 'antd';
+import {HoverPreview} from './hoverIntent.jsx';
 import {CheckOutlined} from '@ant-design/icons';
 import {GroupFactor,GroupIcon, GroupAccessBadge} from './GroupIcon';
 import {ModelList, ModelTag} from './Models';
@@ -15,13 +16,13 @@ function Tags({models,apps,icons,max=2}) {
   const shown=list.slice(0,max);
   const rest=list.length-shown.length;
   const app={id:'group',short:'分组'};
-  return <Popover trigger="click" open={open} onOpenChange={setOpen} placement="bottomLeft"
+  return <HoverPreview trigger="click" open={open} onOpenChange={setOpen} placement="bottomLeft"
     destroyOnHidden content={<ModelList app={app} icons={icons} account={{}} catalog={{models:list}}/>}>
     <button type="button" className="rail-models" aria-expanded={open} aria-label={`查看全部 ${list.length} 个模型`}>
       {shown.map(model=><ModelTag key={model.id} {...{app,icons,model}}/>)}
       {rest>0 && <span className="rail-more" aria-hidden="true">+{rest}</span>}
     </button>
-  </Popover>;
+  </HoverPreview>;
 }
 
 function RailCard({g,card,cardsReady,apps,icons,selected,onSelect}) {

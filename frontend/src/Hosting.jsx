@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  App, Avatar, Button, DatePicker, Dropdown, Empty, Flex, Input, InputNumber,
-  Modal, Select, Skeleton, Space, Switch, Table, Tag, Tooltip,
+  App, Avatar, Button, DatePicker, Empty, Flex, Input, InputNumber,
+  Modal, Select, Skeleton, Space, Switch, Table, Tag,
 } from 'antd';
+import { HoverDropdown, HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import {
   CloudUploadOutlined, FolderOutlined, PlusOutlined, ReloadOutlined, SearchOutlined,
 } from '@ant-design/icons';
@@ -1112,9 +1113,9 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
             <span className="oc-count-pill">共 <b>{d.totalRows}</b> 个账户</span>
             {ids.length > 0 && <span className="oc-selected-pill">已选 <b>{ids.length}</b></span>}
             <div className="oc-toolbar-right">
-              <Dropdown disabled={!ids.length} trigger={['click']} menu={{ items: batchMenuItems }}>
+              <HoverDropdown disabled={!ids.length} trigger={['click']} menu={{ items: batchMenuItems }}>
                 <Button size="small">批量操作{ids.length ? ` (${ids.length})` : ''} ▾</Button>
-              </Dropdown>
+              </HoverDropdown>
               <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => { load(); refresh(true); }}>
                 刷新
               </Button>

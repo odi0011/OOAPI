@@ -1,4 +1,5 @@
-import { App, Tooltip } from 'antd';
+import { App } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { CopyOutlined } from '@ant-design/icons';
 import { useState } from 'react';
 import { api } from './api';

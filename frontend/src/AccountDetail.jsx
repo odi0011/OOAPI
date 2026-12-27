@@ -1,8 +1,9 @@
 import { DEFAULT_IMAGE_PROMPT } from './imagePrompt';
 import React, { useEffect, useState } from 'react';
 import {
-  Alert, Input, InputNumber, Switch, Select, App as AntApp, Button, Collapse, Flex, Form, Modal, Popconfirm, Segmented, Skeleton, Space, Tabs, Tooltip, Typography,
+  Alert, Input, InputNumber, Switch, Select, App as AntApp, Button, Collapse, Flex, Form, Modal, Popconfirm, Segmented, Skeleton, Space, Tabs, Typography,
 } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { CheckCircleOutlined, DeleteOutlined, DollarOutlined, EditOutlined, SyncOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { AccountBillingModal } from './AccountBillingModal';
 import { api } from './api';

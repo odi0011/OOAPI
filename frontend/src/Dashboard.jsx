@@ -1,7 +1,8 @@
 import { LockKeyhole } from 'lucide-react';
 import { TestLine } from './TestLine';
 import React from 'react';
-import { Popconfirm, Button, Card, Empty, Flex, Input, Select, Space, Tag, Tooltip, Typography } from 'antd';
+import { Popconfirm, Button, Card, Empty, Flex, Input, Select, Space, Tag, Typography } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import {
   LockFilled, AppstoreOutlined, CheckCircleFilled, CheckCircleOutlined, CloseCircleFilled,
   InfoCircleFilled, ReloadOutlined, SearchOutlined, ThunderboltOutlined,

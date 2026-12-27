@@ -1,7 +1,8 @@
 import { Image as ImageGlyph } from 'lucide-react';
 import LoadingIcon from './LoadingIcon';
 import React, { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Button, Flex, Input, Popconfirm, Popover, Tag, Tooltip, Typography } from 'antd';
+import { Button, Flex, Input, Popconfirm, Tag, Typography } from 'antd';
+import { HoverPreview, HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { EllipsisOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { factorClass, fmtFactor } from './shared';
@@ -174,7 +175,7 @@ export function ModelRow(props) {
       <Tooltip title={catalog.error}><Button type="text" size="small" onClick={() => onReload?.()}
         icon={<ReloadOutlined aria-hidden />}>重新获取模型</Button></Tooltip>}
   </Flex>;
-  return <Popover trigger="click" open={open} onOpenChange={setOpen} placement="bottom" autoAdjustOverflow={{ shiftX: true }}
+  return <HoverPreview trigger="click" open={open} onOpenChange={setOpen} placement="bottom" autoAdjustOverflow={{ shiftX: true }}
     destroyOnHidden content={<ModelList {...props} onTest={props.onTest ? (id) => { setOpen(false); props.onTest(id); } : null} />}>
     <div role="button" tabIndex={0} onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(v=>!v); } }} className={`model-line${overflow ? ' has-overflow' : ''}`} aria-expanded={open}>
       <span className="sr-only">查看全部 {models.length} 个模型：</span>
@@ -183,5 +184,5 @@ export function ModelRow(props) {
       </span>
       {overflow && <span className="model-more" aria-hidden="true"><EllipsisOutlined /></span>}
     </div>
-  </Popover>;
+  </HoverPreview>;
 }

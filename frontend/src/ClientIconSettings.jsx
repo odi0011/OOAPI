@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { App as AntApp, Button, Flex, Input, Select, Space, Tooltip, Typography, Upload } from 'antd';
+import { App as AntApp, Button, Flex, Input, Select, Space, Typography, Upload } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { ReloadOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons';
 import LoadingIcon from './LoadingIcon';
 import { readIcon } from './IconSettings';

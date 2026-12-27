@@ -1,6 +1,7 @@
 import React from 'react';
 import { CheckOutlined } from '@ant-design/icons';
-import { Flex, Tag, Tooltip } from 'antd';
+import { Flex, Tag } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { brandFor, brandImage, brands } from './modelIcons';
 import { factorClass, fmtFactor } from './shared';
 

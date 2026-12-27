@@ -1,5 +1,7 @@
 import React, { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Badge, Button, Descriptions, Flex, Modal, Popover, Tooltip, Typography } from 'antd';
+import { Badge, Button, Descriptions, Flex, Modal, Popover, Typography } from 'antd';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
+import { HOVER_TIMING, createHoverTimer } from './hoverIntent.js';
 import { fmtCredits, fmtDuration } from './shared';
 import { Activity, Database, Image as ImageIcon, Layers } from 'lucide-react';
 import CacheRing from './CacheRing';
@@ -127,8 +129,27 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
   const [detail, setDetail] = useState(null);
   const strip = useRef(null);
   const popover = useRef(null);
+  const hoverOpenTimer = useRef(null);
+  const hoverCloseTimer = useRef(null);
+  if (!hoverOpenTimer.current) hoverOpenTimer.current = createHoverTimer();
+  if (!hoverCloseTimer.current) hoverCloseTimer.current = createHoverTimer();
+  const hoverRef = useRef(hover);
+  hoverRef.current = hover;
+  const pendingIndex = useRef(null);
   const open = hover != null && !!row;
-  const closeHover = () => setHover(null);
+
+  const closeHover = () => {
+    pendingIndex.current = null;
+    hoverOpenTimer.current?.cancel();
+    hoverCloseTimer.current?.cancel();
+    setHover(null);
+  };
+  const showHover = (index) => {
+    pendingIndex.current = null;
+    hoverOpenTimer.current?.cancel();
+    hoverCloseTimer.current?.cancel();
+    setHover(index);
+  };
 
   // The anchor moves between grid columns without changing size, so ResizeObserver alone is insufficient.
   useLayoutEffect(() => {
@@ -155,6 +176,11 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
       document.removeEventListener('keydown', escape);
     };
   }, [open]);
+
+  useEffect(() => () => {
+    hoverOpenTimer.current?.dispose();
+    hoverCloseTimer.current?.dispose();
+  }, []);
 
   if (!row?.runs) return <Typography.Text type="secondary">状态记录暂不可用</Typography.Text>;
   const runs = row.runs.slice(-count);
@@ -187,9 +213,45 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
     return item == null || event.pointerType === 'touch' ? Math.floor(x * count / bounds.width) : Number(item);
   }
 
-  function point(event) {
+  function pointerEnter(event) {
     if (event.pointerType === 'touch') return;
-    setHover(indexAt(event));
+    const index = indexAt(event);
+    if (index == null || index < 0 || index >= count) return;
+    hoverCloseTimer.current?.cancel();
+    if (hoverRef.current != null) {
+      showHover(index);
+      return;
+    }
+    pendingIndex.current = index;
+    if (hoverOpenTimer.current?.isPending()) return;
+    hoverOpenTimer.current?.schedule(HOVER_TIMING.hoverCardDelay, () => {
+      const target = pendingIndex.current;
+      pendingIndex.current = null;
+      if (target == null) return;
+      setHover(target);
+    });
+  }
+
+  function pointerMove(event) {
+    if (event.pointerType === 'touch') return;
+    const index = indexAt(event);
+    if (index == null || index < 0 || index >= count) return;
+    if (hoverRef.current != null) {
+      hoverCloseTimer.current?.cancel();
+      setHover(index);
+      return;
+    }
+    pendingIndex.current = index;
+  }
+
+  function pointerLeave(event) {
+    if (event.pointerType === 'touch') return;
+    pendingIndex.current = null;
+    hoverOpenTimer.current?.cancel();
+    if (hoverRef.current == null) return;
+    hoverCloseTimer.current?.schedule(HOVER_TIMING.hoverCardLeave, () => {
+      setHover(null);
+    });
   }
 
   function openDetail(event) {
@@ -205,9 +267,11 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
   function changeRun(event) {
     const last = count - 1;
     const moves = { ArrowLeft: Math.max(activeIndex - 1, 0), ArrowRight: Math.min(activeIndex + 1, last), Home: 0, End: last };
-    if (event.key in moves) {
+    if (event.key === 'Escape') {
+      closeHover();
+    } else if (event.key in moves) {
       event.preventDefault();
-      setHover(moves[event.key]);
+      showHover(moves[event.key]);
     } else if (event.key === 'Enter' || event.key === ' ') {
       if (!slots[activeIndex]) return;
       event.preventDefault();
@@ -246,9 +310,9 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
         aria-haspopup="dialog" aria-valuemin={1} aria-valuemax={count} aria-valuenow={activeIndex + 1}
         aria-valuetext={activeRun ? `${activeRun.time} ${kinds[activeRun.kind] || '任务'} ${runLabel(activeRun)}` : '无记录'}
         onKeyDown={changeRun}
-        onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) setHover(activeIndex); }}
+        onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) showHover(activeIndex); }}
         onBlur={closeHover}
-        onPointerEnter={point} onPointerMove={point} onPointerLeave={(event) => { if (event.pointerType !== 'touch') closeHover(); }}
+        onPointerEnter={pointerEnter} onPointerMove={pointerMove} onPointerLeave={pointerLeave}
         onPointerCancel={closeHover} onClick={openDetail}>
         {slots.map((item, index) => (
           <span className={`status-bar ${tone(item)}${item?.kind === 'image' ? ' image-bar' : ''}${open && activeIndex === index ? ' current' : ''}`}
