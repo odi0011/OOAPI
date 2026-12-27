@@ -20,13 +20,14 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import route_checks, notices, test_feed, auth, chat, db, db_maintenance, dot_bridge, gateway_api, gateway_db, gateway_router, login, model_registry, openai_subscription, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
+from . import api_errors, route_checks, notices, test_feed, auth, chat, db, db_maintenance, dot_bridge, gateway_api, gateway_db, gateway_router, login, model_registry, openai_subscription, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
 
 logging.basicConfig(
     level=logging.INFO,
@@ -322,8 +323,12 @@ def _apply_security_headers(request: Request, response: Response) -> None:
 
 @app.middleware("http")
 async def check_console_origin(request: Request, call_next):
+    request_id = api_errors.new_request_id()
+    request.state.request_id = request_id
     if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/") and _cross_origin(request):
-        response = JSONResponse({"detail": "请从当前控制台发起操作"}, status_code=403)
+        response = api_errors.error_response(
+            request, 403, "请从当前控制台发起操作", code="forbidden"
+        )
     else:
         response = await call_next(request)
     # Provider credentials are independent of the panel cookie. Keep the original
@@ -335,6 +340,7 @@ async def check_console_origin(request: Request, call_next):
         response.headers["Cache-Control"] = "no-store"
         if "www-authenticate" in response.headers:
             del response.headers["www-authenticate"]
+    response.headers.setdefault("X-ODAI-Request-Id", request_id)
     _apply_static_cache_headers(request, response)
     _apply_security_headers(request, response)
     return response
@@ -536,12 +542,27 @@ _ACCOUNT_FORM_ERRORS = {
 }
 
 
+@app.exception_handler(StarletteHTTPException)
+async def _api_http_exception(request: Request, exc: StarletteHTTPException):
+    return api_errors.error_response(
+        request,
+        exc.status_code,
+        exc.detail,
+        headers=getattr(exc, "headers", None),
+    )
+
+
 @app.exception_handler(RequestValidationError)
 async def _redact_account_form_validation(request: Request, exc: RequestValidationError):
     route = request.scope.get("route")
     schema = _ACCOUNT_FORM_SCHEMAS.get((request.method, getattr(route, "path", None)))
     if schema is None:
-        return await request_validation_exception_handler(request, exc)
+        return api_errors.error_response(
+            request,
+            422,
+            jsonable_encoder(exc.errors()),
+            code="validation_error",
+        )
     detail = []
     for error in exc.errors():
         code = error.get("type")
@@ -557,7 +578,12 @@ async def _redact_account_form_validation(request: Request, exc: RequestValidati
             elif schema is AccountPatch and location[:2] == ("path", "account_id"):
                 loc = ["path", "account_id"]
         detail.append({"loc": loc, "type": code, "msg": _ACCOUNT_FORM_ERRORS.get(code, "Invalid value")})
-    return JSONResponse({"detail": detail}, status_code=422)
+    return api_errors.error_response(
+        request,
+        422,
+        detail,
+        code="validation_error",
+    )
 
 
 def _require_new_proxy(app_id, proxy_id):
@@ -3421,7 +3447,7 @@ SPA_ROUTES = frozenset({"/start","/hosting","/admin/accounts",
 })
 
 
-@app.api_route("/{full_path:path}", methods=["GET", "POST", "OPTIONS"])
+@app.api_route("/{full_path:path}", methods=["GET", "POST", "OPTIONS"], include_in_schema=False)
 async def dynamic_gateway_catchall(request: Request, full_path: str) -> Response:
     res = await gateway_api.dispatch_gateway_request(request, full_path)
     if res is not None:
@@ -3435,3 +3461,10 @@ async def dynamic_gateway_catchall(request: Request, full_path: str) -> Response
     if request.method == "GET" and norm in SPA_ROUTES:
         return index()
     raise HTTPException(status_code=404, detail="Not Found")
+
+
+# Keep HTTP /docs, /redoc and /openapi.json disabled (safe default): the schema
+# is generated on demand for tests/tooling via app.openapi() without exposing
+# internal routes to unauthenticated HTTP callers.
+from . import openapi_contract as _openapi_contract
+_openapi_contract.install(app)
