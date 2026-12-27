@@ -1679,6 +1679,8 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_sessions_user
                 ON sessions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_expires
+                ON sessions(expires_at);
 
             CREATE TABLE IF NOT EXISTS request_limits (
                 bucket TEXT PRIMARY KEY,

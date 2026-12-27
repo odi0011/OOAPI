@@ -159,6 +159,9 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_gw_logs_key_time ON gateway_usage_logs(key_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_gw_logs_group_time ON gateway_usage_logs(group_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_gw_logs_user_time ON gateway_usage_logs(user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_account_time ON gateway_usage_logs(account_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_model_time ON gateway_usage_logs(model, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_gw_logs_status_time ON gateway_usage_logs(status_code, created_at DESC);
         """
     )
     if 'model_routes' not in {r['name'] for r in conn.execute('PRAGMA table_info(account_group_members)')}:
@@ -185,7 +188,17 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE gateway_usage_logs ADD COLUMN pricing_source TEXT NOT NULL DEFAULT 'optimal'")
     if "billing_mode" not in log_cols:
         conn.execute("ALTER TABLE gateway_usage_logs ADD COLUMN billing_mode TEXT NOT NULL DEFAULT 'standard'")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_gw_logs_request_id ON gateway_usage_logs(request_id) WHERE request_id IS NOT NULL AND request_id != ''")
+    request_index = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_gw_logs_request_id'"
+    ).fetchone()
+    if request_index and " WHERE " in (request_index[0] or "").upper():
+        duplicate = conn.execute(
+            "SELECT 1 FROM gateway_usage_logs WHERE request_id IS NOT NULL "
+            "GROUP BY request_id HAVING COUNT(*) > 1 LIMIT 1"
+        ).fetchone()
+        if not duplicate:
+            conn.execute("DROP INDEX IF EXISTS idx_gw_logs_request_id")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_gw_logs_request_id ON gateway_usage_logs(request_id)")
 
 
 _tables_ready: set[str] = set()
@@ -1690,7 +1703,7 @@ USAGE_FIELDS = {
     "app": "coalesce(nullif(json_extract(l.archive_json,'$.native_label'),''),l.native_app)",
     "model": "l.model", "native": "l.native_model", "endpoint": "l.endpoint",
     "client": "coalesce(nullif(json_extract(l.archive_json,'$.client.name'),''), json_extract(l.archive_json,'$.client.id'))",
-    "effort": "l.reasoning_effort", "status": "cast(l.status_code as text)",
+    "effort": "l.reasoning_effort", "status": "l.status_code",
     "type": """CASE WHEN l.protocol IN ('ws','websocket') THEN 'WS'
                   WHEN l.protocol='openai_images' THEN '生图' WHEN l.protocol='live' THEN 'Live' WHEN l.is_stream=1 THEN '流式'
                   WHEN l.is_stream=0 THEN '同步' ELSE '—' END""",
