@@ -18,7 +18,7 @@ import time
 from datetime import datetime, timedelta
 from typing import Any
 
-from .gateway_errors import redact_log
+from .gateway_errors import redact_log, redact_strings, redact_text
 from . import client_detect, history, usage as usage_meter
 from . import db, model_registry as registry
 
@@ -1540,7 +1540,12 @@ def record_usage(
                     rejected = exc
                     cost_val, profit_val = 0.0, -up_cost_val
                     status_code, error = exc.status_code, str(exc)
-        archive = history.usage(conn,key_id,user_id,group_id,account_id,native_app,model,captured,client=client)
+        error = redact_text(error)[:300]
+        if isinstance(price_snapshot, dict):
+            price_snapshot = redact_strings(price_snapshot)
+        archive = redact_strings(
+            history.usage(conn, key_id, user_id, group_id, account_id, native_app, model, captured, client=client)
+        )
         try:
             cur = conn.execute(
                 """
@@ -1571,7 +1576,7 @@ def record_usage(
                     max(0, int(latency_ms)),
                     max(0, int(ttft_ms)),
                     int(status_code),
-                    str(error or "")[:300],
+                    error or "",
                     str(client_ip or "")[:64],
                     now, endpoint[:256], is_stream, reasoning_effort[:20], native_model[:256], native_app[:64], None,
                     history.encode(archive),
@@ -2139,6 +2144,10 @@ def list_usage_logs(
         item = dict(r)
         snapshot = item.pop("price_snapshot",None)
         parsed = json.loads(snapshot) if snapshot else {}
+        if isinstance(parsed, dict):
+            parsed = redact_strings(parsed)
+        if item.get("error"):
+            item["error"] = redact_text(item["error"])
         for step in reversed((parsed.get("route") or {}).get("steps") or []):
             if step.get("account") == item["account_id"] and ("model" in step and step.get("reason","").startswith("调用") or "effort_plan" in step):
                 actual = (step.get("effort_plan") or {}).get("effective")
@@ -2151,7 +2160,10 @@ def list_usage_logs(
                 item["profit_od"] = item["upstream_cost_od"] = None
         if item["status_code"] >= 400:
             item["status_label"], item["status_hint"] = _status_summary(item, parsed)
-        item.update(json.loads(item.pop("archive_json") or "{}"))
+        archived = json.loads(item.pop("archive_json") or "{}")
+        if isinstance(archived, dict):
+            archived = redact_strings(archived)
+        item.update(archived)
         if parsed.get("version") == 2 and parsed.get("factor") is not None:
             item["group_factor"] = parsed["factor"]
         raw_client = client_detect.enrich_client_view(item.pop("client", None))

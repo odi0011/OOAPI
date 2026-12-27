@@ -9,6 +9,7 @@ import random
 import threading
 import time
 import traceback
+from .gateway_errors import redact_text
 from typing import Any, Iterator
 
 from . import chat, db, providers, test_feed
@@ -371,8 +372,8 @@ def _run_with_risk(
                 continue
             break
         except Exception as exc:
-            log.error("执行 %s/%s %s 失败: %s", app, secret.get("name"), kind, exc)
-            log.error(traceback.format_exc())
+            log.error("执行 %s/%s %s 失败: %s", app, secret.get("name"), kind, redact_text(exc))
+            log.error(redact_text(traceback.format_exc()))
             last_error = providers.ProviderError(
                 f"内部错误（{type(exc).__name__}）", result="ERROR"
             )
@@ -608,7 +609,7 @@ def run_accounts_async(
                 else:
                     run_account_job(aid, kind, trigger)
             except Exception as exc:  # 清理阶段兜底
-                log.error("后台任务异常 account=%s kind=%s: %s", aid, kind, exc)
+                log.error("后台任务异常 account=%s kind=%s: %s", aid, kind, redact_text(exc))
 
     for app_ids in groups.values():
         threading.Thread(
@@ -638,7 +639,7 @@ def stream_account_job(
             else:
                 events.put({"type": "done", "run": run})
         except Exception as exc:
-            log.error("流式任务异常 account=%s kind=%s: %s", account_id, kind, exc)
+            log.error("流式任务异常 account=%s kind=%s: %s", account_id, kind, redact_text(exc))
             events.put({"type": "error", "message": f"执行失败（{type(exc).__name__}）"})
         finally:
             events.put(None)

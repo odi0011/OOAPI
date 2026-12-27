@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
+import logging
 import re
 import secrets
 import time
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from fastapi import APIRouter, Body, HTTPException, Request, Response
@@ -18,11 +20,17 @@ from fastapi.responses import RedirectResponse
 from . import auth, db, gateway_router, platform_db
 
 router = APIRouter()
+logger = logging.getLogger("signin_panel.oauth")
 
 STATE_COOKIE = "odai_oauth_state"
 STATE_TTL_SEC = 600
 VALID_PROVIDERS = ("github", "google", "gitee")
 PROVIDER_LABELS = {"github": "GitHub", "google": "Google", "gitee": "Gitee"}
+_SAFE_ERROR_CODES = frozenset({
+    "cancelled", "oauth_failed", "invalid_provider", "invalid_callback",
+    "state_mismatch", "state_expired", "provider_disabled", "oauth_not_configured",
+    "exchange_failed", "registration_closed", "account_disabled",
+})
 _CLEAN_USER_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -70,21 +78,90 @@ def _pkce_challenge(verifier: str) -> str:
 _request_secure = auth.request_is_secure
 
 
-def _public_origin(request: Request, settings: dict[str, Any]) -> str:
+def _configured_origin(settings: dict[str, Any]) -> str:
+    """Return the explicit public origin, never a request-supplied host."""
     configured = str((settings.get("gateway") or {}).get("public_base_url") or "").strip().rstrip("/")
-    if configured.startswith(("http://", "https://")):
+    if not configured:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in configured):
+        return ""
+    try:
+        parsed = urlsplit(configured)
+    except ValueError:
+        return ""
+    if (parsed.scheme.lower() not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment):
+        return ""
+    return configured
+
+
+_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def _valid_hostname(hostname: str) -> bool:
+    if not hostname or len(hostname) > 253 or "%" in hostname:
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+    host = hostname[:-1] if hostname.endswith(".") else hostname
+    if not host or host.startswith(".") or ".." in host:
+        return False
+    if all(label.isdigit() for label in host.split(".")):
+        return False
+    return all(_HOST_LABEL_RE.fullmatch(label) for label in host.split("."))
+
+
+def _request_host(request: Request) -> str:
+    """Validate the Host header without consulting X-Forwarded-Host."""
+    raw_host = str(request.headers.get("host") or "")
+    if not raw_host or len(raw_host) > 255:
+        return ""
+    if (raw_host != raw_host.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw_host)):
+        return ""
+    if any(ch in raw_host for ch in "/\\@?#,"):
+        return ""
+    try:
+        parsed = urlsplit("//" + raw_host)
+        hostname = parsed.hostname or ""
+        parsed.port
+    except ValueError:
+        return ""
+    if (not hostname or parsed.netloc != raw_host
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path or parsed.query or parsed.fragment):
+        return ""
+    if not _valid_hostname(hostname):
+        return ""
+    return raw_host
+
+
+def _public_origin(request: Request, settings: dict[str, Any]) -> str:
+    configured = _configured_origin(settings)
+    if configured:
         return configured
+    # Fall back to the validated Host header so deployments that rely on the
+    # proxy-provided Host (production currently has public_base_url="") continue
+    # to work. X-Forwarded-Host is deliberately ignored to prevent header
+    # poisoning. Residual risk: a forged Host can only yield a redirect_uri that
+    # the OAuth provider has registered for this client; administrators should
+    # still configure gateway.public_base_url to remove that ambiguity.
+    host = _request_host(request)
+    if not host:
+        return ""
     scheme = "https" if _request_secure(request) else "http"
-    host = (
-        (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-        or request.headers.get("host")
-        or request.url.netloc
-    )
     return f"{scheme}://{host}".rstrip("/")
 
 
 def _callback_url(request: Request, settings: dict[str, Any], provider: str) -> str:
-    return f"{_public_origin(request, settings)}/api/auth/oauth/{provider}/callback"
+    origin = _public_origin(request, settings)
+    if not origin:
+        return ""
+    return f"{origin}/api/auth/oauth/{provider}/callback"
 
 
 def _provider_config(settings: dict[str, Any], provider: str) -> dict[str, Any] | None:
@@ -100,9 +177,10 @@ def _provider_config(settings: dict[str, Any], provider: str) -> dict[str, Any] 
 
 
 def _error_redirect(code: str, detail: str = "") -> RedirectResponse:
-    params = {"auth_error": code}
-    if detail:
-        params["auth_detail"] = detail[:160]
+    # Never reflect exception/provider details into the browser URL or logs.
+    del detail
+    safe_code = code if code in _SAFE_ERROR_CODES else "oauth_failed"
+    params = {"auth_error": safe_code}
     resp = RedirectResponse(url="/?" + urlencode(params), status_code=302)
     resp.delete_cookie(key=STATE_COOKIE, path="/", samesite="lax")
     return resp
@@ -224,7 +302,7 @@ def _exchange_google(cfg: dict[str, Any], code: str, redirect_uri: str, verifier
         }
 
 
-def _exchange_gitee(cfg: dict[str, Any], code: str, redirect_uri: str, _verifier: str = "") -> dict[str, Any]:
+def _exchange_gitee(cfg: dict[str, Any], code: str, redirect_uri: str, verifier: str = "") -> dict[str, Any]:
     headers = {"Accept": "application/json", "User-Agent": "ODAI-OAuth/1.0"}
     with httpx.Client(timeout=15.0) as client:
         tok_resp = client.post(
@@ -236,6 +314,7 @@ def _exchange_gitee(cfg: dict[str, Any], code: str, redirect_uri: str, _verifier
                 "client_id": cfg["client_id"],
                 "client_secret": cfg["client_secret"],
                 "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
             },
         )
         tok_resp.raise_for_status()
@@ -411,6 +490,8 @@ def api_oauth_start(provider: str, request: Request):
         )
 
     redirect_uri = _callback_url(request, settings, prov)
+    if not redirect_uri:
+        return _error_redirect("oauth_not_configured")
     if prov == "github":
         auth_url = "https://github.com/login/oauth/authorize?" + urlencode({
             "client_id": cfg["client_id"],
@@ -438,6 +519,8 @@ def api_oauth_start(provider: str, request: Request):
             "response_type": "code",
             "scope": "user_info emails",
             "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
         })
 
     resp = RedirectResponse(url=auth_url, status_code=302)
@@ -493,6 +576,8 @@ def api_oauth_callback(
         return _error_redirect("provider_disabled")
 
     redirect_uri = _callback_url(request, settings, prov)
+    if not redirect_uri:
+        return _error_redirect("oauth_not_configured")
     try:
         if prov == "github":
             identity = _exchange_github(cfg, code, redirect_uri, verifier)
@@ -501,12 +586,14 @@ def api_oauth_callback(
         else:
             identity = _exchange_gitee(cfg, code, redirect_uri, verifier)
     except Exception as exc:
-        return _error_redirect("exchange_failed", str(exc))
+        logger.warning("oauth exchange failed provider=%s error_type=%s", prov, type(exc).__name__)
+        return _error_redirect("exchange_failed")
 
     try:
         user, is_new = resolve_or_create_oauth_user(prov, identity, settings=settings)
     except ValueError as exc:
-        return _error_redirect(str(exc))
+        code = str(exc)
+        return _error_redirect(code if code in ("account_disabled", "registration_closed") else "oauth_failed")
 
     token = auth.create_session(
         user["id"],

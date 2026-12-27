@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import json as json_lib
 import logging
@@ -15,6 +16,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -87,11 +89,139 @@ async def lifespan(_app: FastAPI):
         await asyncio.to_thread(trace_store._jobs.join)
 
 
+def _canonical_origin(value: str | None) -> str | None:
+    raw = str(value or "").strip()
+    if not raw or raw.lower() == "null":
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return None
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _origin_from_url(value: str | None) -> str | None:
+    raw = str(value or "").strip()
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or parsed.username is not None or parsed.password is not None:
+        return None
+    return _canonical_origin(f"{scheme}://{parsed.netloc}")
+
+
+def _configured_origin(settings: dict[str, Any] | None) -> str | None:
+    if not isinstance(settings, dict):
+        return None
+    raw = str((settings.get("gateway") or {}).get("public_base_url") or "").strip()
+    if not raw:
+        return None
+    return _origin_from_url(raw)
+
+
+_ORIGIN_CACHE_TTL_SEC = 30.0
+_origin_cache_lock = threading.Lock()
+_origin_cache_key: tuple[str, str] | None = None
+_origin_cache_value: str | None = None
+_origin_cache_expires = 0.0
+
+
+def _clear_origin_cache() -> None:
+    global _origin_cache_key, _origin_cache_value, _origin_cache_expires
+    with _origin_cache_lock:
+        _origin_cache_key = None
+        _origin_cache_value = None
+        _origin_cache_expires = 0.0
+
+
+def _configured_origin_cached() -> str | None:
+    """Cache the DB-backed configured origin for a short TTL (including None)."""
+    global _origin_cache_key, _origin_cache_value, _origin_cache_expires
+    key = (str(db.DB_PATH), str(db.DATA_DIR))
+    now = time.monotonic()
+    with _origin_cache_lock:
+        if _origin_cache_key == key and now < _origin_cache_expires:
+            return _origin_cache_value
+    try:
+        configured = _configured_origin(db.load_settings())
+    except Exception:
+        configured = None
+    with _origin_cache_lock:
+        _origin_cache_key = key
+        _origin_cache_value = configured
+        _origin_cache_expires = time.monotonic() + _ORIGIN_CACHE_TTL_SEC
+    return configured
+
+
+def _request_origin(request: Request) -> str | None:
+    configured = _configured_origin_cached()
+    if configured:
+        return configured
+    host = str(request.headers.get("host") or "").strip()
+    if not host or len(host) > 255:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in host):
+        return None
+    if any(ch in host for ch in "/\\@?#,"):
+        return None
+    scheme = "https" if auth.request_is_secure(request) else "http"
+    return _canonical_origin(f"{scheme}://{host}")
+
+
 def _cross_origin(request: Request) -> bool:
+    site = str(request.headers.get("sec-fetch-site") or "").strip().lower()
+    if site and site not in ("same-origin", "none"):
+        return True
     origin = request.headers.get("origin")
-    return request.headers.get("sec-fetch-site") == "cross-site" or bool(
-        origin and origin.rstrip("/").lower() != f"{request.url.scheme}://{request.url.netloc}".lower()
-    )
+    if origin is not None:
+        origin_norm = _canonical_origin(origin)
+        if origin_norm is None:
+            return True
+        expected = _request_origin(request)
+        return expected is None or origin_norm != expected
+    referer = request.headers.get("referer")
+    if referer:
+        ref_origin = _origin_from_url(referer)
+        if ref_origin is None:
+            return True
+        expected = _request_origin(request)
+        return expected is None or ref_origin != expected
+    # Non-browser API clients may omit both headers. Browsers send Origin or
+    # Sec-Fetch-Site on cross-site state-changing requests; SameSite=Lax is
+    # the baseline defense when both are absent.
+    return False
+
+
+def _websocket_origin_allowed(websocket: WebSocket) -> bool:
+    origin = _canonical_origin(websocket.headers.get("origin"))
+    if origin is None:
+        return False
+    expected = _request_origin(websocket)
+    return expected is not None and origin == expected
 
 
 app = FastAPI(title="ODAI", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -1247,6 +1377,25 @@ class ImageProbe(BaseModel):
     prompt: str = Field(min_length=1, max_length=1000)
 
 
+_MAX_IMAGE_BYTES = 28 * 1024 * 1024
+_MAX_IMAGE_BASE64_CHARS = 40 * 1024 * 1024
+
+
+def _decode_png_image(encoded: Any) -> bytes:
+    """Validate provider image bytes before storing or returning them."""
+    try:
+        if not isinstance(encoded, str) or not encoded or len(encoded) > _MAX_IMAGE_BASE64_CHARS:
+            raise ValueError
+        raw = base64.b64decode(encoded, validate=True)
+        if (len(raw) > _MAX_IMAGE_BYTES
+                or not raw.startswith(b"\x89PNG\r\n\x1a\n")
+                or not raw.endswith(b"IEND\xaeB\x60\x82")):
+            raise ValueError
+        return raw
+    except Exception:
+        raise ValueError("上游未返回有效的 PNG 图片") from None
+
+
 @app.post("/api/accounts/{account_id}/images/generations", dependencies=[Depends(_account_access)])
 def api_image_probe(account_id: int, body: ImageProbe,
                     _user=Depends(auth.require_permission("accounts:execute"))):
@@ -1277,6 +1426,8 @@ def _run_image_probe(account_id, body, *, trigger):
                      "/backend-api/codex/responses" if body.model == "gpt-image-1" else
                      "/backend-api/codex/images/generations"),
     }
+    png_bytes = None
+    encoded = ""
     try:
         if not chat._official_proxy(account):
             raise provider.OpenAIError("请先绑定代理节点", 503)
@@ -1294,6 +1445,10 @@ def _run_image_probe(account_id, body, *, trigger):
                     fresh["credential"], body.prompt.strip(), proxy,
                     model=body.model, diagnostics=details, plan_type=plan_type, size=body.size, quality=body.quality,
                 )
+                try:
+                    png_bytes = _decode_png_image(encoded)
+                except ValueError:
+                    raise provider.OpenAIError("上游未返回有效的 PNG 图片", 502) from None
                 break
             except provider.OpenAIError as exc:
                 if attempt == 0 and exc.status_code == 401:
@@ -1311,11 +1466,12 @@ def _run_image_probe(account_id, body, *, trigger):
         raise HTTPException(code, str(exc)) from None
     with _balance_lock:
         _balance_cache.pop(account_id, None)
-    import base64
     from . import pricing, platform_db
     details["image_quote"] = {"mode":"test","amount_od":0}
+    if png_bytes is None:
+        raise HTTPException(502, "上游未返回有效的 PNG 图片")
     db.insert_run(account_id, "image", trigger, "success", "OK", "已生成图片",
-                  details, int((time.monotonic()-start)*1000), image_png=base64.b64decode(encoded))
+                  details, int((time.monotonic()-start)*1000), image_png=png_bytes)
     if trigger == "schedule": return
     return JSONResponse({"b64_json": encoded, "quote": details["image_quote"]}, headers={"Cache-Control": "no-store"})
 
@@ -1413,7 +1569,9 @@ def _chat_sse(account_id: int, body: ChatBody):
             error = exc.message
             failure, error_details = exc.result, exc.details
         except Exception as exc:
-            logging.getLogger("signin_panel.chat").exception("chat failed")
+            logging.getLogger("signin_panel.chat").warning(
+                "chat failed type=%s", type(exc).__name__
+            )
             error = f"模型测试失败（{type(exc).__name__}）"
         duration_ms = int((time.monotonic() - started) * 1000)
         status = "failed" if error else "success"
@@ -2609,9 +2767,7 @@ app.include_router(platform_api.router)
 
 @app.websocket('/api/ws/wallet')
 async def wallet_socket(websocket: WebSocket) -> None:
-    from urllib.parse import urlsplit
-    origin = websocket.headers.get('origin')
-    if origin and urlsplit(origin).netloc.lower() != websocket.headers.get('host', '').lower():
+    if not _websocket_origin_allowed(websocket):
         await websocket.close(code=4403)
         return
     token = websocket.cookies.get(auth.COOKIE_NAME)
@@ -2841,6 +2997,7 @@ def api_my_keys(
 
 @app.post("/api/my/keys")
 def api_create_my_key(
+    response: Response,
     body: dict[str, Any] = Body(...),
     user: dict[str, Any] = Depends(auth.require_permission("keys:manage")),
 ) -> dict[str, Any]:
@@ -2850,6 +3007,7 @@ def api_create_my_key(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    response.headers["Cache-Control"] = "no-store"
     if body.get("masked_only"):
         return {"key": key_item}
     return {"key": key_item, "raw_key": raw_key}

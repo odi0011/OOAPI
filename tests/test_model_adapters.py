@@ -151,7 +151,7 @@ class WalletSocketTest(unittest.TestCase):
                 try:
                     res = client.post('/api/auth/login', json={'username': 'socket-owner', 'password': 'preview-pass'})
                     self.assertEqual(res.status_code, 200)
-                    with client.websocket_connect('/api/ws/wallet') as ws:
+                    with client.websocket_connect('/api/ws/wallet', headers={'origin': 'http://testserver'}) as ws:
                         initial = ws.receive_json()
                         self.assertEqual(initial['type'], 'wallet')
                         platform_db.adjust_user_balance(res.json()['user']['id'], 12.5, operator_name='socket-owner')
@@ -162,9 +162,15 @@ class WalletSocketTest(unittest.TestCase):
                             pushed = ws.receive_json()
                         self.assertEqual(pushed['type'], 'wallet')
                         self.assertEqual(pushed['balance_od'], 12.5)
+                    for headers, code in (({'origin': 'https://evil.example'}, 4403),
+                                          ({}, 4403)):
+                        with self.assertRaises(WebSocketDisconnect) as closed:
+                            with client.websocket_connect('/api/ws/wallet', headers=headers):
+                                pass
+                        self.assertEqual(closed.exception.code, code)
                     client.cookies.clear()
                     with self.assertRaises(WebSocketDisconnect) as closed:
-                        with client.websocket_connect('/api/ws/wallet'):
+                        with client.websocket_connect('/api/ws/wallet', headers={'origin': 'http://testserver'}):
                             pass
                     self.assertEqual(closed.exception.code, 4401)
                 finally:

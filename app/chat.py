@@ -1551,10 +1551,14 @@ def _relay_headers(credential: dict[str, Any]) -> dict[str, str]:
 
 
 def _redact_upstream(text: str, headers: dict[str, str]) -> str:
+    from .gateway_errors import redact_text
     for header, value in headers.items():
         if header.lower() in ("authorization", "x-api-key", "cookie", "x-token") and value:
-            text = text.replace(value.split(" ")[-1], "••••")
-    return re.sub(r"sk-[\w.-]{8,}", "••••", text)[:240]
+            secret = value.split(" ")[-1]
+            if secret:
+                text = text.replace(secret, "••••")
+    text = re.sub(r"(?<![A-Za-z0-9])sk-[\w.-]{8,}", "••••", text)
+    return redact_text(text)[:240]
 
 
 def _relay_candidates(app: str, credential: dict[str, Any], account_id: int | None = None) -> list[dict[str, Any]]:

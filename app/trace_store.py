@@ -8,6 +8,7 @@ import time
 import zlib
 from fastapi.responses import StreamingResponse
 from . import client_detect, db, gateway_db
+from .gateway_errors import redact_text
 
 _jobs = queue.Queue(maxsize=12)
 _limit = 4 * 1024 * 1024
@@ -21,7 +22,7 @@ def clean(value):
     if isinstance(value, list):
         return [clean(v) for v in value]
     if isinstance(value, str):
-        return _inline.sub('[redacted]', value)
+        return redact_text(_inline.sub('[redacted]', value))
     return value
 
 

@@ -105,8 +105,15 @@ def execute(body, key, path, ip):
         encoded = provider.generate_test_image(account["credential"],prompt,chat._official_proxy(account),
                 model=native, plan_type=plan, diagnostics=trace,
                 size="1024x1024" if size=="auto" else size,quality="low" if quality=="auto" else quality)
-        png = base64.b64decode(encoded,validate=True)
-        if not png.startswith(b"\x89PNG\r\n\x1a\n") or not png.endswith(b"IEND\xaeB\x60\x82"):
+        if not isinstance(encoded,str) or not encoded or len(encoded) > 40 * 1024 * 1024:
+            raise GatewayError("上游图片响应过大或为空",status_code=502)
+        try:
+            png = base64.b64decode(encoded,validate=True)
+        except Exception:
+            raise GatewayError("上游图片数据不完整",status_code=502) from None
+        if (len(png) > 28 * 1024 * 1024
+                or not png.startswith(b"\x89PNG\r\n\x1a\n")
+                or not png.endswith(b"IEND\xaeB\x60\x82")):
             raise GatewayError("上游图片数据不完整",status_code=502)
         snapshot.update(quantity=1,amount_od=price)
         log.update(cost_od=price,native_model=trace.get("image_model",log["native_model"]))

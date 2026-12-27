@@ -1,4 +1,55 @@
 '''Only fixed public messages may cross the gateway error boundary.'''
+import re
+
+_SECRET_HEADER_RE = re.compile(
+    r"(?i)\b(?:authorization|proxy-authorization)\s*[:=]\s*"
+    r"(?:(?:bearer|basic)\s+)?[^\s,;\"'}]+"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(?:x-api-key|x-goog-api-key|x-api-token|api[-_]?key|access[-_]?token|"
+    r"refresh[-_]?token|id[-_]?token|client[-_]?secret|password|passwd|secret|cookie|token)"
+    r"\b[\"']?\s*[:=]\s*[\"']?[^\s,;\"'}]+"
+)
+_BEARER_RE = re.compile(r"(?i)\b(?:bearer|basic)\s+[^\s,;\"']+")
+_SK_KEY_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9._-]{8,}")
+_KNOWN_KEY_RE = re.compile(
+    r"(?i)\b(?:gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|"
+    r"ms-[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
+)
+_QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:key|token|api_key|access_token)=)[^&#\s]+")
+
+
+def _replace_sk(match):
+    token = match.group(0)
+    # Masked display prefixes such as sk-od-abcdef...wxyz are not secrets.
+    return token if "..." in token else "[redacted]"
+
+
+def redact_text(value) -> str:
+    """Remove credential-shaped substrings while preserving normal diagnostics."""
+    text = "" if value is None else str(value)
+    if not text:
+        return text
+    text = _SECRET_HEADER_RE.sub("[redacted]", text)
+    text = _SECRET_KV_RE.sub("[redacted]", text)
+    text = _BEARER_RE.sub("[redacted]", text)
+    text = _SK_KEY_RE.sub(_replace_sk, text)
+    text = _KNOWN_KEY_RE.sub("[redacted]", text)
+    text = _QUERY_SECRET_RE.sub(lambda m: m.group(1) + "[redacted]", text)
+    return text
+
+
+def redact_strings(value):
+    """Recursively scrub string values in metadata snapshots without dropping keys."""
+    if isinstance(value, dict):
+        return {key: redact_strings(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [redact_strings(child) for child in value]
+    if isinstance(value, tuple):
+        return tuple(redact_strings(child) for child in value)
+    if isinstance(value, str):
+        return redact_text(value)
+    return value
 
 
 def public_error(status, code=""):
@@ -39,6 +90,8 @@ def public_error(status, code=""):
 
 
 def redact_log(item):
+    if item.get("error"):
+        item["error"] = redact_text(item["error"])
     status = item.get("status_code") or 0
     if status >= 400:
         if item.get("status_label") == "参数不匹配":
