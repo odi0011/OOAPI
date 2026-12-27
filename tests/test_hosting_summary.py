@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -393,6 +394,181 @@ class HostingSummaryTests(unittest.TestCase):
         self.assertEqual(summary["review"], 0)
         self.assertEqual(res["queues"]["review"], [])
         self.assertAlmostEqual(summary["budget"]["used_od"], 5.0, places=8)
+
+
+class HostingSummaryBatchTests(unittest.TestCase):
+    def test_dispatch_paused_many_matches_single_for_run_sequences(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute(
+            """CREATE TABLE runs (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   account_id INTEGER NOT NULL,
+                   kind TEXT NOT NULL,
+                   status TEXT NOT NULL
+               )"""
+        )
+        sequences = {
+            1: [],
+            2: [("chat", "failed")] * 3,
+            3: [("chat", "failed")] * 4,
+            4: [("chat", "failed")] * 5,
+            5: [("chat", "success")] + [("chat", "failed")] * 4,
+            6: [("chat", "failed")] * 4 + [("chat", "success")],
+            7: [("chat", "failed")] * 4 + [("chat", "already")],
+            8: [("chat", "failed")] * 3 + [("chat", "success")],
+            9: [("chat", "failed")] * 4 + [("test", "success")],
+            10: [("chat", "failed")] * 3 + [("test", "failed")],
+            11: [("chat", "failed")] * 4 + [("chat", "running")],
+            12: [
+                ("chat", "failed"),
+                ("chat", "already"),
+                ("chat", "failed"),
+                ("chat", "failed"),
+                ("chat", "failed"),
+            ],
+        }
+        for aid, runs in sequences.items():
+            conn.executemany(
+                "INSERT INTO runs(account_id, kind, status) VALUES (?, ?, ?)",
+                [(aid, kind, status) for kind, status in runs],
+            )
+        aids = sorted(sequences)
+        expected = {aid: db.dispatch_paused(conn, aid) for aid in aids}
+        self.assertEqual(db.dispatch_paused_many(conn, aids), expected)
+        self.assertEqual(db.dispatch_paused_many(conn, []), {})
+        self.assertEqual(
+            db.dispatch_paused_many(conn, [3, 3, 2]),
+            {3: expected[3], 2: expected[2]},
+        )
+        self.assertTrue(expected[3])
+        self.assertTrue(expected[4])
+        self.assertTrue(expected[5])
+        self.assertTrue(expected[9])
+        self.assertTrue(expected[11])
+        self.assertFalse(expected[2])
+        self.assertFalse(expected[6])
+        self.assertFalse(expected[8])
+        self.assertFalse(expected[10])
+
+        conn.execute("DROP TABLE runs")
+        self.assertEqual(
+            db.dispatch_paused_many(conn, aids), {aid: False for aid in aids}
+        )
+
+    def test_attach_review_flags_latest_non_null_degraded_reason(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute(
+            "CREATE TABLE hosting_accounts (aid INTEGER PRIMARY KEY, state TEXT)"
+        )
+        conn.execute(
+            """CREATE TABLE hosting_transitions (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   aid INTEGER NOT NULL,
+                   to_state TEXT NOT NULL,
+                   reason TEXT
+               )"""
+        )
+        conn.executemany(
+            "INSERT INTO hosting_transitions(aid, to_state, reason) VALUES (?, ?, ?)",
+            [
+                (1, "degraded", "old"),
+                (1, "degraded", None),
+                (2, "degraded", "old"),
+                (2, "degraded", "new"),
+                (3, "degraded", "old"),
+                (3, "degraded", ""),
+                (4, "degraded", None),
+                (5, "degraded", "ignored"),
+            ],
+        )
+        accounts = [
+            {"aid": 1, "state": "degraded"},
+            {"aid": 2, "state": "degraded"},
+            {"aid": 3, "state": "degraded"},
+            {"aid": 4, "state": "degraded"},
+            {"aid": 5, "state": "active"},
+            {"aid": 6, "state": "degraded"},
+        ]
+        with patch("app.hosting.degraded.review_flags", return_value={}):
+            sharing._attach_review_flags(conn, accounts)
+        reasons = {row["aid"]: row["degraded_reason"] for row in accounts}
+        self.assertEqual(
+            reasons,
+            {
+                1: "old",
+                2: "new",
+                3: "",
+                4: None,
+                5: None,
+                6: None,
+            },
+        )
+
+    def test_summary_scope_rows_500_accounts_sql_is_bounded(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE accounts (
+                id INTEGER PRIMARY KEY, pending_by INTEGER,
+                app TEXT, name TEXT
+            );
+            CREATE TABLE hosting (
+                aid INTEGER PRIMARY KEY, stopped INTEGER DEFAULT 0,
+                paused INTEGER DEFAULT 0
+            );
+            CREATE TABLE hosting_drafts (aid INTEGER PRIMARY KEY);
+            CREATE TABLE hosting_accounts (aid INTEGER PRIMARY KEY, state TEXT);
+            CREATE TABLE account_groups (id INTEGER PRIMARY KEY, enabled INTEGER);
+            CREATE TABLE account_group_members (
+                account_id INTEGER, group_id INTEGER, enabled INTEGER
+            );
+            CREATE TABLE runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL
+            );
+            """
+        )
+        aids = list(range(1, 501))
+        conn.executemany(
+            "INSERT INTO accounts(id, pending_by, app, name) VALUES (?, NULL, ?, ?)",
+            [(aid, "workbuddy", f"acct-{aid}") for aid in aids],
+        )
+        conn.executemany(
+            "INSERT INTO hosting(aid, stopped, paused) VALUES (?, 0, 0)",
+            [(aid,) for aid in aids],
+        )
+        conn.executemany(
+            "INSERT INTO hosting_accounts(aid, state) VALUES (?, 'active')",
+            [(aid,) for aid in aids],
+        )
+        run_rows = []
+        for aid in aids:
+            count = 4 if aid % 2 == 0 else 3
+            run_rows.extend((aid, "chat", "failed") for _ in range(count))
+        conn.executemany(
+            "INSERT INTO runs(account_id, kind, status) VALUES (?, ?, ?)",
+            run_rows,
+        )
+        statements = []
+        conn.set_trace_callback(statements.append)
+        started = time.perf_counter()
+        rows = sharing._summary_scope_rows(conn, ["1=1"], (), True)
+        elapsed = time.perf_counter() - started
+        conn.set_trace_callback(None)
+        print(
+            f"\nsummary_scope_rows 500 accounts: {len(statements)} SQL statements, "
+            f"{elapsed * 1000:.2f} ms",
+            flush=True,
+        )
+        self.assertEqual(len(rows), 500)
+        self.assertLessEqual(len(statements), 10)
+        self.assertEqual(sum(1 for row in rows if row["suspended"]), 250)
 
 
 if __name__ == "__main__":

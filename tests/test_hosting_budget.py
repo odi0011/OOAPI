@@ -1,13 +1,15 @@
 import json
 import sqlite3
+import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from app.hosting import (
     HOLD_TTL_SECONDS,
     HostingBudgetError,
+    budget_summary,
     daily_usage,
     effective_daily_budget,
     ensure_schema,
@@ -17,6 +19,7 @@ from app.hosting import (
     reserve,
     settle,
 )
+from app.hosting import budget as hosting_budget
 
 TZ = ZoneInfo("Asia/Shanghai")
 
@@ -575,6 +578,445 @@ class HostingBudgetTests(unittest.TestCase):
             "SELECT est_tokens, est_images FROM hosting_budget_holds WHERE request_id = 'old'"
         ).fetchone()
         self.assertEqual(row, (0, 0))
+
+
+class HostingBudgetSummaryBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        ensure_schema(self.conn)
+
+    def _add_account(self, aid, kind, value):
+        self.conn.execute(
+            """INSERT INTO hosting_accounts(
+                   aid, owner, state, daily_budget_kind, daily_budget_value,
+                   concurrency_limit, allow_self_use, image_daily_limit
+               ) VALUES (?, 1001, 'active', ?, ?, 3, 0, 0)""",
+            (aid, kind, value),
+        )
+        return aid
+
+    def _usage(self, aid, used_od=0, tokens=0, day=DAY1):
+        self.conn.execute(
+            """INSERT INTO hosting_daily_usage(
+                   aid, day, used_od, calls, tokens, images
+               ) VALUES (?, ?, ?, 1, ?, 0)""",
+            (aid, day, used_od, tokens),
+        )
+
+    def _hold(self, request_id, aid, amount_od, expires_at, est_tokens=0):
+        self.conn.execute(
+            """INSERT INTO hosting_budget_holds(
+                   request_id, aid, amount_od, expires_at, est_tokens, est_images
+               ) VALUES (?, ?, ?, ?, ?, 0)""",
+            (request_id, aid, amount_od, expires_at, est_tokens),
+        )
+
+    def _snapshot(self, aid, captured_at, kind, amount=None, raw_json="{}"):
+        if not isinstance(raw_json, str):
+            raw_json = json.dumps(raw_json, ensure_ascii=False)
+        self.conn.execute(
+            """INSERT INTO hosting_quota_snapshots(
+                   aid, captured_at, kind, amount, unit, raw_json
+               ) VALUES (?, ?, ?, ?, 'OD', ?)""",
+            (aid, captured_at, kind, amount, raw_json),
+        )
+
+    def _ledger_earn(
+        self,
+        aid,
+        income_od,
+        created_at,
+        *,
+        state="available",
+        kind="earn",
+        usage_log_id,
+    ):
+        self.conn.execute(
+            """INSERT INTO hosting_ledger(
+                   aid, owner, usage_log_id, kind, charge_od, fee_rate,
+                   fee_od, income_od, state, created_at, detail_json
+               ) VALUES (?, 1001, ?, ?, 0, 0, 0, ?, ?, ?, '{}')""",
+            (
+                aid,
+                usage_log_id,
+                kind,
+                income_od,
+                state,
+                created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+
+    def _legacy_budget_summary(self, conn, aids, now):
+        """Per-account reference implementation matching the old aggregation."""
+        try:
+            aid_list = list(dict.fromkeys(int(aid) for aid in (aids or [])))
+        except (TypeError, ValueError):
+            aid_list = []
+        now_value = hosting_budget._normalize_now(now)
+        day = hosting_budget._day_for(now_value)
+        result = {
+            "day": day,
+            "used_od": 0.0,
+            "budget_od": 0.0,
+            "remaining_od": 0.0,
+            "reserved_od": 0.0,
+            "accounts": 0,
+            "unavailable": 0,
+            "tokens": {
+                "accounts": 0,
+                "used": 0,
+                "budget": 0,
+                "remaining": 0,
+                "reserved": 0,
+            },
+        }
+        if not aid_list:
+            return result
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosting_accounts'"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            exists = None
+        if exists is None:
+            result["unavailable"] = len(aid_list)
+            return result
+        stored = hosting_budget._stored_decimal
+        rounded = hosting_budget._round_money
+        used_od = budget_od = remaining_od = reserved_od = Decimal(0)
+        token_used = token_budget = token_remaining = token_reserved = Decimal(0)
+        token_accounts = 0
+        od_accounts = 0
+        unavailable = 0
+        for aid in aid_list:
+            try:
+                row = conn.execute(
+                    "SELECT daily_budget_kind, daily_budget_value FROM hosting_accounts WHERE aid = ?",
+                    (aid,),
+                ).fetchone()
+            except sqlite3.Error:
+                unavailable += 1
+                continue
+            if row is None:
+                unavailable += 1
+                continue
+            kind = row[0]
+            if kind == "tokens":
+                try:
+                    usage = daily_usage(conn, aid, day=day)
+                except sqlite3.Error:
+                    unavailable += 1
+                    continue
+                limit = stored(row[1])
+                used_tokens = hosting_budget._decimal(usage.get("tokens"), "tokens")
+                reserved_tokens = hosting_budget._decimal(
+                    usage.get("reserved_tokens"), "reserved_tokens"
+                )
+                token_budget += limit
+                token_used += used_tokens
+                token_reserved += reserved_tokens
+                token_remaining += limit - used_tokens - reserved_tokens
+                token_accounts += 1
+                continue
+            try:
+                budget = effective_daily_budget(conn, aid)
+                if budget is None:
+                    raise HostingBudgetError("缺少日预算")
+                usage = daily_usage(conn, aid, day=day)
+                remaining = remaining_budget(conn, aid, now=now_value)
+            except (HostingBudgetError, sqlite3.Error):
+                unavailable += 1
+                continue
+            if remaining is None:
+                unavailable += 1
+                continue
+            used = rounded(stored(usage.get("used_od")))
+            budget_value = rounded(budget)
+            remaining_value = rounded(remaining)
+            reserved = rounded(budget_value - used - remaining_value)
+            budget_od += budget_value
+            used_od += used
+            remaining_od += remaining_value
+            reserved_od += reserved
+            od_accounts += 1
+        result.update({
+            "used_od": hosting_budget._money_float(used_od),
+            "budget_od": hosting_budget._money_float(budget_od),
+            "remaining_od": hosting_budget._money_float(remaining_od),
+            "reserved_od": hosting_budget._money_float(reserved_od),
+            "accounts": od_accounts,
+            "unavailable": unavailable,
+            "tokens": {
+                "accounts": token_accounts,
+                "used": hosting_budget._token_number(token_used),
+                "budget": hosting_budget._token_number(token_budget),
+                "remaining": hosting_budget._token_number(token_remaining),
+                "reserved": hosting_budget._token_number(token_reserved),
+            },
+        })
+        return result
+
+    def test_mixed_dataset_matches_per_account_reference(self):
+        wall_now = datetime.now(TZ)
+        self.conn.execute("PRAGMA ignore_check_constraints = ON")
+
+        # 1: OD with usage and active + expired holds.
+        self._add_account(1, "od", 100)
+        self._usage(1, used_od=30)
+        self._hold("h1-active", 1, 10, NOW + 600)
+        self._hold("h1-expired", 1, 5, NOW - 600)
+
+        # 2: OD with dirty stored budget value -> _stored_decimal falls back to 0.
+        self._add_account(2, "od", "not-a-number")
+        self._usage(2, used_od=2.5)
+        self._hold("h2-active", 2, 1.25, NOW + 600)
+        self._hold("h2-expired", 2, 4, NOW - 600)
+
+        # 3: percent/amount, latest snapshot chosen by captured_at DESC, rowid DESC.
+        self._add_account(3, "percent", 50)
+        self._snapshot(3, "2025-12-31 09:00:00", "amount", 300)
+        self._snapshot(3, "2026-01-01 09:00:00", "amount", 250)
+        self._snapshot(3, "2026-01-01 09:00:00", "amount", 200)
+        self._usage(3, used_od=20)
+        self._hold("h3-active", 3, 7, NOW + 600)
+        self._hold("h3-expired", 3, 3, NOW - 600)
+
+        # 4: percent/subscription using 30-day ledger earn total.
+        self._add_account(4, "percent", 50)
+        self._snapshot(
+            4,
+            "2026-01-01 09:00:00",
+            "subscription",
+            raw_json={"windows": [{"seconds": 86400, "remaining": 80}]},
+        )
+        self._ledger_earn(4, 12, wall_now - timedelta(days=1), usage_log_id=1)
+        self._ledger_earn(4, 8, wall_now - timedelta(days=20), usage_log_id=2)
+        self._ledger_earn(4, 100, wall_now - timedelta(days=31), usage_log_id=3)
+        self._ledger_earn(
+            4, 100, wall_now - timedelta(days=1), state="voided", usage_log_id=4
+        )
+        self._ledger_earn(
+            4,
+            100,
+            wall_now - timedelta(days=1),
+            kind="refund",
+            usage_log_id=5,
+        )
+        self._usage(4, used_od=1)
+        self._hold("h4-active", 4, 0.5, NOW + 600)
+        self._hold("h4-expired", 4, 0.25, NOW - 600)
+
+        # 5: percent without any snapshot -> zero budget, negative remaining allowed.
+        self._add_account(5, "percent", 50)
+        self._usage(5, used_od=0.5)
+        self._hold("h5-active", 5, 0.2, NOW + 600)
+
+        # 6: percent/subscription at protection line -> zero budget.
+        self._add_account(6, "percent", 50)
+        self._snapshot(
+            6,
+            "2026-01-01 09:00:00",
+            "subscription",
+            raw_json={"windows": [{"seconds": 86400, "remaining": 50}]},
+        )
+
+        # 7: percent snapshot without amount and non-subscription kind -> zero.
+        self._add_account(7, "percent", 50)
+        self._snapshot(7, "2026-01-01 09:00:00", "balance", amount=None)
+
+        # 8: percent/subscription with no ledger rows -> default reference.
+        self._add_account(8, "percent", 50)
+        self._snapshot(
+            8,
+            "2026-01-01 09:00:00",
+            "subscription",
+            raw_json={"windows": [{"seconds": 86400, "remaining": 80}]},
+        )
+        self._hold("h8-active", 8, 0.5, NOW + 600)
+        self._hold("h8-expired", 8, 2, NOW - 600)
+
+        # 9: token account: reserved tokens include expired holds, no clamping.
+        self._add_account(9, "tokens", 1000)
+        self._usage(9, used_od=12, tokens=300)
+        self._hold("h9-active", 9, 5, NOW + 600, est_tokens=50)
+        self._hold("h9-expired", 9, 3, NOW - 600, est_tokens=25)
+
+        # 10: token dirty stored limit and negative remaining.
+        self._add_account(10, "tokens", "bad-limit")
+        self._usage(10, tokens=10)
+        self._hold("h10-active", 10, 0, NOW + 600, est_tokens=5)
+
+        # 11: unknown kind is unavailable.
+        self._add_account(11, "mystery", 50)
+
+        # 12: long-period subscription proration.
+        self._add_account(12, "percent", 50)
+        self._snapshot(
+            12,
+            "2026-01-01 09:00:00",
+            "subscription",
+            raw_json={"windows": [{"seconds": 2592000, "remaining": 80}]},
+        )
+
+        aids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 999, 1]
+        expected = self._legacy_budget_summary(self.conn, aids, NOW)
+        actual = budget_summary(self.conn, aids, now=NOW)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual["accounts"], 9)
+        self.assertEqual(actual["unavailable"], 2)
+        self.assertEqual(actual["tokens"]["accounts"], 2)
+        self.assertEqual(actual["tokens"]["used"], 310)
+        self.assertEqual(actual["tokens"]["budget"], 1000)
+        self.assertEqual(actual["tokens"]["reserved"], 80)
+        self.assertEqual(actual["tokens"]["remaining"], 610)
+        self.assertNotEqual(actual["reserved_od"], 0)
+
+    def test_batch_failures_degrade_like_per_account_queries(self):
+        # Missing hosting_accounts table -> every aid unavailable.
+        empty = sqlite3.connect(":memory:")
+        self.addCleanup(empty.close)
+        self.assertEqual(
+            budget_summary(empty, [1, 2], now=NOW),
+            self._legacy_budget_summary(empty, [1, 2], NOW),
+        )
+
+        # Missing quota snapshot table only disables percent accounts; od/token stay.
+        self._add_account(1, "od", 100)
+        self._usage(1, used_od=5)
+        self._add_account(2, "percent", 50)
+        self._snapshot(2, "2026-01-01 09:00:00", "amount", 200)
+        self._add_account(3, "tokens", 100)
+        self._usage(3, tokens=20)
+        self.conn.execute("DROP TABLE hosting_quota_snapshots")
+        expected = self._legacy_budget_summary(self.conn, [1, 2, 3], NOW)
+        actual = budget_summary(self.conn, [1, 2, 3], now=NOW)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual["accounts"], 1)
+        self.assertEqual(actual["unavailable"], 1)
+        self.assertEqual(actual["tokens"]["accounts"], 1)
+
+        # Missing ledger table falls back to the default subscription reference.
+        self._add_account(4, "percent", 50)
+        self.conn.execute("DROP TABLE hosting_ledger")
+        # Recreate snapshots table dropped above for account 4's snapshot.
+        self.conn.execute(
+            """CREATE TABLE hosting_quota_snapshots (
+                   aid INTEGER NOT NULL,
+                   captured_at TEXT NOT NULL,
+                   kind TEXT NOT NULL,
+                   amount REAL,
+                   unit TEXT,
+                   raw_json TEXT NOT NULL DEFAULT '{}'
+               )"""
+        )
+        self._snapshot(
+            4,
+            "2026-01-01 09:00:00",
+            "subscription",
+            raw_json={"windows": [{"seconds": 86400, "remaining": 80}]},
+        )
+        expected = self._legacy_budget_summary(self.conn, [4], NOW)
+        actual = budget_summary(self.conn, [4], now=NOW)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual["accounts"], 1)
+        self.assertAlmostEqual(actual["budget_od"], 1.5, places=8)
+
+        # Usage/holds query failure makes affected accounts unavailable, no raise.
+        self.conn.execute("DROP TABLE hosting_daily_usage")
+        expected = self._legacy_budget_summary(self.conn, [1, 3, 4], NOW)
+        actual = budget_summary(self.conn, [1, 3, 4], now=NOW)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual["accounts"], 0)
+        self.assertEqual(actual["tokens"]["accounts"], 0)
+
+    def test_500_account_pool_budget_summary_sql_is_bounded(self):
+        aids = list(range(1, 501))
+        wall_text = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+        self.conn.executemany(
+            """INSERT INTO hosting_accounts(
+                   aid, owner, state, daily_budget_kind, daily_budget_value,
+                   concurrency_limit, allow_self_use, image_daily_limit
+               ) VALUES (?, 1001, 'active', ?, ?, 3, 0, 0)""",
+            [
+                (
+                    aid,
+                    ("od", "percent", "percent", "tokens")[(aid - 1) % 4],
+                    50 if (aid - 1) % 4 in (1, 2) else 100,
+                )
+                for aid in aids
+            ],
+        )
+        self.conn.executemany(
+            """INSERT INTO hosting_daily_usage(
+                   aid, day, used_od, calls, tokens, images
+               ) VALUES (?, ?, 1.5, 1, 10, 0)""",
+            [(aid, DAY1) for aid in aids],
+        )
+        self.conn.executemany(
+            """INSERT INTO hosting_budget_holds(
+                   request_id, aid, amount_od, expires_at, est_tokens, est_images
+               ) VALUES (?, ?, ?, ?, ?, 0)""",
+            [
+                (f"active-{aid}", aid, 0.25, NOW + 600, 2) for aid in aids
+            ]
+            + [
+                (f"expired-{aid}", aid, 0.5, NOW - 600, 3) for aid in aids
+            ],
+        )
+        snapshots = []
+        ledger = []
+        log_id = 0
+        for aid in aids:
+            cycle = (aid - 1) % 4
+            if cycle == 1:
+                snapshots.append(
+                    (aid, "2026-01-01 09:00:00", "amount", 200, "{}")
+                )
+            elif cycle == 2:
+                snapshots.append(
+                    (
+                        aid,
+                        "2026-01-01 09:00:00",
+                        "subscription",
+                        None,
+                        json.dumps(
+                            {"windows": [{"seconds": 86400, "remaining": 80}]}
+                        ),
+                    )
+                )
+                log_id += 1
+                ledger.append((aid, log_id, "earn", 20, "available", wall_text))
+        self.conn.executemany(
+            """INSERT INTO hosting_quota_snapshots(
+                   aid, captured_at, kind, amount, unit, raw_json
+               ) VALUES (?, ?, ?, ?, 'OD', ?)""",
+            snapshots,
+        )
+        self.conn.executemany(
+            """INSERT INTO hosting_ledger(
+                   aid, owner, usage_log_id, kind, charge_od, fee_rate,
+                   fee_od, income_od, state, created_at, detail_json
+               ) VALUES (?, 1001, ?, ?, 0, 0, 0, ?, ?, ?, '{}')""",
+            ledger,
+        )
+
+        statements = []
+        self.conn.set_trace_callback(statements.append)
+        started = time.perf_counter()
+        summary = budget_summary(self.conn, aids, now=NOW)
+        elapsed = time.perf_counter() - started
+        self.conn.set_trace_callback(None)
+
+        print(
+            f"\nbudget_summary 500 accounts: {len(statements)} SQL statements, "
+            f"{elapsed * 1000:.2f} ms",
+            flush=True,
+        )
+        self.assertLessEqual(len(statements), 20)
+        self.assertEqual(summary["accounts"], 375)
+        self.assertEqual(summary["tokens"]["accounts"], 125)
+        self.assertEqual(summary["unavailable"], 0)
 
 
 if __name__ == "__main__":

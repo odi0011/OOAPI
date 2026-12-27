@@ -1041,20 +1041,30 @@ def _attach_review_flags(c, accounts):
     try:
         if _has_hosting_accounts(c):
             aids = [a["aid"] for a in accounts]
-            placeholders = ",".join("?" for _ in aids)
-            rows = c.execute(
-                f"""SELECT aid, reason FROM hosting_transitions
-                     WHERE aid IN ({placeholders}) AND to_state = 'degraded'
-                     ORDER BY id DESC""",
-                aids,
-            ).fetchall()
-            for aid, reason in rows:
+            reasons = {}
+            for start in range(0, len(aids), 400):
+                chunk = aids[start:start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = c.execute(
+                    f"""SELECT aid, reason FROM (
+                            SELECT aid, reason,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY aid ORDER BY id DESC
+                                   ) AS rn
+                              FROM hosting_transitions
+                             WHERE aid IN ({placeholders})
+                               AND to_state = 'degraded'
+                               AND reason IS NOT NULL
+                        )
+                        WHERE rn = 1""",
+                    chunk,
+                ).fetchall()
+                for aid, reason in rows:
+                    if aid in row_map and aid not in reasons:
+                        reasons[aid] = reason
+            for aid, reason in reasons.items():
                 row = row_map.get(aid)
-                if (
-                    row is not None
-                    and row.get("state") == "degraded"
-                    and row.get("degraded_reason") is None
-                ):
+                if row is not None and row.get("state") == "degraded":
                     row["degraded_reason"] = reason
     except Exception as exc:
         logging.getLogger(__name__).warning(
@@ -1196,11 +1206,14 @@ def _summary_scope_rows(c, conditions, args, use_new_state):
             args,
         )
     ]
-    for row in rows:
+    suspended = {}
+    if rows:
         try:
-            row["suspended"] = db.dispatch_paused(c, row["aid"])
+            suspended = db.dispatch_paused_many(c, [row["aid"] for row in rows])
         except sqlite3.Error:
-            row["suspended"] = False
+            suspended = {}
+    for row in rows:
+        row["suspended"] = bool(suspended.get(row["aid"], False))
         state = row.get("_new_state") or _legacy_account_state(row)
         row["state"] = state
         row["state_label"] = _state_label(state, bool(row.get("has_group")))

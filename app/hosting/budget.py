@@ -283,7 +283,12 @@ def _subscription_reference_od(conn: sqlite3.Connection, aid: int) -> Decimal:
 
 
 def _subscription_daily_budget(
-    conn: sqlite3.Connection, aid: int, percent: Decimal, raw_json: object
+    conn: sqlite3.Connection,
+    aid: int,
+    percent: Decimal,
+    raw_json: object,
+    *,
+    reference_od: Decimal | None = None,
 ) -> Decimal:
     # Fail closed: malformed snapshots, empty windows or non-numeric remaining
     # values produce a zero budget instead of guessing.
@@ -312,7 +317,11 @@ def _subscription_daily_budget(
             proration = Decimal(1)
     else:
         proration = Decimal(1)
-    reference = _subscription_reference_od(conn, aid)
+    reference = (
+        _subscription_reference_od(conn, aid)
+        if reference_od is None
+        else reference_od
+    )
     budget = reference * share * proration
     if budget > SUBSCRIPTION_DAILY_BUDGET_CAP_OD:
         budget = SUBSCRIPTION_DAILY_BUDGET_CAP_OD
@@ -718,6 +727,9 @@ def remaining_budget(
     return _round_money(budget - used - reserved)
 
 
+_BATCH_QUERY_CHUNK: Final = 400
+
+
 def _token_number(value: Decimal) -> int | float:
     if value == value.to_integral_value():
         return int(value)
@@ -772,52 +784,198 @@ def budget_summary(
         result["unavailable"] = len(aid_list)
         return result
 
+    def chunks(items):
+        for start in range(0, len(items), _BATCH_QUERY_CHUNK):
+            yield items[start : start + _BATCH_QUERY_CHUNK]
+
+    def placeholders(count):
+        return ",".join("?" for _ in range(count))
+
+    account_rows: dict[int, tuple[object, object]] = {}
+    for chunk in chunks(aid_list):
+        try:
+            rows = conn.execute(
+                f"""SELECT aid, daily_budget_kind, daily_budget_value
+                      FROM hosting_accounts
+                     WHERE aid IN ({placeholders(len(chunk))})""",
+                chunk,
+            ).fetchall()
+        except sqlite3.Error:
+            continue
+        for aid, kind, value in rows:
+            account_rows[aid] = (kind, value)
+    candidate_aids = [aid for aid in aid_list if aid in account_rows]
+
+    usage_rows: dict[int, tuple] = {}
+    usage_failed: set[int] = set()
+    for chunk in chunks(candidate_aids):
+        try:
+            rows = conn.execute(
+                f"""SELECT aid, used_od, calls, tokens, images
+                      FROM hosting_daily_usage
+                     WHERE day = ? AND aid IN ({placeholders(len(chunk))})""",
+                [day, *chunk],
+            ).fetchall()
+        except sqlite3.Error:
+            usage_failed.update(chunk)
+            continue
+        for aid, used_raw, calls, tokens, images in rows:
+            usage_rows[aid] = (used_raw, calls, tokens, images)
+
+    hold_rows: dict[int, tuple] = {}
+    holds_failed: set[int] = set()
+    for chunk in chunks(candidate_aids):
+        try:
+            rows = conn.execute(
+                f"""SELECT aid,
+                           COALESCE(SUM(est_tokens), 0),
+                           COALESCE(SUM(CASE WHEN expires_at > ?
+                                             THEN amount_od END), 0)
+                      FROM hosting_budget_holds
+                     WHERE aid IN ({placeholders(len(chunk))})
+                     GROUP BY aid""",
+                [now_value, *chunk],
+            ).fetchall()
+        except sqlite3.Error:
+            holds_failed.update(chunk)
+            continue
+        for aid, total_tokens, active_amount in rows:
+            hold_rows[aid] = (total_tokens, active_amount)
+
+    percent_aids = [
+        aid for aid in candidate_aids if account_rows[aid][0] == "percent"
+    ]
+    snapshots: dict[int, tuple] = {}
+    snapshot_failed: set[int] = set()
+    for chunk in chunks(percent_aids):
+        try:
+            rows = conn.execute(
+                f"""SELECT aid, amount, kind, raw_json
+                      FROM (
+                            SELECT aid, amount, kind, raw_json,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY aid
+                                       ORDER BY captured_at DESC, rowid DESC
+                                   ) AS rn
+                              FROM hosting_quota_snapshots
+                             WHERE aid IN ({placeholders(len(chunk))})
+                      )
+                     WHERE rn = 1""",
+                chunk,
+            ).fetchall()
+        except sqlite3.Error:
+            snapshot_failed.update(chunk)
+            continue
+        for aid, amount, kind, raw_json in rows:
+            snapshots[aid] = (amount, kind, raw_json)
+
+    subscription_aids = []
+    for aid in percent_aids:
+        if aid in snapshot_failed:
+            continue
+        snapshot = snapshots.get(aid)
+        if (
+            snapshot is not None
+            and snapshot[0] is None
+            and snapshot[1] == "subscription"
+        ):
+            subscription_aids.append(aid)
+    references: dict[int, Decimal] = {}
+    if subscription_aids:
+        cutoff = (
+            datetime.now(_TZ) - timedelta(days=SUBSCRIPTION_REFERENCE_DAYS)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        for chunk in chunks(subscription_aids):
+            try:
+                rows = conn.execute(
+                    f"""SELECT aid, SUM(income_od)
+                          FROM hosting_ledger
+                         WHERE aid IN ({placeholders(len(chunk))})
+                           AND kind = 'earn'
+                           AND state <> 'voided'
+                           AND created_at >= ?
+                         GROUP BY aid""",
+                    [*chunk, cutoff],
+                ).fetchall()
+            except sqlite3.Error:
+                continue
+            for aid, total in rows:
+                if total is not None:
+                    references[aid] = _stored_decimal(total)
+
     used_od = budget_od = remaining_od = reserved_od = Decimal(0)
     token_used = token_budget = token_remaining = token_reserved = Decimal(0)
     token_accounts = 0
     od_accounts = 0
     unavailable = 0
     for aid in aid_list:
-        try:
-            row = conn.execute(
-                "SELECT daily_budget_kind, daily_budget_value FROM hosting_accounts WHERE aid = ?",
-                (aid,),
-            ).fetchone()
-        except sqlite3.Error:
-            unavailable += 1
-            continue
+        row = account_rows.get(aid)
         if row is None:
             unavailable += 1
             continue
-        kind = row[0]
+        if aid in usage_failed or aid in holds_failed:
+            unavailable += 1
+            continue
+        kind, value_raw = row
         if kind == "tokens":
-            try:
-                usage = daily_usage(conn, aid, day=day)
-            except sqlite3.Error:
-                unavailable += 1
-                continue
-            limit = _stored_decimal(row[1])
-            used_tokens = _decimal(usage.get("tokens"), "tokens")
-            reserved_tokens = _decimal(usage.get("reserved_tokens"), "reserved_tokens")
+            usage_row = usage_rows.get(aid)
+            raw_tokens = usage_row[2] if usage_row is not None else None
+            hold_row = hold_rows.get(aid)
+            raw_reserved_tokens = hold_row[0] if hold_row is not None else None
+            limit = _stored_decimal(value_raw)
+            used_tokens = _decimal(int(raw_tokens or 0), "tokens")
+            reserved_tokens = _decimal(
+                int(raw_reserved_tokens or 0), "reserved_tokens"
+            )
             token_budget += limit
             token_used += used_tokens
             token_reserved += reserved_tokens
             token_remaining += limit - used_tokens - reserved_tokens
             token_accounts += 1
             continue
-        try:
-            budget = effective_daily_budget(conn, aid)
-            if budget is None:
-                raise HostingBudgetError("缺少日预算")
-            usage = daily_usage(conn, aid, day=day)
-            remaining = remaining_budget(conn, aid, now=now_value)
-        except (HostingBudgetError, sqlite3.Error):
+        if kind == "od":
+            budget = _round_money(_stored_decimal(value_raw))
+        elif kind == "percent":
+            if aid in snapshot_failed:
+                unavailable += 1
+                continue
+            snapshot = snapshots.get(aid)
+            if snapshot is None:
+                budget = _round_money(Decimal(0))
+            else:
+                amount_raw, snapshot_kind, raw_json = snapshot
+                if amount_raw is not None:
+                    amount = _stored_decimal(amount_raw)
+                    budget = _round_money(
+                        amount * _stored_decimal(value_raw) / Decimal(100)
+                    )
+                elif snapshot_kind == "subscription":
+                    budget = _subscription_daily_budget(
+                        conn,
+                        aid,
+                        _stored_decimal(value_raw),
+                        raw_json,
+                        reference_od=references.get(
+                            aid, SUBSCRIPTION_REFERENCE_DEFAULT_OD
+                        ),
+                    )
+                else:
+                    budget = _round_money(Decimal(0))
+        else:
             unavailable += 1
             continue
-        if remaining is None:
-            unavailable += 1
-            continue
-        used = _round_money(_stored_decimal(usage.get("used_od")))
+
+        usage_row = usage_rows.get(aid)
+        raw_used = usage_row[0] if usage_row is not None else None
+        used_for_remaining = _round_money(_stored_decimal(raw_used))
+        hold_row = hold_rows.get(aid)
+        active_hold = hold_row[1] if hold_row is not None else None
+        reserved_for_remaining = _round_money(_stored_decimal(active_hold))
+        remaining = _round_money(
+            budget - used_for_remaining - reserved_for_remaining
+        )
+        daily_used_float = _money_float(_round_money(_stored_decimal(raw_used)))
+        used = _round_money(_stored_decimal(daily_used_float))
         budget_value = _round_money(budget)
         remaining_value = _round_money(remaining)
         reserved = _round_money(budget_value - used - remaining_value)

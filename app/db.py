@@ -792,6 +792,46 @@ def dispatch_paused(conn, aid):
     return [r[0] for r in rows] == ["failed"] * 4
 
 
+def dispatch_paused_many(conn, aids):
+    """Batch form of dispatch_paused; returns {aid: bool} for every requested aid."""
+    try:
+        aid_list = list(dict.fromkeys(int(aid) for aid in (aids or [])))
+    except (TypeError, ValueError):
+        aid_list = []
+    if not aid_list:
+        return {}
+    statuses = {aid: [] for aid in aid_list}
+    try:
+        for start in range(0, len(aid_list), 400):
+            chunk = aid_list[start:start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""SELECT account_id, status FROM (
+                        SELECT account_id, status,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY account_id ORDER BY id DESC
+                               ) AS rn
+                          FROM runs
+                         WHERE account_id IN ({placeholders})
+                           AND kind = 'chat'
+                           AND status IN ('success','already','failed')
+                    )
+                    WHERE rn <= 4
+                    ORDER BY account_id, rn""",
+                chunk,
+            ).fetchall()
+            for account_id, status in rows:
+                bucket = statuses.get(account_id)
+                if bucket is not None:
+                    bucket.append(status)
+    except sqlite3.Error:
+        return {aid: False for aid in aid_list}
+    return {
+        aid: states == ["failed"] * 4
+        for aid, states in statuses.items()
+    }
+
+
 def image_rule(raw=None):
     from .openai_provider import IMAGE_TEST_MODELS
     rule = {"enabled": True, "interval": 300, "model": "gpt-image-2",
