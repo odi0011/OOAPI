@@ -814,10 +814,13 @@ def _parse_workbuddy(
     uid = _clean_str(account.get("uid"))
     if not uid:
         raise ValueError("凭据中缺少 account.uid")
-    endpoint = _clean_str(auth.get("endpoint")) or default_endpoint
+    raw_endpoint = _clean_str(auth.get("endpoint"))
+    endpoint = raw_endpoint or default_endpoint
     parsed = urlsplit(endpoint)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("凭据中的 auth.endpoint 地址无效")
+    if raw_endpoint:
+        relay_http.public_address(parsed.hostname)
     enterprise = _clean_str(account.get("enterpriseId"))
     domain = _clean_str(auth.get("domain"))
     extra = _merge_headers(data.get("headers"), advanced)
@@ -994,10 +997,13 @@ def _parse_qoder(
     if not token or any(ch.isspace() for ch in token):
         raise ValueError("Qoder 令牌格式无效（不应包含空白字符）")
 
-    base_url = (base_url or default_base).rstrip("/")
+    raw_base_url = base_url
+    base_url = (raw_base_url or default_base).rstrip("/")
     parsed = urlsplit(base_url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("Qoder base_url 格式无效")
+    if raw_base_url:
+        relay_http.public_address(parsed.hostname)
     extra = _merge_headers(embedded_headers, advanced)
 
     payload = _decode_jwt_payload(token) or {}
@@ -1182,7 +1188,9 @@ def _parse_trae(
             version = _clean_str(data.get("app_version")) or _clean_str(data.get("appVersion"))
             expires_raw = data.get("expiredAt") or data.get("expiresAt")
             embedded_headers = data.get("headers")
-            endpoint = _clean_str(data.get("endpoint")) or _clean_str(data.get("base_url")) or endpoint
+            raw_endpoint = _clean_str(data.get("endpoint")) or _clean_str(data.get("base_url"))
+            if raw_endpoint:
+                endpoint = raw_endpoint
             refresh_token = _clean_str(data.get("refresh_token")) or _clean_str(data.get("refreshToken"))
             machine_id = _clean_str(data.get("machine_id")) or ""
             device_public_key = _clean_str(data.get("device_public_key")) or ""
@@ -1191,6 +1199,11 @@ def _parse_trae(
         token = text
     if not token or any(ch.isspace() for ch in token):
         raise ValueError("Trae 令牌格式无效（不应包含空白字符）")
+    if endpoint != default_endpoint:
+        parsed_endpoint = urlsplit(endpoint)
+        if parsed_endpoint.scheme not in ("http", "https") or not parsed_endpoint.hostname:
+            raise ValueError("Trae endpoint 地址无效")
+        relay_http.public_address(parsed_endpoint.hostname)
 
     final_device = provided_device or storage_device
     if final_device and any(ch.isspace() for ch in final_device):
@@ -4023,6 +4036,7 @@ def _parse_monkeycode(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     cookie = ""
     origin = default_origin
+    raw_origin = None
     if text.startswith("{"):
         try:
             parsed = json.loads(text)
@@ -4048,6 +4062,8 @@ def _parse_monkeycode(
     parsed_url = urlsplit(origin)
     if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
         raise ValueError("MonkeyCode 站点地址无效")
+    if raw_origin:
+        relay_http.public_address(parsed_url.hostname)
 
     credential: dict[str, Any] = {"cookie": cookie, "origin": origin}
     if advanced:

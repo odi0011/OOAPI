@@ -377,8 +377,12 @@ def _client(timeout: float = 60.0, proxy: str | None = None, *, relay: bool = Fa
         kwargs["proxy"] = proxy
     if relay:
         kwargs["event_hooks"] = relay_http.request_hooks(proxy)
-    elif proxy:
-        kwargs["mounts"] = codebuddy_proxy.mounts(target, proxy)
+    else:
+        mounts = codebuddy_proxy.mounts(target, proxy) if proxy else {}
+        if mounts:
+            kwargs["mounts"] = mounts
+        else:
+            kwargs["event_hooks"] = relay_http.request_hooks(proxy)
     return httpx.Client(**kwargs)
 
 

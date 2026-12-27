@@ -25,7 +25,7 @@ from typing import Any
 import httpx
 from . import usage as usage_meter
 
-from . import providers
+from . import providers, relay_http
 
 _WEB_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -46,6 +46,7 @@ def _client(timeout: float, proxy: str | None) -> httpx.Client:
         "timeout": httpx.Timeout(timeout, connect=min(12.0, timeout)),
         "follow_redirects": True,
         "trust_env": False,
+        "event_hooks": relay_http.request_hooks(proxy),
     }
     if proxy:
         kwargs["proxy"] = proxy
