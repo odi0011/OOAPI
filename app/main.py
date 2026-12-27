@@ -452,7 +452,11 @@ def api_auth_register(body: RegisterBody, request: Request, response: Response) 
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    token = auth.create_session(user["id"])
+    token = auth.create_session(
+        user["id"],
+        user_agent=request.headers.get("user-agent"),
+        client_ip=auth.request_client_ip(request),
+    )
     auth.set_session_cookie(response, token, secure=auth.request_is_secure(request))
     platform_db.log_audit(
         user_id=user["id"], username=user["username"], category="auth", action="register",
@@ -487,7 +491,15 @@ def api_auth_profile(
     changed = [k for k in ("avatar", "username", "email") if getattr(body, k) is not None]
     if body.new_password:
         changed.append("password")
-        auth.set_session_cookie(response, auth.create_session(updated["id"]), secure=auth.request_is_secure(request))
+        auth.set_session_cookie(
+            response,
+            auth.create_session(
+                updated["id"],
+                user_agent=request.headers.get("user-agent"),
+                client_ip=auth.request_client_ip(request),
+            ),
+            secure=auth.request_is_secure(request),
+        )
     platform_db.log_audit(
         user_id=updated["id"], username=updated["username"], category="mutate", action="profile_update",
         target_type="user", target_id=updated["id"], summary=f"更新个人资料（{', '.join(changed) or '无变更'}）",
@@ -503,7 +515,11 @@ def api_auth_login(body: AuthCredentials, request: Request, response: Response) 
         user = auth.authenticate(body.username, body.password)
     except ValueError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from None
-    token = auth.create_session(user["id"])
+    token = auth.create_session(
+        user["id"],
+        user_agent=request.headers.get("user-agent"),
+        client_ip=auth.request_client_ip(request),
+    )
     auth.set_session_cookie(response, token, secure=auth.request_is_secure(request))
     platform_db.log_audit(
         user_id=user["id"], username=user["username"], category="auth", action="login",

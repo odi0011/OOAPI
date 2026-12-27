@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -23,6 +24,9 @@ from . import db
 
 COOKIE_NAME = "odai_session"
 SESSION_TTL_SEC = int(os.environ.get("ODAI_SESSION_TTL_SEC", "604800"))
+SESSION_LAST_SEEN_INTERVAL_SEC = 300
+UNKNOWN_DEVICE = "未知设备"
+UNKNOWN_IP = "未知"
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -525,15 +529,117 @@ def authenticate(username: str, password: str) -> dict[str, Any]:
     return _row_to_user(row)
 
 
-def create_session(user_id: int) -> str:
+def summarize_user_agent(user_agent: Any) -> str:
+    """Return a short browser/OS label without retaining the raw user agent."""
+    ua = str(user_agent or "")[:1024].lower()
+    if not ua.strip():
+        return UNKNOWN_DEVICE
+    if "edg/" in ua or "edga/" in ua or "edgios/" in ua:
+        browser = "Edge"
+    elif "opr/" in ua or "opera" in ua:
+        browser = "Opera"
+    elif "chrome/" in ua or "crios/" in ua:
+        browser = "Chrome"
+    elif "firefox/" in ua or "fxios/" in ua:
+        browser = "Firefox"
+    elif "safari/" in ua:
+        browser = "Safari"
+    else:
+        browser = ""
+    if "iphone" in ua:
+        system = "iPhone"
+    elif "ipad" in ua:
+        system = "iPad"
+    elif "android" in ua:
+        system = "Android"
+    elif "windows" in ua:
+        system = "Windows"
+    elif "mac os x" in ua or "macintosh" in ua:
+        system = "macOS"
+    elif "linux" in ua:
+        system = "Linux"
+    else:
+        system = ""
+    if browser and system:
+        return f"{browser}/{system}"
+    return UNKNOWN_DEVICE
+
+
+def mask_ip(value: Any) -> str:
+    """Mask IPv4 to a.b.*.* and IPv6 to its first two hextets; never keep raw IP."""
+    raw = str(value or "").strip()
+    if not raw or len(raw) > 64:
+        return UNKNOWN_IP
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return UNKNOWN_IP
+    if isinstance(address, ipaddress.IPv4Address):
+        parts = str(address).split(".")
+        return f"{parts[0]}.{parts[1]}.*.*"
+    if isinstance(address, ipaddress.IPv6Address):
+        first_two = [
+            format(int(part, 16), "x")
+            for part in address.exploded.split(":")[:2]
+        ]
+        return ":".join(first_two + ["*"] * 6)
+    return UNKNOWN_IP
+
+
+def request_client_ip(request: Request) -> str:
+    """Return the validated ASGI peer address, ignoring X-Forwarded-For.
+
+    The ASGI server alone handles configured trusted reverse proxies, so
+    headers such as X-Forwarded-For must not be trusted here.
+    """
+    try:
+        candidate = str(request.client.host if request.client else "").strip()
+    except Exception:
+        candidate = ""
+    if not candidate or len(candidate) > 64:
+        return ""
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return ""
+
+
+def _session_columns(conn: sqlite3.Connection) -> set[str]:
+    try:
+        return {str(row[1]) for row in conn.execute("PRAGMA table_info(sessions)")}
+    except sqlite3.Error:
+        return set()
+
+
+def create_session(
+    user_id: int,
+    user_agent: str | None = None,
+    client_ip: str | None = None,
+) -> str:
     token = secrets.token_urlsafe(32)
     now = db.now_str()
-    expires_at = int(time.time()) + max(300, SESSION_TTL_SEC)
+    now_ts = int(time.time())
+    expires_at = now_ts + max(300, SESSION_TTL_SEC)
     with db.db() as conn:
-        conn.execute("DELETE FROM sessions WHERE expires_at < ?", (int(time.time()),))
+        conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_ts,))
+        columns = _session_columns(conn)
+        record: dict[str, Any] = {
+            "token_hash": _token_hash(token),
+            "user_id": user_id,
+            "created_at": now,
+            "expires_at": expires_at,
+        }
+        for name, value in (
+            ("last_seen_at", now_ts),
+            ("device_label", summarize_user_agent(user_agent)),
+            ("ip_masked", mask_ip(client_ip)),
+        ):
+            if name in columns:
+                record[name] = value
+        names = list(record)
         conn.execute(
-            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-            (_token_hash(token), user_id, now, expires_at),
+            f"INSERT INTO sessions ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})",
+            tuple(record[name] for name in names),
         )
     return token
 
@@ -550,9 +656,14 @@ def list_sessions(user_id: int, current_token: str | None) -> list[dict[str, Any
     now_ts = int(time.time())
     current_hash = _token_hash(current_token) if current_token else None
     with db.db() as conn:
+        columns = _session_columns(conn)
+        extra = [
+            f", {name}" if name in columns else f", NULL AS {name}"
+            for name in ("last_seen_at", "device_label", "ip_masked")
+        ]
         rows = conn.execute(
-            """
-            SELECT token_hash, created_at, expires_at
+            f"""
+            SELECT token_hash, created_at, expires_at{''.join(extra)}
             FROM sessions
             WHERE user_id = ? AND expires_at >= ?
             ORDER BY created_at DESC, rowid DESC
@@ -562,11 +673,19 @@ def list_sessions(user_id: int, current_token: str | None) -> list[dict[str, Any
     sessions: list[dict[str, Any]] = []
     for row in rows:
         token_hash = str(row["token_hash"])
+        raw_last_seen = row["last_seen_at"]
+        try:
+            last_seen_at = int(raw_last_seen) if raw_last_seen not in (None, "") else None
+        except (TypeError, ValueError):
+            last_seen_at = None
         sessions.append({
             "id": token_hash[:16],
             "created_at": row["created_at"],
             "expires_at": int(row["expires_at"]),
             "current": bool(current_hash and hmac.compare_digest(token_hash, current_hash)),
+            "last_seen_at": last_seen_at,
+            "device_label": str(row["device_label"] or "").strip() or UNKNOWN_DEVICE,
+            "ip_masked": str(row["ip_masked"] or "").strip() or UNKNOWN_IP,
         })
     return sessions
 
@@ -606,28 +725,58 @@ def revoke_other_sessions(user_id: int, current_token: str | None) -> int:
         return int(deleted.rowcount or 0)
 
 
+def _touch_session_last_seen(token_hash: str, previous: Any, now_ts: int) -> None:
+    try:
+        last = int(previous) if previous not in (None, "") else None
+    except (TypeError, ValueError):
+        last = None
+    if last is not None and last > now_ts - SESSION_LAST_SEEN_INTERVAL_SEC:
+        return
+    cutoff = now_ts - SESSION_LAST_SEEN_INTERVAL_SEC + 1
+    try:
+        with db.db() as conn:
+            conn.execute(
+                """
+                UPDATE sessions SET last_seen_at = ?
+                WHERE token_hash = ? AND (last_seen_at IS NULL OR last_seen_at < ?)
+                """,
+                (now_ts, token_hash, cutoff),
+            )
+    except Exception:
+        # Activity tracking is best-effort; never fail or slow down authentication.
+        return
+
+
 def get_user_by_token(token: str | None) -> dict[str, Any] | None:
     if not token:
         return None
     now_ts = int(time.time())
+    token_hash = _token_hash(token)
     with db.db() as conn:
+        columns = _session_columns(conn)
+        has_last_seen = "last_seen_at" in columns
+        last_seen_expr = "s.last_seen_at" if has_last_seen else "NULL AS last_seen_at"
         row = conn.execute(
-            """
-            SELECT u.*, s.expires_at
+            f"""
+            SELECT u.*, s.expires_at, {last_seen_expr}
             FROM sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token_hash = ?
             """,
-            (_token_hash(token),),
+            (token_hash,),
         ).fetchone()
         if not row:
             return None
         if int(row["expires_at"]) < now_ts:
-            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
             return None
         if not row["enabled"]:
             return None
-        return _row_to_user(row)
+        user = _row_to_user(row)
+        previous_last_seen = row["last_seen_at"]
+    if has_last_seen:
+        _touch_session_last_seen(token_hash, previous_last_seen, now_ts)
+    return user
 
 
 def list_users() -> list[dict[str, Any]]:

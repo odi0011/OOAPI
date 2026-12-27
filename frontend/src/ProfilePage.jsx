@@ -348,10 +348,19 @@ export function ProfilePage({
                     <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink)' }}>
-                          会话 {String(session.id || '').slice(0, 8)}
+                          {session.device_label || '未知设备'}
                         </span>
                         {session.current && <span className="profile-dirty-tag">当前会话</span>}
+                        <span style={{ fontSize: 11.5, color: '#8c98aa' }}>
+                          会话 {String(session.id || '').slice(0, 8)}
+                        </span>
                       </div>
+                      <span style={{ fontSize: 12, color: '#8c98aa' }}>
+                        IP：{session.ip_masked || '未知'}
+                      </span>
+                      <span style={{ fontSize: 12, color: '#8c98aa' }}>
+                        最近活跃：{formatSessionTime(session.last_seen_at)}
+                      </span>
                       <span style={{ fontSize: 12, color: '#8c98aa' }}>
                         创建时间：{formatSessionTime(session.created_at)}
                       </span>

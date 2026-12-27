@@ -1674,6 +1674,9 @@ def init_db() -> None:
                 user_id INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
                 expires_at INTEGER NOT NULL,
+                last_seen_at INTEGER,
+                device_label TEXT NOT NULL DEFAULT '',
+                ip_masked TEXT NOT NULL DEFAULT '',
                 FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
@@ -1718,6 +1721,13 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
         if "balance_od" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN balance_od REAL NOT NULL DEFAULT 0")
+        session_cols = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+        if "last_seen_at" not in session_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER")
+        if "device_label" not in session_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN device_label TEXT NOT NULL DEFAULT ''")
+        if "ip_masked" not in session_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN ip_masked TEXT NOT NULL DEFAULT ''")
         if conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('prompt_v2', 'true')").rowcount:
             row = conn.execute("SELECT value FROM settings WHERE key='schedule'").fetchone()
             settings = parse_settings_value(row["value"]) if row else {}

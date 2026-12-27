@@ -508,7 +508,11 @@ def api_oauth_callback(
     except ValueError as exc:
         return _error_redirect(str(exc))
 
-    token = auth.create_session(user["id"])
+    token = auth.create_session(
+        user["id"],
+        user_agent=request.headers.get("user-agent"),
+        client_ip=auth.request_client_ip(request),
+    )
     resp = RedirectResponse(url="/", status_code=302)
     resp.delete_cookie(key=STATE_COOKIE, path="/", samesite="lax")
     auth.set_session_cookie(resp, token, secure=_request_secure(request))
@@ -558,7 +562,11 @@ def api_auth_login_email(
         user = auth.authenticate_email_code(email, code)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    token = auth.create_session(user["id"])
+    token = auth.create_session(
+        user["id"],
+        user_agent=request.headers.get("user-agent"),
+        client_ip=auth.request_client_ip(request),
+    )
     auth.set_session_cookie(response, token, secure=_request_secure(request))
     ip = gateway_router.extract_client_ip(request.headers, request.client.host if request.client else "")
     platform_db.log_audit(
