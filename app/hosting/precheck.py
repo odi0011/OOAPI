@@ -170,9 +170,8 @@ def _check_credential(conn: sqlite3.Connection, aid: int) -> dict[str, Any]:
             return {"passed": False, "detail": "凭据 JSON 无法解析"}
     if not isinstance(raw, str) or not raw.strip():
         return {"passed": False, "detail": "凭据为空"}
-    try:
-        credential = json.loads(raw)
-    except (TypeError, ValueError):
+    credential = db.parse_credential(raw)
+    if not credential and raw.strip() not in ("{}",):
         return {"passed": False, "detail": "凭据 JSON 无法解析"}
     if not isinstance(credential, dict):
         return {"passed": False, "detail": "凭据格式无效"}
@@ -233,12 +232,17 @@ def _check_proxy(
     if raw_profile is None or raw_profile == "":
         profile: dict[str, Any] = {}
     else:
-        try:
-            profile = json.loads(raw_profile)
-        except (TypeError, ValueError):
-            return {"passed": False, "detail": "代理配置 JSON 无法解析"}
+        if isinstance(raw_profile, (bytes, bytearray)):
+            try:
+                raw_profile = bytes(raw_profile).decode("utf-8")
+            except UnicodeDecodeError:
+                return {"passed": False, "detail": "代理配置 JSON 无法解析"}
+        profile = db.parse_profile(raw_profile)
         if not isinstance(profile, dict):
             return {"passed": False, "detail": "代理配置格式无效"}
+        if (not profile and isinstance(raw_profile, str)
+                and raw_profile.strip() not in ("", "{}")):
+            return {"passed": False, "detail": "代理配置 JSON 无法解析"}
 
     try:
         resolved_settings = _load_settings(conn, settings)

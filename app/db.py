@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -56,10 +57,22 @@ OPENAI_APP = "openai"
 OPENAI_API_BASE = "https://api.openai.com/v1"
 
 
-def _official_vault():
+CREDENTIAL_ENC_PREFIX = "enc:v1:"
+log = logging.getLogger(__name__)
+
+
+def _vault_key_value() -> str:
+    """Deployment-owned key: prefer the generic key, fall back to the OpenAI key."""
+    return (
+        os.environ.get("ODAI_CREDENTIAL_KEY", "")
+        or os.environ.get("ODAI_OPENAI_CREDENTIAL_KEY", "")
+    )
+
+
+def _credential_vault():
     """Deployment-owned key; never generated implicitly or stored beside the SQLite file."""
     from cryptography.fernet import Fernet
-    value = os.environ.get("ODAI_OPENAI_CREDENTIAL_KEY", "")
+    value = _vault_key_value()
     if not value:
         return None
     try:
@@ -68,8 +81,74 @@ def _official_vault():
         return None
 
 
+def _official_vault():
+    return _credential_vault()
+
+
 def official_keys_enabled() -> bool:
     return os.environ.get("ODAI_OPENAI_KEY_ENABLED") == "1" and _official_vault() is not None
+
+
+def credential_encryption_enabled() -> bool:
+    """True when a usable deployment vault key is configured."""
+    return _credential_vault() is not None
+
+
+def vault_key_material() -> bytes | None:
+    """Derive a domain-separated HMAC key from the vault key, if available."""
+    if _credential_vault() is None:
+        return None
+    raw = _vault_key_value().encode("ascii")
+    return hashlib.sha256(b"odai-vault-hmac-v1\x00" + raw).digest()
+
+
+def is_encrypted(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith(CREDENTIAL_ENC_PREFIX)
+        and len(value) > len(CREDENTIAL_ENC_PREFIX)
+    )
+
+
+def encrypt_text(text: str) -> str:
+    """Encrypt UTF-8 text with the shared vault; plaintext fallback without a key."""
+    if not isinstance(text, str):
+        text = str(text)
+    if not text or is_encrypted(text):
+        return text
+    vault = _credential_vault()
+    if vault is None:
+        return text
+    token = vault.encrypt(text.encode("utf-8")).decode("ascii")
+    return CREDENTIAL_ENC_PREFIX + token
+
+
+def decrypt_text(text: str) -> str:
+    """Decrypt enc:v1 text; plaintext input is returned as-is for dual-read."""
+    if isinstance(text, (bytes, bytearray)):
+        text = text.decode("utf-8")
+    if not isinstance(text, str) or not is_encrypted(text):
+        return text
+    vault = _credential_vault()
+    if vault is None:
+        raise ValueError("credential vault is unavailable")
+    try:
+        raw = vault.decrypt(text[len(CREDENTIAL_ENC_PREFIX):].encode("ascii"))
+        return raw.decode("utf-8")
+    except Exception:
+        raise ValueError("encrypted value is invalid") from None
+
+
+def redeem_code_hash(code: str) -> str:
+    """Hash a redeem code for indexed lookup without storing it in plaintext."""
+    payload = str(code).encode("utf-8")
+    material = vault_key_material()
+    if material is not None:
+        return hmac.new(material, payload, hashlib.sha256).hexdigest()
+    # No vault key (local development/tests only): keep a fixed domain-separated
+    # SHA-256 so legacy/plaintext lookup still works. This is lookup-only and
+    # gives no confidentiality against database readers.
+    return hashlib.sha256(b"odai-redeem-code-v1\x00" + payload).hexdigest()
 
 
 _OFFICIAL_OAUTH_KEYS = (
@@ -130,7 +209,38 @@ def _stored_official_oauth(credential: dict[str, Any]) -> str:
     return json.dumps(stored, ensure_ascii=False)
 
 
-def _stored_credentials(app: str, credential: dict[str, Any]) -> str:
+def parse_credential(raw: Any) -> dict[str, Any]:
+    """Read both legacy plaintext JSON and encrypted credential envelopes."""
+    if isinstance(raw, dict):
+        return copy.deepcopy(raw)
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            log.warning("credential parse failed: invalid encoding")
+            return {}
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    text = raw
+    if is_encrypted(text):
+        try:
+            text = decrypt_text(text)
+        except Exception as exc:
+            log.warning("credential decrypt failed: %s", type(exc).__name__)
+            return {}
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError) as exc:
+        log.warning("credential JSON parse failed: %s", type(exc).__name__)
+        return {}
+    if not isinstance(value, dict):
+        log.warning("credential JSON has invalid shape")
+        return {}
+    return value
+
+
+def dump_credential(app: str, credential: dict[str, Any]) -> str:
+    """Serialize a credential for storage; official OpenAI keeps its own format."""
     if app == OPENAI_APP:
         if credential.get("auth_mode") == "chatgpt_oauth":
             return _stored_official_oauth(credential)
@@ -142,7 +252,101 @@ def _stored_credentials(app: str, credential: dict[str, Any]) -> str:
             raise ValueError("缺少官方项目 API Key")
         credential = {"base_url": OPENAI_API_BASE,
                       "official_key_v1": vault.encrypt(key.encode("ascii")).decode("ascii")}
-    return json.dumps(credential, ensure_ascii=False)
+        return json.dumps(credential, ensure_ascii=False)
+    serialized = json.dumps(credential, ensure_ascii=False)
+    if credential_encryption_enabled():
+        return encrypt_text(serialized)
+    return serialized
+
+
+def _stored_credentials(app: str, credential: dict[str, Any]) -> str:
+    return dump_credential(app, credential)
+
+
+def parse_settings_value(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return copy.deepcopy(raw)
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            log.warning("settings parse failed: invalid encoding")
+            return {}
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    text = raw
+    if is_encrypted(text):
+        try:
+            text = decrypt_text(text)
+        except Exception as exc:
+            log.warning("settings decrypt failed: %s", type(exc).__name__)
+            return {}
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError) as exc:
+        log.warning("settings JSON parse failed: %s", type(exc).__name__)
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def dump_settings_value(settings: dict[str, Any]) -> str:
+    serialized = json.dumps(settings, ensure_ascii=False)
+    if credential_encryption_enabled():
+        return encrypt_text(serialized)
+    return serialized
+
+
+def parse_profile(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        data = copy.deepcopy(raw)
+    elif isinstance(raw, (bytes, bytearray)):
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, TypeError, UnicodeDecodeError):
+            log.warning("profile JSON parse failed")
+            return {}
+        if not isinstance(data, dict):
+            return {}
+    elif isinstance(raw, str):
+        if not raw.strip():
+            return {}
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            log.warning("profile JSON parse failed")
+            return {}
+        if not isinstance(data, dict):
+            return {}
+    else:
+        return {}
+    if "proxy_url_enc" in data:
+        encoded = data.pop("proxy_url_enc")
+        if isinstance(encoded, str):
+            try:
+                data["proxy_url"] = decrypt_text(encoded)
+            except Exception as exc:
+                log.warning("profile proxy_url decrypt failed: %s", type(exc).__name__)
+        elif encoded is not None:
+            data["proxy_url"] = encoded
+    return data
+
+
+def dump_profile(profile: Any) -> str:
+    if not isinstance(profile, dict):
+        return json.dumps(profile, ensure_ascii=False)
+    data = copy.deepcopy(profile)
+    if "proxy_url" in data:
+        value = data["proxy_url"]
+        if credential_encryption_enabled():
+            if value not in (None, ""):
+                if isinstance(value, str):
+                    data["proxy_url_enc"] = encrypt_text(value)
+                else:
+                    data["proxy_url_enc"] = encrypt_text(json.dumps(value, ensure_ascii=False))
+            data.pop("proxy_url", None)
+        elif value in (None, ""):
+            data.pop("proxy_url", None)
+    return json.dumps(data, ensure_ascii=False)
 
 
 def _official_credential_revision(stored: Any) -> str | None:
@@ -301,14 +505,12 @@ def update_official_login_fields(account_id: int, expected_credential_id: str | 
             "official_credential_id": cid or secrets.token_hex(16),
             "official_oauth_v1": vault.encrypt(blob).decode("ascii"),
         }
-        profile = _json_loads(row["profile"], {})
-        if not isinstance(profile, dict):
-            profile = {}
+        profile = parse_profile(row["profile"])
         for marker in ("official_reauth_required", "official_reauth_reason", "official_reauth_failed_at"):
             profile.pop(marker, None)
         cur = conn.execute(
             "UPDATE accounts SET credential=?, profile=? WHERE id=? AND credential=?",
-            (json.dumps(new_stored, ensure_ascii=False), json.dumps(profile, ensure_ascii=False),
+            (json.dumps(new_stored, ensure_ascii=False), dump_profile(profile),
              account_id, row["credential"]),
         )
         return cur.rowcount > 0
@@ -322,9 +524,7 @@ def set_official_reauth_state(account_id: int, required: bool, *, reason: str = 
         row = conn.execute("SELECT profile FROM accounts WHERE id=?", (account_id,)).fetchone()
         if not row:
             return
-        profile = _json_loads(row["profile"], {})
-        if not isinstance(profile, dict):
-            profile = {}
+        profile = parse_profile(row["profile"])
         if required:
             profile["official_reauth_required"] = True
             if reason and re.fullmatch(r"[a-z][a-z0-9_.-]{0,62}", reason):
@@ -339,7 +539,7 @@ def set_official_reauth_state(account_id: int, required: bool, *, reason: str = 
             profile.pop("official_reauth_failed_at", None)
             profile.pop("official_reauth_failures", None)
         conn.execute("UPDATE accounts SET profile=? WHERE id=?",
-                     (json.dumps(profile, ensure_ascii=False), account_id))
+                     (dump_profile(profile), account_id))
 
 
 LOCAL_PROXY = "http://127.0.0.1:10809"
@@ -954,30 +1154,27 @@ def load_settings(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
         row = c.execute("SELECT value FROM settings WHERE key = 'schedule'").fetchone()
         stored: dict[str, Any] = {}
         if row:
-            try:
-                loaded = json.loads(row["value"])
-                if isinstance(loaded, dict):
-                    stored = loaded
-                    # Previous versions pre-filled the local proxy on three international presets.
-                    if "international_proxy" not in stored:
-                        for key in INTERNATIONAL_APPS:
-                            if (stored.get("app_proxies") or {}).get(key) == LOCAL_PROXY:
-                                stored["app_proxies"].pop(key)
-                    if "proxies" not in stored:
-                        seeded: list[dict[str, Any]] = []
-                        seen_urls: set[str] = set()
-                        for raw_text, default_region in (
-                            (stored.get("international_proxy") or LOCAL_PROXY, "美国"),
-                            (stored.get("default_proxy") or "", "本地"),
-                        ):
-                            for line in str(raw_text).splitlines():
-                                u = line.strip()
-                                if u and u not in seen_urls:
-                                    seen_urls.add(u)
-                                    seeded.append({"id": f"px_seed_{len(seeded) + 1}", "region": default_region, "url": u})
-                        stored["proxies"] = seeded
-            except (ValueError, TypeError):
-                stored = {}
+            loaded = parse_settings_value(row["value"])
+            if isinstance(loaded, dict) and loaded:
+                stored = loaded
+                # Previous versions pre-filled the local proxy on three international presets.
+                if "international_proxy" not in stored:
+                    for key in INTERNATIONAL_APPS:
+                        if (stored.get("app_proxies") or {}).get(key) == LOCAL_PROXY:
+                            stored["app_proxies"].pop(key)
+                if "proxies" not in stored:
+                    seeded: list[dict[str, Any]] = []
+                    seen_urls: set[str] = set()
+                    for raw_text, default_region in (
+                        (stored.get("international_proxy") or LOCAL_PROXY, "美国"),
+                        (stored.get("default_proxy") or "", "本地"),
+                    ):
+                        for line in str(raw_text).splitlines():
+                            u = line.strip()
+                            if u and u not in seen_urls:
+                                seen_urls.add(u)
+                                seeded.append({"id": f"px_seed_{len(seeded) + 1}", "region": default_region, "url": u})
+                    stored["proxies"] = seeded
         try:
             return normalize_settings(stored)
         except ValueError:
@@ -1005,7 +1202,7 @@ def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
         conn.execute(
             "INSERT INTO settings(key, value) VALUES('schedule', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (json.dumps(normalized, ensure_ascii=False),),
+            (dump_settings_value(normalized),),
         )
     return normalized
 
@@ -1099,6 +1296,232 @@ def db() -> Iterator[sqlite3.Connection]:
         raise
     finally:
         conn.close()
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
+    except sqlite3.Error:
+        return set()
+
+
+def _migration_step(conn: sqlite3.Connection, name: str, action) -> bool:
+    savepoint = "mig_" + re.sub(r"[^a-zA-Z0-9_]", "_", name)
+    conn.execute(f"SAVEPOINT {savepoint}")
+    try:
+        changed = bool(action())
+        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        return changed
+    except Exception as exc:
+        try:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        except sqlite3.Error:
+            pass
+        log.warning("secret migration skipped %s: %s", name, type(exc).__name__)
+        return False
+
+
+def migrate_encrypt_secrets(conn: sqlite3.Connection) -> dict[str, int]:
+    """Idempotently encrypt legacy plaintext secrets in place (requires a vault key)."""
+    stats = {
+        "accounts_credential": 0,
+        "accounts_profile": 0,
+        "settings": 0,
+        "redeem_codes": 0,
+        "redeem_logs": 0,
+    }
+    if not credential_encryption_enabled():
+        return stats
+    tables = {str(row[0]) for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+
+    if "accounts" in tables:
+        cols = _table_columns(conn, "accounts")
+        wanted = [name for name in ("id", "app", "credential", "profile") if name in cols]
+        if "id" in wanted:
+            rows = conn.execute(f"SELECT {', '.join(wanted)} FROM accounts").fetchall()
+            positions = {name: index for index, name in enumerate(wanted)}
+            for row in rows:
+                aid = row[positions["id"]]
+                app = row[positions["app"]] if "app" in positions else ""
+                if "credential" in positions:
+                    raw_cred = row[positions["credential"]]
+                    if isinstance(raw_cred, (bytes, bytearray)):
+                        try:
+                            raw_cred = bytes(raw_cred).decode("utf-8")
+                        except UnicodeDecodeError:
+                            raw_cred = None
+                    if (
+                        app != OPENAI_APP
+                        and isinstance(raw_cred, str)
+                        and raw_cred
+                        and not is_encrypted(raw_cred)
+                    ):
+                        def encrypt_account_credential(raw_cred=raw_cred, aid=aid):
+                            parsed = json.loads(raw_cred)
+                            if not isinstance(parsed, dict):
+                                raise ValueError("credential is not an object")
+                            encrypted = encrypt_text(raw_cred)
+                            if encrypted == raw_cred:
+                                return False
+                            conn.execute(
+                                "UPDATE accounts SET credential=? WHERE id=?",
+                                (encrypted, aid),
+                            )
+                            return True
+
+                        if _migration_step(conn, f"account_credential_{aid}",
+                                           encrypt_account_credential):
+                            stats["accounts_credential"] += 1
+                if "profile" in positions:
+                    raw_profile = row[positions["profile"]]
+                    if isinstance(raw_profile, (bytes, bytearray)):
+                        try:
+                            raw_profile = bytes(raw_profile).decode("utf-8")
+                        except UnicodeDecodeError:
+                            raw_profile = None
+                    if isinstance(raw_profile, str) and raw_profile:
+                        def encrypt_account_profile(raw_profile=raw_profile, aid=aid):
+                            loaded = json.loads(raw_profile)
+                            if not isinstance(loaded, dict):
+                                raise ValueError("profile is not an object")
+                            if "proxy_url" not in loaded or loaded.get("proxy_url") in (None, ""):
+                                return False
+                            updated = dump_profile(loaded)
+                            if updated == raw_profile:
+                                return False
+                            conn.execute(
+                                "UPDATE accounts SET profile=? WHERE id=?",
+                                (updated, aid),
+                            )
+                            return True
+
+                        if _migration_step(conn, f"account_profile_{aid}",
+                                           encrypt_account_profile):
+                            stats["accounts_profile"] += 1
+
+    if "settings" in tables:
+        cols = _table_columns(conn, "settings")
+        if {"key", "value"} <= cols:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key='schedule'"
+            ).fetchone()
+            if row is not None:
+                raw_settings = row[0]
+                if isinstance(raw_settings, (bytes, bytearray)):
+                    try:
+                        raw_settings = bytes(raw_settings).decode("utf-8")
+                    except UnicodeDecodeError:
+                        raw_settings = None
+                if (isinstance(raw_settings, str) and raw_settings
+                        and not is_encrypted(raw_settings)):
+                    def encrypt_schedule_settings(raw_settings=raw_settings):
+                        parsed = json.loads(raw_settings)
+                        if not isinstance(parsed, dict):
+                            raise ValueError("settings is not an object")
+                        encrypted = encrypt_text(raw_settings)
+                        if encrypted == raw_settings:
+                            return False
+                        conn.execute(
+                            "UPDATE settings SET value=? WHERE key='schedule'",
+                            (encrypted,),
+                        )
+                        return True
+
+                    if _migration_step(conn, "settings_schedule", encrypt_schedule_settings):
+                        stats["settings"] += 1
+
+    if "redeem_codes" in tables:
+        cols = _table_columns(conn, "redeem_codes")
+        if "code_hash" not in cols:
+            try:
+                conn.execute("ALTER TABLE redeem_codes ADD COLUMN code_hash TEXT")
+                cols.add("code_hash")
+            except sqlite3.Error as exc:
+                log.warning("secret migration redeem_codes schema skipped: %s", type(exc).__name__)
+        try:
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_redeem_codes_code_hash "
+                "ON redeem_codes(code_hash)"
+            )
+        except sqlite3.Error as exc:
+            log.warning("secret migration redeem_codes index skipped: %s", type(exc).__name__)
+        if {"id", "code", "code_hash"} <= cols:
+            rows = conn.execute(
+                "SELECT id, code, code_hash FROM redeem_codes"
+            ).fetchall()
+            for row in rows:
+                code_id, raw_code, existing_hash = row[0], row[1], row[2]
+                if isinstance(raw_code, (bytes, bytearray)):
+                    try:
+                        raw_code = bytes(raw_code).decode("utf-8")
+                    except UnicodeDecodeError:
+                        raw_code = None
+                if not isinstance(raw_code, str) or not raw_code:
+                    continue
+                hash_value = existing_hash if isinstance(existing_hash, str) else ""
+                if is_encrypted(raw_code):
+                    if hash_value:
+                        continue
+
+                    def fill_redeem_hash(raw_code=raw_code, code_id=code_id):
+                        plain = decrypt_text(raw_code)
+                        digest = redeem_code_hash(plain)
+                        conn.execute(
+                            "UPDATE redeem_codes SET code_hash=? WHERE id=?",
+                            (digest, code_id),
+                        )
+                        return True
+
+                    if _migration_step(conn, f"redeem_hash_{code_id}", fill_redeem_hash):
+                        stats["redeem_codes"] += 1
+                else:
+                    def encrypt_redeem_code(raw_code=raw_code, code_id=code_id,
+                                            existing_hash=existing_hash):
+                        digest = redeem_code_hash(raw_code)
+                        encrypted = encrypt_text(raw_code)
+                        if encrypted == raw_code and existing_hash == digest:
+                            return False
+                        conn.execute(
+                            "UPDATE redeem_codes SET code=?, code_hash=? WHERE id=?",
+                            (encrypted, digest, code_id),
+                        )
+                        return True
+
+                    if _migration_step(conn, f"redeem_code_{code_id}", encrypt_redeem_code):
+                        stats["redeem_codes"] += 1
+
+    if "redeem_logs" in tables:
+        cols = _table_columns(conn, "redeem_logs")
+        if {"id", "code"} <= cols:
+            rows = conn.execute("SELECT id, code FROM redeem_logs").fetchall()
+            for row in rows:
+                log_id, raw_code = row[0], row[1]
+                if isinstance(raw_code, (bytes, bytearray)):
+                    try:
+                        raw_code = bytes(raw_code).decode("utf-8")
+                    except UnicodeDecodeError:
+                        raw_code = None
+                if (not isinstance(raw_code, str) or not raw_code
+                        or is_encrypted(raw_code)):
+                    continue
+
+                def encrypt_log_code(raw_code=raw_code, log_id=log_id):
+                    encrypted = encrypt_text(raw_code)
+                    if encrypted == raw_code:
+                        return False
+                    conn.execute(
+                        "UPDATE redeem_logs SET code=? WHERE id=?",
+                        (encrypted, log_id),
+                    )
+                    return True
+
+                if _migration_step(conn, f"redeem_log_{log_id}", encrypt_log_code):
+                    stats["redeem_logs"] += 1
+
+    return stats
 
 
 def init_db() -> None:
@@ -1265,10 +1688,10 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN balance_od REAL NOT NULL DEFAULT 0")
         if conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('prompt_v2', 'true')").rowcount:
             row = conn.execute("SELECT value FROM settings WHERE key='schedule'").fetchone()
-            settings = _json_loads(row["value"], {}) if row else {}
+            settings = parse_settings_value(row["value"]) if row else {}
             if isinstance(settings, dict) and settings.get("chat_prompt") == OLD_DEFAULT_PROMPT:
                 settings["chat_prompt"] = DEFAULT_PROMPT
-                conn.execute("UPDATE settings SET value=? WHERE key='schedule'", (json.dumps(settings, ensure_ascii=False),))
+                conn.execute("UPDATE settings SET value=? WHERE key='schedule'", (dump_settings_value(settings),))
             for account in conn.execute("SELECT id, rules FROM accounts").fetchall():
                 rules = _json_loads(account["rules"], {})
                 if isinstance(rules.get("test"), dict) and rules["test"].get("prompt") == OLD_DEFAULT_PROMPT:
@@ -1293,6 +1716,7 @@ def init_db() -> None:
         from . import dot_bridge
         dot_bridge.ensure_schema(conn)
         history.migrate(conn)
+        migrate_encrypt_secrets(conn)
     try:
         os.chmod(DB_PATH, 0o600)
     except OSError:
@@ -1392,13 +1816,8 @@ def _public_relay_keys(credential: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    try:
-        credential = json.loads(row["credential"])
-    except (ValueError, TypeError):
-        credential = {}
-    if not isinstance(credential, dict):
-        credential = {}
-    profile = _json_loads(row["profile"], {})
+    credential = parse_credential(row["credential"])
+    profile = parse_profile(row["profile"])
     profile.pop("proxy_url", None)
     keys = _public_relay_keys(credential)
     bound_keys = [item for item in keys if item.get("bound")]
@@ -1486,7 +1905,7 @@ def get_account_secret(account_id: int) -> dict[str, Any] | None:
         row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if not row:
             return None
-        credential = _json_loads(row["credential"], {})
+        credential = parse_credential(row["credential"])
         internal = {}
         if row["app"] == OPENAI_APP:
             stored = credential
@@ -1499,7 +1918,7 @@ def get_account_secret(account_id: int) -> dict[str, Any] | None:
                 cid = _official_oauth_id(stored)
                 if cid:
                     internal["_official_credential_id"] = cid
-        profile = _json_loads(row["profile"], {})
+        profile = parse_profile(row["profile"])
         return {
             "id": row["id"],
             "app": row["app"],
@@ -1550,7 +1969,7 @@ def create_account(
                 app,
                 name,
                 _stored_credentials(app, credential),
-                json.dumps(profile, ensure_ascii=False),
+                dump_profile(profile),
                 ts,
                 ts,
                 applicant["id"] if applicant else None,
@@ -1588,7 +2007,7 @@ def update_account(
                        if key not in ("official_reauth_required", "official_reauth_reason",
                                       "official_reauth_failed_at")}
         fields.append("profile = ?")
-        values.append(json.dumps(profile, ensure_ascii=False))
+        values.append(dump_profile(profile))
     if enabled_checkin is not None:
         fields.append("enabled_checkin = ?")
         values.append(1 if enabled_checkin else 0)
@@ -1603,20 +2022,21 @@ def update_account(
             row = conn.execute("SELECT app, profile FROM accounts WHERE id=?", (account_id,)).fetchone()
             if not row:
                 return
+            existing_profile = parse_profile(row["profile"])
             from . import sharing
-            sharing.index_identity(conn,account_id,row["app"],credential,profile or json.loads(row["profile"]))
+            sharing.index_identity(conn,account_id,row["app"],credential,profile or existing_profile)
             fields.append("credential = ?")
             values.append(_stored_credentials(row["app"], credential))
             if profile is None and row["app"] == OPENAI_APP:
-                saved_profile = _json_loads(row["profile"], {})
-                if isinstance(saved_profile, dict) and any(
+                saved_profile = existing_profile
+                if any(
                     key in saved_profile for key in ("official_reauth_required", "official_reauth_reason",
                                                     "official_reauth_failed_at")
                 ):
                     for key in ("official_reauth_required", "official_reauth_reason", "official_reauth_failed_at"):
                         saved_profile.pop(key, None)
                     fields.append("profile = ?")
-                    values.append(json.dumps(saved_profile, ensure_ascii=False))
+                    values.append(dump_profile(saved_profile))
         fields.append("updated_at = ?")
         values.extend((now_str(), account_id))
         conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = ?", values)
@@ -1811,10 +2231,10 @@ def scheduling_accounts() -> list[dict[str, Any]]:
         out = []
         for row in rows:
             item = dict(row)
-            credential = _json_loads(item.pop("credential"), {})
+            credential = parse_credential(item.pop("credential"))
             out.append({
                 **item,
-                "profile": {k:v for k,v in _json_loads(item["profile"], {}).items()
+                "profile": {k:v for k,v in parse_profile(item["profile"]).items()
                             if k in ("selected_model", "official_auth_mode")},
                 "rules": _json_loads(item["rules"], {}),
                 "checkin_supported": relay_has_session(item["app"], credential),

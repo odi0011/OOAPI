@@ -62,8 +62,10 @@ def usage(c, kid, uid, gid, aid, native_app, model, captured=None, client=None):
     data.update(account_name=name,icon_app=app,native_icon=brand["icon"],native_label=brand["short"])
     settings = c.execute("SELECT value FROM settings WHERE key='schedule'").fetchone()
     if settings:
+        from . import db
         try:
-            overrides = json.loads(settings[0]).get("model_icons") or {}
+            stored = db.parse_settings_value(settings[0])
+            overrides = (stored.get("model_icons") or {}) if isinstance(stored, dict) else {}
             data["model_icons"] = {k:v for k,v in overrides.items() if k.startswith("brand:") or
                                    k == f"model:{native_app or app}:{model}"}
         except (ValueError,AttributeError):

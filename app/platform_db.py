@@ -63,6 +63,7 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS redeem_codes (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             code        TEXT    NOT NULL UNIQUE,
+            code_hash   TEXT,
             name        TEXT    NOT NULL DEFAULT '',
             amount_od   REAL    NOT NULL DEFAULT 0,
             max_uses    INTEGER NOT NULL DEFAULT 1,
@@ -120,6 +121,13 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_group_unified_group ON group_unified_prices(group_id);
         """
     )
+    redeem_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(redeem_codes)")}
+    if "code_hash" not in redeem_cols:
+        conn.execute("ALTER TABLE redeem_codes ADD COLUMN code_hash TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_redeem_codes_code_hash "
+        "ON redeem_codes(code_hash)"
+    )
 
 
 def ensure_tables() -> None:
@@ -146,6 +154,7 @@ def ensure_tables() -> None:
                     VALUES(?,?,?,?,?,?,?,?,?)""", (group_id, mid, row['enabled'], row['sale_input_per_m'],
                     row['sale_output_per_m'], row['sale_cache_read_per_m'], row['sale_cache_write_per_m'],
                     row['auto_computed'], row['updated_at']))
+        db.migrate_encrypt_secrets(conn)
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +341,27 @@ def adjust_user_balance(
 # ---------------------------------------------------------------------------
 
 
+def _redeem_code_hash(code: str) -> str:
+    return db.redeem_code_hash(code)
+
+
+def _decrypt_redeem_code(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return str(raw or "")
+    try:
+        return db.decrypt_text(raw)
+    except Exception as exc:
+        db.log.warning("redeem code decrypt failed: %s", type(exc).__name__)
+        return ""
+
+
+def _mask_redeem_code(code: str) -> str:
+    text = str(code or "")
+    if len(text) <= 4:
+        return "****"
+    return text[:2] + "****" + text[-2:]
+
+
 def _gen_redeem_code(prefix: str = "OD") -> str:
     p = "".join(ch for ch in (prefix or "OD").upper() if ch.isalnum())[:8] or "OD"
     segs = [secrets.token_hex(4).upper() for _ in range(4)]
@@ -370,18 +400,26 @@ def create_redeem_codes(
         init_platform_tables(conn)
         for _ in range(count):
             code = custom_code or _gen_redeem_code(prefix)
+            code_hash = _redeem_code_hash(code)
+            if conn.execute(
+                "SELECT 1 FROM redeem_codes WHERE code_hash = ? OR code = ? LIMIT 1",
+                (code_hash, code),
+            ).fetchone():
+                raise ValueError(f"兑换码 {_mask_redeem_code(code)} 已存在")
             try:
                 cur = conn.execute(
                     """
                     INSERT INTO redeem_codes(
-                        code, name, amount_od, max_uses, used_count, expires_at,
+                        code, code_hash, name, amount_od, max_uses, used_count, expires_at,
                         enabled, note, created_by, created_at, updated_at
-                    ) VALUES(?,?,?,?,0,?,1,?,?,?,?)
+                    ) VALUES(?,?,?,?,?,0,?,1,?,?,?,?)
                     """,
-                    (code, name or f"{_r6(amount):g} OD币兑换码", _r6(amount), max_uses, expires_at, note, created_by, now, now),
+                    (db.encrypt_text(code), code_hash,
+                     name or f"{_r6(amount):g} OD币兑换码", _r6(amount), max_uses, expires_at,
+                     note, created_by, now, now),
                 )
             except sqlite3.IntegrityError:
-                raise ValueError(f"兑换码 {code} 已存在") from None
+                raise ValueError(f"兑换码 {_mask_redeem_code(code)} 已存在") from None
             r = conn.execute("SELECT * FROM redeem_codes WHERE id = ?", (int(cur.lastrowid),)).fetchone()
             created.append(_serialize_redeem_code(r))
 
@@ -402,7 +440,7 @@ def create_redeem_codes(
 def _serialize_redeem_code(r: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": int(r["id"]),
-        "code": r["code"],
+        "code": _decrypt_redeem_code(r["code"]),
         "name": r["name"],
         "amount_od": _r6(_d(r["amount_od"])),
         "max_uses": int(r["max_uses"]),
@@ -465,7 +503,35 @@ def redeem_code_for_user(
         init_platform_tables(conn)
         conn.execute("BEGIN IMMEDIATE")
         now = db.now_str()
-        row = conn.execute("SELECT * FROM redeem_codes WHERE code = ?", (code_clean,)).fetchone()
+        code_hash = _redeem_code_hash(code_clean)
+        row = conn.execute(
+            "SELECT * FROM redeem_codes WHERE code_hash = ?", (code_hash,)
+        ).fetchone()
+        if not row:
+            # Legacy plaintext rows (or partially migrated rows) lack a usable hash.
+            row = conn.execute(
+                "SELECT * FROM redeem_codes WHERE code = ?", (code_clean,)
+            ).fetchone()
+            if not row:
+                for candidate in conn.execute(
+                    "SELECT * FROM redeem_codes WHERE code_hash IS NULL OR code_hash = ''"
+                ).fetchall():
+                    raw_code = candidate["code"]
+                    if db.is_encrypted(raw_code):
+                        try:
+                            if db.decrypt_text(raw_code) == code_clean:
+                                row = candidate
+                                break
+                        except Exception:
+                            continue
+            if row:
+                try:
+                    conn.execute(
+                        "UPDATE redeem_codes SET code = ?, code_hash = ? WHERE id = ?",
+                        (db.encrypt_text(code_clean), code_hash, int(row["id"])),
+                    )
+                except sqlite3.IntegrityError:
+                    raise ValueError("兑换码不存在，请核对后重试") from None
         if not row:
             raise ValueError("兑换码不存在，请核对后重试")
         if not row["enabled"]:
@@ -511,7 +577,7 @@ def redeem_code_for_user(
                 balance_before, balance_after, ip, created_at, archive_json
             ) VALUES(?,?,?,?,?,?,?,?,?,?)
             """,
-            (int(row["id"]), code_clean, user_id, uname, _r6(amount), _r8(before), _r8(after), ip[:64], now,history.encode(history.redeem(conn,user_id,row["id"]))),
+            (int(row["id"]), db.encrypt_text(code_clean), user_id, uname, _r6(amount), _r8(before), _r8(after), ip[:64], now,history.encode(history.redeem(conn,user_id,row["id"]))),
         )
 
     log_audit(
@@ -554,7 +620,7 @@ def list_redeem_logs(*, user_id: int | None = None, limit: int = 100) -> list[di
             "id": int(r["id"]),
             **history.unpack(r),
             "code_id": r["code_id"],
-            "code": r["code"],
+            "code": _decrypt_redeem_code(r["code"]),
             "user_id": int(r["user_id"]),
             "username": r["username"],
             "amount_od": _r6(_d(r["amount_od"])),

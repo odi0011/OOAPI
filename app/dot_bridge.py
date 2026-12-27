@@ -342,16 +342,14 @@ def set_enabled(account_id: int, enabled: bool) -> None:
         row = conn.execute("SELECT profile FROM accounts WHERE id=?", (account_id,)).fetchone()
         if not row:
             raise DotError("账户不存在", 404, "not_found")
-        profile = db._json_loads(row["profile"], {})
-        if not isinstance(profile, dict):
-            profile = {}
+        profile = db.parse_profile(row["profile"])
         if enabled:
             if profile.get("official_auth_mode") != "chatgpt_oauth":
                 raise DotError("Dot 仅支持 ChatGPT 订阅", 400, "invalid_request")
             profile["dots_enabled"] = True
             conn.execute(
                 "UPDATE accounts SET profile=?, updated_at=? WHERE id=?",
-                (json.dumps(profile, ensure_ascii=False), db.now_str(), account_id),
+                (db.dump_profile(profile), db.now_str(), account_id),
             )
             existing = conn.execute(
                 "SELECT 1 FROM dot_connectors WHERE account_id=?", (account_id,)
@@ -367,7 +365,7 @@ def set_enabled(account_id: int, enabled: bool) -> None:
             profile.pop("dots_enabled", None)
             conn.execute(
                 "UPDATE accounts SET profile=?, updated_at=? WHERE id=?",
-                (json.dumps(profile, ensure_ascii=False), db.now_str(), account_id),
+                (db.dump_profile(profile), db.now_str(), account_id),
             )
             conn.execute("DELETE FROM dot_connectors WHERE account_id=?", (account_id,))
             _revoke_account_clients(conn, account_id, now, "Dot 连接器已停用")

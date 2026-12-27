@@ -78,10 +78,10 @@ def init(c):
     c.execute("UPDATE hosting SET owner=? WHERE owner IS NULL", (admin,))
     c.execute("INSERT OR IGNORE INTO platform_ownership SELECT aid,owner FROM hosting WHERE shared=0 AND owner IS NOT NULL")
     for r in c.execute("SELECT * FROM accounts WHERE id NOT IN (SELECT aid FROM hosting_identity)").fetchall():
-        cred=json.loads(r["credential"])
+        cred=db.parse_credential(r["credential"])
         if r["app"]==db.OPENAI_APP:
             cred=db._official_runtime_credentials(cred)
-        index_identity(c,r["id"],r["app"],cred,json.loads(r["profile"] or "{}"))
+        index_identity(c,r["id"],r["app"],cred,db.parse_profile(r["profile"]))
     from .hosting.schema import ensure_schema
     ensure_schema(c)
 
@@ -809,7 +809,7 @@ def decision(c,row,approve,reason=None):
         return
     from .main import _require_new_proxy
     from .hosting.policy import app_policy
-    _require_new_proxy(row["app"],json.loads(row["profile"]).get("proxy_id"))
+    _require_new_proxy(row["app"],db.parse_profile(row["profile"]).get("proxy_id"))
     cfg=policy(c)
     active=h["active"] if h is not None else bool(
         owner is not None and c.execute(
@@ -1241,7 +1241,7 @@ def overview(
                 all_profiles = c.execute("SELECT id, profile FROM accounts").fetchall()
                 matched_ids = [
                     r["id"] for r in all_profiles
-                    if _proxy_filter_key(settings, json.loads(r["profile"] or "{}")) == proxy
+                    if _proxy_filter_key(settings, db.parse_profile(r["profile"])) == proxy
                 ]
                 if not matched_ids:
                     conditions.append("0")
@@ -1267,7 +1267,7 @@ def overview(
            +where_sql+order_sql+(" LIMIT 25 OFFSET ?" if manage else ""),args+sort_args+([max(0,page-1)*25] if manage else []))]
         visible={a["aid"]:a for a in accounts}
         for a in accounts:
-            prof=json.loads(a.pop("_profile") or "{}")
+            prof=db.parse_profile(a.pop("_profile"))
             pnode=db.find_proxy(settings, prof.get("proxy_id")) if prof.get("proxy_id") else None
             a["limits"]={k:a[k] for k in ("percent","total","calls","tokens","images")}
             a.pop("requested",None)
@@ -1324,7 +1324,7 @@ def overview(
                 FROM hosting h JOIN users u ON u.id=h.owner WHERE h.aid NOT IN (SELECT aid FROM hosting_drafts) GROUP BY u.id ORDER BY count DESC, u.id""")]
             proxy_keys=set()
             for r in c.execute("SELECT profile FROM accounts WHERE id NOT IN (SELECT aid FROM hosting_drafts)"):
-                proxy_keys.add(_proxy_filter_key(settings, json.loads(r[0] or "{}")))
+                proxy_keys.add(_proxy_filter_key(settings, db.parse_profile(r[0])))
             proxy_facets=[]
             if "__direct__" in proxy_keys:
                 proxy_facets.append(dict(value="__direct__",label="直连",kind="direct"))
@@ -1823,12 +1823,12 @@ def batch(body:dict,user=Depends(read)):
             r=c.execute("SELECT a.*,h.owner FROM accounts a JOIN hosting h ON h.aid=a.id WHERE a.id=?",(aid,)).fetchone()
             if not r:
                 raise HTTPException(409,f"账户 #{aid} 已删除，请刷新")
-            profile=json.loads(r["profile"])
+            profile=db.parse_profile(r["profile"])
             if kind=="proxy":
                 profile.pop("proxy_mode",None)
                 profile.pop("proxy_url",None)
                 profile["proxy_id"]=pid
-                c.execute("UPDATE accounts SET profile=?,updated_at=? WHERE id=?",(json.dumps(profile),db.now_str(),aid))
+                c.execute("UPDATE accounts SET profile=?,updated_at=? WHERE id=?",(db.dump_profile(profile),db.now_str(),aid))
             elif kind=="groups":
                 if r["pending_by"] and mode!="remove":
                     raise HTTPException(409,f"账户 #{aid} 尚未审核，不能分配分组")
@@ -1840,7 +1840,7 @@ def batch(body:dict,user=Depends(read)):
                     c.executemany("INSERT INTO account_group_members(account_id,group_id) VALUES(?,?)",[(aid,g) for g in target-current])
             else:
                 if ((kind=="image" and (r["app"]!=db.OPENAI_APP or profile.get("official_auth_mode")!="chatgpt_oauth"))
-                    or (kind=="checkin" and not providers.relay_has_session(r["app"],json.loads(r["credential"])))):
+                    or (kind=="checkin" and not providers.relay_has_session(r["app"],db.parse_credential(r["credential"])))):
                     skipped.append(aid)
                     continue
                 rules=json.loads(r["rules"] or "{}")

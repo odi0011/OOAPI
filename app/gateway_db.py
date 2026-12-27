@@ -207,6 +207,7 @@ def _ensure_gateway_tables(conn: sqlite3.Connection) -> None:
 def ensure_tables() -> None:
     with db.db() as conn:
         init_gateway_tables(conn)
+        db.migrate_encrypt_secrets(conn)
         with _tables_ready_lock:
             _tables_ready.add(str(db.DB_PATH))
 
