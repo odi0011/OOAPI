@@ -69,6 +69,16 @@ NEWAPI_FAMILY_APPS = (
 RELAY_APPS = (*NEWAPI_FAMILY_APPS, "voapi", "sub2api")
 OPENAI_APP = "openai"
 OPENAI_API_BASE = "https://api.openai.com/v1"
+REAUTH_COOLDOWN_PREFIX = "reauth_required:"
+REAUTH_BACKOFF_BASE_SEC = 6 * 3600
+REAUTH_BACKOFF_MAX_SEC = 72 * 3600
+
+
+def _clear_reauth_cooldown(conn: sqlite3.Connection, account_id: int) -> None:
+    conn.execute(
+        "DELETE FROM cooldowns WHERE account_id=? AND substr(reason, 1, ?) = ?",
+        (account_id, len(REAUTH_COOLDOWN_PREFIX), REAUTH_COOLDOWN_PREFIX),
+    )
 
 
 CREDENTIAL_ENC_PREFIX = "enc:v1:"
@@ -477,6 +487,8 @@ def update_official_oauth_tokens(account_id: int, expected_credential_id: str | 
             "UPDATE accounts SET credential=? WHERE id=? AND credential=?",
             (json.dumps(new_stored, ensure_ascii=False), account_id, row["credential"]),
         )
+        if cur.rowcount > 0:
+            _clear_reauth_cooldown(conn, account_id)
         return cur.rowcount > 0
 
 
@@ -527,6 +539,8 @@ def update_official_login_fields(account_id: int, expected_credential_id: str | 
             (json.dumps(new_stored, ensure_ascii=False), dump_profile(profile),
              account_id, row["credential"]),
         )
+        if cur.rowcount > 0:
+            _clear_reauth_cooldown(conn, account_id)
         return cur.rowcount > 0
 
 
@@ -554,6 +568,8 @@ def set_official_reauth_state(account_id: int, required: bool, *, reason: str = 
             profile.pop("official_reauth_failures", None)
         conn.execute("UPDATE accounts SET profile=? WHERE id=?",
                      (dump_profile(profile), account_id))
+        if not required:
+            _clear_reauth_cooldown(conn, account_id)
 
 
 LOCAL_PROXY = "http://127.0.0.1:10809"
@@ -2103,6 +2119,8 @@ def update_account(
         if credential is not None:
             conn.execute("DELETE FROM model_backoff WHERE account_id=? AND result IN ('AUTH_EXPIRED','NO_ENTITLEMENT','FORBIDDEN')", (account_id,))
             conn.execute("DELETE FROM model_variant_backoff WHERE account_id=? AND result IN ('AUTH_EXPIRED','NO_ENTITLEMENT','FORBIDDEN')", (account_id,))
+            if row["app"] == OPENAI_APP:
+                _clear_reauth_cooldown(conn, account_id)
 
 
 def delete_account(account_id: int, *, actor: dict[str, Any] | None = None,
@@ -2463,6 +2481,64 @@ def clear_model_backoff(account_id: int, model: str = "") -> None:
         if model:
             conn.execute('DELETE FROM model_variant_backoff WHERE account_id=? AND model=? AND until_ts<=?',
                          (account_id, model, now))
+
+
+def _reauth_failures_from_reason(reason: Any) -> int:
+    match = re.match(r"^reauth_required:(\d+)(?::|$)", str(reason or ""))
+    return int(match.group(1)) if match else 0
+
+
+def is_reauth_cooldown(cooldown: dict[str, Any] | None) -> bool:
+    return bool(cooldown and str(cooldown.get("reason") or "").startswith(REAUTH_COOLDOWN_PREFIX))
+
+
+def reauth_backoff_active(account_id: int, *, now: float | None = None) -> bool:
+    cooldown = get_cooldown(account_id)
+    current = time.time() if now is None else float(now)
+    return bool(is_reauth_cooldown(cooldown) and cooldown["until_ts"] > current)
+
+
+def record_reauth_failure(account_id: int, reason_code: str = "") -> dict[str, Any]:
+    """Enter or extend the exponential reauth backoff stored in cooldowns."""
+    safe_code = str(reason_code or "").strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,62}", safe_code):
+        safe_code = ""
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        row = conn.execute(
+            "SELECT until_ts, reason FROM cooldowns WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        previous_active = bool(
+            row and str(row["reason"] or "").startswith(REAUTH_COOLDOWN_PREFIX)
+            and float(row["until_ts"]) > now
+        )
+        failures = (_reauth_failures_from_reason(row["reason"]) if row else 0) + 1
+        seconds = min(
+            REAUTH_BACKOFF_MAX_SEC,
+            REAUTH_BACKOFF_BASE_SEC * (2 ** min(failures - 1, 10)),
+        )
+        until = now + seconds
+        reason = f"{REAUTH_COOLDOWN_PREFIX}{failures}" + (f":{safe_code}" if safe_code else "")
+        conn.execute(
+            "INSERT INTO cooldowns(account_id, until_ts, reason, updated_at) "
+            "VALUES(?, ?, ?, ?) ON CONFLICT(account_id) DO UPDATE SET "
+            "until_ts = excluded.until_ts, reason = excluded.reason, updated_at = excluded.updated_at",
+            (account_id, float(until), reason[:200], now_str()),
+        )
+        return {
+            "until_ts": until,
+            "seconds": seconds,
+            "failures": failures,
+            "reason": reason,
+            "entered": not previous_active,
+        }
+
+
+def clear_reauth_cooldown(account_id: int) -> None:
+    with db() as conn:
+        _clear_reauth_cooldown(conn, account_id)
 
 
 def set_cooldown(account_id: int, until_ts: float, reason: str) -> None:

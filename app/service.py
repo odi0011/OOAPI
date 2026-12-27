@@ -22,6 +22,61 @@ _app_pace_locks: dict[str, threading.Lock] = {}
 _last_app_start: dict[str, float] = {}
 
 RETRYABLE_RESULTS = ("RATE_LIMITED", "TIMEOUT", "NETWORK")
+REAUTH_REQUIRED_RESULT = "REAUTH_REQUIRED"
+_REAUTH_SAFE_CODES = frozenset({
+    "official_reauth_required",
+    "subscription_reauth_required",
+    "token_revoked",
+    "token_invalidated",
+    "refresh_token_invalidated",
+    "refresh_token_reused",
+    "refresh_token_expired",
+})
+_REAUTH_MESSAGE_MARKERS = ("订阅授权已失效", "需要重新登录", "重新授权")
+
+
+def _has_auto_relogin(credential: dict[str, Any]) -> bool:
+    email = str(credential.get("login_email") or credential.get("email") or "").strip()
+    return bool(email and credential.get("login_password") and credential.get("totp_secret"))
+
+
+def _reauth_reason_code(details: dict[str, Any], secret: dict[str, Any]) -> str:
+    for key in ("upstream_code", "reauth_reason", "code", "reason_code", "error_code", "reason"):
+        code = str(details.get(key) or "").strip().lower()
+        if code in _REAUTH_SAFE_CODES:
+            return code
+    profile = secret.get("profile") or {}
+    code = str(profile.get("official_reauth_reason") or "").strip().lower()
+    if code in _REAUTH_SAFE_CODES:
+        return code
+    return "official_reauth_required"
+
+
+def _is_reauth_required_failure(outcome: dict[str, Any], secret: dict[str, Any]) -> bool:
+    if outcome.get("status") != "failed":
+        return False
+    if str(outcome.get("result") or "").strip().lower() in _REAUTH_SAFE_CODES:
+        return True
+    details = outcome.get("details") if isinstance(outcome.get("details"), dict) else {}
+    for key in ("code", "upstream_code", "reason_code", "error_code", "reauth_reason", "reason"):
+        code = str(details.get(key) or "").strip().lower()
+        if code in _REAUTH_SAFE_CODES:
+            return True
+    if details.get("official_reauth_required"):
+        return True
+    if secret.get("app") != db.OPENAI_APP:
+        return False
+    profile = secret.get("profile") or {}
+    if profile.get("official_reauth_required"):
+        return True
+    if str(profile.get("official_reauth_reason") or "").strip().lower() in _REAUTH_SAFE_CODES:
+        return True
+    if str(details.get("browser_code") or "").strip().lower() == "browser_login_unavailable":
+        return True
+    message = str(outcome.get("message") or details.get("error") or "")
+    if any(marker in message for marker in _REAUTH_MESSAGE_MARKERS):
+        return not _has_auto_relogin(secret.get("credential") or {})
+    return False
 
 
 def _lock_for(account_id: int) -> threading.RLock:
@@ -199,12 +254,12 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
             status = 'info' if exc.result in ('BUSY', 'COOLDOWN') else 'failed'
             raise providers.ProviderError(exc.message, status=status, result=exc.result, details={**details, **exc.details}) from None
         if exc.result == "NETWORK":
-            raise providers.ProviderError(exc.message, result="NETWORK", details=details) from None
+            raise providers.ProviderError(exc.message, result="NETWORK", details={**details, **exc.details}) from None
         if "HTTP 429" in exc.message:
-            raise providers.ProviderError(exc.message, result="RATE_LIMITED", details=details) from None
+            raise providers.ProviderError(exc.message, result="RATE_LIMITED", details={**details, **exc.details}) from None
         if any(marker in exc.message for marker in ("HTTP 5", "ConnectError", "Timeout", "ProxyError")):
             details["retryable"] = True
-        raise providers.ProviderError(exc.message, result="ERROR", details=details) from None
+        raise providers.ProviderError(exc.message, result="ERROR", details={**details, **exc.details}) from None
 
 
 def _run_with_risk(
@@ -371,6 +426,11 @@ def run_account_job(
         started_monotonic = time.monotonic()
         started_wall = time.time()
 
+        cooldown = db.get_cooldown(account_id)
+        reauth_cooldown = db.is_reauth_cooldown(cooldown)
+        if trigger == "schedule" and reauth_cooldown and cooldown["until_ts"] > started_wall:
+            return None
+
         if progress is not None:
             progress(
                 {
@@ -382,8 +442,8 @@ def run_account_job(
                 }
             )
 
-        cooldown = db.get_cooldown(account_id)
-        if cooldown and cooldown["until_ts"] > started_wall and bool(risk.get("enabled", True)):
+        if (cooldown and cooldown["until_ts"] > started_wall and not reauth_cooldown
+                and bool(risk.get("enabled", True))):
             remaining = max(1, int(cooldown["until_ts"] - started_wall))
             reason = cooldown.get("reason") or "触发上游风控"
             message = f"风控冷却中，剩余 {remaining} 秒（{reason}）"
@@ -423,7 +483,25 @@ def run_account_job(
             run_kind = "test"
         raw_message = str(outcome.get("message") or "")
 
-        if outcome.get("status") == "failed" or outcome.get("result") in (
+        reauth_required = _is_reauth_required_failure(outcome, secret)
+        if reauth_required:
+            outcome["result"] = REAUTH_REQUIRED_RESULT
+            reason_code = _reauth_reason_code(details, secret)
+            details["reauth_reason_code"] = reason_code
+            backoff = db.record_reauth_failure(account_id, reason_code)
+            details["cooldown_until"] = backoff["until_ts"]
+            details["cooldown_reason"] = backoff["reason"]
+            details["reauth_failures"] = backoff["failures"]
+            details["reauth_backoff_sec"] = backoff["seconds"]
+            if backoff["entered"]:
+                log.warning(
+                    "账户 #%s 需要重新登录，进入退避冷却 %d 秒（%.1f 小时）: %s",
+                    account_id,
+                    backoff["seconds"],
+                    backoff["seconds"] / 3600,
+                    reason_code,
+                )
+        elif outcome.get("status") == "failed" or outcome.get("result") in (
             "RATE_LIMITED",
             "RISK_REJECTED",
             "FORBIDDEN",
@@ -523,6 +601,8 @@ def run_accounts_async(
     def _worker(app_ids: list[int]) -> None:
         for aid in app_ids:
             try:
+                if trigger == "schedule" and db.reauth_backoff_active(aid):
+                    continue
                 if kind == "test":
                     _broadcast_test(aid, trigger)
                 else:

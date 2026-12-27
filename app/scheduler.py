@@ -136,6 +136,8 @@ def _run_slots(settings: dict[str, Any], now: datetime) -> None:
             if not due(rule, now):
                 continue
             aid = account["id"]
+            if db.reauth_backoff_active(aid):
+                continue
             if kind == 'test' and rule.get('test_type') == 'model':
                 selected = rule.get('model') or (account.get('profile') or {}).get('selected_model')
                 if db.model_backoff(aid, str(selected or '')):
