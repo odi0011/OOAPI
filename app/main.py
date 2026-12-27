@@ -2898,6 +2898,14 @@ def api_gateway_health_summary(
     return summary
 
 
+@app.get("/api/admin/data-retention")
+def api_admin_data_retention(
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    from . import retention
+    return retention.report()
+
+
 _card_warm_lock = threading.Lock()
 _card_retry = {}
 

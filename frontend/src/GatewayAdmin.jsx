@@ -752,10 +752,195 @@ export function GatewayHealthPanel() {
   );
 }
 
+function formatDataSize(value) {
+  if (value == null) return '—';
+  const bytes = Number(value);
+  if (!Number.isFinite(bytes) || bytes < 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let size = bytes / 1024;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size.toFixed(size >= 100 ? 0 : 1)} ${units[unit]}`;
+}
+
+function retentionPolicyLabel(policy) {
+  if (!policy) return '—';
+  if (policy.mode === 'expiry') return '到期即删';
+  if (!policy.enabled || !(Number(policy.days) > 0)) return '已禁用';
+  return `${policy.days} 天`;
+}
+
+export function DataRetentionPanel() {
+  const [summary, setSummary] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      setLoading(true);
+      setError('');
+      try {
+        const res = await api('/api/admin/data-retention');
+        if (active) setSummary(res);
+      } catch (err) {
+        if (active) {
+          setSummary(null);
+          setError(err?.message || '加载数据保留概览失败');
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+    load();
+    return () => { active = false; };
+  }, [reloadKey]);
+
+  const dbInfo = summary?.db || null;
+  const lastCleanup = summary?.last_cleanup || null;
+  const tables = summary?.tables || {};
+  const policies = summary?.policies || {};
+  const entries = Object.entries(tables);
+
+  return (
+    <div
+      aria-label="数据保留与归档"
+      style={{
+        border: '1px solid var(--border, #e4e9f2)',
+        borderRadius: 10,
+        padding: '12px 14px',
+        background: 'var(--card, #fff)',
+      }}
+    >
+      <Flex justify="space-between" align="center" wrap gap={8}>
+        <Space size={8} wrap>
+          <Typography.Text strong>数据保留与归档</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            仅统计行数与占用，不读取行内容 · 过期数据按批清理
+          </Typography.Text>
+        </Space>
+        <Button
+          size="small"
+          icon={<SyncOutlined aria-hidden />}
+          loading={loading}
+          onClick={() => setReloadKey(key => key + 1)}
+        >
+          刷新
+        </Button>
+      </Flex>
+      {error ? (
+        <Alert
+          style={{ marginTop: 10 }}
+          type="error"
+          showIcon
+          message="数据保留概览加载失败"
+          description={error}
+        />
+      ) : loading && !summary ? (
+        <Typography.Text type="secondary" style={{ display: 'block', marginTop: 10 }}>加载中…</Typography.Text>
+      ) : !summary ? (
+        <Typography.Text type="secondary" style={{ display: 'block', marginTop: 10 }}>暂无数据</Typography.Text>
+      ) : (
+        <Flex vertical gap={10} style={{ marginTop: 10 }}>
+          <Flex wrap gap={18} rowGap={10}>
+            <HealthMetric
+              label="DB 文件大小"
+              value={formatDataSize(dbInfo?.size_bytes)}
+              hint={dbInfo
+                ? `${Number(dbInfo.page_count || 0).toLocaleString('zh-CN')} 页 · 每页 ${formatDataSize(dbInfo.page_size)}`
+                : undefined}
+            />
+            <HealthMetric
+              label="空闲页（freelist）"
+              value={formatDataSize(dbInfo?.freelist_bytes)}
+              hint={dbInfo
+                ? `${Number(dbInfo.freelist_count || 0).toLocaleString('zh-CN')} / ${Number(dbInfo.page_count || 0).toLocaleString('zh-CN')} 页`
+                : undefined}
+            />
+            <HealthMetric
+              label="最近清理"
+              value={lastCleanup?.at || '尚未运行'}
+              hint={lastCleanup
+                ? `本次删除 ${Number(lastCleanup.total || 0).toLocaleString('zh-CN')} 行`
+                : '每 6 小时随调度器检查'}
+            />
+          </Flex>
+          <div style={{ overflowX: 'auto' }}>
+            <div role="table" aria-label="数据表保留策略" style={{ minWidth: 420, fontSize: 12 }}>
+              <div
+                role="row"
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'minmax(150px, 1.4fr) 90px 100px 90px',
+                  gap: 8,
+                  padding: '4px 0',
+                  borderBottom: '1px solid var(--border, #e4e9f2)',
+                  color: 'var(--text-secondary, #667085)',
+                }}
+              >
+                <span role="columnheader">表名</span>
+                <span role="columnheader" style={{ textAlign: 'right' }}>行数</span>
+                <span role="columnheader" style={{ textAlign: 'right' }}>保留策略</span>
+                <span role="columnheader" style={{ textAlign: 'right' }}>占用</span>
+              </div>
+              {entries.map(([name, info]) => {
+                const policy = policies[name];
+                const disabled = policy?.mode === 'days' && !policy?.enabled;
+                return (
+                  <div
+                    role="row"
+                    key={name}
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'minmax(150px, 1.4fr) 90px 100px 90px',
+                      gap: 8,
+                      padding: '4px 0',
+                      alignItems: 'center',
+                      borderBottom: '1px solid var(--border, #eef2f7)',
+                    }}
+                  >
+                    <span
+                      role="cell"
+                      style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', overflowWrap: 'anywhere' }}
+                    >
+                      {name}
+                    </span>
+                    <span role="cell" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                      {info?.exists ? Number(info.rows || 0).toLocaleString('zh-CN') : '—'}
+                    </span>
+                    <span role="cell" style={{ textAlign: 'right' }}>
+                      <Tag
+                        color={disabled ? 'default' : (policy?.mode === 'expiry' ? 'blue' : 'default')}
+                        bordered={false}
+                        style={{ marginInlineEnd: 0 }}
+                      >
+                        {retentionPolicyLabel(policy)}
+                      </Tag>
+                    </span>
+                    <span role="cell" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                      {info?.bytes == null ? '—' : formatDataSize(info.bytes)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </Flex>
+      )}
+    </div>
+  );
+}
+
 export function GatewaySettings() {
   return (
     <Flex vertical gap={12} className="gateway-form">
       <GatewayHealthPanel />
+      <DataRetentionPanel />
       <Form.Item name={['gateway', 'enabled']} label="启用统一四端 API 网关" valuePropName="checked">
         <Switch />
       </Form.Item>

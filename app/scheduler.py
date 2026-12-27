@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import db, service
+from . import db, retention, service
 from .db import TZ
 from .hosting import degraded as hosting_degraded
 from .hosting import ledger as hosting_ledger
@@ -224,6 +224,10 @@ def tick(now: datetime | None = None) -> None:
             db.cleanup_marks(7)
         except Exception as exc:
             log.warning("清理调度标记失败: %s", exc)
+        try:
+            retention.run_retention(now)
+        except Exception as exc:
+            log.warning("数据保留清理失败: %s", exc)
         _last_cleanup = time.time()
     last_tick_ok_at = time.time()
 
