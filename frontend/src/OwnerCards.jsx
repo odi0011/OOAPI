@@ -36,7 +36,7 @@ function GroupChip({ name, badge = {} }) {
   return (
     <span className={`oc-group${disabled ? ' is-disabled' : ''}`} data-access={badge.visibility}>
       {!!badge.apps?.length && <GroupIcon apps={badge.apps} size={17} />}
-      <span className="oc-group-name" title={name}>{label}</span>
+      <Tooltip title={name}><span className="oc-group-name">{label}</span></Tooltip>
       <GroupFactor value={badge.factor} />
       <GroupAccessBadge visibility={badge.visibility} />
       {disabled && <Tag bordered={false} style={{ fontSize: 10, lineHeight: '15px', paddingInline: 4 }}>停用</Tag>}
@@ -232,15 +232,18 @@ export default function OwnerCards({
                 <div className="oc-acct-cell">
                   <LoadingIcon src={app?.icon} fallback={app?.short || r.app} size={28} />
                   <div className="oc-acct-info">
-                    <button
-                      type="button"
-                      className="oc-acct-name"
-                      disabled={!lookup.has(r.aid)}
-                      onClick={() => details(r)}
-                      title={r.name}
-                    >
-                      {r.name}
-                    </button>
+                    <Tooltip title={r.name}>
+                      <span>
+                        <button
+                          type="button"
+                          className="oc-acct-name"
+                          disabled={!lookup.has(r.aid)}
+                          onClick={() => details(r)}
+                        >
+                          {r.name}
+                        </button>
+                      </span>
+                    </Tooltip>
                     <small className="oc-acct-sub">{app?.short || r.app} · #{r.aid}</small>
                   </div>
                 </div>
@@ -316,7 +319,7 @@ export default function OwnerCards({
             const [color, label] = runState(last);
             return (
               <div className="log-pair">
-                <span title={last?.created_at}><Tag bordered={false} color={color}>{label}</Tag></span>
+                <Tooltip title={last?.created_at}><span><Tag bordered={false} color={color}>{label}</Tag></span></Tooltip>
                 <small>{a.next_tasks?.test?.display || '—'}</small>
               </div>
             );
@@ -357,15 +360,15 @@ export default function OwnerCards({
               const profitColor = r.profit < 0 ? '#cf3646' : r.profit > 0 ? '#00865f' : undefined;
               return (
                 <div className="log-pair log-charge">
-                  <b className={r.revenue ? '' : 'oc-charge-zero'} title={`${fmtOD(r.revenue)} OD币`}>
+                  <Tooltip title={`${fmtOD(r.revenue)} OD币`}><b className={r.revenue ? '' : 'oc-charge-zero'}>
                     {fmtOD(r.revenue)}
-                  </b>
+                  </b></Tooltip>
                   {r.shared ? (
-                    <small title={`今日手续费 ${fmtOD(r.commission)} OD币`}>手续费 {fmtOD(r.commission)}</small>
+                    <Tooltip title={`今日手续费 ${fmtOD(r.commission)} OD币`}><small>手续费 {fmtOD(r.commission)}</small></Tooltip>
                   ) : hasProfit ? (
-                    <small className="log-profit" title={`今日毛利 ${fmtOD(r.profit)} OD币`}>
+                    <Tooltip title={`今日毛利 ${fmtOD(r.profit)} OD币`}><small className="log-profit">
                       毛利：<span style={{ color: profitColor }}>{fmtOD(r.profit)}</span>
-                    </small>
+                    </small></Tooltip>
                   ) : null}
                 </div>
               );
@@ -424,9 +427,9 @@ export default function OwnerCards({
               <header className="oc-card-head">
                 <LoadingIcon size={32} src={app?.icon} fallback={app?.short || r.app} />
                 <div className="oc-card-head-text">
-                  <button type="button" className="oc-card-title" onClick={() => open(r)} title={r.name}>
+                  <Tooltip title={r.name}><button type="button" className="oc-card-title" onClick={() => open(r)}>
                     {r.name}
-                  </button>
+                  </button></Tooltip>
                   <div className="oc-card-sub">
                     <span>{app?.short || app?.name || r.app} · #{r.aid}</span>
                     {r.shared && !r.draft ? <span className="oc-card-origin">托管 {r.percent}%</span> : null}
@@ -502,25 +505,27 @@ export function recordColumns(who, admin, pair) {
       const profitColor = r.profit < 0 ? '#cf3646' : r.profit > 0 ? '#00865f' : undefined;
       return (
         <div className="log-pair log-charge">
-          <b className={r.charge ? '' : 'oc-charge-zero'} title={`${fmtOD(r.charge)} OD币`}>
+          <Tooltip title={`${fmtOD(r.charge)} OD币`}><b className={r.charge ? '' : 'oc-charge-zero'}>
             {fmtOD(r.charge)}
-          </b>
+          </b></Tooltip>
           {hasProfit && (
-            <small className="log-profit" title={`毛利：${fmtOD(r.profit)} OD币`}>
+            <Tooltip title={`毛利：${fmtOD(r.profit)} OD币`}><small className="log-profit">
               毛利：<span style={{ color: profitColor }}>{fmtOD(r.profit)}</span>
-            </small>
+            </small></Tooltip>
           )}
         </div>
       );
     }
     return (
       <div className="log-pair log-charge">
-        <b className={r.income ? '' : 'oc-charge-zero'} title={`收益：${fmtOD(r.income)} OD币`}>
+        <Tooltip title={`收益：${fmtOD(r.income)} OD币`}><b className={r.income ? '' : 'oc-charge-zero'}>
           {fmtOD(r.income)}
-        </b>
-        <small title={`原扣费 ${fmtOD(r.charge)} · 手续费 ${fmtOD(r.commission)}`}>
-          原 {fmtOD(r.charge)} · 费 {fmtOD(r.commission)}
-        </small>
+        </b></Tooltip>
+        <Tooltip title={`原扣费 ${fmtOD(r.charge)} · 手续费 ${fmtOD(r.commission)}`}>
+          <small>
+            原 {fmtOD(r.charge)} · 费 {fmtOD(r.commission)}
+          </small>
+        </Tooltip>
       </div>
     );
   };
@@ -543,7 +548,7 @@ export function recordColumns(who, admin, pair) {
           size={20}
         />
         <div className="log-pair">
-          <b title={r.model}>{r.model || '—'}</b>
+          <Tooltip title={r.model}><b>{r.model || '—'}</b></Tooltip>
           {r.native_model && r.native_model !== r.model && <NativeModel row={r} showRate={admin} />}
         </div>
       </div>

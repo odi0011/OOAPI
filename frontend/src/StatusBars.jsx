@@ -30,10 +30,12 @@ function ModelValue({ app, catalog, icons, modelKey: key }) {
   if (!model) return <span className="run-tip-value">—</span>;
   const label = model.name || model.id;
   return (
-    <span className="run-tip-value run-model-value" title={model.id !== label ? `${label} · ${model.id}` : label}>
-      <ModelIcon app={app} icons={icons} model={model} size={14} />
-      <span className="run-model-name">{label}</span>
-    </span>
+    <Tooltip title={model.id !== label ? `${label} · ${model.id}` : label}>
+      <span className="run-tip-value run-model-value">
+        <ModelIcon app={app} icons={icons} model={model} size={14} />
+        <span className="run-model-name">{label}</span>
+      </span>
+    </Tooltip>
   );
 }
 
@@ -53,7 +55,7 @@ function RunTip({ run, app, catalog, icons }) {
       ].map(([label, value]) => (
         <div className="run-tip-row" key={label}>
           <span className="run-tip-label">{label}</span>
-          {label === '模型' ? value : <span className="run-tip-value" title={value}>{value}</span>}
+          {label === '模型' ? value : <Tooltip title={value}><span className="run-tip-value">{value}</span></Tooltip>}
         </div>
       ))}
     </Flex>

@@ -54,10 +54,10 @@ export function LogGroup({row:r,showSensitive}) {
     return <div className="log-identity">
       {!!r.group_apps?.length && <GroupIcon size={25} apps={r.group_apps}/>}
       <div className="log-pair">
-        <b title={r.group_name}>{r.group_name || '历史未留存'}</b>
-        {(sub || r.group_factor!=null) && <small className="log-group-meta" title={subTitle}>
+        <Tooltip title={r.group_name}><b>{r.group_name || '历史未留存'}</b></Tooltip>
+        {(sub || r.group_factor!=null) && <Tooltip title={subTitle}><small className="log-group-meta">
           <GroupFactor value={r.group_factor}/><span className="log-account-id">{sub}</span>
-        </small>}
+        </small></Tooltip>}
       </div>
     </div>;
   };

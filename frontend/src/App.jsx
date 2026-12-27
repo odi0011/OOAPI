@@ -2,7 +2,7 @@ import Inbox from './Inbox';
 import { useTestFeed, finishManual } from './TestLine';
 import { appGroup } from './GroupIcon';
 import { accountBalance } from './AccountFacts';
-import { HoverDropdown } from './hoverIntent.jsx';
+import { HoverDropdown, HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { HOVER_TIMING, createHoverTimer } from './hoverIntent.js';
 import { SwapOutlined } from '@ant-design/icons';
 import AccountFilters from './AccountFilters';
@@ -249,9 +249,9 @@ function AccountApps({ accounts, apps, selected, choose }) {
     onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) hideNow(); }}
     onKeyDown={e => { if (e.key === 'Escape') hideNow(); }}
     data-open={open}>
-    {items.map((app, index) => <button type="button" key={app.id}
+    {items.map((app, index) => <Tooltip key={app.id} title={app.name || app.short}><button type="button"
       hidden={!open && index >= 4} style={{ zIndex: items.length - index }}
-      title={app.name || app.short} aria-pressed={selected === app.id}
+      aria-pressed={selected === app.id}
       aria-label={app.name || app.short}
       onFocus={e => { if (e.target.matches(':focus-visible')) showNow(); }}
       onClick={e => {
@@ -261,7 +261,7 @@ function AccountApps({ accounts, apps, selected, choose }) {
         hideNow();
       }}>
       <AppIcon app={app} size={24} />
-    </button>)}
+    </button></Tooltip>)}
     {!open && items.length > 4 && <button type="button" onClick={showNow}>+{items.length - 4}</button>}
   </div>;
 }
@@ -887,9 +887,11 @@ export default function ODAIApp() {
                 <AccountFilters icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} groups={[...new Map([...groupsByAccount.values()].flat().map(g=>[g.id,g])).values()]} />
                 <HoverDropdown trigger={['click']} placement="bottomRight"
                   menu={{ items: sortItems, selectable: true, selectedKeys: [order], onClick: ({key}) => setOrder(key) }}>
-                  <button className="account-filter-button" data-active={order !== defaultOrder} aria-label="账户排序" title="账户排序">
-                    <SwapOutlined rotate={90} />
-                  </button>
+                  <Tooltip title="账户排序">
+                    <button className="account-filter-button" data-active={order !== defaultOrder} aria-label="账户排序">
+                      <SwapOutlined rotate={90} />
+                    </button>
+                  </Tooltip>
                 </HoverDropdown>
               </>}
               <Inbox key={user.id} admin={isSuperadmin} reload={loadAuth}/>

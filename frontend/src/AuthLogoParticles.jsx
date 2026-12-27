@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
 const LOGO_GLYPH_D =
   'M10.6 7H14.6L10.78 25H6.78ZM16.4 7H20.1L25.22 13.5 24.16 18.5 16.28 25H12.58L13.47 20.8H15.47L20.32 16.8 20.66 15.2 17.51 11.2H15.51Z';
@@ -382,26 +383,27 @@ export default function AuthLogoParticles({ size = 64, triggerKey = '' }) {
   }
 
   return (
-    <button
-      type="button"
-      className="auth-logo-morph"
-      style={{ width: stageSize, height: stageSize }}
-      onClick={() => ctrlRef.current?.next()}
-      onPointerMove={handlePointerMove}
-      onPointerLeave={() => ctrlRef.current?.setPointer(-999, -999, false)}
-      aria-label="ODAI"
-      title="点击切换粒子形变"
-    >
-      {reducedMotion ? (
-        <OdaiLogoSvg size={stageSize - 8} />
-      ) : (
-        <canvas
-          ref={canvasRef}
-          className="auth-logo-morph-canvas"
-          style={{ width: stageSize, height: stageSize }}
-          aria-hidden="true"
-        />
-      )}
-    </button>
+    <Tooltip title="点击切换粒子形变">
+      <button
+        type="button"
+        className="auth-logo-morph"
+        style={{ width: stageSize, height: stageSize }}
+        onClick={() => ctrlRef.current?.next()}
+        onPointerMove={handlePointerMove}
+        onPointerLeave={() => ctrlRef.current?.setPointer(-999, -999, false)}
+        aria-label="ODAI"
+      >
+        {reducedMotion ? (
+          <OdaiLogoSvg size={stageSize - 8} />
+        ) : (
+          <canvas
+            ref={canvasRef}
+            className="auth-logo-morph-canvas"
+            style={{ width: stageSize, height: stageSize }}
+            aria-hidden="true"
+          />
+        )}
+      </button>
+    </Tooltip>
   );
 }

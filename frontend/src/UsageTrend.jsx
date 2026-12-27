@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { fmtOD } from './shared';
 import { buildTodayTrendSeries, formatLatency, formatTokens, summarizeUsage } from './logAnalytics';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
 const SERIES = [
   { key: 'cacheRead', label: '缓存读取', color: '#10b981' },
@@ -221,12 +222,12 @@ export default function UsageTrend({ data = null, rows = [] }) {
       <div className="usage-kpi-strip">
         <div className="usage-metric">
           <small>今日消费</small>
-          <b title={`${fmtOD(summary.cost)} OD币`}>{fmtOD(summary.cost)}</b>
+          <Tooltip title={`${fmtOD(summary.cost)} OD币`}><b>{fmtOD(summary.cost)}</b></Tooltip>
           <span>OD币</span>
         </div>
         <div className="usage-metric">
           <small>今日用量</small>
-          <b title={`${formatTokens(summary.tokens)} 词元`}>{formatTokens(summary.tokens, true)}</b>
+          <Tooltip title={`${formatTokens(summary.tokens)} 词元`}><b>{formatTokens(summary.tokens, true)}</b></Tooltip>
           <span>缓存读 {formatTokens(summary.cacheRead, true)}</span>
         </div>
         <div className="usage-metric">
@@ -264,18 +265,20 @@ export default function UsageTrend({ data = null, rows = [] }) {
           })}
         </div>
         <div className="usage-badges">
-          <span
-            className="usage-hit-pill"
-            title={`今日缓存读取 ${formatTokens(summary.cacheRead)} / 输入 ${formatTokens(summary.prompt)}`}
-          >
-            命中 {summary.cacheHitRate.toFixed(1)}%
-          </span>
-          <span
-            className="usage-step-pill"
-            title={step ? `仅统计今日数据 · X 轴动态按 ${step.label} 切分` : '仅统计今日数据'}
-          >
-            {step ? `今日 · ${step.short}` : '今日'}
-          </span>
+          <Tooltip title={`今日缓存读取 ${formatTokens(summary.cacheRead)} / 输入 ${formatTokens(summary.prompt)}`}>
+            <span
+              className="usage-hit-pill"
+            >
+              命中 {summary.cacheHitRate.toFixed(1)}%
+            </span>
+          </Tooltip>
+          <Tooltip title={step ? `仅统计今日数据 · X 轴动态按 ${step.label} 切分` : '仅统计今日数据'}>
+            <span
+              className="usage-step-pill"
+            >
+              {step ? `今日 · ${step.short}` : '今日'}
+            </span>
+          </Tooltip>
         </div>
       </div>
 

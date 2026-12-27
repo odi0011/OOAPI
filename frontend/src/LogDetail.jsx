@@ -5,6 +5,7 @@ import { GroupIcon } from './GroupIcon';
 import LoadingIcon from './LoadingIcon';
 import { ModelIcon } from './Models';
 import { fmtOD, fmtFactor, factorClass } from './shared';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
 import { Billing, Client, Conversation } from './TracePanels';
 
@@ -12,13 +13,12 @@ export function NativeModel({row, showRate = true}) {
   if (!row.native_model) return null;
   const factor = row.native_multiplier;
   const showFactor = showRate && typeof factor === 'number' && Number.isFinite(factor) && factor >= 0;
-  return <span className="native-model" title={[row.native_label || row.native_app,row.native_model].filter(Boolean).join(' · ')}>
+  return <Tooltip title={[row.native_label || row.native_app,row.native_model].filter(Boolean).join(' · ')}><span className="native-model">
     <span aria-hidden="true">↳</span>
     <LoadingIcon size={16} src={row.native_icon} fallback={row.native_label || row.native_app}/>
     <span className="native-id">{row.native_model}</span>
-    {showFactor && <span className={'native-rate factor-text '+factorClass(factor)}
-      title={'上游模型倍率 '+fmtFactor(factor)}>{fmtFactor(factor)}</span>}
-  </span>;
+    {showFactor && <Tooltip title={'上游模型倍率 '+fmtFactor(factor)}><span className={'native-rate factor-text '+factorClass(factor)}>{fmtFactor(factor)}</span></Tooltip>}
+  </span></Tooltip>;
 }
 
 export default function LogDetail({row:r, clientIcons = {}, onClose}) {

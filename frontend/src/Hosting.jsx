@@ -69,7 +69,7 @@ const originOptions = [
 const who = (r) => (
   <span className="oc-user-cell">
     <LoadingIcon className="facet-avatar" size={22} src={r.avatar} fallback={r.username || '—'} />
-    <span title={r.username}>{r.username || '—'}</span>
+    <Tooltip title={r.username}><span>{r.username || '—'}</span></Tooltip>
   </span>
 );
 
@@ -118,7 +118,7 @@ function AccountHealthInfo({ row }) {
     <div className={`oc-health${row?.__manage ? ' oc-health--admin' : ''}`}>
       {(reviewFlag || degradedReason) && (
         <div className="oc-health-alerts">
-          {reviewFlag && <span className="oc-health-review" title={reviewTitle}>待复审</span>}
+          {reviewFlag && <Tooltip title={reviewTitle}><span className="oc-health-review">待复审</span></Tooltip>}
           {degradedReason && <span className="oc-health-degraded">降权原因：{degradedReason}</span>}
         </div>
       )}
@@ -148,9 +148,11 @@ function AccountHealthInfo({ row }) {
               {precheck.passed ? '预检通过' : '预检未通过'}
             </span>
             {precheck.checked_at && (
-              <span className="oc-health-time" title={String(precheck.checked_at)}>
-                {String(precheck.checked_at).slice(0, 16)}
-              </span>
+              <Tooltip title={String(precheck.checked_at)}>
+                <span className="oc-health-time">
+                  {String(precheck.checked_at).slice(0, 16)}
+                </span>
+              </Tooltip>
             )}
           </div>
           {checkKeys.length > 0 && (
@@ -161,15 +163,15 @@ function AccountHealthInfo({ row }) {
                 const label = PRECHECK_LABELS[key] || key;
                 const detail = item && typeof item === 'object' ? item.detail : undefined;
                 return (
-                  <span
-                    key={key}
-                    className={`oc-health-check ${passed ? 'is-pass' : 'is-fail'}`}
-                    title={detail || undefined}
-                  >
-                    <span className="oc-health-mark">{passed ? '✓' : '✗'}</span>
-                    <span>{label}</span>
-                    <em>{passed ? '通过' : '未通过'}</em>
-                  </span>
+                  <Tooltip key={key} title={detail || undefined}>
+                    <span
+                      className={`oc-health-check ${passed ? 'is-pass' : 'is-fail'}`}
+                    >
+                      <span className="oc-health-mark">{passed ? '✓' : '✗'}</span>
+                      <span>{label}</span>
+                      <em>{passed ? '通过' : '未通过'}</em>
+                    </span>
+                  </Tooltip>
                 );
               })}
             </div>

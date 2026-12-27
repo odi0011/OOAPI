@@ -92,7 +92,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
     return {value:m.model_id, keywords:[m.name,m.model_id].join(' '),
       label:<Space size={6}><ModelIcon app={app} model={model} icons={icons} />{m.model_id}{m.model_id.startsWith('gpt-image-') && <ImageGlyph size={13} color="#8055d9" aria-label="生图"/>}</Space>};
   });
-  const groupLabel = g => <span className="key-group"><GroupIcon size={26} apps={groupApps[g.id] || []} /><span className="key-group-name" title={g.name}>{g.name}</span><GroupFactor value={g.price_factor}/><GroupAccessBadge visibility={g.visibility}/></span>;
+  const groupLabel = g => <span className="key-group"><GroupIcon size={26} apps={groupApps[g.id] || []} /><Tooltip title={g.name}><span className="key-group-name">{g.name}</span></Tooltip><GroupFactor value={g.price_factor}/><GroupAccessBadge visibility={g.visibility}/></span>;
 
   const [modelQuery,setModelQuery] = useState('');
   const [prefKey, setPrefKey] = useState(null);
@@ -467,7 +467,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
               const app = (groupApps[prefKey?.group_id] || []).find(a => a.id === r.icon_app) || {id:r.icon_app || 'gateway'};
               return <div className="route-model">
                 <ModelIcon app={app} model={{id:r.model_id,name:r.name}} icons={icons} size={19}/>
-                <b title={r.model_id}>{r.model_id}</b></div>;
+                <Tooltip title={r.model_id}><b>{r.model_id}</b></Tooltip></div>;
             }},
             {title:'调度偏好',width:154,render:(_,r)=><Select style={{width:'100%'}}
               aria-label={r.model_id+' 调度偏好'} value={draftPrefs[r.model_id] || 'default'}

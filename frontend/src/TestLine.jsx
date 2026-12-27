@@ -2,6 +2,7 @@ import React, { useEffect, useSyncExternalStore } from 'react';
 import { ModelIcon } from './Models';
 
 import LoadingIcon from './LoadingIcon';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
 let active = {};
 export function updateActivity(rows) {
@@ -83,11 +84,11 @@ export function TestLine({ account, app, catalog, icons, stream, latestRun }) {
   const text = (item.text || '').slice(0,400).replace(/\s+/g,' ').trim();
   return <div className="test-line" aria-label="最新测试结果" aria-busy={!item.done}>
     <Faces id={account.id}/>
-    {label && <span className="test-model" title={label}>
+    {label && <Tooltip title={label}><span className="test-model">
       <ModelIcon {...{app,model,icons}} size={15}/>
-    </span>}
+    </span></Tooltip>}
     <span className="test-prompt" aria-hidden="true">›</span>
-    <span className="test-output" title={item.done ? text : undefined}>{text || (item.done ? '—' : '')}</span>
+    <Tooltip title={item.done ? text : undefined}><span className="test-output">{text || (item.done ? '—' : '')}</span></Tooltip>
     {!item.done && <span className="test-cursor" aria-hidden="true"/>}
   </div>;
 }

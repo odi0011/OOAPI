@@ -1,6 +1,6 @@
 import {useState,useEffect} from 'react';
 import {Skeleton} from 'antd';
-import {HoverPreview} from './hoverIntent.jsx';
+import {HoverPreview, HoverTooltip as Tooltip} from './hoverIntent.jsx';
 import {CheckOutlined} from '@ant-design/icons';
 import {GroupFactor,GroupIcon, GroupAccessBadge} from './GroupIcon';
 import {ModelList, ModelTag} from './Models';
@@ -32,8 +32,8 @@ function RailCard({g,card,cardsReady,apps,icons,selected,onSelect}) {
     <button type="button" className="rail-head" disabled={g.preview} aria-pressed={selected} onClick={onSelect}>
       <GroupIcon apps={apps} size={30}/>
       <span className="rail-info">
-        <span className="rail-title"><b title={g.name}>{g.name}</b><GroupFactor value={g.price_factor}/><GroupAccessBadge visibility={g.visibility}/></span>
-        {g.description && <small title={g.description}>{g.description}</small>}
+        <span className="rail-title"><Tooltip title={g.name}><b>{g.name}</b></Tooltip><GroupFactor value={g.price_factor}/><GroupAccessBadge visibility={g.visibility}/></span>
+        {g.description && <Tooltip title={g.description}><small>{g.description}</small></Tooltip>}
       </span>
       {selected && <CheckOutlined className="rail-checked" aria-hidden="true"/>}
     </button>

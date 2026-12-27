@@ -85,11 +85,11 @@ function GroupDetail({ group }) {
   return (
     <span className="cal-group-detail">
 
-      <span className="cal-kv"><small>密钥</small><b title={keys}>{keys}</b></span>
-      <span className="cal-kv"><small>模型</small><b title={models}>{models}</b></span>
+      <span className="cal-kv"><small>密钥</small><Tooltip title={keys}><b>{keys}</b></Tooltip></span>
+      <span className="cal-kv"><small>模型</small><Tooltip title={models}><b>{models}</b></Tooltip></span>
       <span className="cal-kv-pair">
         <span><small>总词元</small><b>{formatTokens(group.tokens)}</b></span>
-        <span><small>消耗（OD币）</small><b title={`${fmtOD(group.cost)} OD币`}>{fmtOD(group.cost)}</b></span>
+        <span><small>消耗（OD币）</small><Tooltip title={`${fmtOD(group.cost)} OD币`}><b>{fmtOD(group.cost)}</b></Tooltip></span>
       </span>
     </span>
   );
@@ -259,20 +259,20 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   const mobile = width < 790;
   const user = r => <div className="log-identity log-user">
     <LoadingIcon src={r.avatar} fallback={r.username || '—'} size={28} />
-    <div className="log-pair"><b title={r.username}>{r.username || '—'}</b>
-      <small title={r.client_ip || r.ip}>{r.client_ip || r.ip || '—'}</small></div>
+    <div className="log-pair"><Tooltip title={r.username}><b>{r.username || '—'}</b></Tooltip>
+      <Tooltip title={r.client_ip || r.ip}><small>{r.client_ip || r.ip || '—'}</small></Tooltip></div>
   </div>;
   const time = r => <div className="log-pair"><b>{r.created_at?.slice(11,19) || '—'}</b><small>{r.created_at?.slice(0,10)}</small></div>;
   const model = r => {
     const sameOpenAIModel = (r.native_app || r.icon_app) === 'openai' && r.native_model === r.model;
     const app = {id:r.native_app || r.icon_app || 'gateway',icon:r.native_icon || '/static/icons/odai-logo.png'};
     return <div className="log-identity"><ModelIcon app={app} model={{id:r.model || '',name:r.model || ''}} icons={r.model_icons} size={21}/>
-      <div className="log-pair"><b title={r.model}>{r.model || '—'}</b>
-        {r.native_model ? !sameOpenAIModel && <NativeModel row={r} showRate={showSensitive}/> : <small title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}>{pathFor(r)}</small>}</div></div>;
+      <div className="log-pair"><Tooltip title={r.model}><b>{r.model || '—'}</b></Tooltip>
+        {r.native_model ? !sameOpenAIModel && <NativeModel row={r} showRate={showSensitive}/> : <Tooltip title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}><small>{pathFor(r)}</small></Tooltip>}</div></div>;
   };
   const group=r=><LogGroup row={r} showSensitive={showSensitive}/>
-  const key = r => <div className="log-pair"><b title={r.backfilled ? '旧记录，按迁移时可查信息补录' : r.key_name}>{r.key_name || '历史未留存'}</b>
-    <small title={r.key_prefix} className="log-prefix">{r.key_prefix || '—'}</small></div>;
+  const key = r => <div className="log-pair"><Tooltip title={r.backfilled ? '旧记录，按迁移时可查信息补录' : r.key_name}><b>{r.key_name || '历史未留存'}</b></Tooltip>
+    <Tooltip title={r.key_prefix}><small className="log-prefix">{r.key_prefix || '—'}</small></Tooltip></div>;
   const fee = r => {
     const imageWithoutCost = r.protocol === 'openai_images' && !(r.price_snapshot?.version === 2 && r.price_snapshot?.meter?.known);
     const failedZero = r.status_code >= 400 && !r.cost_od && !r.upstream_cost_od && !r.profit_od;
@@ -280,11 +280,11 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     const profitColor = r.profit_od < 0 ? '#cf3646' : r.profit_od > 0 ? '#00865f' : undefined;
     return (
       <div className="log-pair log-charge">
-        <b title={`${fmtOD(r.cost_od)} OD币`}>{fmtOD(r.cost_od)}</b>
+        <Tooltip title={`${fmtOD(r.cost_od)} OD币`}><b>{fmtOD(r.cost_od)}</b></Tooltip>
         {hasProfit && (
-          <small className="log-profit" title={`毛利：${fmtOD(r.profit_od)} OD币`}>
+          <Tooltip title={`毛利：${fmtOD(r.profit_od)} OD币`}><small className="log-profit">
             毛利：<span style={{ color: profitColor }}>{fmtOD(r.profit_od)}</span>
-          </small>
+          </small></Tooltip>
         )}
       </div>
     );
@@ -309,14 +309,14 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     col('耗时',r=><Timing row={r}/>,155),
     col('端点',r=><div className="log-pair log-endpoint-cell">
       <ClientTag row={r} icons={clientIcons} />
-      <small title={r.endpoint || '按协议推断'}>{pathFor(r)}</small>
+      <Tooltip title={r.endpoint || '按协议推断'}><small>{pathFor(r)}</small></Tooltip>
       <small>{protocols[r.protocol] || r.protocol}</small>
     </div>,186),
     col('类型',r=><RequestTags row={r}/>,122),
-    col('推理强度',r=><span title={[r.reasoning_effort,r.effective_effort].filter(Boolean).join(' → ')}>
+    col('推理强度',r=><Tooltip title={[r.reasoning_effort,r.effective_effort].filter(Boolean).join(' → ')}><span>
       {effort(r)}{r.effective_effort && <small style={{display:'block',color:'var(--ant-color-text-secondary, #667792)'}}>↳ {effortNames[r.effective_effort] || r.effective_effort}</small>}
-    </span>,96),
-    ...(!isAdminView ? [col('IP',r=><div className="log-pair"><small title={r.client_ip}>{r.client_ip || '—'}</small></div>,136)] : []),
+    </span></Tooltip>,96),
+    ...(!isAdminView ? [col('IP',r=><div className="log-pair"><Tooltip title={r.client_ip}><small>{r.client_ip || '—'}</small></Tooltip></div>,136)] : []),
     col('状态',status,108,'right')
   ];
   const usageWidth = usageColumns.reduce((sum,column)=>sum+column.width,0);

@@ -4,15 +4,16 @@ import React, { useState } from 'react';
 import { Button, Checkbox, Flex, Form, Input, InputNumber, Slider, Modal, Select } from 'antd';
 import { SearchOutlined, UnorderedListOutlined } from '@ant-design/icons';
 import { matches } from './accountFilterUtils';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
 export default function AccountFilters({ icons, rows, value, apply, groups }) {
   const [draft, setDraft] = useState(null);
   const open = !!draft;
   const active = Object.values(value).some(v => Array.isArray(v) ? v.length : v != null && v !== '' && v !== false);
-  const trigger = <button className="account-filter-button" aria-label="筛选账户" title="筛选账户"
+  const trigger = <Tooltip title="筛选账户"><button className="account-filter-button" aria-label="筛选账户"
     aria-haspopup="dialog" data-active={active} onClick={() => setDraft(value)}>
     <UnorderedListOutlined />
-  </button>;
+  </button></Tooltip>;
   if (!open) return trigger;
   const update = patch => setDraft(prev => ({ ...prev, ...patch }));
   const regions = [...new Set(rows.map(r => r.region).filter(Boolean))];
@@ -31,10 +32,10 @@ export default function AccountFilters({ icons, rows, value, apply, groups }) {
     value, keywords: [model.name, value].join(' ').toLowerCase(),
     label: <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, maxWidth: '100%', verticalAlign: 'middle' }}>
       <ModelIcon app={app} model={model} icons={icons} />
-      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }} title={value}>
+      <Tooltip title={value}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
         {model.name || value}
         {model.name && repeated.has(model.name) && model.name !== value && <small style={{ marginLeft: 6, color: '#64748b' }}>{value}</small>}
-      </span>
+      </span></Tooltip>
     </span>,
   }));
   const memberships = new Set(rows.flatMap(r => r.groups));

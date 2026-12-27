@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { App, Avatar, Button, Col, Form, Input, Row, Typography } from 'antd';
 import { LockOutlined, LogoutOutlined, SaveOutlined, UserOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import AvatarPicker from './AvatarPicker';
 
 const { Text } = Typography;
@@ -100,7 +101,7 @@ export function ProfilePage({
             <div className="profile-meta-row">
               <span className="profile-meta-item">{u.email || '未绑定邮箱'}</span>
               <span className="profile-meta-sep" aria-hidden="true">·</span>
-              <span className="profile-meta-item" title={u.created_at || undefined}>注册于 {createdDate}</span>
+              <Tooltip title={u.created_at || undefined}><span className="profile-meta-item">注册于 {createdDate}</span></Tooltip>
             </div>
           </div>
         </div>

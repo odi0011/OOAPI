@@ -2,6 +2,7 @@ import { LockOutlined } from '@ant-design/icons';
 import LoadingIcon from './LoadingIcon';
 import React from 'react';
 import {factorClass,fmtFactor} from './shared';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
 export function GroupFactor({value}) {
   if(value==null)return null;
@@ -11,9 +12,9 @@ export function GroupFactor({value}) {
 
 export function GroupAccessBadge({ visibility }) {
   if (visibility !== 'exclusive') return null;
-  return <span className="key-exclusive" title="仅授权用户及超级管理员可用">
+  return <Tooltip title="仅授权用户及超级管理员可用"><span className="key-exclusive">
     <LockOutlined aria-hidden="true" />专属
-  </span>;
+  </span></Tooltip>;
 }
 
 export function appGroup(id) {

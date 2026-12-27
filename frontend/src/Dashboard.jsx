@@ -152,7 +152,7 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
       <Flex component="span" vertical align="start" className="identity-text">
         <span className="account-heading">
           <Text className="account-name" strong ellipsis={{ tooltip: app.short }}>{app.short}</Text>
-          {accountCode && <span className="account-identifier" title={`系统账户 ID ${accountCode}`}>{accountCode}</span>}
+          {accountCode && <Tooltip title={`系统账户 ID ${accountCode}`}><span className="account-identifier">{accountCode}</span></Tooltip>}
         </span>
         <Flex component="span" align="center" gap={4} className="service-name">
           {region && <Tag bordered={false} color={({ 国际:'blue', 中转:'purple' })[app.region]}

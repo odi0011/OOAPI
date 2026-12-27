@@ -4,6 +4,7 @@ import {
 } from 'antd';
 import { CopyOutlined, DeleteOutlined, PlusOutlined, SendOutlined, UndoOutlined, UploadOutlined } from '@ant-design/icons';
 import { api } from './api';
+import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { GitHubMark, GiteeMark, GoogleMark } from './AuthView';
 
 const DEFAULT_AVATARS = Array.from({ length: 24 }, (_, idx) => `/static/avatars/lorelei-${String(idx + 1).padStart(2, '0')}.svg`);
@@ -151,7 +152,7 @@ function OAuthProviderBlock({ provider, title, icon, hasSecret, callbackUrl, hin
       </Flex>
       <Flex align="center" gap={8} className="oauth-cfg-callback">
         <Typography.Text type="secondary" style={{ flex: 'none', fontSize: 12 }}>回调地址</Typography.Text>
-        <code title={callbackUrl}>{callbackUrl}</code>
+        <Tooltip title={callbackUrl}><code>{callbackUrl}</code></Tooltip>
         <Button size="small" type="text" icon={<CopyOutlined aria-hidden />} onClick={copyCallback}>复制</Button>
       </Flex>
     </div>

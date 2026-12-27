@@ -103,7 +103,7 @@ function ModelSpecCard({ spec, mode, effort, thinkingDisabled, onSelectEffort, o
         <div className="model-spec-cell">
           <small>模型 ID</small>
           <button type="button" className="spec-copy-btn" onClick={() => onCopy(spec.model_id, '模型 ID')}>
-            <span title={spec.model_id}>{spec.model_id}</span>
+            <Tooltip title={spec.model_id}><span>{spec.model_id}</span></Tooltip>
             <CopyOutlined />
           </button>
         </div>
@@ -153,15 +153,15 @@ function ModelSpecCard({ spec, mode, effort, thinkingDisabled, onSelectEffort, o
                     const active = mode === 'chat' && !thinkingDisabled && effort === lv;
                     const isDef = r.default === lv;
                     return mode === 'chat' ? (
-                      <button
-                        key={lv}
-                        type="button"
-                        className={`spec-chip is-level${active ? ' is-active' : ''}`}
-                        title={`${r.partial?.includes(lv) ? "部分线路支持 · " : ""}点击选用 reasoning_effort="${lv}" 进行测试`}
-                        onClick={() => onSelectEffort(active ? '' : lv)}
-                      >
-                        {lv}{isDef && <em>默认</em>}
-                      </button>
+                      <Tooltip key={lv} title={`${r.partial?.includes(lv) ? "部分线路支持 · " : ""}点击选用 reasoning_effort="${lv}" 进行测试`}>
+                        <button
+                          type="button"
+                          className={`spec-chip is-level${active ? ' is-active' : ''}`}
+                          onClick={() => onSelectEffort(active ? '' : lv)}
+                        >
+                          {lv}{isDef && <em>默认</em>}
+                        </button>
+                      </Tooltip>
                     ) : (
                       <span key={lv} className="spec-chip is-level">
                         {lv}{isDef && <em>默认</em>}
@@ -174,22 +174,25 @@ function ModelSpecCard({ spec, mode, effort, thinkingDisabled, onSelectEffort, o
                   )}
                   {r.can_disable === true && (
                     mode === 'chat' ? (
-                      <button
-                        type="button"
-                        className={`spec-chip is-toggle${thinkingDisabled ? ' is-active' : ''}`}
-                        title='点击切换 thinking={"type":"disabled"} 关闭思考'
-                        onClick={onToggleDisable}
-                      >
-                        可关闭思考
-                      </button>
+                      <Tooltip title='点击切换 thinking={"type":"disabled"} 关闭思考'>
+                        <button
+                          type="button"
+                          className={`spec-chip is-toggle${thinkingDisabled ? ' is-active' : ''}`}
+                          onClick={onToggleDisable}
+                        >
+                          可关闭思考
+                        </button>
+                      </Tooltip>
                     ) : (
                       <span className="spec-chip is-toggle">可关闭思考</span>
                     )
                   )}
                   {r.can_disable === false && (
-                    <span className="spec-chip is-warn" title='客户端切勿传 thinking={"type":"disabled"} 或 none'>
-                      不可关闭思考
-                    </span>
+                    <Tooltip title='客户端切勿传 thinking={"type":"disabled"} 或 none'>
+                      <span className="spec-chip is-warn">
+                        不可关闭思考
+                      </span>
+                    </Tooltip>
                   )}
                 </>
               ) : (
@@ -525,9 +528,11 @@ export default function KeyTestModal({
             </Text>
           </Flex>
           {balanceOd != null && (
-            <span className="key-test-bal" title="测试所消耗 OD币 将实时从当前账户余额扣除">
-              余额 <b>{fmtOD(balanceOd)}</b> OD币
-            </span>
+            <Tooltip title="测试所消耗 OD币 将实时从当前账户余额扣除">
+              <span className="key-test-bal">
+                余额 <b>{fmtOD(balanceOd)}</b> OD币
+              </span>
+            </Tooltip>
           )}
         </Flex>
       }
