@@ -40,6 +40,8 @@ case ${1:-stage} in
       echo "Warning: venv python not found at $lock_python; skipping dependency lock check" >&2
     fi
     test -L "$base/active"
+    prev_target=$(readlink -f "$base/active" 2>/dev/null || readlink "$base/active")
+    prev_rev=$(basename "$prev_target")
     if [[ -e "$base/.draining" ]]; then echo "Previous worker draining" >&2; exit 1; fi
     [[ $(readlink "$base/active") != "$dest" ]] || exit 0
     wait_sec="${ODAI_PUBLISH_WAIT_SEC:-180}"
@@ -74,11 +76,16 @@ case ${1:-stage} in
           true
         }
         echo "active $rev"
+        echo "healthz check: curl -fsS http://127.0.0.1:${ODAI_HEALTH_PORT:-18081}/healthz"
+        echo "rollback: bash deploy/release.sh publish $prev_rev"
         exit 0
       fi
       sleep .1
     done
     echo "Switch unconfirmed. Check active and journalctl -u signin-panel." >&2
+    echo "healthz check: curl -fsS http://127.0.0.1:${ODAI_HEALTH_PORT:-18081}/healthz" >&2
+    echo "Not rolling back automatically; inspect active and healthz first." >&2
+    echo "rollback: bash deploy/release.sh publish $prev_rev" >&2
     exit 1 ;;
   *) exit 2 ;;
 esac

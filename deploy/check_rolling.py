@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory() as tmp:
         shutil.copy(script, folder / "deploy")
         (folder / "app/main.py").write_text("""
 from fastapi import FastAPI
-from fastapi.responses import StreamingResponse, Response
+from fastapi.responses import JSONResponse, StreamingResponse, Response
 import asyncio
 from pathlib import Path
 app = FastAPI()
@@ -45,7 +45,13 @@ v = Path.cwd().name
 
 @app.get("/")
 def home():
-    return Response(v, status_code=500 if v == "bad" else 200)
+    return Response(v)
+
+@app.get("/healthz")
+def healthz():
+    if v == "bad":
+        return JSONResponse({"status": "error"}, status_code=503)
+    return {"status": "ok"}
 
 @app.get("/stream")
 async def stream():

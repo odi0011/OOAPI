@@ -27,6 +27,20 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("SIGNIN_PANEL_DATA_DIR", BASE_DIR / "data"))
 DB_PATH = DATA_DIR / "panel.db"
 
+# Bump whenever init_db() adds a migration that health checks must require.
+# Stored in the SQLite header via PRAGMA user_version.
+SCHEMA_VERSION = 1
+HEALTH_REQUIRED_TABLES = (
+    "accounts",
+    "runs",
+    "settings",
+    "users",
+    "sessions",
+    "gateway_keys",
+    "hosting_accounts",
+)
+HEALTH_DB_TIMEOUT_SEC = 0.5
+
 DEFAULT_RISK: dict[str, Any] = {
     "enabled": True,
     "max_retries": 2,
@@ -1717,10 +1731,56 @@ def init_db() -> None:
         dot_bridge.ensure_schema(conn)
         history.migrate(conn)
         migrate_encrypt_secrets(conn)
+        current_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if current_version < SCHEMA_VERSION:
+            conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
     try:
         os.chmod(DB_PATH, 0o600)
     except OSError:
         pass
+
+
+def health_probe(timeout_sec: float = HEALTH_DB_TIMEOUT_SEC) -> dict[str, Any]:
+    """Read-only DB health probe: no writes, short timeout, always closes conn."""
+    result: dict[str, Any] = {
+        "ok": False,
+        "version": 0,
+        "missing_tables": list(HEALTH_REQUIRED_TABLES),
+        "detail": "db_unavailable",
+    }
+    conn: sqlite3.Connection | None = None
+    try:
+        timeout = max(0.05, float(timeout_sec))
+        uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+        conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute("SELECT 1").fetchone()
+        if row is None or row[0] != 1:
+            return result
+        version_row = conn.execute("PRAGMA user_version").fetchone()
+        version = int(version_row[0]) if version_row else 0
+        tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        result.update(
+            ok=True,
+            version=version,
+            missing_tables=[name for name in HEALTH_REQUIRED_TABLES if name not in tables],
+            detail=None,
+        )
+    except Exception:
+        return result
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return result
 
 
 def _json_loads(text: str | None, fallback: Any) -> Any:

@@ -114,6 +114,52 @@ async def check_console_origin(request: Request, call_next):
     return response
 
 
+def _release_version() -> str | None:
+    for name in ("ODAI_RELEASE_VERSION", "ODAI_VERSION"):
+        value = (os.getenv(name) or "").strip()
+        if value:
+            return value[:128]
+    return None
+
+
+@app.get("/healthz")
+def healthz() -> JSONResponse:
+    """Unauthenticated coarse health report; never includes paths or secrets."""
+    probe = db.health_probe()
+    db_ok = bool(probe.get("ok"))
+    schema_version = int(probe.get("version") or 0)
+    schema_ok = (
+        db_ok
+        and not probe.get("missing_tables")
+        and schema_version >= db.SCHEMA_VERSION
+    )
+    scheduler_state = scheduler.scheduler_status()
+    scheduler_age = scheduler_state.get("last_tick_age_sec")
+    scheduler_ok = scheduler.scheduler_healthy(status=scheduler_state)
+    encryption_ok = db.credential_encryption_enabled()
+    checks: dict[str, Any] = {
+        "db": {"ok": db_ok},
+        "schema": {"ok": bool(schema_ok), "version": schema_version},
+        "scheduler": {"ok": bool(scheduler_ok), "last_tick_age_sec": scheduler_age},
+        "encryption": {"ok": bool(encryption_ok)},
+    }
+    if not db_ok:
+        checks["db"]["detail"] = "db_unavailable"
+    critical_ok = db_ok and schema_ok and scheduler_ok
+    if critical_ok:
+        status = "ok" if encryption_ok else "degraded"
+        status_code = 200
+    else:
+        status = "error"
+        status_code = 503
+    payload: dict[str, Any] = {"status": status, "checks": checks}
+    version = _release_version()
+    if version:
+        payload["version"] = version
+    return JSONResponse(payload, status_code=status_code,
+                        headers={"Cache-Control": "no-store"})
+
+
 class AccountCreate(BaseModel):
     app: str
     name: str = Field(min_length=1, max_length=60)

@@ -1,6 +1,7 @@
 """Linux rolling gateway. One listening socket survives worker replacements."""
 import asyncio
 import http.client
+import json
 import os
 from pathlib import Path
 import signal
@@ -10,6 +11,33 @@ import sys
 import time
 
 DEFAULT_DRAIN_TIMEOUT_SEC = 120.0
+HEALTH_PATH = "/healthz"
+HEALTH_ACCEPT_STATUSES = frozenset({"ok", "degraded"})
+HEALTH_TIMEOUT_SEC = 8.0
+HEALTH_ATTEMPTS = 3
+HEALTH_RETRY_INTERVAL_SEC = 1.0
+CANDIDATE_TIMEOUT_SEC = 60.0
+
+
+def health_response_ok(status, body):
+    """Pure candidate health decision: HTTP 200 with JSON status ok/degraded."""
+    if status != 200:
+        return False
+    if isinstance(body, (bytes, bytearray)):
+        try:
+            body = bytes(body).decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    if isinstance(body, str):
+        try:
+            payload = json.loads(body)
+        except (TypeError, ValueError):
+            return False
+    elif isinstance(body, dict):
+        payload = body
+    else:
+        return False
+    return isinstance(payload, dict) and payload.get("status") in HEALTH_ACCEPT_STATUSES
 
 
 def drain_timeout_seconds(value=None):
@@ -60,14 +88,28 @@ def worker():
     control = socket.socket(fileno=int(sys.argv[3]))
 
     def probe(port):
-        client = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
-        try:
-            client.request("GET", "/")
-            response = client.getresponse()
-            if response.status != 200 or not response.read():
-                raise RuntimeError("index health check failed")
-        finally:
-            client.close()
+        last = "no response"
+        for attempt in range(HEALTH_ATTEMPTS):
+            client = None
+            try:
+                client = http.client.HTTPConnection(
+                    "127.0.0.1", port, timeout=HEALTH_TIMEOUT_SEC
+                )
+                client.request("GET", HEALTH_PATH)
+                response = client.getresponse()
+                body = response.read()
+                if health_response_ok(response.status, body):
+                    return
+                last = "status %s" % response.status
+            except (OSError, http.client.HTTPException) as exc:
+                last = type(exc).__name__
+            finally:
+                if client is not None:
+                    client.close()
+            if attempt + 1 < HEALTH_ATTEMPTS:
+                time.sleep(HEALTH_RETRY_INTERVAL_SEC)
+        # 3 attempts x (8s timeout + 1s pause) fits inside the 60s launch timeout.
+        raise RuntimeError("candidate failed health check (%s)" % last)
 
     class Candidate(uvicorn.Server):
         async def startup(self, sockets=None):
@@ -127,7 +169,7 @@ def supervise():
                 cwd=path, pass_fds=(listener.fileno(), writer.fileno()),
                 env=dict(os.environ, ODAI_ROLLING="1"))
             writer.close()
-            reader.settimeout(60)
+            reader.settimeout(CANDIDATE_TIMEOUT_SEC)
             try:
                 if reader.recv(1) == b"1" and child.poll() is None:
                     return child

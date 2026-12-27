@@ -16,6 +16,11 @@ from .hosting import ledger as hosting_ledger
 log = logging.getLogger("signin_panel.scheduler")
 
 DEGRADED_EVAL_INTERVAL = 600.0
+HEARTBEAT_STALE_SEC = 60.0
+HEARTBEAT_GRACE_SEC = 30.0
+process_started_at = time.time()
+last_tick_at: float | None = None
+last_tick_ok_at: float | None = None
 _stop_event = threading.Event()
 _thread: threading.Thread | None = None
 _last_cleanup = 0.0
@@ -193,7 +198,8 @@ def tick(now: datetime | None = None) -> None:
     matched a rule. Replaying the bounded recent window uses the existing
     atomic schedule_marks table, so a slot can still fire at most once.
     """
-    global _last_cleanup, _last_minute
+    global _last_cleanup, _last_minute, last_tick_at, last_tick_ok_at
+    last_tick_at = time.time()
     now = now or db.now_cn()
     _mature_pending(now)
     _evaluate_degraded_throttled(now)
@@ -217,6 +223,7 @@ def tick(now: datetime | None = None) -> None:
         except Exception as exc:
             log.warning("清理调度标记失败: %s", exc)
         _last_cleanup = time.time()
+    last_tick_ok_at = time.time()
 
 
 def _loop() -> None:
@@ -247,3 +254,34 @@ def stop_scheduler() -> None:
 
 def scheduler_alive() -> bool:
     return _thread is not None and _thread.is_alive()
+
+
+def scheduler_status(now: float | None = None) -> dict[str, Any]:
+    """Return in-process scheduler liveness and heartbeat ages in seconds."""
+    current = time.time() if now is None else float(now)
+    return {
+        "alive": scheduler_alive(),
+        "last_tick_age_sec": (
+            None if last_tick_at is None
+            else max(0.0, current - last_tick_at)
+        ),
+        "last_ok_age_sec": (
+            None if last_tick_ok_at is None
+            else max(0.0, current - last_tick_ok_at)
+        ),
+    }
+
+
+def scheduler_healthy(
+    now: float | None = None, status: dict[str, Any] | None = None
+) -> bool:
+    """Whether the scheduler thread is alive with a fresh heartbeat."""
+    current = time.time() if now is None else float(now)
+    if status is None:
+        status = scheduler_status(current)
+    if not status["alive"]:
+        return False
+    if current - process_started_at <= HEARTBEAT_GRACE_SEC:
+        return True
+    age = status["last_tick_age_sec"]
+    return age is not None and age <= HEARTBEAT_STALE_SEC
