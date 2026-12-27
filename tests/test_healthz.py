@@ -1,5 +1,6 @@
 """Health endpoint, schema version, scheduler heartbeat and rolling probe tests."""
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -8,7 +9,7 @@ import tempfile
 import time
 import types
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -369,6 +370,23 @@ class EncryptionDegradedTests(HealthzTestBase):
         self.assertFalse(body["checks"]["scheduler"]["ok"])
 
 
+@contextlib.contextmanager
+def temporary_timezone(name):
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = name
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
 class BackupFreshnessTests(HealthzTestBase):
     def write_marker(self, payload, path=None):
         target = path or (self.directory / ".last-backup.json")
@@ -377,7 +395,7 @@ class BackupFreshnessTests(HealthzTestBase):
         return target
 
     def test_fresh_marker_is_ok(self):
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         self.write_marker(
             {
                 "timestamp": now.strftime("%Y%m%d-%H%M%S"),
@@ -396,8 +414,61 @@ class BackupFreshnessTests(HealthzTestBase):
         self.assertNotIn(str(self.directory), response.text)
         self.assertNotIn(".last-backup.json", response.text)
 
+    def test_naive_utc_marker_is_fresh_in_non_utc_process_timezone(self):
+        with temporary_timezone("Asia/Shanghai"):
+            now = datetime.now(timezone.utc)
+            self.write_marker(
+                {
+                    "timestamp": now.strftime("%Y%m%d-%H%M%S"),
+                    "created_at": now.replace(tzinfo=None).isoformat(
+                        timespec="seconds"
+                    ),
+                    "files": ["panel.db"],
+                }
+            )
+            response = self.get_health()
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["status"], "ok")
+        backup = body["checks"]["backup"]
+        self.assertTrue(backup["ok"])
+        self.assertGreaterEqual(backup["age_sec"], 0.0)
+        self.assertLess(backup["age_sec"], 60.0)
+
+    def test_plus_eight_offset_marker_age_is_correct_in_non_utc_process_timezone(self):
+        with temporary_timezone("Asia/Shanghai"):
+            now = datetime.now(timezone.utc)
+            shanghai_tz = timezone(timedelta(hours=8))
+            fresh = now.astimezone(shanghai_tz)
+            self.write_marker(
+                {
+                    "timestamp": fresh.strftime("%Y%m%d-%H%M%S"),
+                    "created_at": fresh.isoformat(timespec="seconds"),
+                    "files": ["panel.db"],
+                }
+            )
+            fresh_backup = self.get_health().json()["checks"]["backup"]
+            old = (now - timedelta(hours=37)).astimezone(shanghai_tz)
+            self.write_marker(
+                {
+                    "timestamp": old.strftime("%Y%m%d-%H%M%S"),
+                    "created_at": old.isoformat(timespec="seconds"),
+                    "files": ["panel.db"],
+                }
+            )
+            old_response = self.get_health()
+        self.assertTrue(fresh_backup["ok"])
+        self.assertGreaterEqual(fresh_backup["age_sec"], 0.0)
+        self.assertLess(fresh_backup["age_sec"], 60.0)
+        self.assertEqual(old_response.status_code, 200)
+        old_body = old_response.json()
+        self.assertEqual(old_body["status"], "degraded")
+        old_backup = old_body["checks"]["backup"]
+        self.assertFalse(old_backup["ok"])
+        self.assertGreaterEqual(old_backup["age_sec"], 36 * 3600)
+
     def test_expired_marker_degrades_but_returns_200(self):
-        old = datetime.now() - timedelta(hours=37)
+        old = datetime.now(timezone.utc) - timedelta(hours=37)
         self.write_marker(
             {
                 "timestamp": old.strftime("%Y%m%d-%H%M%S"),

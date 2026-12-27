@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -203,6 +204,28 @@ class BackupDbTests(unittest.TestCase):
         self.assertNotIn(str(self.dest), text)
         self.assertNotIn(str(self.data), text)
         self.assertEqual(marker_path.stat().st_mode & 0o777, 0o644)
+
+    def test_created_at_is_timezone_aware_and_matches_between_manifest_and_marker(self):
+        create_db(self.data / "panel.db", "tz-aware")
+        before = time.time()
+
+        result = self.run_backup()
+
+        after = time.time()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup_dir = self.backup_dirs()[0]
+        manifest = json.loads(
+            (backup_dir / "manifest.json").read_text(encoding="utf-8")
+        )
+        marker = json.loads(
+            (self.data / ".last-backup.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["created_at"], marker["created_at"])
+        created_at = datetime.datetime.fromisoformat(manifest["created_at"])
+        self.assertIsNotNone(created_at.tzinfo)
+        self.assertIsNotNone(created_at.utcoffset())
+        self.assertGreaterEqual(created_at.timestamp(), before - 1)
+        self.assertLessEqual(created_at.timestamp(), after + 1)
 
     def test_marker_path_env_override(self):
         create_db(self.data / "panel.db", "override")

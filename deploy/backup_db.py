@@ -273,7 +273,7 @@ def main(argv=None):
                 {"name": name, "size": size, "sha256": digest}
             )
             total_size += size
-        created_at = now.isoformat(timespec="seconds")
+        created_at = now.astimezone().isoformat()
         _write_manifest(
             backup_dir,
             stamp,

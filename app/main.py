@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -183,11 +183,14 @@ def _parse_marker_timestamp(data: dict[str, Any]) -> float | None:
             return epoch
         try:
             parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.timestamp()
         except ValueError:
             pass
         try:
             parsed = datetime.strptime(text, "%Y%m%d-%H%M%S")
+            parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.timestamp()
         except ValueError:
             pass
