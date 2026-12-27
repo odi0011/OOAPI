@@ -97,11 +97,36 @@ app = FastAPI(title="ODAI", docs_url=None, redoc_url=None, openapi_url=None, lif
 app.include_router(notices.router)
 
 
+_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; "
+    "font-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self' blob:; "
+    "frame-ancestors 'self'; base-uri 'self'; form-action 'self' https:"
+)
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "X-Frame-Options": "SAMEORIGIN",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy": _CSP,
+}
+_HSTS = "max-age=31536000; includeSubDomains"
+
+
+def _apply_security_headers(request: Request, response: Response) -> None:
+    for name, value in _SECURITY_HEADERS.items():
+        if name not in response.headers:
+            response.headers[name] = value
+    if auth.request_is_secure(request) and "strict-transport-security" not in response.headers:
+        response.headers["Strict-Transport-Security"] = _HSTS
+
+
 @app.middleware("http")
 async def check_console_origin(request: Request, call_next):
     if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path.startswith("/api/") and _cross_origin(request):
-        return JSONResponse({"detail": "请从当前控制台发起操作"}, status_code=403)
-    response = await call_next(request)
+        response = JSONResponse({"detail": "请从当前控制台发起操作"}, status_code=403)
+    else:
+        response = await call_next(request)
     # Provider credentials are independent of the panel cookie. Keep the original
     # status in run history and preserve API key / MCP authentication contracts.
     if (response.status_code == 401 and response.headers.get("X-ODAI-Session") != "invalid"
@@ -111,6 +136,7 @@ async def check_console_origin(request: Request, call_next):
         response.headers["Cache-Control"] = "no-store"
         if "www-authenticate" in response.headers:
             del response.headers["www-authenticate"]
+    _apply_security_headers(request, response)
     return response
 
 
@@ -425,7 +451,7 @@ def api_auth_register(body: RegisterBody, request: Request, response: Response) 
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     token = auth.create_session(user["id"])
-    auth.set_session_cookie(response, token, secure=request.url.scheme == 'https')
+    auth.set_session_cookie(response, token, secure=auth.request_is_secure(request))
     platform_db.log_audit(
         user_id=user["id"], username=user["username"], category="auth", action="register",
         target_type="user", target_id=user["id"], summary=f"新用户 {user['username']} 注册成功",
@@ -457,7 +483,7 @@ def api_auth_profile(
     changed = [k for k in ("avatar", "username", "email") if getattr(body, k) is not None]
     if body.new_password:
         changed.append("password")
-        auth.set_session_cookie(response, auth.create_session(updated["id"]), secure=request.url.scheme == 'https')
+        auth.set_session_cookie(response, auth.create_session(updated["id"]), secure=auth.request_is_secure(request))
     platform_db.log_audit(
         user_id=updated["id"], username=updated["username"], category="mutate", action="profile_update",
         target_type="user", target_id=updated["id"], summary=f"更新个人资料（{', '.join(changed) or '无变更'}）",
@@ -474,7 +500,7 @@ def api_auth_login(body: AuthCredentials, request: Request, response: Response) 
     except ValueError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from None
     token = auth.create_session(user["id"])
-    auth.set_session_cookie(response, token, secure=request.url.scheme == 'https')
+    auth.set_session_cookie(response, token, secure=auth.request_is_secure(request))
     platform_db.log_audit(
         user_id=user["id"], username=user["username"], category="auth", action="login",
         target_type="user", target_id=user["id"], summary=f"用户 {user['username']} 登录系统",

@@ -67,9 +67,7 @@ def _pkce_challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-def _request_secure(request: Request) -> bool:
-    xf = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    return xf == "https" or request.url.scheme == "https"
+_request_secure = auth.request_is_secure
 
 
 def _public_origin(request: Request, settings: dict[str, Any]) -> str:

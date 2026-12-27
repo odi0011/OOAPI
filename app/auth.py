@@ -631,6 +631,11 @@ def extract_token(request: Request) -> str | None:
     return None
 
 
+def request_is_secure(request: Request) -> bool:
+    xf = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return xf == "https" or request.url.scheme == "https"
+
+
 def set_session_cookie(response: Response, token: str, *, secure: bool = False) -> None:
     response.set_cookie(
         key=COOKIE_NAME,
