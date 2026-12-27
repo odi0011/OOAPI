@@ -75,6 +75,10 @@ case ${1:-stage} in
           echo "Warning: release cleanup failed; publish succeeded" >&2
           true
         }
+        python3 deploy/cleanup_backups.py --base /root/odai-backups --keep "${ODAI_BACKUP_KEEP:-10}" || {
+          echo "Warning: backup cleanup failed; publish succeeded" >&2
+          true
+        }
         echo "active $rev"
         echo "healthz check: curl -fsS http://127.0.0.1:${ODAI_HEALTH_PORT:-18081}/healthz"
         echo "rollback: bash deploy/release.sh publish $prev_rev"
