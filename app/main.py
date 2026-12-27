@@ -528,6 +528,10 @@ def _apps_meta(request: Request | None = None, user: dict[str, Any] | None = Non
     return apps
 
 
+def _visible_account_ids(user: dict[str, Any] | None) -> set[int] | None:
+    return db._visible_account_ids(user)
+
+
 def _history_view(data, user):
     if user["role"] == "superadmin":
         return data
@@ -1913,7 +1917,20 @@ def api_runs(
     limit: int = Query(default=50, ge=1, le=200),
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
 ) -> dict[str, Any]:
-    return _history_view({"runs": db.list_runs(account_id, limit)}, _user)
+    visible = _visible_account_ids(_user)
+    if visible is not None:
+        if account_id is not None:
+            if account_id not in visible:
+                return _history_view({"runs": []}, _user)
+            runs = db.list_runs(account_id, limit)
+        else:
+            runs = db.list_runs(None, limit, account_ids=visible)
+    else:
+        runs = db.list_runs(account_id, limit)
+    data = {"runs": runs}
+    if _user["role"] != "superadmin":
+        _redact_chat_content(data)
+    return _history_view(data, _user)
 
 
 @app.get("/api/settings")
@@ -1948,12 +1965,15 @@ def api_test_smtp(
     return {"ok": True}
 
 
-def _status_daily(days: int = 60) -> dict[str, Any]:
+def _status_daily(days: int = 60, account_ids: set[int] | None = None) -> dict[str, Any]:
     runs = db.status_runs(days)
     with db.db() as conn:
         pending = {r[0] for r in conn.execute("SELECT id FROM accounts WHERE pending_by IS NOT NULL")}
     runs = [run for run in runs if run.get("account_id") not in pending]
     accounts = db.list_accounts()
+    if account_ids is not None:
+        runs = [run for run in runs if int(run.get("account_id") or 0) in account_ids]
+        accounts = [a for a in accounts if int(a["id"]) in account_ids]
     meta_by_id = {int(a["id"]): a for a in accounts}
     grouped: dict[int, dict[str, dict[str, Any]]] = {}
     for run in runs:
@@ -2112,7 +2132,9 @@ def _status_entry(run: dict[str, Any]) -> dict[str, Any]:
 
 @app.get("/api/test-feed")
 async def api_test_feed(_user: dict = Depends(auth.require_permission("accounts:read"))):
-    visible = None if _user["role"] == "superadmin" else set(await asyncio.to_thread(db.all_account_ids))
+    visible = await asyncio.to_thread(_visible_account_ids, _user)
+    if visible is not None:
+        visible = set(visible)
     return StreamingResponse(test_feed.events(visible), media_type="text/event-stream",
                              headers={"Cache-Control":"no-store", "X-Accel-Buffering":"no"})
 
@@ -2122,17 +2144,26 @@ def api_status(
     days: int | None = Query(default=None, ge=1, le=120),
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
 ) -> dict[str, Any]:
+    visible = _visible_account_ids(_user)
     if days is not None:
-        data = _status_daily(days)
+        data = _status_daily(days, visible)
         for row in data["accounts"]:
             _mask_account(row, _user)
+        if _user["role"] != "superadmin":
+            _redact_chat_content(data)
         return data
-    recent = db.recent_runs(db.all_account_ids())
+    account_ids = db.all_account_ids()
+    if visible is not None:
+        account_ids = [aid for aid in account_ids if aid in visible]
+    recent = db.recent_runs(account_ids)
     with db.db() as conn:
         paused = {aid: db.dispatch_paused(conn, aid) for aid in recent}
-    return {"scope": "chat", "limit": 60, "accounts": [
+    data = {"scope": "chat", "limit": 60, "accounts": [
         {"id": aid, "dispatch_paused": paused[aid], "runs": [_status_entry(run) for run in runs]} for aid, runs in recent.items()
     ]}
+    if _user["role"] != "superadmin":
+        _redact_chat_content(data)
+    return data
 
 
 @app.get("/favicon.ico")

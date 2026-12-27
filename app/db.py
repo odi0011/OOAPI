@@ -1735,8 +1735,77 @@ def insert_run(
     return result_row
 
 
-def list_runs(account_id: int | None = None, limit: int = 30) -> list[dict[str, Any]]:
+def _visible_account_ids(user: dict[str, Any] | None) -> set[int] | None:
+    """Accounts a non-superadmin may access; ``None`` means all for superadmins."""
+    if not user:
+        return set()
+    if user.get("role") == "superadmin":
+        return None
+    uid = user.get("id")
+    if uid is None:
+        return set()
+    visible: set[int] = set()
+    with db() as conn:
+        try:
+            tables = {
+                str(row[0]) for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('hosting', 'hosting_accounts')"
+                )
+            }
+        except sqlite3.Error:
+            tables = set()
+        for table in ("hosting", "hosting_accounts"):
+            if table not in tables:
+                continue
+            try:
+                rows = conn.execute(
+                    f"SELECT aid FROM {table} WHERE owner = ?", (uid,)
+                ).fetchall()
+            except sqlite3.Error:
+                continue
+            for row in rows:
+                if row[0] is not None:
+                    try:
+                        visible.add(int(row[0]))
+                    except (TypeError, ValueError):
+                        continue
+        try:
+            rows = conn.execute(
+                "SELECT id FROM accounts WHERE pending_by = ?", (uid,)
+            ).fetchall()
+        except sqlite3.Error:
+            rows = []
+        for row in rows:
+            if row[0] is not None:
+                try:
+                    visible.add(int(row[0]))
+                except (TypeError, ValueError):
+                    continue
+    return visible
+
+
+def list_runs(
+    account_id: int | None = None,
+    limit: int = 30,
+    *,
+    account_ids: set[int] | list[int] | tuple[int, ...] | None = None,
+) -> list[dict[str, Any]]:
     limit = max(1, min(int(limit), 200))
+    if account_ids is not None:
+        allowed = {int(aid) for aid in account_ids}
+        if account_id is not None:
+            allowed &= {int(account_id)}
+        if not allowed:
+            return []
+        placeholders = ",".join("?" for _ in allowed)
+        with db() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM runs WHERE account_id IN ({placeholders}) "
+                "ORDER BY id DESC LIMIT ?",
+                (*sorted(allowed), limit),
+            ).fetchall()
+            return [row_to_run(row) for row in rows]
     with db() as conn:
         if account_id is not None:
             rows = conn.execute(
