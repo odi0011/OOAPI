@@ -58,6 +58,97 @@
 
 隔离测试用 .venv/bin/python deploy/check_rolling.py，使用临时目录和本机随机端口。
 
+## 前端依赖安全审计与漏洞治理（2026-12-27）
+
+审计与升级复验基线为 `frontend/package-lock.json`。升级前为 230 个物理包（224 条 `resolved` 指向 `https://registry.npmjs.org/` 且带 `sha512` integrity；其余 6 条是 `@tailwindcss/oxide-wasm32-wasi` 的 `inBundle` 可选包，无 `resolved`/`integrity` 字段，也不存在 git/http 直链）。升级后为 236 个物理包：230 条 `resolved` 全部指向官方 registry 且带 `sha512` integrity，仍为同 6 条 `inBundle` 可选包、无 git/http 直链。`npm ci` 后 `frontend/node_modules/.package-lock.json` 的 168 个已安装条目与 lock 版本一致（其余为其它平台的可选包，在 linux-x64 不安装，属正常）。
+
+### 数据源与覆盖范围
+
+- `cd frontend && npm audit --json`（官方 `https://registry.npmjs.org/`）：失败。升级后复跑 POST `/-/npm/v1/security/audits/quick` 返回 `403 Forbidden - policy_denied`（`x-hatch-policy: zz_managed_internal_spaces_package_registries`；上一轮记录为 407/403），未取得漏洞报告。
+- `npm audit --registry=https://registry.npmmirror.com --json`：失败。镜像 audit 端点在本环境经代理同样不可用（上一轮返回 407），未取得报告。
+- 直接调用 OSV `query`/`querybatch` 需要 POST；本环境 POST 被拦截/超时，GET 访问 `/v1/query` 返回 `405`，因此未能直接完成 OSV 批量查询；OSV 单条详情 `GET /v1/vulns/{id}` 可用。
+- `npm audit --offline --json` 虽退出 0 且输出 0 漏洞，但 npm 日志显示 `silly audit report null`（未命中任何本地缓存审计数据），属于空报告；**不能**据此宣称 0 漏洞或已覆盖。
+- 实际成功数据源：deps.dev v3 API `GET https://api.deps.dev/v3/systems/npm/packages/{package}/versions/{version}` 对升级后 lock 内全部 236 个唯一 `name@version` 逐包查询 `advisoryKeys`（236/236 成功、0 错误、0 命中；其中生产依赖 85 个 0 命中、开发依赖 151 个 0 命中）；若有命中项再用 OSV `GET /v1/vulns/{id}` 获取详情。deps.dev 的 `advisoryKeys` 对应 OSV/GHSA 数据；该覆盖范围为 lockfile 全量包，但不等于 npm audit 官方端点，不宣称官方 audit 端点通过。
+
+### 漏洞清单与升级结果
+
+升级前共命中 2 个包、10 条 advisory，全部为 devDependency（生产依赖 0 命中）：`vite@5.4.21` 9 条（含 Critical `GHSA-p4f5-76q4-ffq7` 与 High `GHSA-587h-7wmj-h5pm`，修复版本均在 `>=6.4.6` 的 6.x/7.x/8.x）；`esbuild@0.21.5` 1 条 Moderate `GHSA-67mh-4wv8-2f99`（修复版本 0.25.0，超出 Vite 5 的 `^0.21.3` 依赖范围）。两者均为 devDependency，不进入生产静态构建产物。
+
+本轮实际升级（只改前端依赖、构建产物和本文档）：
+
+| 包 | 升级前 | 升级后 | 说明 |
+| --- | --- | --- | --- |
+| vite | 5.4.21 | 6.4.6 | 6.x 最新修复版（`package.json` 声明 `^6.4.6`，未跳 7/8） |
+| esbuild | 0.21.5 | 0.25.12 | 随 Vite 6 的 `esbuild ^0.25.0` 正常解析，全部 `@esbuild/*` 平台可选包同步到 0.25.12，无需 override |
+| @vitejs/plugin-react | 4.7.0 | 4.7.0 | peer 已支持 `vite ^4.2\|\|^5\|\|^6\|\|^7`，无需升级；npm 最新版要求 Vite 8 |
+| @tailwindcss/vite | 4.3.5 | 4.3.5 | peer 已支持 `vite ^5.2.0\|\|^6\|\|^7\|\|^8`，无需升级 |
+
+Vite 6.4.6 同时新增/解析传递依赖 `fdir 6.5.0`、`picomatch 4.0.7`、`tinyglobby 0.2.17`；`rollup 4.71.1`（满足 `^4.34.9`）、`postcss 8.5.35` 等其余锁定版本不变。升级后 deps.dev 全量复查 236 个包 0 命中，vite/esbuild 命中已清零，生产依赖仍为 0 命中；前端暂缓项：无。后端 `websockets 17.4` major 暂缓项见上文，未在本轮处理。
+
+### 验证与复跑
+
+本轮实际验证：
+
+- `cd frontend && npm ci` 真实安装成功（非 dry-run，从官方 registry 拉取并校验 integrity）；安装后版本为 `vite 6.4.6`、`esbuild 0.25.12`、`@esbuild/linux-x64 0.25.12`、`@vitejs/plugin-react 4.7.0`、`@tailwindcss/vite 4.3.5`，`node_modules/.package-lock.json` 已安装条目与 lock 版本一致（0 处不一致）。
+- `npm run build` 成功，更新 `static/app` 与 `static/app/build-manifest.json`（fingerprint `99998df5434e730349776427b709f809c555057ad057311acdc61b52adde530b`）。
+- `python3 deploy/check_bundle_budget.py` 通过：首屏 JS `431464/472425` B（升级前 `429634` B，+1830 B，仍在预算内），最大单 chunk `static/app/assets/index-87g2UCAb.js` `288045/315784` B（升级前 `287233` B，+812 B，仍在预算内）。
+- `node --test frontend/src/openaiAccount.test.mjs frontend/test/*.test.mjs frontend/tests/*.test.mjs tests/*.test.mjs`：70 passed / 0 failed。
+- `.venv/bin/python deploy/check_release.py --root . --skip-tests`：PASS（前端指纹、index 资源引用、bundle 预算、`import app.main`；系统 `python3` 缺少 httpx，应使用项目 `.venv/bin/python`）。相关门禁测试 `.venv/bin/python -m pytest tests/test_bundle_budget.py tests/test_release_gate.py tests/test_dependency_lock.py -q`：43 passed、4 subtests passed。
+- 本轮未改后端代码，未跑后端全量 pytest，未提交、未部署。
+
+有网络访问 `registry.npmjs.org` 时优先复跑官方审计（失败时不得用 `--offline` 空报告替代）：
+
+```sh
+cd frontend
+npm audit --json
+```
+
+当前环境官方/镜像 audit 端点和 OSV POST 不可用，可用 deps.dev 逐包查询作为可重复的替代核查（本轮实测 236/236 成功、0 错误、0 命中）：
+
+```sh
+cd frontend
+python3 - <<'PY'
+import json
+import urllib.parse
+import urllib.request
+
+lock = json.load(open("package-lock.json"))["packages"]
+seen = {}
+for path, meta in lock.items():
+    if not path or not meta.get("version") or meta.get("link"):
+        continue
+    name = path.rsplit("node_modules/", 1)[-1]
+    seen[(name, meta["version"])] = bool(meta.get("dev"))
+
+hits = {}
+for (name, version), dev in sorted(seen.items()):
+    url = "https://api.deps.dev/v3/systems/npm/packages/%s/versions/%s" % (
+        urllib.parse.quote(name, safe="@"),
+        urllib.parse.quote(version, safe=""),
+    )
+    with urllib.request.urlopen(url, timeout=30) as resp:
+        keys = [item["id"] for item in json.load(resp).get("advisoryKeys", [])]
+    if keys:
+        hits["%s@%s" % (name, version)] = {"dev": dev, "advisoryKeys": keys}
+print(json.dumps({"queried": len(seen), "hits": hits}, indent=2))
+PY
+curl -fsS https://api.osv.dev/v1/vulns/<GHSA-ID>
+```
+
+前端构建、预算和测试复跑命令：
+
+```sh
+cd frontend
+npm ci
+npm run build
+cd ..
+python3 deploy/check_bundle_budget.py
+python3 deploy/perf_report.py
+node --test frontend/src/openaiAccount.test.mjs frontend/test/*.test.mjs frontend/tests/*.test.mjs tests/*.test.mjs
+.venv/bin/python deploy/check_release.py --root . --skip-tests
+.venv/bin/python -m pytest tests/test_bundle_budget.py tests/test_release_gate.py tests/test_dependency_lock.py -q
+```
+
 ## 发布门禁
 
 `release.sh publish` 在保留依赖锁校验后、创建 candidate 并 reload 之前，会运行目标 release 内的 `deploy/check_release.py --root "$dest"`。门禁失败以退出码 1 中止发布，不会 reload 服务，也不会修改 active。`stage` 与 `init` 不运行门禁。门禁依次执行：
