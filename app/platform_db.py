@@ -71,11 +71,13 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
             expires_at  TEXT,
             enabled     INTEGER NOT NULL DEFAULT 1,
             note        TEXT    NOT NULL DEFAULT '',
+            batch_label TEXT    NOT NULL DEFAULT '',
             created_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
             created_at  TEXT    NOT NULL,
             updated_at  TEXT    NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_redeem_codes_enabled ON redeem_codes(enabled, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_redeem_codes_batch ON redeem_codes(batch_label, id DESC);
 
         CREATE TABLE IF NOT EXISTS redeem_logs (
             id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -124,9 +126,17 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
     redeem_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(redeem_codes)")}
     if "code_hash" not in redeem_cols:
         conn.execute("ALTER TABLE redeem_codes ADD COLUMN code_hash TEXT")
+    if "batch_label" not in redeem_cols:
+        conn.execute(
+            "ALTER TABLE redeem_codes ADD COLUMN batch_label TEXT NOT NULL DEFAULT ''"
+        )
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_redeem_codes_code_hash "
         "ON redeem_codes(code_hash)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_redeem_codes_batch "
+        "ON redeem_codes(batch_label, id DESC)"
     )
 
 
@@ -393,6 +403,7 @@ def create_redeem_codes(
     prefix = str(payload.get("prefix") or "OD").strip()
     expires_at = str(payload.get("expires_at") or "").strip()[:32] or None
     note = str(payload.get("note") or "").strip()[:200]
+    batch_label = str(payload.get("batch_label") or "").strip()[:80]
     now = db.now_str()
 
     created: list[dict[str, Any]] = []
@@ -411,12 +422,12 @@ def create_redeem_codes(
                     """
                     INSERT INTO redeem_codes(
                         code, code_hash, name, amount_od, max_uses, used_count, expires_at,
-                        enabled, note, created_by, created_at, updated_at
-                    ) VALUES(?,?,?,?,?,0,?,1,?,?,?,?)
+                        enabled, note, batch_label, created_by, created_at, updated_at
+                    ) VALUES(?,?,?,?,?,0,?,1,?,?,?,?,?)
                     """,
                     (db.encrypt_text(code), code_hash,
                      name or f"{_r6(amount):g} OD币兑换码", _r6(amount), max_uses, expires_at,
-                     note, created_by, now, now),
+                     note, batch_label, created_by, now, now),
                 )
             except sqlite3.IntegrityError:
                 raise ValueError(f"兑换码 {_mask_redeem_code(code)} 已存在") from None
@@ -430,14 +441,33 @@ def create_redeem_codes(
         action="redeem_code_create",
         target_type="redeem_code",
         target_id=created[0]["id"] if len(created) == 1 else f"batch:{len(created)}",
-        summary=f"生成 {len(created)} 个兑换码（面额 {_r6(amount):g} OD币，单码可用 {max_uses} 次）",
-        details={"count": len(created), "amount_od": _r6(amount), "max_uses": max_uses},
+        summary=f"生成 {len(created)} 个兑换码（面额 {_r6(amount):g} OD币，单码可用 {max_uses} 次）"
+        + (f" · 批次 {batch_label}" if batch_label else ""),
+        details={"count": len(created), "amount_od": _r6(amount), "max_uses": max_uses,
+                 "batch_label": batch_label},
         ip=ip,
     )
     return created
 
 
-def _serialize_redeem_code(r: sqlite3.Row) -> dict[str, Any]:
+def _is_redeem_expired(row: sqlite3.Row, now: str) -> bool:
+    expires_at = row["expires_at"]
+    return bool(expires_at and now > str(expires_at))
+
+
+def _redeem_code_status(row: sqlite3.Row, now: str) -> str:
+    if int(row["used_count"] or 0) > 0:
+        return "used"
+    if _is_redeem_expired(row, now):
+        return "expired"
+    if not row["enabled"]:
+        return "disabled"
+    return "unused"
+
+
+def _serialize_redeem_code(r: sqlite3.Row, now: str | None = None) -> dict[str, Any]:
+    keys = r.keys()
+    current_time = now or db.now_str()
     return {
         "id": int(r["id"]),
         "code": _decrypt_redeem_code(r["code"]),
@@ -447,6 +477,9 @@ def _serialize_redeem_code(r: sqlite3.Row) -> dict[str, Any]:
         "used_count": int(r["used_count"]),
         "expires_at": r["expires_at"],
         "enabled": bool(r["enabled"]),
+        "batch_label": (r["batch_label"] if "batch_label" in keys else "") or "",
+        "status": _redeem_code_status(r, current_time),
+        "expired": _is_redeem_expired(r, current_time),
         "note": r["note"],
         "created_by": r["created_by"],
         "created_at": r["created_at"],
@@ -454,14 +487,178 @@ def _serialize_redeem_code(r: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def list_redeem_codes(limit: int = 200) -> list[dict[str, Any]]:
+def list_redeem_codes(
+    limit: int = 200,
+    *,
+    batch_label: str | None = None,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    now = db.now_str()
+    clauses: list[str] = []
+    params: list[Any] = []
+    if batch_label is not None and str(batch_label).strip() != "":
+        clauses.append("batch_label = ?")
+        params.append(str(batch_label).strip()[:80])
+    state = str(status or "").strip().lower()
+    if state and state != "all":
+        if state == "used":
+            clauses.append("used_count > 0")
+        elif state == "unused":
+            clauses.append(
+                "used_count = 0 AND enabled = 1 "
+                "AND (expires_at IS NULL OR expires_at = '' OR expires_at >= ?)"
+            )
+            params.append(now)
+        elif state == "expired":
+            clauses.append("expires_at IS NOT NULL AND expires_at != '' AND expires_at < ?")
+            params.append(now)
+        elif state == "disabled":
+            clauses.append("enabled = 0")
+        elif state == "enabled":
+            clauses.append("enabled = 1")
+        elif state == "exhausted":
+            clauses.append("used_count >= max_uses")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with db.db() as conn:
         init_platform_tables(conn)
         rows = conn.execute(
-            "SELECT * FROM redeem_codes ORDER BY id DESC LIMIT ?",
-            (max(1, min(500, limit)),),
+            f"SELECT * FROM redeem_codes {where} ORDER BY id DESC LIMIT ?",
+            (*params, max(1, min(500, limit))),
         ).fetchall()
-        return [_serialize_redeem_code(r) for r in rows]
+        return [_serialize_redeem_code(r, now) for r in rows]
+
+
+def redeem_code_batches() -> list[dict[str, Any]]:
+    """Aggregate redeem codes by batch label for the admin console."""
+    now = db.now_str()
+    with db.db() as conn:
+        init_platform_tables(conn)
+        rows = conn.execute(
+            "SELECT batch_label, amount_od, used_count, max_uses, expires_at, enabled "
+            "FROM redeem_codes ORDER BY id ASC"
+        ).fetchall()
+    groups: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        label = str(row["batch_label"] or "")
+        item = groups.setdefault(
+            label,
+            {
+                "batch_label": label,
+                "label": label,
+                "total": 0,
+                "used": 0,
+                "unused": 0,
+                "expired": 0,
+                "disabled": 0,
+                "exhausted": 0,
+                "amount_total": Decimal("0"),
+                "total_amount_od": Decimal("0"),
+                "amount_od_total": Decimal("0"),
+            },
+        )
+        used = int(row["used_count"] or 0)
+        amount = _d(row["amount_od"])
+        item["total"] += 1
+        if used > 0:
+            item["used"] += 1
+        else:
+            item["unused"] += 1
+        if _is_redeem_expired(row, now):
+            item["expired"] += 1
+        if not row["enabled"]:
+            item["disabled"] += 1
+        if used >= int(row["max_uses"] or 1):
+            item["exhausted"] += 1
+        item["amount_total"] += amount
+        item["total_amount_od"] += amount
+        item["amount_od_total"] += amount
+    out: list[dict[str, Any]] = []
+    for label in sorted(groups):
+        item = dict(groups[label])
+        total_amount = _r6(item["amount_total"])
+        item["amount_total"] = total_amount
+        item["total_amount_od"] = total_amount
+        item["amount_od_total"] = total_amount
+        out.append(item)
+    return out
+
+
+def redeem_code_state(code_id: int) -> dict[str, Any] | None:
+    with db.db() as conn:
+        init_platform_tables(conn)
+        row = conn.execute(
+            "SELECT id, name, used_count, max_uses, enabled, batch_label FROM redeem_codes WHERE id=?",
+            (code_id,),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "id": int(row["id"]),
+        "name": row["name"],
+        "used_count": int(row["used_count"] or 0),
+        "max_uses": int(row["max_uses"] or 0),
+        "enabled": bool(row["enabled"]),
+        "batch_label": row["batch_label"] or "",
+    }
+
+
+def batch_redeem_codes(
+    *,
+    ids: list[int] | None = None,
+    batch_label: str | None = None,
+    action: str,
+) -> list[dict[str, Any]]:
+    """Enable/disable/delete redeem codes one by one with per-item results."""
+    if action not in ("enable", "disable", "delete"):
+        raise ValueError("不支持的批量操作")
+    if ids is None:
+        label = str(batch_label or "").strip()[:80]
+        with db.db() as conn:
+            init_platform_tables(conn)
+            rows = conn.execute(
+                "SELECT id FROM redeem_codes WHERE batch_label = ? ORDER BY id ASC",
+                (label,),
+            ).fetchall()
+        ids = [int(row["id"]) for row in rows]
+    ids = list(dict.fromkeys(int(code_id) for code_id in ids))
+    results: list[dict[str, Any]] = []
+    for code_id in ids:
+        with db.db() as conn:
+            init_platform_tables(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id, used_count, enabled, batch_label FROM redeem_codes WHERE id = ?",
+                (int(code_id),),
+            ).fetchone()
+            if not row:
+                results.append({"id": int(code_id), "ok": False, "error": "兑换码不存在"})
+                continue
+            used = int(row["used_count"] or 0)
+            now = db.now_str()
+            if action in ("disable", "delete") and used > 0:
+                message = "已使用的兑换码不可禁用" if action == "disable" else "已使用的兑换码不可删除"
+                results.append({"id": int(code_id), "ok": False, "error": message})
+                continue
+            if action == "enable":
+                conn.execute(
+                    "UPDATE redeem_codes SET enabled = 1, updated_at = ? WHERE id = ?",
+                    (now, int(code_id)),
+                )
+            elif action == "disable":
+                conn.execute(
+                    "UPDATE redeem_codes SET enabled = 0, updated_at = ? WHERE id = ?",
+                    (now, int(code_id)),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM redeem_codes WHERE id = ? AND used_count = 0",
+                    (int(code_id),),
+                )
+                if cur.rowcount != 1:
+                    results.append({"id": int(code_id), "ok": False, "error": "兑换码已使用或状态已变更"})
+                    continue
+            results.append({"id": int(code_id), "ok": True})
+    return results
 
 
 def update_redeem_code(code_id: int, payload: dict[str, Any]) -> dict[str, Any] | None:

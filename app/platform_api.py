@@ -190,11 +190,19 @@ def api_my_redeem_logs(
 
 @router.get("/api/admin/redeem-codes")
 def api_admin_list_redeem_codes(
+    batch_label: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=500),
     _admin: dict[str, Any] = Depends(_require_superadmin),
 ) -> dict[str, Any]:
+    batches = platform_db.redeem_code_batches()
     return {
-        "codes": platform_db.list_redeem_codes(),
+        "codes": platform_db.list_redeem_codes(
+            limit, batch_label=batch_label, status=status
+        ),
         "logs": platform_db.list_redeem_logs(limit=100),
+        "batches": batches,
+        "batch_summary": batches,
     }
 
 
@@ -213,6 +221,89 @@ def api_admin_create_redeem_codes(
     return {"codes": created}
 
 
+@router.post("/api/admin/redeem-codes/batch-action")
+def api_admin_batch_redeem_codes(
+    request: Request,
+    body: dict[str, Any] = Body(...),
+    admin: dict[str, Any] = Depends(_require_superadmin),
+) -> dict[str, Any]:
+    action = str(body.get("action") or "").strip().lower()
+    if action not in ("enable", "disable", "delete"):
+        raise HTTPException(status_code=400, detail="不支持的批量操作")
+    raw_ids = body.get("ids")
+    batch_label = str(body.get("batch_label") or "").strip()[:80]
+    if raw_ids is not None:
+        if (
+            not isinstance(raw_ids, list)
+            or not raw_ids
+            or len(raw_ids) > 1000
+            or any(type(item) is not int for item in raw_ids)
+        ):
+            raise HTTPException(status_code=400, detail="兑换码 ID 列表无效")
+        target_ids: list[int] | None = list(dict.fromkeys(raw_ids))
+    elif batch_label:
+        target_ids = None
+    else:
+        raise HTTPException(status_code=400, detail="请选择兑换码或批次")
+    try:
+        results = platform_db.batch_redeem_codes(
+            ids=target_ids, batch_label=batch_label, action=action
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    labels = {"enable": "启用", "disable": "禁用", "delete": "删除"}
+    action_label = labels[action]
+    ip = _req_ip(request)
+    success = 0
+    for item in results:
+        if not item.get("ok"):
+            continue
+        success += 1
+        platform_db.log_audit(
+            user_id=admin["id"],
+            username=admin["username"],
+            category="mutate",
+            action=f"redeem_code_batch_{action}",
+            target_type="redeem_code",
+            target_id=item["id"],
+            summary=f"批量{action_label}兑换码 #{item['id']}"
+            + (f"（批次 {batch_label}）" if batch_label else ""),
+            details={"batch_action": action, "batch_label": batch_label},
+            ip=ip,
+        )
+    failed = len(results) - success
+    platform_db.log_audit(
+        user_id=admin["id"],
+        username=admin["username"],
+        category="mutate",
+        action="redeem_code_batch",
+        target_type="redeem_code",
+        target_id=f"batch:{action}:{len(results)}",
+        summary=f"批量{action_label}兑换码：共 {len(results)} 项，成功 {success} 项，失败 {failed} 项"
+        + (f"（批次 {batch_label}）" if batch_label else ""),
+        details={
+            "batch_action": action,
+            "batch_label": batch_label,
+            "total": len(results),
+            "success": success,
+            "failed": failed,
+            "ids": [item["id"] for item in results][:1000],
+        },
+        ip=ip,
+    )
+    return {
+        "action": action,
+        "results": results,
+        "summary": {
+            "total": len(results),
+            "success": success,
+            "succeeded": success,
+            "updated": success,
+            "failed": failed,
+        },
+    }
+
+
 @router.patch("/api/admin/redeem-codes/{code_id}")
 def api_admin_update_redeem_code(
     request: Request,
@@ -220,7 +311,15 @@ def api_admin_update_redeem_code(
     body: dict[str, Any] = Body(...),
     admin: dict[str, Any] = Depends(_require_superadmin),
 ) -> dict[str, Any]:
-    updated = platform_db.update_redeem_code(code_id, body)
+    state = platform_db.redeem_code_state(code_id)
+    if not state:
+        raise HTTPException(status_code=404, detail="兑换码不存在")
+    if "enabled" in body and not bool(body["enabled"]) and state["used_count"] > 0:
+        raise HTTPException(status_code=400, detail="已使用的兑换码不可禁用")
+    try:
+        updated = platform_db.update_redeem_code(code_id, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     if not updated:
         raise HTTPException(status_code=404, detail="兑换码不存在")
     platform_db.log_audit(
@@ -242,15 +341,19 @@ def api_admin_delete_redeem_code(
     code_id: int,
     admin: dict[str, Any] = Depends(_require_superadmin),
 ) -> dict[str, Any]:
-    with db.db() as conn:
-        previous = conn.execute("SELECT name FROM redeem_codes WHERE id=?", (code_id,)).fetchone()
+    state = platform_db.redeem_code_state(code_id)
+    if not state:
+        raise HTTPException(status_code=404, detail="兑换码不存在")
+    if state["used_count"] > 0:
+        raise HTTPException(status_code=400, detail="已使用的兑换码不可删除")
+    previous = {"name": state["name"]}
     if not platform_db.delete_redeem_code(code_id):
         raise HTTPException(status_code=404, detail="兑换码不存在")
     platform_db.log_audit(
         user_id=admin["id"],
         username=admin["username"],
         category="mutate",
-        action="redeem_code_delete",target_name=previous[0] if previous else "",
+        action="redeem_code_delete",target_name=previous["name"],
         target_type="redeem_code",
         target_id=code_id,
         summary=f"删除兑换码 #{code_id}",

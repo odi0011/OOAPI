@@ -1295,16 +1295,226 @@ def load_settings(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
         return _load(c)
 
 
-def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
-    current = load_settings()
-    normalized = normalize_settings(settings, base=current)
+def _write_settings(settings: dict[str, Any]) -> None:
     with db() as conn:
         conn.execute(
             "INSERT INTO settings(key, value) VALUES('schedule', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (dump_settings_value(normalized),),
+            (dump_settings_value(settings),),
         )
+
+
+def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    current = load_settings()
+    normalized = normalize_settings(settings, base=current)
+    _write_settings(normalized)
     return normalized
+
+
+SETTINGS_HISTORY_LIMIT = 50
+
+
+def ensure_settings_history(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS settings_history (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor_id       INTEGER,
+            actor          TEXT    NOT NULL DEFAULT '',
+            action         TEXT    NOT NULL DEFAULT 'update',
+            rollback_of    INTEGER,
+            changed_fields TEXT    NOT NULL DEFAULT '[]',
+            snapshot       TEXT    NOT NULL DEFAULT '{}',
+            created_at     TEXT    NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_settings_history_time "
+        "ON settings_history(id DESC)"
+    )
+
+
+def settings_changed_fields(
+    before: dict[str, Any], after: dict[str, Any]
+) -> list[str]:
+    """Return dotted paths whose values differ between two settings snapshots."""
+    changed: list[str] = []
+
+    def walk(left: Any, right: Any, prefix: str) -> None:
+        if isinstance(left, dict) and isinstance(right, dict):
+            for key in sorted(set(left) | set(right), key=str):
+                path = f"{prefix}.{key}" if prefix else str(key)
+                if key not in left or key not in right:
+                    changed.append(path)
+                else:
+                    walk(left[key], right[key], path)
+            return
+        if left != right:
+            changed.append(prefix or "settings")
+
+    walk(before or {}, after or {}, "")
+    return changed
+
+
+def record_settings_history(
+    *,
+    actor_id: int | None,
+    actor: str,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    changed_fields: list[str] | None = None,
+    action: str = "update",
+    rollback_of: int | None = None,
+) -> dict[str, Any]:
+    fields = (
+        list(changed_fields)
+        if changed_fields is not None
+        else settings_changed_fields(before, after)
+    )
+    snapshot = dump_settings_value(sanitize_settings(before))
+    now = now_str()
+    with db() as conn:
+        ensure_settings_history(conn)
+        cur = conn.execute(
+            """
+            INSERT INTO settings_history(
+                actor_id, actor, action, rollback_of, changed_fields, snapshot, created_at
+            ) VALUES(?,?,?,?,?,?,?)
+            """,
+            (
+                actor_id,
+                str(actor or "")[:64],
+                action,
+                rollback_of,
+                json.dumps(fields, ensure_ascii=False),
+                snapshot,
+                now,
+            ),
+        )
+        history_id = int(cur.lastrowid)
+        conn.execute(
+            """
+            DELETE FROM settings_history
+            WHERE id NOT IN (
+                SELECT id FROM settings_history ORDER BY id DESC LIMIT ?
+            )
+            """,
+            (SETTINGS_HISTORY_LIMIT,),
+        )
+    return {
+        "id": history_id,
+        "actor_id": actor_id,
+        "actor": str(actor or "")[:64],
+        "action": action,
+        "rollback_of": rollback_of,
+        "changed_fields": fields,
+        "created_at": now,
+    }
+
+
+def list_settings_history(limit: int = SETTINGS_HISTORY_LIMIT) -> list[dict[str, Any]]:
+    with db() as conn:
+        ensure_settings_history(conn)
+        rows = conn.execute(
+            """
+            SELECT id, actor_id, actor, action, rollback_of, changed_fields, created_at
+            FROM settings_history ORDER BY id DESC LIMIT ?
+            """,
+            (max(1, min(100, int(limit))),),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            fields = json.loads(row["changed_fields"] or "[]")
+            if not isinstance(fields, list):
+                fields = []
+        except (ValueError, TypeError):
+            fields = []
+        out.append(
+            {
+                "id": int(row["id"]),
+                "actor_id": row["actor_id"],
+                "actor": row["actor"],
+                "username": row["actor"],
+                "action": row["action"] or "update",
+                "rollback_of": row["rollback_of"],
+                "changed_fields": [str(item) for item in fields],
+                "created_at": row["created_at"],
+            }
+        )
+    return out
+
+
+def rollback_settings_from_history(
+    history_id: int,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Restore a stored snapshot while preserving current secret values.
+
+    Returns ``(history_entry, before_settings, restored_settings)``.
+    """
+    with db() as conn:
+        ensure_settings_history(conn)
+        row = conn.execute(
+            "SELECT * FROM settings_history WHERE id = ?", (history_id,)
+        ).fetchone()
+    if not row:
+        raise KeyError("设置历史不存在")
+    snapshot = parse_settings_value(row["snapshot"])
+    if not isinstance(snapshot, dict) or not snapshot:
+        raise ValueError("设置快照无效")
+    entry = {
+        "id": int(row["id"]),
+        "actor_id": row["actor_id"],
+        "actor": row["actor"],
+        "action": row["action"] or "update",
+        "rollback_of": row["rollback_of"],
+        "created_at": row["created_at"],
+    }
+    current = load_settings()
+    payload = copy.deepcopy(snapshot)
+
+    # Sanitized snapshots intentionally omit secrets. Keep the currently stored
+    # secret values instead of letting placeholders or stale flags clear them.
+    smtp_snapshot = payload.get("smtp")
+    if not isinstance(smtp_snapshot, dict):
+        smtp_snapshot = {}
+    payload["smtp"] = smtp_snapshot
+    smtp_snapshot.pop("has_password", None)
+    smtp_snapshot["password"] = str(
+        ((current.get("smtp") or {}).get("password")) or ""
+    )
+
+    auth_snapshot = payload.get("auth")
+    if not isinstance(auth_snapshot, dict):
+        auth_snapshot = {}
+    payload["auth"] = auth_snapshot
+    oauth_snapshot = auth_snapshot.get("oauth")
+    if not isinstance(oauth_snapshot, dict):
+        oauth_snapshot = {}
+    auth_snapshot["oauth"] = oauth_snapshot
+    current_oauth = (
+        (current.get("auth") or {}).get("oauth")
+        if isinstance((current.get("auth") or {}).get("oauth"), dict)
+        else {}
+    )
+    for provider in ("github", "google", "gitee"):
+        item = oauth_snapshot.get(provider)
+        if not isinstance(item, dict):
+            item = {}
+        item = dict(item)
+        item.pop("has_client_secret", None)
+        item["client_secret"] = str(
+            ((current_oauth.get(provider) or {}).get("client_secret")) or ""
+        )
+        oauth_snapshot[provider] = item
+
+    try:
+        restored = normalize_settings(payload)
+    except (ValueError, TypeError, KeyError):
+        raise ValueError("设置快照无效") from None
+    _write_settings(restored)
+    return entry, current, restored
 
 
 def resolve_risk(settings: dict[str, Any] | None, app: str) -> dict[str, Any]:
@@ -1669,6 +1879,20 @@ def init_db() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS settings_history (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id       INTEGER,
+                actor          TEXT    NOT NULL DEFAULT '',
+                action         TEXT    NOT NULL DEFAULT 'update',
+                rollback_of    INTEGER,
+                changed_fields TEXT    NOT NULL DEFAULT '[]',
+                snapshot       TEXT    NOT NULL DEFAULT '{}',
+                created_at     TEXT    NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_settings_history_time
+                ON settings_history(id DESC);
 
             CREATE TABLE IF NOT EXISTS health_cache (
                 key TEXT PRIMARY KEY,

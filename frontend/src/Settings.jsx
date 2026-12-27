@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { App as AntApp, AutoComplete, Button, Card, Empty, Flex, Form, Grid, InputNumber, Input, Modal, Select, Tabs, Typography } from 'antd';
-import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, LaptopOutlined, MailOutlined, PictureOutlined, PlusOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
+import React, { useCallback, useEffect, useState } from 'react';
+import { App as AntApp, AutoComplete, Button, Card, Empty, Flex, Form, Grid, InputNumber, Input, Modal, Select, Table, Tabs, Tag, Typography } from 'antd';
+import { ApiOutlined, AppstoreOutlined, CalendarOutlined, ClockCircleOutlined, DollarOutlined, GlobalOutlined, HistoryOutlined, LaptopOutlined, MailOutlined, PictureOutlined, PlusOutlined, RollbackOutlined, SafetyOutlined, TeamOutlined, ThunderboltOutlined, ToolOutlined, UserAddOutlined } from '@ant-design/icons';
 import { api } from './api';
 import { appOptions } from './shared';
 import TaskRule, { RiskFields, ruleError, systemRule, Toggle } from './TaskRule';
@@ -177,6 +177,90 @@ function Risk({ apps }) {
   </Flex>}</Scope>;
 }
 
+function SettingsHistory({ canRollback, onRolledBack }) {
+  const { message, modal } = AntApp.useApp();
+  const [items, setItems] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [rollingId, setRollingId] = useState(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await api('/api/settings/history');
+      setItems(res.history || []);
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [message]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const rollback = (record) => {
+    modal.confirm({
+      title: `确认回滚到历史记录 #${record.id}？`,
+      content: '将恢复该条记录保存前的系统设置；密钥字段保持当前值，不会被脱敏占位覆盖。',
+      okText: '确认回滚',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        setRollingId(record.id);
+        try {
+          const res = await api(`/api/settings/history/${record.id}/rollback`, { method: 'POST' });
+          message.success('设置已回滚');
+          await load();
+          onRolledBack?.(res.settings);
+        } catch (err) {
+          message.error(err.message);
+          throw err;
+        } finally {
+          setRollingId(null);
+        }
+      },
+    });
+  };
+
+  const columns = [
+    { title: '#', dataIndex: 'id', width: 56 },
+    { title: '时间', dataIndex: 'created_at', width: 165 },
+    { title: '操作人', dataIndex: 'actor', width: 130, render: (value, row) => value || row.actor_id || '-' },
+    {
+      title: '变更字段',
+      dataIndex: 'changed_fields',
+      render: (fields) => ((fields || []).length
+        ? <Flex wrap gap={4}>{fields.map((field) => <Tag key={field}>{field}</Tag>)}</Flex>
+        : <Typography.Text type="secondary">无字段变化</Typography.Text>),
+    },
+    { title: '类型', dataIndex: 'action', width: 84, render: (value) => (value === 'rollback' ? '回滚' : '保存') },
+    ...(canRollback ? [{
+      title: '操作',
+      width: 92,
+      render: (_, row) => (
+        <Button size="small" icon={<RollbackOutlined aria-hidden />} loading={rollingId === row.id} onClick={() => rollback(row)}>
+          回滚
+        </Button>
+      ),
+    }] : []),
+  ];
+
+  return <Flex vertical gap={10}>
+    <Typography.Text type="secondary">
+      每次保存系统设置都会保留脱敏快照（仅保留最近 50 条）；回滚不会覆盖当前密钥字段。
+    </Typography.Text>
+    <Flex><Button size="small" onClick={load} loading={loading}>刷新历史</Button></Flex>
+    <Table
+      size="small"
+      rowKey="id"
+      loading={loading}
+      dataSource={items}
+      columns={columns}
+      pagination={{ pageSize: 10, showSizeChanger: false }}
+      scroll={{ x: 'max-content' }}
+    />
+  </Flex>;
+}
+
 export default function Settings({ data, catalogs, onClose, onSaved, tools, user, canManageUsers, embedded = false }) {
   const { settings, scheduler, apps, accounts } = data;
   const { message } = AntApp.useApp();
@@ -184,8 +268,15 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
   const [tab, setTab] = useState('checkin');
   const [saving, setSaving] = useState(false);
   const { md } = Grid.useBreakpoint();
+  function handleRolledBack(restored) {
+    if (!restored) return;
+    const next = { ...restored };
+    delete next.image_models;
+    form.setFieldsValue(next);
+    onSaved?.();
+  }
   async function save() {
-    if (saving || ['game','hosting'].includes(tab)) return;
+    if (saving || ['game','hosting','history'].includes(tab)) return;
     const values = form.getFieldsValue(true);
     for (const kind of ['checkin', 'test']) {
       const problem = ruleError(systemRule(values, kind));
@@ -239,6 +330,15 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
     { key: 'auth', label: '登录与注册', icon: <UserAddOutlined aria-hidden />, children: <RegistrationSettings oauthStatus={settings.auth?.oauth} publicBaseUrl={settings.gateway?.public_base_url} /> },
     { key: 'smtp', label: 'SMTP 邮件', icon: <MailOutlined aria-hidden />, children: <SmtpSettings hasPassword={Boolean(settings.smtp?.has_password)} /> },
     { key: 'tools', label: '筛选与批量操作', icon: <ToolOutlined aria-hidden />, children: tools },
+    {
+      key: 'history',
+      label: '变更历史',
+      icon: <HistoryOutlined aria-hidden />,
+      children: <SettingsHistory
+        canRollback={user?.role === 'superadmin'}
+        onRolledBack={handleRolledBack}
+      />,
+    },
     ...(!embedded ? [
       { key: 'groups', label: '账户分组', icon: <AppstoreOutlined aria-hidden />, children: <GroupSettings {...{accounts, apps, catalogs}} icons={settings.model_icons} /> },
       { key: 'pricing', label: '模型定价', icon: <DollarOutlined aria-hidden />, children: <PricingSettings apps={apps} icons={settings.model_icons} /> },
@@ -262,7 +362,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
         extra={
           <Flex align="center" gap={12}>
             <Typography.Text type="secondary">{scheduler.alive ? '调度运行中' : '调度已停止'}</Typography.Text>
-            <Button type="primary" hidden={['game','hosting'].includes(tab)} onClick={save} loading={saving}>保存设置</Button>
+            <Button type="primary" hidden={['game','hosting','history'].includes(tab)} onClick={save} loading={saving}>保存设置</Button>
           </Flex>
         }
       >
@@ -275,7 +375,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
       <Flex align="center" gap={10}>
         <Typography.Text type="secondary" ellipsis className="scheduler-state">{scheduler.alive ? '调度运行中' : '调度已停止'}</Typography.Text>
         <Button onClick={onClose} disabled={saving}>取消</Button>
-        <Button type="primary" hidden={['game','hosting'].includes(tab)} onClick={save} loading={saving}>保存设置</Button>
+        <Button type="primary" hidden={['game','hosting','history'].includes(tab)} onClick={save} loading={saving}>保存设置</Button>
       </Flex>
     }>
     {body}

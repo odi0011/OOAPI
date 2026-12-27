@@ -699,6 +699,13 @@ class UserPatchBody(BaseModel):
     enabled: bool | None = None
 
 
+class UserBatchBody(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    action: str = ""
+    role: str | None = None
+    permissions: list[str] | None = None
+
+
 @app.get("/api/auth/me")
 def api_auth_me(request: Request) -> dict[str, Any]:
     user = auth.get_current_user_optional(request)
@@ -898,6 +905,182 @@ def api_list_users(_user: dict[str, Any] = Depends(auth.require_permission("user
     return {"users": auth.list_users(), "permissions_meta": auth.PERMISSION_META}
 
 
+def _user_change_fields(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    fields: list[str] = []
+    for key in ("role", "permissions", "enabled", "content_audit"):
+        if before.get(key) != after.get(key):
+            fields.append(key)
+    return fields
+
+
+def _user_change_summary(
+    before: dict[str, Any], after: dict[str, Any], fields: list[str]
+) -> str:
+    parts: list[str] = []
+    if "role" in fields:
+        parts.append(f"角色 {before.get('role')}→{after.get('role')}")
+    if "permissions" in fields:
+        old_perms = ",".join(before.get("permissions") or []) or "无"
+        new_perms = ",".join(after.get("permissions") or []) or "无"
+        parts.append(f"权限 {old_perms}→{new_perms}")
+    if "enabled" in fields:
+        parts.append(
+            f"启用 {'开' if before.get('enabled') else '关'}→{'开' if after.get('enabled') else '关'}"
+        )
+    if "content_audit" in fields:
+        parts.append(
+            f"内容审计 {before.get('content_audit') or 'off'}→{after.get('content_audit') or 'off'}"
+        )
+    return "；".join(parts)
+
+
+def _log_user_change_audit(
+    actor: dict[str, Any],
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    batch: bool = False,
+    batch_action: str = "",
+) -> list[str]:
+    fields = _user_change_fields(before, after)
+    if not fields:
+        return fields
+    summary = _user_change_summary(before, after, fields)
+    platform_db.log_audit(
+        user_id=actor["id"],
+        username=actor["username"],
+        category="mutate",
+        action="user.batch_update" if batch else "user.update",
+        target_type="user",
+        target_id=after["id"],
+        target_name=after["username"],
+        summary=("批量" if batch else "") + f"用户变更 · {after['username']} · {summary}",
+        details={
+            "target_username": after["username"],
+            "batch_action": batch_action,
+            "changed_fields": fields,
+            "before": {key: before.get(key) for key in fields},
+            "after": {key: after.get(key) for key in fields},
+        },
+    )
+    return fields
+
+
+def _self_protection_error(
+    actor: dict[str, Any],
+    target_id: int,
+    *,
+    role: str | None = None,
+    enabled: bool | None = None,
+) -> str | None:
+    if actor["id"] != target_id:
+        return None
+    if enabled is False:
+        return "不能停用当前登录的管理员账号"
+    if role is not None and role != "superadmin":
+        return "不能降权当前登录的管理员账号"
+    return None
+
+
+@app.post("/api/users/batch")
+def api_batch_users(
+    body: UserBatchBody,
+    _user: dict[str, Any] = Depends(auth.require_permission("users:manage")),
+) -> dict[str, Any]:
+    if _user["role"] != "superadmin":
+        raise HTTPException(status_code=403, detail="仅超级管理员可修改用户权限")
+    if not body.ids:
+        raise HTTPException(status_code=400, detail="请选择用户")
+    if len(body.ids) > 100:
+        raise HTTPException(status_code=400, detail="单次批量操作最多 100 个用户")
+    action = str(body.action or "").strip().lower()
+    if action not in ("enable", "disable", "set_role", "set_permissions"):
+        raise HTTPException(status_code=400, detail="不支持的批量操作")
+
+    unique_ids = list(dict.fromkeys(body.ids))
+    results: list[dict[str, Any]] = []
+    for raw_id in unique_ids:
+        code_id = int(raw_id)
+        try:
+            before = auth.get_user(code_id)
+            if not before:
+                results.append({"id": code_id, "ok": False, "error": "用户不存在"})
+                continue
+            if action == "set_role":
+                new_role = str(body.role or "").strip()
+                if new_role not in auth.VALID_ROLES:
+                    results.append({"id": code_id, "ok": False, "error": "无效的角色"})
+                    continue
+                self_error = _self_protection_error(_user, code_id, role=new_role)
+                if self_error:
+                    results.append({"id": code_id, "ok": False, "error": self_error})
+                    continue
+                updated = auth.update_user(code_id, role=new_role)
+            elif action == "set_permissions":
+                if body.permissions is None or not isinstance(body.permissions, list):
+                    results.append({"id": code_id, "ok": False, "error": "缺少权限列表"})
+                    continue
+                invalid = [
+                    key for key in body.permissions if key not in auth.ALL_PERMISSIONS
+                ]
+                if invalid:
+                    results.append(
+                        {
+                            "id": code_id,
+                            "ok": False,
+                            "error": "无效的权限：" + ",".join(str(key) for key in invalid[:5]),
+                        }
+                    )
+                    continue
+                updated = auth.update_user(code_id, permissions=body.permissions)
+            else:
+                enabled = action == "enable"
+                self_error = _self_protection_error(
+                    _user, code_id, enabled=enabled if not enabled else None
+                )
+                if self_error:
+                    results.append({"id": code_id, "ok": False, "error": self_error})
+                    continue
+                updated = auth.update_user(code_id, enabled=enabled)
+            _log_user_change_audit(
+                _user, before, updated, batch=True, batch_action=action
+            )
+            results.append({"id": code_id, "ok": True})
+        except KeyError:
+            results.append({"id": code_id, "ok": False, "error": "用户不存在"})
+        except ValueError as exc:
+            results.append({"id": code_id, "ok": False, "error": str(exc)})
+        except Exception:
+            results.append({"id": code_id, "ok": False, "error": "操作失败"})
+
+    success = sum(1 for item in results if item.get("ok"))
+    failed = len(results) - success
+    platform_db.log_audit(
+        user_id=_user["id"],
+        username=_user["username"],
+        category="mutate",
+        action="user.batch_update",
+        target_type="user",
+        target_id=f"batch:{action}:{len(results)}",
+        summary=f"批量用户操作 {action}：共 {len(results)} 项，成功 {success} 项，失败 {failed} 项",
+        details={
+            "batch_action": action,
+            "total": len(results),
+            "success": success,
+            "failed": failed,
+            "results": results,
+        },
+    )
+    summary = {
+        "total": len(results),
+        "success": success,
+        "succeeded": success,
+        "updated": success,
+        "failed": failed,
+    }
+    return {"results": results, "summary": summary, "action": action}
+
+
 @app.patch("/api/users/{user_id}")
 def api_update_user(
     user_id: int,
@@ -906,7 +1089,22 @@ def api_update_user(
 ) -> dict[str, Any]:
     if _user["role"] != "superadmin":
         raise HTTPException(status_code=403, detail="仅超级管理员可修改用户权限")
+    self_error = _self_protection_error(
+        _user, user_id, role=body.role, enabled=body.enabled
+    )
+    if self_error:
+        raise HTTPException(status_code=400, detail=self_error)
+    if body.permissions is not None:
+        invalid = [key for key in body.permissions if key not in auth.ALL_PERMISSIONS]
+        if invalid:
+            raise HTTPException(
+                status_code=400,
+                detail="无效的权限：" + ",".join(str(key) for key in invalid[:5]),
+            )
     try:
+        before = auth.get_user(user_id)
+        if not before:
+            raise KeyError("用户不存在")
         audit = None
         if body.content_audit is not None:
             audit = ("active" if _user["id"] == user_id else "pending") if body.content_audit else "off"
@@ -917,6 +1115,7 @@ def api_update_user(
             enabled=body.enabled,
             content_audit=audit,
         )
+        _log_user_change_audit(_user, before, updated)
         if audit is not None:
             platform_db.log_audit(user_id=_user["id"], username=_user["username"], category="mutate",
                 action="user.content_audit", target_type="user", target_id=user_id,
@@ -2405,11 +2604,80 @@ def api_put_settings(
     body: dict[str, Any] = Body(...),
     _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
 ) -> dict[str, Any]:
+    before = db.load_settings()
     try:
         settings = db.save_settings(body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    changed = db.settings_changed_fields(before, settings)
+    db.record_settings_history(
+        actor_id=_user["id"],
+        actor=_user["username"],
+        before=before,
+        after=settings,
+        changed_fields=changed,
+        action="update",
+    )
+    platform_db.log_audit(
+        user_id=_user["id"],
+        username=_user["username"],
+        category="mutate",
+        action="settings.update",
+        target_type="settings",
+        target_id="schedule",
+        summary=f"更新系统设置（{len(changed)} 项）"
+        + (f"：{', '.join(changed[:8])}" if changed else ""),
+        details={"changed_fields": changed},
+    )
     return {"settings": db.sanitize_settings(settings), "scheduler": scheduler.next_run_info(settings)}
+
+
+@app.get("/api/settings/history")
+def api_get_settings_history(
+    limit: int = Query(default=50, ge=1, le=100),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    return {"history": db.list_settings_history(limit)}
+
+
+@app.post("/api/settings/history/{history_id}/rollback")
+def api_rollback_settings(
+    history_id: int,
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    if _user["role"] != "superadmin":
+        raise HTTPException(status_code=403, detail="仅超级管理员可回滚系统设置")
+    try:
+        entry, before, restored = db.rollback_settings_from_history(history_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="设置历史不存在") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    changed = db.settings_changed_fields(before, restored)
+    new_entry = db.record_settings_history(
+        actor_id=_user["id"],
+        actor=_user["username"],
+        before=before,
+        after=restored,
+        changed_fields=changed,
+        action="rollback",
+        rollback_of=history_id,
+    )
+    platform_db.log_audit(
+        user_id=_user["id"],
+        username=_user["username"],
+        category="mutate",
+        action="settings.rollback",
+        target_type="settings",
+        target_id=history_id,
+        summary=f"回滚系统设置到历史记录 #{history_id}（{len(changed)} 项变更）",
+        details={"history_id": history_id, "changed_fields": changed},
+    )
+    return {
+        "settings": db.sanitize_settings(restored),
+        "scheduler": scheduler.next_run_info(restored),
+        "history": new_entry,
+    }
 
 
 @app.post("/api/settings/smtp/test")

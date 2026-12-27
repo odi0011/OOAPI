@@ -785,6 +785,12 @@ def list_users() -> list[dict[str, Any]]:
         return [_row_to_user(row) for row in rows]
 
 
+def get_user(user_id: int) -> dict[str, Any] | None:
+    with db.db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _row_to_user(row) if row else None
+
+
 def update_user(
     user_id: int,
     *,
