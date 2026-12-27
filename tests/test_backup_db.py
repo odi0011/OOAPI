@@ -1,6 +1,7 @@
 import datetime
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -42,7 +43,7 @@ class BackupDbTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def run_backup(self, *args):
+    def run_backup(self, *args, env=None):
         return subprocess.run(
             [
                 sys.executable,
@@ -55,6 +56,7 @@ class BackupDbTests(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            env=env,
         )
 
     def backup_dirs(self):
@@ -180,6 +182,53 @@ class BackupDbTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(result.stderr.strip())
         self.assertEqual(self.backup_dirs(), [])
+
+    def test_successful_backup_writes_freshness_marker_without_paths(self):
+        create_db(self.data / "panel.db", "panel-marker")
+        create_db(self.data / "community.sqlite", "community-marker")
+
+        result = self.run_backup()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        marker_path = self.data / ".last-backup.json"
+        self.assertTrue(marker_path.is_file())
+        text = marker_path.read_text(encoding="utf-8")
+        marker = json.loads(text)
+        self.assertTrue(marker["timestamp"])
+        self.assertTrue(marker["created_at"])
+        self.assertEqual(
+            [entry["name"] for entry in marker["files"]],
+            ["panel.db", "community.sqlite"],
+        )
+        self.assertNotIn(str(self.dest), text)
+        self.assertNotIn(str(self.data), text)
+        self.assertEqual(marker_path.stat().st_mode & 0o777, 0o644)
+
+    def test_marker_path_env_override(self):
+        create_db(self.data / "panel.db", "override")
+        custom = self.root / "custom-marker.json"
+        env = os.environ.copy()
+        env["ODAI_BACKUP_MARKER"] = str(custom)
+
+        result = self.run_backup(env=env)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(custom.is_file())
+        self.assertFalse((self.data / ".last-backup.json").exists())
+
+    def test_marker_write_failure_warns_without_failing_backup(self):
+        create_db(self.data / "panel.db", "best-effort")
+        blocker = self.root / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        env = os.environ.copy()
+        env["ODAI_BACKUP_MARKER"] = str(blocker / ".last-backup.json")
+
+        result = self.run_backup(env=env)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("backup ok:", result.stdout)
+        self.assertIn("warning:", result.stderr.lower())
+        self.assertEqual(len(self.backup_dirs()), 1)
 
 
 if __name__ == "__main__":

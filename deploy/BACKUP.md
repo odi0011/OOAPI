@@ -2,6 +2,8 @@
 
 `deploy/backup_db.py` 使用 Python 标准库和 SQLite 在线备份 API（`Connection.backup`）备份 `panel.db` 与存在时的 `community.sqlite`，无需停止服务。备份默认写入 `/root/odai-backups/auto/<YYYYMMDD-HHMMSS>/`，每个目录包含数据库副本与 `manifest.json`（备份时间、文件名、大小、sha256）。备份完成后对副本执行 `PRAGMA integrity_check`，失败会删除该份备份目录并非零退出，不会留下半成品。
 
+备份成功后脚本会 best-effort 在数据目录写入 `.last-backup.json` 标记（时间戳与文件清单，不含备份路径或凭据，权限 `644` 以便服务用户读取）；标记写入失败只输出 warning，不会使备份失败。标记路径可用环境变量 `ODAI_BACKUP_MARKER` 覆盖（`backup_db.py` 与 `/healthz` 读取同一个变量）。`/healthz` 的 `checks.backup` 返回 `{ok, age_sec}`：标记缺失或不可读时两者均为 `null` 且不降级（兼容旧部署），36 小时内 `ok=true`，超过 36 小时 `ok=false` 并使整体 `status=degraded`（仍返回 HTTP 200）；响应不泄露路径。
+
 ## 安装定时任务
 
 在服务器的 `/opt/signin-panel` 目录执行：
@@ -42,7 +44,27 @@ sudo /usr/bin/python3 /opt/signin-panel/deploy/backup_db.py \
 
 ## 恢复演练
 
-1. 选择备份目录，核对 `manifest.json` 中的大小与 sha256，并校验副本完整性：
+### 隔离恢复演练（不修改生产）
+
+服务以 `odai` 用户运行、无法读取 `/root`，演练脚本需以 root 执行。`deploy/restore_drill.py` 仅使用标准库：将备份复制到隔离目录，依次校验 `manifest.json` 的 sha256/size、`PRAGMA integrity_check`、只读打开与关键表/行数（panel：`users`/`accounts`/`sessions`/`settings`；community：`kv`，缺表会报告），输出每步耗时与汇总，任一步失败均非零退出。若 `--work-dir` 落在数据目录内或与备份目录相同会直接拒绝退出，不会覆盖生产数据。
+
+默认从 `/root/odai-backups/auto` 自动选择最新合法 `YYYYMMDD-HHMMSS` 目录，工作目录使用临时目录并在结束后清理：
+
+```bash
+sudo /usr/bin/python3 /opt/signin-panel/deploy/restore_drill.py
+```
+
+也可以指定某份备份并保留隔离工作目录用于检查（`--data-dir` 可覆盖生产数据目录，默认 `$SIGNIN_PANEL_DATA_DIR` 或 `/opt/signin-panel/data`）：
+
+```bash
+sudo /usr/bin/python3 /opt/signin-panel/deploy/restore_drill.py \
+  --backup-dir /root/odai-backups/auto/20261227-033000 \
+  --work-dir /var/tmp/odai-restore-drill
+```
+
+### 手工恢复步骤
+
+1. 选择备份目录，核对 `manifest.json` 中的大小与 sha256，并校验副本完整性（隔离演练脚本已自动执行这些检查）：
 
    ```bash
    cd /root/odai-backups/auto/20261227-033000

@@ -8,7 +8,7 @@ import tempfile
 import time
 import types
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -55,6 +55,8 @@ class HealthzTestBase(unittest.TestCase):
                     "ODAI_OPENAI_KEY_ENABLED": "",
                     "ODAI_RELEASE_VERSION": "",
                     "ODAI_VERSION": "",
+                    "ODAI_BACKUP_MARKER": "",
+                    "ODAI_BACKUP_MARKER_PATH": "",
                 },
                 clear=False,
             )
@@ -87,7 +89,7 @@ class HealthzBasicsTests(HealthzTestBase):
         )
         checks = body["checks"]
         self.assertEqual(
-            set(checks), {"db", "schema", "scheduler", "encryption"}
+            set(checks), {"db", "schema", "scheduler", "encryption", "backup"}
         )
         self.assertEqual(checks["db"], {"ok": True})
         self.assertEqual(
@@ -97,6 +99,7 @@ class HealthzBasicsTests(HealthzTestBase):
         self.assertGreaterEqual(checks["scheduler"]["last_tick_age_sec"], 0.0)
         self.assertLess(checks["scheduler"]["last_tick_age_sec"], 60.0)
         self.assertEqual(checks["encryption"], {"ok": True})
+        self.assertEqual(checks["backup"], {"ok": None, "age_sec": None})
         self.assertEqual(response.headers.get("cache-control"), "no-store")
         text = response.text
         self.assertNotIn(str(self.directory), text)
@@ -363,6 +366,95 @@ class EncryptionDegradedTests(HealthzTestBase):
         body = response.json()
         self.assertEqual(body["status"], "error")
         self.assertFalse(body["checks"]["encryption"]["ok"])
+        self.assertFalse(body["checks"]["scheduler"]["ok"])
+
+
+class BackupFreshnessTests(HealthzTestBase):
+    def write_marker(self, payload, path=None):
+        target = path or (self.directory / ".last-backup.json")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(payload), encoding="utf-8")
+        return target
+
+    def test_fresh_marker_is_ok(self):
+        now = datetime.now()
+        self.write_marker(
+            {
+                "timestamp": now.strftime("%Y%m%d-%H%M%S"),
+                "created_at": now.isoformat(timespec="seconds"),
+                "files": ["panel.db"],
+            }
+        )
+        response = self.get_health()
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["status"], "ok")
+        backup = body["checks"]["backup"]
+        self.assertTrue(backup["ok"])
+        self.assertGreaterEqual(backup["age_sec"], 0.0)
+        self.assertLess(backup["age_sec"], 60.0)
+        self.assertNotIn(str(self.directory), response.text)
+        self.assertNotIn(".last-backup.json", response.text)
+
+    def test_expired_marker_degrades_but_returns_200(self):
+        old = datetime.now() - timedelta(hours=37)
+        self.write_marker(
+            {
+                "timestamp": old.strftime("%Y%m%d-%H%M%S"),
+                "created_at": old.isoformat(timespec="seconds"),
+                "files": ["panel.db"],
+            }
+        )
+        response = self.get_health()
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["status"], "degraded")
+        backup = body["checks"]["backup"]
+        self.assertFalse(backup["ok"])
+        self.assertGreaterEqual(backup["age_sec"], 36 * 3600)
+
+    def test_missing_marker_does_not_degrade(self):
+        response = self.get_health()
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(
+            body["checks"]["backup"], {"ok": None, "age_sec": None}
+        )
+
+    def test_unreadable_or_invalid_marker_is_unknown_without_leaking_path(self):
+        marker = self.directory / ".last-backup.json"
+        marker.write_text("{not-json", encoding="utf-8")
+        response = self.get_health()
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(
+            body["checks"]["backup"], {"ok": None, "age_sec": None}
+        )
+        self.assertNotIn(str(self.directory), response.text)
+        self.assertNotIn(".last-backup.json", response.text)
+
+    def test_marker_path_env_override(self):
+        custom = self.directory / "custom-marker.json"
+        self.write_marker(
+            {"timestamp": time.time(), "files": []}, path=custom
+        )
+        with patch.dict(os.environ, {"ODAI_BACKUP_MARKER": str(custom)}):
+            response = self.get_health()
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["checks"]["backup"]["ok"])
+        self.assertNotIn(str(custom), response.text)
+
+    def test_expired_backup_does_not_mask_critical_failure(self):
+        old = time.time() - 48 * 3600
+        self.write_marker({"timestamp": old, "files": []})
+        with patch.object(scheduler, "last_tick_at", time.time() - 120.0):
+            response = self.get_health()
+        self.assertEqual(response.status_code, 503)
+        body = response.json()
+        self.assertEqual(body["status"], "error")
+        self.assertFalse(body["checks"]["backup"]["ok"])
         self.assertFalse(body["checks"]["scheduler"]["ok"])
 
 

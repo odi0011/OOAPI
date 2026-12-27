@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -148,6 +148,70 @@ def _release_version() -> str | None:
     return None
 
 
+BACKUP_MARKER_NAME = ".last-backup.json"
+BACKUP_MARKER_ENV_NAMES = ("ODAI_BACKUP_MARKER", "ODAI_BACKUP_MARKER_PATH")
+BACKUP_MAX_AGE_SEC = 36 * 3600
+
+
+def _backup_marker_path() -> Path:
+    for name in BACKUP_MARKER_ENV_NAMES:
+        value = (os.getenv(name) or "").strip()
+        if value:
+            return Path(value)
+    return Path(db.DATA_DIR) / BACKUP_MARKER_NAME
+
+
+def _parse_marker_timestamp(data: dict[str, Any]) -> float | None:
+    for key in ("created_at", "timestamp", "backed_up_at", "completed_at", "time"):
+        value = data.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            if value > 0:
+                return float(value)
+            continue
+        if not isinstance(value, str):
+            continue
+        text = value.strip()
+        if not text:
+            continue
+        try:
+            epoch = float(text)
+        except ValueError:
+            epoch = 0.0
+        if epoch > 0:
+            return epoch
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return parsed.timestamp()
+        except ValueError:
+            pass
+        try:
+            parsed = datetime.strptime(text, "%Y%m%d-%H%M%S")
+            return parsed.timestamp()
+        except ValueError:
+            pass
+    return None
+
+
+def _backup_freshness() -> tuple[bool | None, float | None]:
+    try:
+        marker_path = _backup_marker_path()
+        if not marker_path.is_file() or marker_path.stat().st_size > 1024 * 1024:
+            return None, None
+        with open(marker_path, "r", encoding="utf-8") as handle:
+            data = json_lib.load(handle)
+    except (OSError, ValueError, UnicodeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    timestamp = _parse_marker_timestamp(data)
+    if timestamp is None:
+        return None, None
+    age = max(0.0, time.time() - timestamp)
+    return age <= BACKUP_MAX_AGE_SEC, round(age, 3)
+
+
 @app.get("/healthz")
 def healthz() -> JSONResponse:
     """Unauthenticated coarse health report; never includes paths or secrets."""
@@ -163,17 +227,19 @@ def healthz() -> JSONResponse:
     scheduler_age = scheduler_state.get("last_tick_age_sec")
     scheduler_ok = scheduler.scheduler_healthy(status=scheduler_state)
     encryption_ok = db.credential_encryption_enabled()
+    backup_ok, backup_age = _backup_freshness()
     checks: dict[str, Any] = {
         "db": {"ok": db_ok},
         "schema": {"ok": bool(schema_ok), "version": schema_version},
         "scheduler": {"ok": bool(scheduler_ok), "last_tick_age_sec": scheduler_age},
         "encryption": {"ok": bool(encryption_ok)},
+        "backup": {"ok": backup_ok, "age_sec": backup_age},
     }
     if not db_ok:
         checks["db"]["detail"] = "db_unavailable"
     critical_ok = db_ok and schema_ok and scheduler_ok
     if critical_ok:
-        status = "ok" if encryption_ok else "degraded"
+        status = "ok" if encryption_ok and backup_ok is not False else "degraded"
         status_code = 200
     else:
         status = "error"

@@ -19,6 +19,8 @@ TIMESTAMP_RE = re.compile(r"^\d{8}-\d{6}$")
 TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
 DEFAULT_DATA_DIR = "/opt/signin-panel/data"
 DEFAULT_DEST = "/root/odai-backups/auto"
+MARKER_NAME = ".last-backup.json"
+MARKER_ENV_NAMES = ("ODAI_BACKUP_MARKER", "ODAI_BACKUP_MARKER_PATH")
 
 
 def _parse_args(argv=None):
@@ -163,6 +165,49 @@ def _write_manifest(backup_dir, stamp, created_at, files):
     os.replace(temp_path, manifest_path)
 
 
+def _marker_path(data_dir):
+    for name in MARKER_ENV_NAMES:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return Path(value)
+    return Path(data_dir) / MARKER_NAME
+
+
+def _write_last_backup(data_dir, stamp, created_at, files):
+    """Best-effort freshness marker; no backup paths or secrets are stored."""
+    marker = {
+        "timestamp": stamp,
+        "created_at": created_at,
+        "files": files,
+    }
+    marker_path = _marker_path(data_dir)
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = marker_path.parent / (marker_path.name + ".tmp")
+    try:
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                marker, handle, ensure_ascii=False, indent=2, sort_keys=True
+            )
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            data_stat = os.stat(data_dir)
+            if os.geteuid() == 0:
+                os.chown(temp_path, data_stat.st_uid, data_stat.st_gid)
+        except OSError:
+            pass
+        # The service runs as an unprivileged user that must read this marker.
+        os.chmod(temp_path, 0o644)
+        os.replace(temp_path, marker_path)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+
 def main(argv=None):
     args = _parse_args(argv)
     data_dir = Path(args.data_dir)
@@ -228,16 +273,25 @@ def main(argv=None):
                 {"name": name, "size": size, "sha256": digest}
             )
             total_size += size
+        created_at = now.isoformat(timespec="seconds")
         _write_manifest(
             backup_dir,
             stamp,
-            now.isoformat(timespec="seconds"),
+            created_at,
             manifest_files,
         )
     except Exception as exc:
         shutil.rmtree(backup_dir, ignore_errors=True)
         print("error: backup failed: %s" % exc, file=sys.stderr)
         return 1
+
+    try:
+        _write_last_backup(data_dir, stamp, created_at, manifest_files)
+    except Exception as exc:
+        print(
+            "warning: failed to write backup freshness marker: %s" % exc,
+            file=sys.stderr,
+        )
 
     removed, cleanup_error = _prune_backups(
         dest, args.keep_days, args.keep_min, now
