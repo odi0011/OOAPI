@@ -5,9 +5,11 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
-from fastapi import Depends, FastAPI, Header
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 from app import auth, db, community_api as api, community_games as g
 
@@ -299,10 +301,86 @@ class Arcade(unittest.TestCase):
     def test_multiprocess_cold_start(self):
         ctx=multiprocessing.get_context("fork");q=ctx.Queue()
         workers=[ctx.Process(target=_worker,args=(2,q)) for _ in range(6)]
-        for w in workers:w.start()
-        for w in workers:w.join(8);self.assertEqual(w.exitcode,0)
-        self.assertEqual([q.get(timeout=2) for _ in workers],["ok"]*len(workers))
+        try:
+            for w in workers:w.start()
+            deadline=time.monotonic()+30
+            for w in workers:w.join(max(0.0,deadline-time.monotonic()))
+            self.assertEqual([w.exitcode for w in workers],[0]*len(workers))
+            self.assertEqual([q.get(timeout=2) for _ in workers],["ok"]*len(workers))
+        finally:
+            for w in workers:
+                if w.is_alive():w.terminate();w.join(2)
         with api.session() as c:self.assertEqual(len(c.execute("SELECT * FROM kv WHERE k='room2'").fetchall()),1)
+
+    def test_session_retries_through_external_write_lock(self):
+        with api.session() as c:salt=api.val(c,"salt")
+        acquired=threading.Event();retried=threading.Event();release=threading.Event()
+        def hold():
+            with closing(sqlite3.connect(db.DATA_DIR/"community.sqlite")) as blocker:
+                blocker.execute("BEGIN IMMEDIATE")
+                acquired.set()
+                release.wait(5)
+                blocker.commit()
+        def backoff(_delay):
+            retried.set()
+            self.assertTrue(release.wait(2))
+        def read_under_lock():
+            with api.session() as c:return api.val(c,"salt")
+        blocker=threading.Thread(target=hold);blocker.start()
+        try:
+            self.assertTrue(acquired.wait(2))
+            with patch.object(api,"_LOCK_RETRY_ATTEMPT",0.05), \
+                 patch.object(api,"_LOCK_RETRY_BUDGET",2.0), \
+                 patch.object(api,"_LOCK_RETRY_BASE",0.01), \
+                 patch.object(api,"_LOCK_RETRY_MAX",0.02), \
+                 patch.object(api,"_sleep",side_effect=backoff), \
+                 concurrent.futures.ThreadPoolExecutor(1) as pool:
+                future=pool.submit(read_under_lock)
+                self.assertTrue(retried.wait(2))
+                release.set()
+                self.assertEqual(future.result(timeout=2),salt)
+        finally:
+            release.set();blocker.join(2)
+        self.assertFalse(blocker.is_alive())
+
+    def test_session_returns_503_after_lock_retry_budget(self):
+        with api.session() as c:api.val(c,"salt")
+        acquired=threading.Event();release=threading.Event()
+        def hold():
+            with closing(sqlite3.connect(db.DATA_DIR/"community.sqlite")) as blocker:
+                blocker.execute("BEGIN IMMEDIATE")
+                acquired.set()
+                release.wait(5)
+                blocker.commit()
+        blocker=threading.Thread(target=hold);blocker.start()
+        try:
+            self.assertTrue(acquired.wait(2))
+            with patch.object(api,"_LOCK_RETRY_ATTEMPT",0.05), \
+                 patch.object(api,"_LOCK_RETRY_BUDGET",0.25), \
+                 patch.object(api,"_LOCK_RETRY_BASE",0.01), \
+                 patch.object(api,"_LOCK_RETRY_MAX",0.02):
+                started=time.monotonic()
+                with self.assertRaises(HTTPException) as ex:
+                    with api.session():pass
+                elapsed=time.monotonic()-started
+            self.assertEqual(ex.exception.status_code,503)
+            self.assertGreaterEqual(elapsed,0.2)
+            self.assertLess(elapsed,2.0)
+        finally:
+            release.set();blocker.join(2)
+        self.assertFalse(blocker.is_alive())
+
+    def test_session_does_not_retry_non_lock_errors(self):
+        calls=[]
+        def fail(*_args,**_kwargs):
+            calls.append(1)
+            raise sqlite3.OperationalError("disk I/O error")
+        with patch.object(api.sqlite3,"connect",side_effect=fail), \
+             patch.object(api,"_sleep") as sleeper:
+            with self.assertRaises(sqlite3.OperationalError):
+                with api.session():pass
+        self.assertEqual(len(calls),1)
+        sleeper.assert_not_called()
 
     def test_parallel_seats_and_double(self):
         v=self.q().json()["version"]

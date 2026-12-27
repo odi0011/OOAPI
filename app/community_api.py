@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager, closing
 from datetime import datetime, timedelta
+from time import monotonic as _monotonic, sleep as _sleep
 from fastapi import APIRouter, Body, Depends, HTTPException, Header, Response
 from . import auth, db
 from . import community_games as g
@@ -30,42 +31,107 @@ _initialized=None
 _cache_lock=threading.Lock()
 _rank_cache=(None,None,0,0,([],0))
 _RANK_LIMIT=20
+# Hard per-request budget for SQLite lock contention (schema init + write lock).
+# Each attempt uses a short busy timeout; locked attempts back off exponentially
+# and reopen a clean connection, so a request never waits without bound.
+_LOCK_RETRY_BUDGET=8.0
+_LOCK_RETRY_ATTEMPT=1.0
+_LOCK_RETRY_BASE=0.05
+_LOCK_RETRY_MAX=0.5
+
+def _is_locked(e):
+    msg=str(e).lower()
+    return "locked" in msg or "busy" in msg
+
+def _abandon(c):
+    if c is None:return
+    try:
+        if c.in_transaction:c.rollback()
+    except sqlite3.Error:pass
+    try:c.close()
+    except sqlite3.Error:pass
 
 def schema(c):
     c.execute("PRAGMA journal_mode=WAL")
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL);
-    """)
-    for key,val in (("salt",secrets.token_hex(32)),("cfg",json.dumps(g.DEFAULT_CFG))):
-        c.execute("INSERT OR IGNORE INTO kv VALUES(?,?)",(key,val))
-    # Version the table state: preserve existing seats on upgrade without modifying
-    # the retired people's balances or letting rolling workers interpret new scores as money.
-    if not c.execute("SELECT 1 FROM kv WHERE k='room2'").fetchone():
-        legacy=c.execute("SELECT v FROM kv WHERE k='room'").fetchone()
-        room=json.loads(legacy[0]) if legacy else g.fresh()
-        room.pop("balances",None)
-        if room.get("stage")=="done": room["settlement"]=g.round_scores(room)
-        save_or_insert=json.dumps(room)
-        c.execute("INSERT OR IGNORE INTO kv(k,v) VALUES('room2',?)",(save_or_insert,))
-    c.commit()
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        c.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL)")
+        for key,val in (("salt",secrets.token_hex(32)),("cfg",json.dumps(g.DEFAULT_CFG))):
+            c.execute("INSERT OR IGNORE INTO kv VALUES(?,?)",(key,val))
+        # Version the table state: preserve existing seats on upgrade without modifying
+        # the retired people's balances or letting rolling workers interpret new scores as money.
+        if not c.execute("SELECT 1 FROM kv WHERE k='room2'").fetchone():
+            legacy=c.execute("SELECT v FROM kv WHERE k='room'").fetchone()
+            room=json.loads(legacy[0]) if legacy else g.fresh()
+            room.pop("balances",None)
+            if room.get("stage")=="done": room["settlement"]=g.round_scores(room)
+            save_or_insert=json.dumps(room)
+            c.execute("INSERT OR IGNORE INTO kv(k,v) VALUES('room2',?)",(save_or_insert,))
+        c.commit()
+    except BaseException:
+        try:
+            if c.in_transaction:c.rollback()
+        except sqlite3.Error:pass
+        raise
+
+def _connect(path,deadline):
+    remaining=deadline-_monotonic()
+    if remaining<=0:raise HTTPException(503,"牌桌忙，请稍后重试")
+    c=sqlite3.connect(path,timeout=max(0.001,min(_LOCK_RETRY_ATTEMPT,remaining)))
+    c.row_factory=sqlite3.Row
+    return c
 
 @contextmanager
 def session():
     global _initialized
     path=db.DATA_DIR/"community.sqlite"
-    c=sqlite3.connect(path,timeout=2)
-    c.row_factory=sqlite3.Row
-    try:
-        with _init_lock:
+    deadline=_monotonic()+_LOCK_RETRY_BUDGET
+    delay=_LOCK_RETRY_BASE
+    c=None
+    while True:
+        c=None
+        try:
             if _initialized!=path:
-                schema(c);_initialized=path
-        c.execute("BEGIN IMMEDIATE")
+                remaining=deadline-_monotonic()
+                if remaining<=0 or not _init_lock.acquire(timeout=max(0.0,remaining)):
+                    raise HTTPException(503,"牌桌忙，请稍后重试")
+                try:
+                    if _initialized!=path:
+                        c=_connect(path,deadline)
+                        schema(c)
+                        _initialized=path
+                finally:_init_lock.release()
+            remaining=deadline-_monotonic()
+            if remaining<=0:raise HTTPException(503,"牌桌忙，请稍后重试")
+            if c is None:
+                c=_connect(path,deadline)
+            else:
+                c.execute("PRAGMA busy_timeout=%d" % max(1,int(min(_LOCK_RETRY_ATTEMPT,remaining)*1000)))
+            c.execute("BEGIN IMMEDIATE")
+            break
+        except sqlite3.OperationalError as e:
+            _abandon(c)
+            if not _is_locked(e):raise
+            remaining=deadline-_monotonic()
+            if remaining<=0:raise HTTPException(503,"牌桌忙，请稍后重试") from None
+            _sleep(min(delay,remaining))
+            delay=min(delay*2,_LOCK_RETRY_MAX)
+        except BaseException:
+            _abandon(c)
+            raise
+    try:
         yield c
         c.commit()
     except sqlite3.OperationalError as e:
-        if "locked" in str(e).lower():raise HTTPException(503,"牌桌忙，请稍后重试") from None
+        _abandon(c)
+        if _is_locked(e):raise HTTPException(503,"牌桌忙，请稍后重试") from None
         raise
-    finally:c.close()
+    except BaseException:
+        _abandon(c)
+        raise
+    finally:
+        try:c.close()
+        except sqlite3.Error:pass
 
 def val(c,k):
     return c.execute("SELECT v FROM kv WHERE k=?",(k,)).fetchone()[0]
