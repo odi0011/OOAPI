@@ -59,6 +59,37 @@ def _app_wide_terminal(exc: Exception) -> bool:
     )
 
 
+_ACCOUNT_SCOPED_4XX_CODES = frozenset({
+    "upstream_auth", "upstream_permission", "upstream_quota",
+    "incomplete_response", "unexpected_tool", "parallel_tools", "missing_tool",
+})
+_REQUEST_FATAL_CODES = frozenset({
+    "invalid_output_limit", "invalid_request", "invalid_json",
+    "unsupported_state", "request_too_large", "model_not_found",
+})
+
+
+def _client_contract_error(exc: Exception) -> bool:
+    """True for request/client 4xx errors that must not penalize account health."""
+    if not isinstance(exc, router.GatewayError):
+        return False
+    status = exc.status_code
+    if not (400 <= status < 500):
+        return False
+    code = getattr(exc, "code", "") or ""
+    if code in _ACCOUNT_SCOPED_4XX_CODES or code == "policy_denied":
+        return False
+    return status not in (401, 402, 403, 408, 429)
+
+
+def _penalize_health(exc: Exception) -> bool:
+    code = getattr(exc, "code", "") or ""
+    if code in ("unsupported_request", "unsupported_options", "invalid_tools",
+                "local_busy", "sharing_limit"):
+        return False
+    return not _client_contract_error(exc)
+
+
 def _attempt_budget(remaining: float, timeout_sec: float, *, has_other_accounts: bool) -> float:
     """Compute one attempt's timeout budget from the remaining overall budget.
 
@@ -1263,6 +1294,7 @@ async def _execute_nonstream(
             if exc.status_code==503 and not pending:
                 last_err=router.GatewayError(str(exc),status_code=503,code="sharing_limit")
                 last_route.update(prompt_tokens=0, completion_tokens=0)
+                blocked_accounts.add(aid)
                 key_info["_route"]["steps"].append(_rejection_step(aid,last_err,model=native.model))
                 continue
             if official_budget is not None and not pending:
@@ -1281,24 +1313,26 @@ async def _execute_nonstream(
             if official and pending:
                 _remember_official_failure(key_info, usage)
             key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
-            if getattr(exc, "code", "") in ("official_usage_unavailable", "official_budget_mismatch"):
+            code = getattr(exc, "code", "")
+            if code in ("official_usage_unavailable", "official_budget_mismatch"):
+                break
+            if code in _REQUEST_FATAL_CODES:
                 break
             if _terminal(exc) and not held:
                 if _app_wide_terminal(exc):
                     blocked_apps.add(secret["app"])
                 else:
                     blocked_accounts.add(aid)
-                code = getattr(exc, "code", "")
                 if code == "policy_denied":
                     await asyncio.to_thread(router.health_tracker.deny_channel, aid, _scope(req), native.model)
-                elif code not in ("unsupported_request", "unsupported_options", "invalid_tools"):
+                elif _penalize_health(exc):
                     await asyncio.to_thread(
                         router.health_tracker.outcome,
                         aid, _scope(req), ok=False, threshold=cb_thresh, cooldown=cb_cool,
                         native=native.model,
                     )
                 continue
-            if not held and not _terminal(exc) and getattr(exc, "code", "") != "local_busy":
+            if not held and not _terminal(exc) and _penalize_health(exc):
                 await asyncio.to_thread(
                     router.health_tracker.outcome, aid, _scope(req),
                     ok=False, threshold=cb_thresh, cooldown=cb_cool, native=native.model,
@@ -1780,6 +1814,7 @@ async def _execute_stream(
                 if exc.status_code==503 and not pending:
                     last_err=router.GatewayError(str(exc),status_code=503,code="sharing_limit")
                     last_route.update(prompt_tokens=0, completion_tokens=0)
+                    blocked_accounts.add(aid)
                     key_info["_route"]["steps"].append(_rejection_step(aid,last_err,model=native.model))
                     continue
                 if official_budget is not None and not pending:
@@ -1799,17 +1834,19 @@ async def _execute_stream(
                 if official and pending:
                     _remember_official_failure(key_info, usage)
                 key_info["_route"]["steps"].append(_rejection_step(aid,exc,model=native.model))
-                if getattr(exc, "code", "") in ("official_usage_unavailable", "official_budget_mismatch"):
+                code = getattr(exc, "code", "")
+                if code in ("official_usage_unavailable", "official_budget_mismatch"):
+                    break
+                if code in _REQUEST_FATAL_CODES:
                     break
                 if _terminal(exc) and not held:
                     if _app_wide_terminal(exc):
                         blocked_apps.add(secret["app"])
                     else:
                         blocked_accounts.add(aid)
-                    code = getattr(exc, "code", "")
                     if code == "policy_denied":
                         await asyncio.to_thread(router.health_tracker.deny_channel, aid, _scope(req), native.model)
-                    elif code not in ("unsupported_request", "unsupported_options", "invalid_tools"):
+                    elif _penalize_health(exc):
                         await asyncio.to_thread(
                             router.health_tracker.outcome,
                             aid, _scope(req), ok=False, threshold=cb_thresh, cooldown=cb_cool,
@@ -1817,7 +1854,7 @@ async def _execute_stream(
                         )
                     if not started:
                         continue
-                if not held and not _terminal(exc) and getattr(exc, "code", "") != "local_busy":
+                if not held and not _terminal(exc) and _penalize_health(exc):
                     await asyncio.to_thread(
                         router.health_tracker.outcome, aid, _scope(req),
                         ok=False, threshold=cb_thresh, cooldown=cb_cool, native=native.model,

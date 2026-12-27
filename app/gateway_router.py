@@ -251,7 +251,7 @@ class HealthTracker:
         self._lock = threading.Lock()
         self._states: dict[int, AccountHealth] = {}
         self._routes = {}
-        self._rr_cursor: dict[int, dict[int, int]] = {}
+        self._rr_cursor: dict[Any, dict[Any, float]] = {}
         self.persistent = bool(persistent)
 
     @staticmethod
@@ -382,8 +382,19 @@ class HealthTracker:
                 if agg.consecutive_errors >= max(1, threshold):
                     agg.open_until = time.monotonic() + max(5, cooldown)
 
-    def weighted_first(self, group_id: int, members: list[dict[str, Any]]) -> int:
-        """Smooth weighted round-robin without duplicating failover candidates."""
+    def weighted_first(
+        self,
+        group_id: int,
+        members: list[dict[str, Any]],
+        *,
+        cursor_key: Any = None,
+    ) -> int:
+        """Smooth weighted round-robin without duplicating failover candidates.
+
+        ``cursor_key`` namespaces independent rotation state (e.g. strategy,
+        model scope and health tier); omitting it keeps the legacy per-group
+        cursor used by ``weighted_rr``.
+        """
         weights = {}
         for member in members:
             try:
@@ -393,12 +404,15 @@ class HealthTracker:
             if not math.isfinite(weight) or weight <= 0:
                 weight = 0.0001
             weights[member["account_id"]] = weight
+        key = group_id if cursor_key is None else (group_id, cursor_key)
         with self._lock:
-            prev = self._rr_cursor.get(group_id, {})
+            if key not in self._rr_cursor and len(self._rr_cursor) >= 4096:
+                self._rr_cursor.pop(next(iter(self._rr_cursor)))
+            prev = self._rr_cursor.get(key, {})
             scores = {aid: prev.get(aid, 0) + w for aid, w in weights.items()}
             winner = max(scores, key=scores.get)
             scores[winner] -= sum(weights.values())
-            self._rr_cursor[group_id] = scores
+            self._rr_cursor[key] = scores
             return winner
 
     def snapshot(self) -> dict[int, dict[str, Any]]:
@@ -512,7 +526,7 @@ def select_candidates(
     allowed_apps: set[str] | None = None,
     scope: tuple | None = None, affinity=None, trace=None, input_estimate=0, output_limit=0,
     options=None, requested_effort="", smart_adapt=False, caller=None,
-    prefetched_group=None, prefetched_members=None, settings=None,
+    prefetched_group=None, prefetched_members=None, settings=None, seed=None,
 ) -> list[dict[str, Any]]:
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
@@ -852,23 +866,53 @@ def select_candidates(
         acct_pool.sort(key=lambda item: (_pref_rank(item[0]), -item[0]["priority"], -item[0]["weight"], item[0]["account_id"]))
         eligible = [item[0] for item in acct_pool if _pref_rank(item[0]) == _pref_rank(acct_pool[0][0])]
         if len(eligible) > 1:
-            first = health_tracker.weighted_first(group_id, eligible)
+            first = health_tracker.weighted_first(
+                group_id, eligible,
+                cursor_key=("weighted_rr", HealthTracker._scope_key(scope), raw_model),
+            )
             acct_pool.sort(key=lambda item: item[0]['account_id'] != first)
     else:
         # smart:
-        # Key 路线优先，同分时按分组策略调度。
-        # 2) 若开启分组统一计价（价格统一但底层各账户成本不统一），后台优先路由给真实成本最低且健康的账户；
-        # 3) 否则默认优先路由给对外销售价最低的最优解账户。
-        def _smart_key(item: tuple[dict[str, Any], AccountHealth, Any]):
+        # Key 路线优先；同健康/优先级分层内按有效权重（优先级、质量分、
+        # 健康分与延迟）做平滑加权轮询，避免高质量账户永久霸占流量。
+        def _smart_weight(item: tuple[dict[str, Any], AccountHealth, Any]) -> float:
             m, h, _ = item
-            aid = int(m["account_id"])
-            score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
-            complex_request = scope and len(scope)>4 and (scope[3] or scope[4])
-            unverified = bool(complex_request and not h.success_count)
-            return (_pref_rank(m), bool(h.consecutive_errors), unverified, delay(h) > 10000,
-                    -m["priority"], -score)
+            return (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
 
-        acct_pool.sort(key=_smart_key)
+        def _smart_tier(item: tuple[dict[str, Any], AccountHealth, Any]):
+            m, h, _ = item
+            complex_request = scope and len(scope) > 4 and (scope[3] or scope[4])
+            unverified = bool(complex_request and not h.success_count)
+            return (_pref_rank(m), bool(h.consecutive_errors), unverified,
+                    delay(h) > 10000, -m["priority"])
+
+        acct_pool.sort(key=lambda item: (
+            _smart_tier(item), -_smart_weight(item), int(item[0]["account_id"])
+        ))
+        scope_tag = HealthTracker._scope_key(scope)
+        index = 0
+        while index < len(acct_pool):
+            tier = _smart_tier(acct_pool[index])
+            end = index + 1
+            while end < len(acct_pool) and _smart_tier(acct_pool[end]) == tier:
+                end += 1
+            tier_items = acct_pool[index:end]
+            if len(tier_items) > 1:
+                eligible = [
+                    {
+                        "account_id": item[0]["account_id"],
+                        "weight": max(_smart_weight(item), 0.0001),
+                    }
+                    for item in tier_items
+                ]
+                first = health_tracker.weighted_first(
+                    group_id,
+                    eligible,
+                    cursor_key=("smart", scope_tag, raw_model, repr(tier)),
+                )
+                tier_items.sort(key=lambda item: item[0]["account_id"] != first)
+                acct_pool[index:end] = tier_items
+            index = end
 
     def _health_tier(item: tuple[dict[str, Any], AccountHealth, Any]) -> int:
         return 1 if (item[0].get("_health") or {}).get("state") == "unhealthy" else 0
@@ -903,8 +947,9 @@ def select_candidates(
     rest_apps = [app for app, items in by_app.items() if items]
     normal_apps = [app for app in rest_apps if any(_health_tier(item) == 0 for item in by_app[app])]
     unhealthy_apps = [app for app in rest_apps if app not in normal_apps]
-    random.shuffle(normal_apps)
-    random.shuffle(unhealthy_apps)
+    rng = random.Random(seed) if seed is not None else random
+    rng.shuffle(normal_apps)
+    rng.shuffle(unhealthy_apps)
     app_order = normal_apps + unhealthy_apps
     if first_app in app_order:
         app_order.remove(first_app)

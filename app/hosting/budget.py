@@ -650,9 +650,14 @@ def expire_holds(conn: sqlite3.Connection, now=None) -> int:
 
 
 def daily_usage(
-    conn: sqlite3.Connection, aid: int, day: str | None = None
+    conn: sqlite3.Connection, aid: int, day: str | None = None, *, now=None
 ) -> dict:
-    """Return daily usage totals and current in-flight reservations."""
+    """Return daily usage totals and in-flight reservations.
+
+    When ``now`` is provided, expired holds are excluded from in-flight
+    concurrency/budget counts (used by routing admission). Omitting ``now``
+    keeps the legacy diagnostic totals including all stored holds.
+    """
     day_value = _today() if day is None else str(day)
     row = conn.execute(
         """SELECT used_od, calls, tokens, images
@@ -670,12 +675,21 @@ def daily_usage(
         tokens = int(row[2] or 0)
         images = int(row[3] or 0)
 
-    holds = conn.execute(
-        """SELECT COUNT(*), COALESCE(SUM(amount_od), 0),
-                  COALESCE(SUM(est_tokens), 0), COALESCE(SUM(est_images), 0)
-             FROM hosting_budget_holds WHERE aid = ?""",
-        (aid,),
-    ).fetchone()
+    if now is None:
+        holds = conn.execute(
+            """SELECT COUNT(*), COALESCE(SUM(amount_od), 0),
+                      COALESCE(SUM(est_tokens), 0), COALESCE(SUM(est_images), 0)
+                 FROM hosting_budget_holds WHERE aid = ?""",
+            (aid,),
+        ).fetchone()
+    else:
+        holds = conn.execute(
+            """SELECT COUNT(*), COALESCE(SUM(amount_od), 0),
+                      COALESCE(SUM(est_tokens), 0), COALESCE(SUM(est_images), 0)
+                 FROM hosting_budget_holds
+                WHERE aid = ? AND expires_at > ?""",
+            (aid, _normalize_now(now)),
+        ).fetchone()
     return {
         "aid": aid,
         "day": day_value,

@@ -212,7 +212,9 @@ class Routing(unittest.TestCase):
             self.h.outcome(1, scope, ok=False, threshold=1, native='deepseek-v4.1-flash')
             self.h.outcome(2, scope, ok=False, threshold=1, native='deepseek-v4.1-flash')
             cands2 = router.select_candidates(1, model='deepseek-flash', strategy='smart', scope=scope)
-            self.assertEqual([(m['account_id'], m['upstream_model']) for m in cands2],
+            # smart rotates fairly within the same health tier, so only the
+            # set of cooled-variant-free candidates is fixed.
+            self.assertEqual(sorted((m['account_id'], m['upstream_model']) for m in cands2),
                              [(1, 'deepseek-v4.1-flash-sg'), (2, 'deepseek-v4.1-flash-sg')])
             # weighted_rr weights remain per-account regardless of variant count
             cache[2] = (time.time(), [{'id': 'deepseek-v4.1-flash-sg', 'name': 'Flash SG', 'multiplier': 0.11}])

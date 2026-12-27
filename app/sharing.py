@@ -538,7 +538,9 @@ def _new_eligible(c, account, uid, image=False):
     from .hosting import budget as hosting_budget
     try:
         remaining = hosting_budget.remaining_budget(c, account["aid"])
-        usage = hosting_budget.daily_usage(c, account["aid"])
+        usage = hosting_budget.daily_usage(
+            c, account["aid"], now=hosting_budget._normalize_now(None)
+        )
     except hosting_budget.HostingBudgetError:
         return False
     if remaining is not None and remaining <= 0:
@@ -613,7 +615,6 @@ def _batch_new_eligible(c, account_rows, uid, image=False):
         apps = {}
         usage_rows = {}
         hold_rows = {}
-        active_hold_amounts = {}
         for start in range(0, len(aids), 400):
             chunk = aids[start:start + 400]
             placeholders = ",".join("?" for _ in chunk)
@@ -632,19 +633,11 @@ def _batch_new_eligible(c, account_rows, uid, image=False):
                 f"""SELECT aid, COUNT(*), COALESCE(SUM(amount_od), 0),
                            COALESCE(SUM(est_tokens), 0), COALESCE(SUM(est_images), 0)
                       FROM hosting_budget_holds
-                     WHERE aid IN ({placeholders})
-                     GROUP BY aid""",
-                chunk,
-            ):
-                hold_rows[int(row[0])] = row
-            for row in c.execute(
-                f"""SELECT aid, COALESCE(SUM(amount_od), 0)
-                      FROM hosting_budget_holds
                      WHERE aid IN ({placeholders}) AND expires_at > ?
                      GROUP BY aid""",
                 [*chunk, now_value],
             ):
-                active_hold_amounts[int(row[0])] = row[1]
+                hold_rows[int(row[0])] = row
         snapshot_rows = {}
         percent_aids = [aid for aid, row in account_rows.items()
                         if row["daily_budget_kind"] == "percent"]
@@ -730,7 +723,7 @@ def _batch_new_eligible(c, account_rows, uid, image=False):
                     hosting_budget._stored_decimal(used_raw)
                 )
                 reserved = hosting_budget._round_money(
-                    hosting_budget._stored_decimal(active_hold_amounts.get(aid, 0))
+                    hosting_budget._stored_decimal(holds[2] if holds is not None else 0)
                 )
                 if hosting_budget._round_money(budget - used - reserved) <= 0:
                     result[aid] = False
