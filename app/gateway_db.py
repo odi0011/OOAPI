@@ -532,22 +532,31 @@ def _period_starts() -> tuple[str, str]:
     return day_start, week_start
 
 
-def get_group_spend(conn: sqlite3.Connection, group_id: int) -> dict[str, float]:
+def get_group_spend(
+    conn: sqlite3.Connection, group_id: int, *, include_total: bool = True
+) -> dict[str, float]:
     day_start, week_start = _period_starts()
     row = conn.execute(
         """
         SELECT
             COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_od ELSE 0 END), 0) AS daily_od,
-            COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_od ELSE 0 END), 0) AS weekly_od,
-            COALESCE(SUM(cost_od), 0) AS total_od
-        FROM gateway_usage_logs WHERE group_id = ?
+            COALESCE(SUM(cost_od), 0) AS weekly_od
+        FROM gateway_usage_logs
+        WHERE group_id = ? AND created_at >= ?
         """,
-        (day_start, week_start, group_id),
+        (day_start, group_id, week_start),
     ).fetchone()
+    total_od = 0.0
+    if include_total:
+        total_row = conn.execute(
+            "SELECT COALESCE(SUM(cost_od), 0) AS total_od FROM gateway_usage_logs WHERE group_id = ?",
+            (group_id,),
+        ).fetchone()
+        total_od = round(float(total_row["total_od"] or 0), 8)
     return {
         "daily_od": round(float(row["daily_od"] or 0), 8),
         "weekly_od": round(float(row["weekly_od"] or 0), 8),
-        "total_od": round(float(row["total_od"] or 0), 8),
+        "total_od": total_od,
     }
 
 
@@ -557,10 +566,11 @@ def get_key_spend(conn: sqlite3.Connection, key_id: int) -> dict[str, float]:
         """
         SELECT
             COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_od ELSE 0 END), 0) AS daily_od,
-            COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_od ELSE 0 END), 0) AS weekly_od
-        FROM gateway_usage_logs WHERE key_id = ?
+            COALESCE(SUM(cost_od), 0) AS weekly_od
+        FROM gateway_usage_logs
+        WHERE key_id = ? AND created_at >= ?
         """,
-        (day_start, week_start, key_id),
+        (day_start, key_id, week_start),
     ).fetchone()
     return {
         "daily_od": round(float(row["daily_od"] or 0), 8),
@@ -573,7 +583,9 @@ def get_key_spend(conn: sqlite3.Connection, key_id: int) -> dict[str, float]:
 # ---------------------------------------------------------------------------
 
 
-def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+def _serialize_group(
+    conn: sqlite3.Connection, row: sqlite3.Row, *, include_spend: bool = True
+) -> dict[str, Any]:
     gid = row["id"]
     members = []
     for m in conn.execute(
@@ -605,8 +617,7 @@ def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
             (gid,),
         ).fetchall()
     ]
-    spend = get_group_spend(conn, gid)
-    return {
+    result = {
         "price_factor": row["price_factor"],
         "id": gid,
         "name": row["name"],
@@ -620,10 +631,12 @@ def _serialize_group(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
         "enabled": bool(row["enabled"]),
         "members": members,
         "allowed_user_ids": user_ids,
-        "spend": spend,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+    if include_spend:
+        result["spend"] = get_group_spend(conn, gid)
+    return result
 
 
 def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> list[dict[str, Any]]:
@@ -650,17 +663,20 @@ def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> li
         return [_serialize_group(conn, r) for r in rows]
 
 
-def get_group(group_id: int) -> dict[str, Any] | None:
+def get_group(
+    group_id: int, *, include_spend: bool = True, settings: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
     health_rows = []
     with db.db() as conn:
         _ensure_gateway_tables(conn)
         row = conn.execute("SELECT * FROM account_groups WHERE id = ?", (group_id,)).fetchone()
         if not row:
             return None
-        group = _serialize_group(conn, row)
+        group = _serialize_group(conn, row, include_spend=include_spend)
         by_id = {m["account_id"]: m for m in group["members"]}
+        paused_map = db.dispatch_paused_many(conn, list(by_id))
         for aid, member in by_id.items():
-            member["_paused"] = db.dispatch_paused(conn, aid)
+            member["_paused"] = bool(paused_map.get(aid, False))
         for hold in conn.execute("""SELECT b.account_id,b.model,b.until_ts,b.result
             FROM model_variant_backoff b JOIN account_group_members m ON b.account_id=m.account_id
             WHERE m.group_id=? AND b.until_ts>strftime('%s','now')""", (group_id,)):
@@ -682,10 +698,11 @@ def get_group(group_id: int) -> dict[str, Any] | None:
         except sqlite3.Error:
             health_rows = []
     if health_rows:
-        try:
-            settings = db.load_settings()
-        except Exception:
-            settings = {}
+        if settings is None:
+            try:
+                settings = db.load_settings()
+            except Exception:
+                settings = {}
         for r in health_rows:
             member = by_id.get(r["account_id"])
             if member is None:
@@ -1118,7 +1135,7 @@ _KEY_LOOKUP_SQL = """
 
 def _serialize_key_lookup(conn, row) -> dict[str, Any]:
     key_spend = get_key_spend(conn, row["id"])
-    group_spend = get_group_spend(conn, row["group_id"])
+    group_spend = get_group_spend(conn, row["group_id"], include_total=False)
     keys = row.keys()
     return {
         "id": row["id"],
@@ -1249,11 +1266,17 @@ def list_model_prices(*, search: str = "", overrides_only: bool = False, limit: 
         }
 
 
-def get_model_price_row(model_id: str) -> dict[str, Any] | None:
-    with db.db() as conn:
-        _ensure_gateway_tables(conn)
-        r = conn.execute("SELECT * FROM model_prices WHERE model_id = ?", (model_id,)).fetchone()
-        return dict(r) if r else None
+def _read_model_price_row(conn: sqlite3.Connection, model_id: str) -> dict[str, Any] | None:
+    _ensure_gateway_tables(conn)
+    r = conn.execute("SELECT * FROM model_prices WHERE model_id = ?", (model_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def get_model_price_row(model_id: str, *, conn: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+    if conn is not None:
+        return _read_model_price_row(conn, model_id)
+    with db.db() as c:
+        return _read_model_price_row(c, model_id)
 
 
 def upsert_model_price_override(model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1401,7 +1424,7 @@ def _available_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group
         if row["weekly_limit_od"] is not None:
             limits.append(float(row["weekly_limit_od"]) - spend["weekly_od"] - float(holds["key_od"] or 0))
     if row["group_daily"] is not None or row["group_weekly"] is not None:
-        spend = get_group_spend(conn, group_id)
+        spend = get_group_spend(conn, group_id, include_total=False)
         if row["group_daily"] is not None:
             limits.append(float(row["group_daily"]) - spend["daily_od"] - float(holds["group_od"] or 0))
         if row["group_weekly"] is not None:
@@ -1428,7 +1451,8 @@ def _check_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group_id:
         raise SettlementError(429, "本次请求超出 API Key 总额度，未扣费")
     for name, daily, weekly, spend, item_id, pending in (
         ("API Key", row["daily_limit_od"], row["weekly_limit_od"], get_key_spend, key_id, holds["key_od"]),
-        ("分组", row["group_daily"], row["group_weekly"], get_group_spend, group_id, holds["group_od"]),
+        ("分组", row["group_daily"], row["group_weekly"],
+         lambda c, gid: get_group_spend(c, gid, include_total=False), group_id, holds["group_od"]),
     ):
         if daily is None and weekly is None:
             continue

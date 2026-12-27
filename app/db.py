@@ -17,6 +17,7 @@ from .sqlite_utils import connect as sqlite_connect
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlsplit
@@ -1249,45 +1250,55 @@ def sanitize_settings(settings: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+@lru_cache(maxsize=64)
+def _normalize_stored_settings(raw_text: str) -> dict[str, Any]:
+    stored: dict[str, Any] = {}
+    if raw_text:
+        loaded = parse_settings_value(raw_text)
+        if isinstance(loaded, dict) and loaded:
+            stored = loaded
+            # Previous versions pre-filled the local proxy on three international presets.
+            if "international_proxy" not in stored:
+                for key in INTERNATIONAL_APPS:
+                    if (stored.get("app_proxies") or {}).get(key) == LOCAL_PROXY:
+                        stored["app_proxies"].pop(key)
+            if "proxies" not in stored:
+                seeded: list[dict[str, Any]] = []
+                seen_urls: set[str] = set()
+                for raw_proxy, default_region in (
+                    (stored.get("international_proxy") or LOCAL_PROXY, "美国"),
+                    (stored.get("default_proxy") or "", "本地"),
+                ):
+                    for line in str(raw_proxy).splitlines():
+                        u = line.strip()
+                        if u and u not in seen_urls:
+                            seen_urls.add(u)
+                            seeded.append({"id": f"px_seed_{len(seeded) + 1}", "region": default_region, "url": u})
+                stored["proxies"] = seeded
+    try:
+        return normalize_settings(stored)
+    except ValueError:
+        # 手改数据库或旧版本脏数据：只保留安全的调度字段，其余回落默认值
+        safe = {
+            key: stored.get(key)
+            for key in ("checkin_enabled", "checkin_times", "test_enabled", "test_times")
+            if key in stored
+        }
+        try:
+            return normalize_settings(safe)
+        except ValueError:
+            return copy.deepcopy(DEFAULT_SETTINGS)
+
+
 def load_settings(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     def _load(c: sqlite3.Connection) -> dict[str, Any]:
         row = c.execute("SELECT value FROM settings WHERE key = 'schedule'").fetchone()
-        stored: dict[str, Any] = {}
-        if row:
-            loaded = parse_settings_value(row["value"])
-            if isinstance(loaded, dict) and loaded:
-                stored = loaded
-                # Previous versions pre-filled the local proxy on three international presets.
-                if "international_proxy" not in stored:
-                    for key in INTERNATIONAL_APPS:
-                        if (stored.get("app_proxies") or {}).get(key) == LOCAL_PROXY:
-                            stored["app_proxies"].pop(key)
-                if "proxies" not in stored:
-                    seeded: list[dict[str, Any]] = []
-                    seen_urls: set[str] = set()
-                    for raw_text, default_region in (
-                        (stored.get("international_proxy") or LOCAL_PROXY, "美国"),
-                        (stored.get("default_proxy") or "", "本地"),
-                    ):
-                        for line in str(raw_text).splitlines():
-                            u = line.strip()
-                            if u and u not in seen_urls:
-                                seen_urls.add(u)
-                                seeded.append({"id": f"px_seed_{len(seeded) + 1}", "region": default_region, "url": u})
-                    stored["proxies"] = seeded
-        try:
-            return normalize_settings(stored)
-        except ValueError:
-            # 手改数据库或旧版本脏数据：只保留安全的调度字段，其余回落默认值
-            safe = {
-                key: stored.get(key)
-                for key in ("checkin_enabled", "checkin_times", "test_enabled", "test_times")
-                if key in stored
-            }
-            try:
-                return normalize_settings(safe)
-            except ValueError:
-                return copy.deepcopy(DEFAULT_SETTINGS)
+        raw = row["value"] if row else ""
+        if not isinstance(raw, str):
+            raw = "" if raw is None else str(raw)
+        # Cache by the stored payload so any settings write invalidates naturally;
+        # return a deep copy because a few callers mutate the dict before saving.
+        return copy.deepcopy(_normalize_stored_settings(raw))
 
     if conn is not None:
         return _load(conn)
@@ -1596,8 +1607,8 @@ def db() -> Iterator[sqlite3.Connection]:
         pass
     conn = sqlite_connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
+    # sqlite3.connect(timeout=15) already configures a 15000ms busy timeout.
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 15000")
     try:
         yield conn
         conn.commit()
@@ -2202,7 +2213,105 @@ def _public_relay_keys(credential: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+def _load_account_related(conn: sqlite3.Connection, rows) -> dict[int, dict[str, Any]]:
+    """Batch-load per-account relations used by ``row_to_account``."""
+    ids = [int(row["id"]) for row in rows]
+    related: dict[int, dict[str, Any]] = {
+        aid: {
+            "latest_test": None,
+            "latest_checkin": None,
+            "cooldown": None,
+            "latest_chat_row": None,
+            "variant_holds": [],
+            "variant_models": {},
+            "model_backoff_row": None,
+        }
+        for aid in ids
+    }
+    if not ids:
+        return related
+    for start in range(0, len(ids), 400):
+        chunk = ids[start:start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"""SELECT * FROM (
+                    SELECT r.*, ROW_NUMBER() OVER (
+                        PARTITION BY r.account_id, r.kind ORDER BY r.id DESC
+                    ) AS _rn
+                      FROM runs r
+                     WHERE r.account_id IN ({placeholders})
+                       AND r.kind IN ('test', 'checkin')
+                ) WHERE _rn = 1""",
+            chunk,
+        ):
+            aid = int(row["account_id"])
+            key = "latest_test" if row["kind"] == "test" else "latest_checkin"
+            if aid in related:
+                related[aid][key] = row_to_run(row)
+        try:
+            for row in conn.execute(
+                f"SELECT account_id, until_ts, reason FROM cooldowns WHERE account_id IN ({placeholders})",
+                chunk,
+            ):
+                aid = int(row["account_id"])
+                if aid in related:
+                    related[aid]["cooldown"] = dict(row)
+        except sqlite3.Error:
+            pass
+        try:
+            for row in conn.execute(
+                f"""SELECT * FROM (
+                        SELECT c.*, ROW_NUMBER() OVER (
+                            PARTITION BY account_id ORDER BY id DESC
+                        ) AS _rn
+                          FROM chats c
+                         WHERE account_id IN ({placeholders})
+                    ) WHERE _rn = 1""",
+                chunk,
+            ):
+                aid = int(row["account_id"])
+                if aid in related:
+                    related[aid]["latest_chat_row"] = row
+        except sqlite3.Error:
+            pass
+        try:
+            for row in conn.execute(
+                f"""SELECT account_id, model, result, until_ts, reason
+                      FROM model_variant_backoff
+                     WHERE account_id IN ({placeholders}) AND until_ts > ?""",
+                [*chunk, time.time()],
+            ):
+                aid = int(row["account_id"])
+                if aid in related:
+                    related[aid]["variant_holds"].append(dict(row))
+                    related[aid]["variant_models"][row["model"]] = dict(row)
+        except sqlite3.Error:
+            pass
+        try:
+            for row in conn.execute(
+                f"""SELECT account_id, result, reason, until_ts
+                      FROM model_backoff
+                     WHERE account_id IN ({placeholders}) AND until_ts > ?""",
+                [*chunk, time.time()],
+            ):
+                aid = int(row["account_id"])
+                if aid in related:
+                    related[aid]["model_backoff_row"] = {
+                        "result": row["result"],
+                        "reason": row["reason"],
+                        "until_ts": row["until_ts"],
+                    }
+        except sqlite3.Error:
+            pass
+    return related
+
+
+def row_to_account(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    related: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     credential = parse_credential(row["credential"])
     profile = parse_profile(row["profile"])
     profile.pop("proxy_url", None)
@@ -2219,6 +2328,12 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
         if isinstance(fallback_multiplier, (int, float)) and not isinstance(fallback_multiplier, bool):
             key_multipliers = [float(fallback_multiplier)]
     effective_multiplier = key_multipliers[0] if key_multipliers else credential.get("key_multiplier")
+    if related is None:
+        latest_test = _latest_run(conn, row["id"], "test")
+        latest_checkin = _latest_run(conn, row["id"], "checkin")
+    else:
+        latest_test = related.get("latest_test")
+        latest_checkin = related.get("latest_checkin")
     account = {
         "id": row["id"],
         "pending": row["pending_by"] is not None,
@@ -2238,8 +2353,8 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
         "enabled_test": bool(row["enabled_test"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
-        "latest_test": _latest_run(conn, row["id"], "test"),
-        "latest_checkin": _latest_run(conn, row["id"], "checkin"),
+        "latest_test": latest_test,
+        "latest_checkin": latest_checkin,
     }
     latest = account["latest_checkin"]
     account["checked_today"] = bool(
@@ -2247,35 +2362,70 @@ def row_to_account(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]
         and str(latest.get("created_at", "")).startswith(today_str())
         and latest.get("status") in ("success", "already")
     )
-    try:
-        cd = conn.execute(
-            "SELECT until_ts, reason FROM cooldowns WHERE account_id = ?", (row["id"],)
-        ).fetchone()
-    except sqlite3.Error:
-        cd = None
+    if related is None:
+        try:
+            cd = conn.execute(
+                "SELECT until_ts, reason FROM cooldowns WHERE account_id = ?", (row["id"],)
+            ).fetchone()
+        except sqlite3.Error:
+            cd = None
+        cd = dict(cd) if cd else None
+    else:
+        cd = related.get("cooldown")
     if cd and float(cd["until_ts"]) > time.time():
         account["cooldown_until"] = float(cd["until_ts"])
         account["cooldown_reason"] = cd["reason"]
     else:
         account["cooldown_until"] = None
         account["cooldown_reason"] = ""
-    try:
-        chat_row = conn.execute(
-            "SELECT * FROM chats WHERE account_id = ? ORDER BY id DESC LIMIT 1", (row["id"],)
-        ).fetchone()
-    except sqlite3.Error:
-        chat_row = None
+    if related is None:
+        try:
+            chat_row = conn.execute(
+                "SELECT * FROM chats WHERE account_id = ? ORDER BY id DESC LIMIT 1", (row["id"],)
+            ).fetchone()
+        except sqlite3.Error:
+            chat_row = None
+    else:
+        chat_row = related.get("latest_chat_row")
     account["latest_chat"] = row_to_chat(chat_row) if chat_row else None
-    account["model_cooldowns"] = active_model_holds(row["id"], conn)
-    if row['app'] in ('qoder', 'qoder_global'):
-        account['model_backoff'] = model_backoff(row['id'], str(account['profile'].get('selected_model') or ''), conn=conn)
+    if related is None:
+        model_cooldowns = active_model_holds(row["id"], conn)
+        backoff = (model_backoff(row["id"], str(account["profile"].get("selected_model") or ""), conn=conn)
+                   if row["app"] in ("qoder", "qoder_global") else None)
+    else:
+        labels = {"RATE_LIMITED": "上游限流", "NO_ENTITLEMENT": "上游额度或权益不足",
+                  "QUEUED": "上游排队"}
+        model_cooldowns = {
+            hold["model"]: dict(
+                until=hold["until_ts"],
+                reason=labels.get(hold["result"], "模型冷却"),
+            )
+            for hold in related.get("variant_holds") or []
+        }
+        backoff = None
+        if row["app"] in ("qoder", "qoder_global"):
+            backoff = related.get("model_backoff_row")
+            if backoff is None:
+                selected = str(account["profile"].get("selected_model") or "")
+                if selected:
+                    variant = (related.get("variant_models") or {}).get(selected)
+                    if variant is not None:
+                        backoff = {
+                            "result": variant["result"],
+                            "reason": variant["reason"],
+                            "until_ts": variant["until_ts"],
+                        }
+    account["model_cooldowns"] = model_cooldowns
+    if row["app"] in ("qoder", "qoder_global"):
+        account["model_backoff"] = backoff
     return account
 
 
 def list_accounts(*, reviewer=False, applicant=None) -> list[dict[str, Any]]:
     with db() as conn:
         rows = conn.execute("SELECT * FROM accounts WHERE pending_by IS NULL OR (? AND id NOT IN (SELECT aid FROM hosting_drafts)) OR pending_by=? ORDER BY id ASC", (reviewer, applicant)).fetchall()
-        return [row_to_account(conn, row) for row in rows]
+        related = _load_account_related(conn, rows)
+        return [row_to_account(conn, row, related=related.get(int(row["id"]))) for row in rows]
 
 
 def get_account(account_id: int) -> dict[str, Any] | None:

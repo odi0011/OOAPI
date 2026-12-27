@@ -312,6 +312,23 @@ def _normalize_now(now: object) -> datetime:
     raise ValueError(f"invalid now: {now!r}")
 
 
+def _existing_tables(conn: sqlite3.Connection, names) -> set[str]:
+    names = tuple(dict.fromkeys(names))
+    if not names:
+        return set()
+    placeholders = ",".join("?" for _ in names)
+    try:
+        return {
+            str(row[0])
+            for row in conn.execute(
+                f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
+                names,
+            )
+        }
+    except sqlite3.OperationalError:
+        return set()
+
+
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     try:
         return conn.execute(
@@ -390,8 +407,10 @@ def _ttft_component(median_ms: float | None) -> float:
     return _clamp((TTFT_BAD_MS - median_ms) / (TTFT_BAD_MS - TTFT_GOOD_MS))
 
 
-def _account_rows(conn: sqlite3.Connection, aids: list[int]) -> dict[int, dict]:
-    if not aids or not _table_exists(conn, "hosting_accounts"):
+def _account_rows(
+    conn: sqlite3.Connection, aids: list[int], *, available: bool = True
+) -> dict[int, dict]:
+    if not aids or not available:
         return {}
     placeholders = ",".join("?" for _ in aids)
     try:
@@ -419,9 +438,9 @@ def _account_rows(conn: sqlite3.Connection, aids: list[int]) -> dict[int, dict]:
 
 
 def _latest_snapshots(
-    conn: sqlite3.Connection, aids: list[int]
+    conn: sqlite3.Connection, aids: list[int], *, available: bool = True
 ) -> dict[int, object]:
-    if not aids or not _table_exists(conn, "hosting_quota_snapshots"):
+    if not aids or not available:
         return {}
     placeholders = ",".join("?" for _ in aids)
     try:
@@ -445,9 +464,9 @@ def _latest_snapshots(
 
 
 def _daily_used(
-    conn: sqlite3.Connection, aids: list[int], day: str
+    conn: sqlite3.Connection, aids: list[int], day: str, *, available: bool = True
 ) -> dict[int, object]:
-    if not aids or not _table_exists(conn, "hosting_daily_usage"):
+    if not aids or not available:
         return {}
     placeholders = ",".join("?" for _ in aids)
     try:
@@ -462,10 +481,10 @@ def _daily_used(
 
 
 def _hold_rows(
-    conn: sqlite3.Connection, aids: list[int], now_epoch: float
+    conn: sqlite3.Connection, aids: list[int], now_epoch: float, *, available: bool = True
 ) -> tuple[dict[int, int], dict[int, object]]:
     """Return unexpired hold counts and reserved OD sums per account."""
-    if not aids or not _table_exists(conn, "hosting_budget_holds"):
+    if not aids or not available:
         return {}, {}
     placeholders = ",".join("?" for _ in aids)
     try:
@@ -495,6 +514,8 @@ def _usage_batch(
     aids: list[int],
     start_text: str,
     end_text: str,
+    *,
+    available: bool = True,
 ) -> tuple[dict[int, dict[str, int]], dict[int, list[float]]]:
     """Aggregate 24h attributed usage counts and successful TTFT samples.
 
@@ -502,7 +523,7 @@ def _usage_batch(
     table lacks an ``error`` column, status-only legacy attribution is used
     (original 2xx/all-logs behavior) instead of raising.
     """
-    if not aids or not _table_exists(conn, "gateway_usage_logs"):
+    if not aids or not available:
         return {}, {}
     placeholders = ",".join("?" for _ in aids)
     columns = _table_columns(conn, "gateway_usage_logs")
@@ -758,7 +779,12 @@ def quality_scores(
         aid_list = []
     if not aid_list:
         return {}
-    if not _table_exists(conn, "hosting_accounts"):
+    present = _existing_tables(
+        conn,
+        ("hosting_accounts", "hosting_quota_snapshots", "hosting_daily_usage",
+         "hosting_budget_holds", "gateway_usage_logs"),
+    )
+    if "hosting_accounts" not in present:
         # Old databases without the redesigned hosting tables stay neutral,
         # even if legacy usage logs happen to exist.
         return {aid: neutral_quality() for aid in aid_list}
@@ -772,13 +798,20 @@ def quality_scores(
     end_text = now_dt.strftime(_TIME_FORMAT)
     day = now_dt.strftime("%Y-%m-%d")
 
-    accounts = _account_rows(conn, aid_list)
-    snapshots = _latest_snapshots(conn, aid_list)
-    daily_used = _daily_used(conn, aid_list, day)
-    in_flight_map, reserved_map = _hold_rows(conn, aid_list, now_epoch)
-    holds_available = _table_exists(conn, "hosting_budget_holds")
+    accounts = _account_rows(conn, aid_list, available=True)
+    snapshots = _latest_snapshots(
+        conn, aid_list, available="hosting_quota_snapshots" in present
+    )
+    daily_used = _daily_used(
+        conn, aid_list, day, available="hosting_daily_usage" in present
+    )
+    in_flight_map, reserved_map = _hold_rows(
+        conn, aid_list, now_epoch, available="hosting_budget_holds" in present
+    )
+    holds_available = "hosting_budget_holds" in present
     usage_counts, ttft_samples = _usage_batch(
-        conn, aid_list, start_text, end_text
+        conn, aid_list, start_text, end_text,
+        available="gateway_usage_logs" in present,
     )
 
     result = {}

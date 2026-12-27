@@ -295,6 +295,158 @@ def _zero_balance_info(
     return info
 
 
+def _batch_account_rows(conn: sqlite3.Connection, aids: list[int]) -> dict[int, Any]:
+    if not aids or not _table_exists(conn, "hosting_accounts"):
+        return {}
+    result: dict[int, Any] = {}
+    try:
+        for start in range(0, len(aids), 400):
+            chunk = aids[start:start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"SELECT aid, owner, state FROM hosting_accounts WHERE aid IN ({placeholders})",
+                chunk,
+            ):
+                try:
+                    result[int(row[0])] = row
+                except (TypeError, ValueError):
+                    continue
+    except sqlite3.Error:
+        return {}
+    return result
+
+
+def _batch_credential_counts(
+    conn: sqlite3.Connection, aids: list[int], start_text: str, end_text: str
+) -> dict[int, tuple[int, int]] | None:
+    result = {aid: (0, 0) for aid in aids}
+    if not aids:
+        return result
+    if not _table_exists(conn, "gateway_usage_logs"):
+        return result
+    try:
+        for start in range(0, len(aids), 400):
+            chunk = aids[start:start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"""SELECT account_id, COUNT(*),
+                          COALESCE(SUM(CASE WHEN status_code IN (401, 403)
+                                            THEN 1 ELSE 0 END), 0)
+                     FROM gateway_usage_logs
+                    WHERE account_id IN ({placeholders})
+                      AND created_at >= ? AND created_at <= ?
+                    GROUP BY account_id""",
+                [*chunk, start_text, end_text],
+            ):
+                try:
+                    result[int(row[0])] = (int(row[1] or 0), int(row[2] or 0))
+                except (TypeError, ValueError):
+                    continue
+    except sqlite3.Error:
+        return None
+    return result
+
+
+def _batch_probe_streaks(
+    conn: sqlite3.Connection, aids: list[int], limit: int
+) -> dict[int, int] | None:
+    result = {aid: 0 for aid in aids}
+    if not aids:
+        return result
+    if not _table_exists(conn, "runs"):
+        return result
+    broken: set[int] = set()
+    try:
+        for start in range(0, len(aids), 400):
+            chunk = aids[start:start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""SELECT account_id, status FROM (
+                        SELECT account_id, status,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY account_id ORDER BY id DESC
+                               ) AS rn
+                          FROM runs
+                         WHERE account_id IN ({placeholders})
+                           AND kind = 'chat'
+                           AND status IN ('success', 'already', 'failed')
+                    )
+                    WHERE rn <= ?
+                    ORDER BY account_id, rn""",
+                [*chunk, max(1, int(limit))],
+            )
+            for row in rows:
+                try:
+                    aid = int(row[0])
+                except (TypeError, ValueError):
+                    continue
+                if aid not in result:
+                    continue
+                if aid in broken:
+                    continue
+                if row[1] in ("success", "already"):
+                    result[aid] += 1
+                else:
+                    broken.add(aid)
+    except sqlite3.Error:
+        return None
+    return result
+
+
+def _batch_zero_balance_info(
+    conn: sqlite3.Connection,
+    aids: list[int],
+    now_dt: datetime,
+    days_threshold: int,
+) -> dict[int, dict[str, Any]] | None:
+    base = {
+        "latest_balance": None,
+        "zero_balance_days": 0.0,
+        "zero_balance_snapshots": 0,
+        "is_zero": False,
+    }
+    result = {aid: dict(base) for aid in aids}
+    if not aids:
+        return result
+    if not _table_exists(conn, "hosting_quota_snapshots"):
+        return result
+    try:
+        latest_rows: dict[int, tuple[object, object]] = {}
+        for start in range(0, len(aids), 400):
+            chunk = aids[start:start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"""SELECT aid, amount, captured_at FROM (
+                        SELECT aid, amount, captured_at,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY aid
+                                   ORDER BY captured_at DESC, rowid DESC
+                               ) AS rn
+                          FROM hosting_quota_snapshots
+                         WHERE aid IN ({placeholders})
+                    ) WHERE rn = 1""",
+                chunk,
+            ):
+                try:
+                    latest_rows[int(row[0])] = (row[1], row[2])
+                except (TypeError, ValueError):
+                    continue
+    except sqlite3.Error:
+        return None
+    for aid in aids:
+        row = latest_rows.get(aid)
+        if row is None:
+            continue
+        amount = _amount_number(row[0])
+        info = dict(base)
+        info["latest_balance"] = amount
+        if amount is not None and abs(amount) <= 1e-9:
+            # Only accounts whose latest balance is zero need the history scan.
+            info = _zero_balance_info(conn, aid, now_dt, days_threshold)
+        result[aid] = info
+    return result
+
+
 def _account_row(conn: sqlite3.Connection, aid: int) -> Any | None:
     if not _table_exists(conn, "hosting_accounts"):
         return None
@@ -320,6 +472,9 @@ def _build_metrics(
     thresholds: dict[str, Any],
     now_dt: datetime,
     quality_payload: Mapping[str, Any] | None,
+    credential_counts: tuple[int, int] | None = None,
+    probe_streak: int | None = None,
+    zero_balance_info: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if quality_payload is None:
         try:
@@ -378,7 +533,10 @@ def _build_metrics(
 
     start_text = (now_dt - timedelta(hours=24)).strftime(_TIME_FORMAT)
     end_text = now_dt.strftime(_TIME_FORMAT)
-    cred_total, cred_errors = _credential_counts(conn, aid, start_text, end_text)
+    if credential_counts is None:
+        cred_total, cred_errors = _credential_counts(conn, aid, start_text, end_text)
+    else:
+        cred_total, cred_errors = credential_counts
     # Credential review keeps its original raw 401/403 counting basis.
     cred_base = cred_total or raw_samples
     cred_rate = (
@@ -387,11 +545,15 @@ def _build_metrics(
         else None
     )
 
-    probe_limit = max(100, int(thresholds["probe_success_streak"]))
-    probe_streak = _probe_streak(conn, aid, probe_limit)
-    zero_info = _zero_balance_info(
-        conn, aid, now_dt, int(thresholds["zero_balance_days"])
-    )
+    if probe_streak is None:
+        probe_limit = max(100, int(thresholds["probe_success_streak"]))
+        probe_streak = _probe_streak(conn, aid, probe_limit)
+    if zero_balance_info is None:
+        zero_info = _zero_balance_info(
+            conn, aid, now_dt, int(thresholds["zero_balance_days"])
+        )
+    else:
+        zero_info = dict(zero_balance_info)
 
     return {
         "samples": attributed_samples,
@@ -424,6 +586,7 @@ def _evaluate_detail(
     thresholds: dict[str, Any],
     now_dt: datetime,
     quality_payload: Mapping[str, Any] | None = None,
+    precomputed: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     state = _row_value(row, 2)
     owner = _row_value(row, 1)
@@ -439,12 +602,16 @@ def _evaluate_detail(
     if state not in ("active", "degraded"):
         return empty
 
+    pre = dict(precomputed or {})
     metrics = _build_metrics(
         conn,
         aid,
         thresholds=thresholds,
         now_dt=now_dt,
         quality_payload=quality_payload,
+        credential_counts=pre.get("credential_counts"),
+        probe_streak=pre.get("probe_streak"),
+        zero_balance_info=pre.get("zero_balance_info"),
     )
     metrics["state"] = state
     empty["metrics"] = metrics
@@ -579,6 +746,8 @@ def review_flags(
     aids,
     thresholds: Mapping[str, Any] | None = None,
     now: object = None,
+    *,
+    quality_map: Mapping[int, Any] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Best-effort read-only review flags for overview/admin display."""
     try:
@@ -589,16 +758,40 @@ def review_flags(
         return {}
     normalized = normalize_thresholds(thresholds)
     now_dt = _normalize_now(now)
-    try:
-        quality_map = _quality.quality_scores(conn, aid_list, now=now_dt)
-    except Exception:
+    if quality_map is None:
+        try:
+            quality_map = _quality.quality_scores(conn, aid_list, now=now_dt)
+        except Exception:
+            quality_map = {}
+    elif not isinstance(quality_map, Mapping):
         quality_map = {}
+    rows = _batch_account_rows(conn, aid_list)
+    active_aids = [
+        aid for aid in aid_list
+        if (row := rows.get(aid)) is not None
+        and _row_value(row, 2) in ("active", "degraded")
+    ]
+    start_text = (now_dt - timedelta(hours=24)).strftime(_TIME_FORMAT)
+    end_text = now_dt.strftime(_TIME_FORMAT)
+    cred_map = _batch_credential_counts(conn, active_aids, start_text, end_text)
+    probe_limit = max(100, int(normalized["probe_success_streak"]))
+    probe_map = _batch_probe_streaks(conn, active_aids, probe_limit)
+    zero_map = _batch_zero_balance_info(
+        conn, active_aids, now_dt, int(normalized["zero_balance_days"])
+    )
     result: dict[int, dict[str, Any]] = {}
     for aid in aid_list:
-        row = _account_row(conn, aid)
+        row = rows.get(aid)
         if row is None:
             continue
         try:
+            precomputed: dict[str, Any] = {}
+            if cred_map is not None:
+                precomputed["credential_counts"] = cred_map.get(aid, (0, 0))
+            if probe_map is not None:
+                precomputed["probe_streak"] = probe_map.get(aid, 0)
+            if zero_map is not None and aid in zero_map:
+                precomputed["zero_balance_info"] = zero_map[aid]
             detail = _evaluate_detail(
                 conn,
                 aid,
@@ -606,6 +799,7 @@ def review_flags(
                 thresholds=normalized,
                 now_dt=now_dt,
                 quality_payload=quality_map.get(aid),
+                precomputed=precomputed,
             )
         except Exception as exc:
             log.warning("托管复审标记评估跳过 aid=%s: %s", aid, type(exc).__name__)

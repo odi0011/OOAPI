@@ -122,9 +122,15 @@ def _default_key_rpm() -> int | None:
     return None if limit <= 0 else limit
 
 
-def _precheck_key_info(key_info: dict[str, Any] | None, *, client_ip: str, missing_msg: str = "API Key 无效") -> dict[str, Any]:
+def _precheck_key_info(
+    key_info: dict[str, Any] | None,
+    *,
+    client_ip: str,
+    missing_msg: str = "API Key 无效",
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Validate an already looked-up gateway key against enabled state, quotas, IP, and balance."""
-    settings = db.load_settings()
+    settings = settings if settings is not None else db.load_settings()
     gw = settings.get("gateway") or {}
     if not gw.get("enabled", True):
         raise GatewayError("统一 API 网关已被管理员暂停", status_code=503, code="gateway_disabled")
@@ -159,16 +165,18 @@ def _precheck_key_info(key_info: dict[str, Any] | None, *, client_ip: str, missi
     return key_info
 
 
-def _precheck_gateway_request(raw_key: str, *, client_ip: str) -> dict[str, Any]:
+def _precheck_gateway_request(
+    raw_key: str, *, client_ip: str, settings: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Validate credentials, permissions and quotas before parsing request bodies."""
-    settings = db.load_settings()
+    settings = settings if settings is not None else db.load_settings()
     gw = settings.get("gateway") or {}
     if not gw.get("enabled", True):
         raise GatewayError("统一 API 网关已被管理员暂停", status_code=503, code="gateway_disabled")
     if not raw_key:
         raise GatewayError("缺少 API Key", status_code=401, code="missing_api_key")
     key_info = gateway_db.lookup_gateway_key(raw_key)
-    return _precheck_key_info(key_info, client_ip=client_ip)
+    return _precheck_key_info(key_info, client_ip=client_ip, settings=settings)
 
 
 def precheck_gateway_key_id(key_id: int, *, user_id: int, client_ip: str) -> dict[str, Any]:
@@ -504,22 +512,28 @@ def select_candidates(
     allowed_apps: set[str] | None = None,
     scope: tuple | None = None, affinity=None, trace=None, input_estimate=0, output_limit=0,
     options=None, requested_effort="", smart_adapt=False, caller=None,
+    prefetched_group=None, prefetched_members=None, settings=None,
 ) -> list[dict[str, Any]]:
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
 
     if health_tracker.persistent:
         health_tracker.refresh()
-    group = gateway_db.get_group(group_id)
+    group = prefetched_group if prefetched_group is not None else gateway_db.get_group(
+        group_id, include_spend=False
+    )
     if not group or not group["enabled"]:
         raise GatewayError("账户分组不存在或已停用", status_code=503, code="group_unavailable")
-    gw = (db.load_settings().get("gateway") or {})
+    gw = ((settings if settings is not None else db.load_settings()).get("gateway") or {})
     strat = (strategy or group["strategy"] or gw.get("default_strategy") or "smart").lower()
 
     raw_model = registry.canonical(model or '')
     target_model = raw_model.lower()
     from . import sharing
-    enabled = sharing.candidates([m for m in group['members'] if m['enabled']],caller)
+    if prefetched_members is not None:
+        enabled = [m for m in prefetched_members if m.get("enabled", True)]
+    else:
+        enabled = sharing.candidates([m for m in group['members'] if m['enabled']], caller)
     members = [dict(m) for m in enabled if not m.get("_paused")]
     for member in members:
         quality_factor = _hosting_quality_factor(member)

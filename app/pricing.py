@@ -169,11 +169,17 @@ def sync_official_prices(source: str | None = None) -> dict[str, Any]:
     }
 
 
-def resolve_model_price(model_id: str, timestamp=None) -> dict[str, Any]:
+def resolve_model_price(
+    model_id: str, timestamp=None, *, conn: sqlite3.Connection | None = None
+) -> dict[str, Any]:
     """Never infer a price by dropping an unknown version or namespace."""
     raw = registry.canonical(model_id or '')
     for cand in dict.fromkeys((raw,raw.lower())):
-        row = gateway_db.get_model_price_row(cand)
+        if conn is not None:
+            _ensure = getattr(gateway_db, "_read_model_price_row", None)
+            row = _ensure(conn, cand) if _ensure is not None else gateway_db.get_model_price_row(cand)
+        else:
+            row = gateway_db.get_model_price_row(cand)
         if row:
             return official_rates.current(row,timestamp)
     if raw in official_rates.BASE:
@@ -356,22 +362,30 @@ RATE_FIELDS = ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_p
 IMAGE_BASE = 0.05
 
 
-def tariff(mid, factor, *, timestamp=None, market=None, image=False):
+def tariff(mid, factor, *, timestamp=None, market=None, image=False,
+           conn: sqlite3.Connection | None = None):
     if image:
         return dict(version=2, factor=factor, base_per_call=IMAGE_BASE,
                     unit_price_od=_r8(_dec(IMAGE_BASE)*_dec(factor)))
-    market = market or resolve_model_price(mid, timestamp)
+    if market or conn is None:
+        market = market or resolve_model_price(mid, timestamp)
+    else:
+        market = resolve_model_price(mid, timestamp, conn=conn)
     rates = {k:float(_dec(market.get(k)) * _dec(factor)) for k in RATE_FIELDS}
     return dict(version=2, factor=factor, market={k:market.get(k) for k in
                 (*RATE_FIELDS,"model_id","source","rate_band","is_override")}, sale=rates)
 
 
-def request_tariff(gid, mid, timestamp, market=None):
-    with db.db() as c:
+def request_tariff(gid, mid, timestamp, market=None, *, conn: sqlite3.Connection | None = None):
+    def _read(c):
         row = c.execute("SELECT price_factor FROM account_groups WHERE id=?", (gid,)).fetchone()
-    if not row:
-        raise gateway_db.SettlementError(503,"分组不存在")
-    return tariff(mid, row[0], timestamp=timestamp, market=market)
+        if not row:
+            raise gateway_db.SettlementError(503, "分组不存在")
+        return tariff(mid, row[0], timestamp=timestamp, market=market, conn=c)
+    if conn is not None:
+        return _read(conn)
+    with db.db() as c:
+        return _read(c)
 
 
 def calculate_request_billing(group_id, account_id, model_id, *, key_prefs=None,

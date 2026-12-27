@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 import sqlite3
+import threading
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
@@ -139,6 +140,21 @@ def init_platform_tables(conn: sqlite3.Connection) -> None:
     )
 
 
+_ready_paths: set[str] = set()
+_ready_lock = threading.Lock()
+
+
+def _ensure_read_tables(conn: sqlite3.Connection) -> None:
+    key = str(db.DB_PATH)
+    if key in _ready_paths:
+        return
+    with _ready_lock:
+        if key in _ready_paths:
+            return
+        init_platform_tables(conn)
+        _ready_paths.add(key)
+
+
 def ensure_tables() -> None:
     with db.db() as conn:
         init_platform_tables(conn)
@@ -164,6 +180,8 @@ def ensure_tables() -> None:
                     row['sale_output_per_m'], row['sale_cache_read_per_m'], row['sale_cache_write_per_m'],
                     row['auto_computed'], row['updated_at']))
         db.migrate_encrypt_secrets(conn)
+    with _ready_lock:
+        _ready_paths.add(str(db.DB_PATH))
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +257,7 @@ def list_audit_logs(
         params.extend([like, like, like, like])
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with db.db() as conn:
-        init_platform_tables(conn)
+        _ensure_read_tables(conn)
         rows = conn.execute(
             f"SELECT * FROM audit_logs {where} ORDER BY id DESC LIMIT ?",
             [*params, max(1, min(500, limit))],
@@ -856,11 +874,19 @@ def normalize_account_billing(raw):
     return cfg
 
 
-def get_account_billing(account_id):
-    with db.db() as c:
-        row = c.execute("SELECT config_json FROM account_billing_configs WHERE account_id=?", (account_id,)).fetchone()
+def _read_account_billing(conn: sqlite3.Connection, account_id):
+    row = conn.execute(
+        "SELECT config_json FROM account_billing_configs WHERE account_id=?", (account_id,)
+    ).fetchone()
     cfg = json.loads(row[0]) if row else {}
     return cfg if cfg.get("mode") in ("balance","subscription") else DEFAULT_ACCOUNT_BILLING.copy()
+
+
+def get_account_billing(account_id, *, conn: sqlite3.Connection | None = None):
+    if conn is not None:
+        return _read_account_billing(conn, account_id)
+    with db.db() as c:
+        return _read_account_billing(c, account_id)
 
 
 def save_account_billing(account_id, raw):

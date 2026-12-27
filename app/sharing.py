@@ -585,19 +585,219 @@ BASE="""SELECT h.*,a.pending_by,u.enabled active,coalesce(s.allowed,0) own FROM 
     JOIN accounts a ON a.id=h.aid LEFT JOIN users u ON u.id=h.owner LEFT JOIN hosting_self s ON s.uid=h.owner """
 
 
+def _batch_new_eligible(c, account_rows, uid, image=False):
+    """Batched form of ``_new_eligible`` for routing candidate admission.
+
+    Returns ``None`` when batch prerequisites are unavailable so the caller can
+    fall back to the original per-account path.
+    """
+    from .hosting import budget as hosting_budget
+    from .hosting.policy import app_policy
+
+    if not account_rows:
+        return {}
+    aids = list(account_rows)
+    try:
+        owners = sorted({int(row["owner"]) for row in account_rows.values()
+                         if row["owner"] is not None})
+        enabled_owners = set()
+        for start in range(0, len(owners), 400):
+            chunk = owners[start:start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in c.execute(
+                f"SELECT id FROM users WHERE enabled=1 AND id IN ({placeholders})", chunk
+            ):
+                enabled_owners.add(int(row[0]))
+        day = hosting_budget._today()
+        now_value = hosting_budget._normalize_now(None)
+        apps = {}
+        usage_rows = {}
+        hold_rows = {}
+        active_hold_amounts = {}
+        for start in range(0, len(aids), 400):
+            chunk = aids[start:start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in c.execute(
+                f"SELECT id, app FROM accounts WHERE id IN ({placeholders})", chunk
+            ):
+                apps[int(row[0])] = row[1]
+            for row in c.execute(
+                f"""SELECT aid, used_od, calls, tokens, images
+                      FROM hosting_daily_usage
+                     WHERE day = ? AND aid IN ({placeholders})""",
+                [day, *chunk],
+            ):
+                usage_rows[int(row[0])] = row
+            for row in c.execute(
+                f"""SELECT aid, COUNT(*), COALESCE(SUM(amount_od), 0),
+                           COALESCE(SUM(est_tokens), 0), COALESCE(SUM(est_images), 0)
+                      FROM hosting_budget_holds
+                     WHERE aid IN ({placeholders})
+                     GROUP BY aid""",
+                chunk,
+            ):
+                hold_rows[int(row[0])] = row
+            for row in c.execute(
+                f"""SELECT aid, COALESCE(SUM(amount_od), 0)
+                      FROM hosting_budget_holds
+                     WHERE aid IN ({placeholders}) AND expires_at > ?
+                     GROUP BY aid""",
+                [*chunk, now_value],
+            ):
+                active_hold_amounts[int(row[0])] = row[1]
+        snapshot_rows = {}
+        percent_aids = [aid for aid, row in account_rows.items()
+                        if row["daily_budget_kind"] == "percent"]
+        for start in range(0, len(percent_aids), 400):
+            chunk = percent_aids[start:start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in c.execute(
+                f"""SELECT aid, amount, kind, raw_json FROM (
+                        SELECT aid, amount, kind, raw_json,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY aid
+                                   ORDER BY captured_at DESC, rowid DESC
+                               ) AS rn
+                          FROM hosting_quota_snapshots
+                         WHERE aid IN ({placeholders})
+                    ) WHERE rn = 1""",
+                chunk,
+            ):
+                snapshot_rows[int(row[0])] = (row[1], row[2], row[3])
+        cfg = hosting_budget._policy(c)
+    except sqlite3.Error:
+        return None
+
+    result = {}
+    for aid, account in account_rows.items():
+        try:
+            if account["state"] not in ("active", "degraded"):
+                result[aid] = False
+                continue
+            owner = account["owner"]
+            if owner is not None and int(owner) not in enabled_owners:
+                result[aid] = False
+                continue
+            if (owner is not None and str(uid).strip() == str(owner).strip()
+                    and not _truthy(account["allow_self_use"])):
+                result[aid] = False
+                continue
+            usage = usage_rows.get(aid)
+            if usage is None:
+                used_raw, tokens, images = 0, 0, 0
+            else:
+                used_raw, tokens, images = usage[1], int(usage[3] or 0), int(usage[4] or 0)
+            holds = hold_rows.get(aid)
+            if holds is None:
+                in_flight = reserved_tokens = reserved_images = 0
+            else:
+                in_flight = int(holds[1] or 0)
+                reserved_tokens = int(holds[3] or 0)
+                reserved_images = int(holds[4] or 0)
+            kind = account["daily_budget_kind"]
+            if kind == "tokens":
+                try:
+                    limit = Decimal(str(account["daily_budget_value"]))
+                except Exception:
+                    result[aid] = False
+                    continue
+                if not limit.is_finite() or Decimal(tokens + reserved_tokens) >= limit:
+                    result[aid] = False
+                    continue
+            else:
+                value = hosting_budget._stored_decimal(account["daily_budget_value"])
+                if kind == "od":
+                    budget = hosting_budget._round_money(value)
+                elif kind == "percent":
+                    snapshot = snapshot_rows.get(aid)
+                    if snapshot is None:
+                        budget = hosting_budget._round_money(Decimal(0))
+                    elif snapshot[0] is not None:
+                        budget = hosting_budget._round_money(
+                            hosting_budget._stored_decimal(snapshot[0])
+                            * value / Decimal(100)
+                        )
+                    elif snapshot[1] == "subscription":
+                        budget = hosting_budget._subscription_daily_budget(
+                            c, aid, value, snapshot[2]
+                        )
+                    else:
+                        budget = hosting_budget._round_money(Decimal(0))
+                else:
+                    result[aid] = False
+                    continue
+                used = hosting_budget._round_money(
+                    hosting_budget._stored_decimal(used_raw)
+                )
+                reserved = hosting_budget._round_money(
+                    hosting_budget._stored_decimal(active_hold_amounts.get(aid, 0))
+                )
+                if hosting_budget._round_money(budget - used - reserved) <= 0:
+                    result[aid] = False
+                    continue
+            concurrency_limit = _concurrency_limit(account["concurrency_limit"])
+            app = apps.get(aid)
+            if app:
+                try:
+                    value = app_policy(cfg, app).get("max_concurrency")
+                except Exception:
+                    value = None
+                if type(value) is int and 1 <= value <= 10:
+                    concurrency_limit = min(concurrency_limit, value)
+            if in_flight >= concurrency_limit:
+                result[aid] = False
+                continue
+            if image:
+                image_limit = _image_limit(account["image_daily_limit"])
+                if image_limit > 0 and images + reserved_images >= image_limit:
+                    result[aid] = False
+                    continue
+            result[aid] = True
+        except Exception:
+            # Preserve historical per-account error handling semantics.
+            try:
+                result[aid] = _new_eligible(c, account, uid, image)
+            except Exception:
+                result[aid] = False
+    return result
+
+
 def candidates(members,uid,image=False):
     if uid is None or not members:
         return members
-    aids = [m["account_id"] for m in members]
+    aids = list(dict.fromkeys(int(m["account_id"]) for m in members))
     with db.db() as c:
-        legacy = {h["aid"]: h for h in c.execute(
-            BASE+" WHERE h.aid IN ("+",".join("?" for _ in aids)+")", aids)}
+        new_rows = {}
+        for start in range(0, len(aids), 400):
+            chunk = aids[start:start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            try:
+                rows = c.execute(
+                    f"SELECT * FROM hosting_accounts WHERE aid IN ({placeholders})", chunk
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            for row in rows:
+                new_rows[int(row["aid"])] = row
+        legacy = {}
+        legacy_aids = [aid for aid in aids if aid not in new_rows]
+        for start in range(0, len(legacy_aids), 400):
+            chunk = legacy_aids[start:start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            legacy.update({
+                h["aid"]: h
+                for h in c.execute(BASE + f" WHERE h.aid IN ({placeholders})", chunk)
+            })
+        eligible_new = _batch_new_eligible(c, new_rows, uid, image) if new_rows else {}
         keep = set()
         new_keep = set()
         for aid in set(aids):
-            account = _new_account(c, aid)
+            account = new_rows.get(aid)
             if account is not None:
-                ok = _new_eligible(c, account, uid, image)
+                if eligible_new is None:
+                    ok = _new_eligible(c, account, uid, image)
+                else:
+                    ok = bool(eligible_new.get(aid, False))
                 if ok:
                     new_keep.add(aid)
             else:
@@ -609,7 +809,7 @@ def candidates(members,uid,image=False):
         quality_map = {}
         if new_keep:
             try:
-                quality_map = hosting_quality.quality_scores(c, list(new_keep))
+                quality_map = hosting_quality.quality_scores(c, sorted(new_keep))
             except Exception as exc:
                 logging.getLogger(__name__).warning(
                     "hosting quality query skipped: %s", exc
@@ -1043,26 +1243,30 @@ def _apply_account_states(c, accounts):
         a["state_label"] = _state_label(state, has_enabled_group)
 
 
-def _attach_quality(c, accounts):
+def _attach_quality(c, accounts, *, scores=None):
     """Attach best-effort quality payloads to overview account rows."""
     if not accounts:
-        return
+        return {}
     from .hosting import quality as hosting_quality
-    try:
-        scores = hosting_quality.quality_scores(c, [a["aid"] for a in accounts])
-    except Exception as exc:
-        logging.getLogger(__name__).warning(
-            "hosting overview quality query skipped: %s", exc
-        )
-        scores = {}
+    if scores is None:
+        try:
+            scores = hosting_quality.quality_scores(c, [a["aid"] for a in accounts])
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "hosting overview quality query skipped: %s", exc
+            )
+            scores = {}
+    else:
+        scores = dict(scores)
     for a in accounts:
         q = scores.get(a.get("aid"))
         if not isinstance(q, dict):
             q = hosting_quality.neutral_quality()
         a["quality"] = q
+    return scores
 
 
-def _attach_review_flags(c, accounts):
+def _attach_review_flags(c, accounts, *, quality_map=None):
     """Attach best-effort review flags and degraded reasons to overview rows."""
     if not accounts:
         return
@@ -1107,7 +1311,12 @@ def _attach_review_flags(c, accounts):
 
     try:
         from .hosting import degraded as hosting_degraded
-        flags = hosting_degraded.review_flags(c, [a["aid"] for a in accounts])
+        if quality_map is None:
+            flags = hosting_degraded.review_flags(c, [a["aid"] for a in accounts])
+        else:
+            flags = hosting_degraded.review_flags(
+                c, [a["aid"] for a in accounts], quality_map=quality_map
+            )
     except Exception as exc:
         logging.getLogger(__name__).warning(
             "hosting overview review flags skipped: %s", exc
@@ -1263,7 +1472,7 @@ def _queue_item(row):
     }
 
 
-def _overview_summary(c, conditions, args, use_new_state):
+def _overview_summary(c, conditions, args, use_new_state, *, cache=None):
     """Aggregate the full account-pool summary and action queues.
 
     Summary counts/percent budgets/quality distribution ignore pagination and
@@ -1281,12 +1490,23 @@ def _overview_summary(c, conditions, args, use_new_state):
         state = row.get("state")
         states[state] = states.get(state, 0) + 1
 
-    _attach_quality(c, rows)
-    quality_scores_map = {row["aid"]: row.get("quality") for row in rows}
+    quality_scores_map = _attach_quality(c, rows)
     quality_summary = hosting_quality.quality_distribution(
         c, aids, scores=quality_scores_map
     )
-    _attach_review_flags(c, rows)
+    _attach_review_flags(c, rows, quality_map=quality_scores_map)
+    if cache is not None:
+        cache["states"] = {row["aid"]: row.get("state") for row in rows}
+        cache["quality"] = quality_scores_map
+        cache["review"] = {
+            row["aid"]: {
+                "review_flag": row.get("review_flag", False),
+                "review_reasons": list(row.get("review_reasons") or []),
+                "degraded_reason": row.get("degraded_reason"),
+                "review_detail": row.get("review_detail"),
+            }
+            for row in rows
+        }
     review_rows = [row for row in rows if row.get("review_flag")]
     degraded_rows = [row for row in rows if row.get("state") == "degraded"]
     pending_rows = [row for row in rows if row.get("state") == "pending"]
@@ -1402,6 +1622,26 @@ def overview(
            (SELECT coalesce(round(sum(income),8),0) FROM hosting_requests x WHERE x.aid=h.aid AND x.owner=h.owner) earned"""
            +where_sql+order_sql+(" LIMIT 25 OFFSET ?" if manage else ""),args+sort_args+([max(0,page-1)*25] if manage else []))]
         visible={a["aid"]:a for a in accounts}
+        page_aids=[a["aid"] for a in accounts]
+        paused_page=db.dispatch_paused_many(c, page_aids)
+        last_chat={}
+        for start in range(0, len(page_aids), 400):
+            chunk=page_aids[start:start+400]
+            if not chunk:
+                continue
+            placeholders=",".join("?" for _ in chunk)
+            for row in c.execute(
+                f"""SELECT account_id, status, created_at FROM (
+                        SELECT account_id, status, created_at,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY account_id ORDER BY id DESC
+                               ) AS rn
+                          FROM runs
+                         WHERE account_id IN ({placeholders}) AND kind='chat'
+                    ) WHERE rn = 1""",
+                chunk,
+            ):
+                last_chat[int(row["account_id"])] = row
         for a in accounts:
             prof=db.parse_profile(a.pop("_profile"))
             pnode=db.find_proxy(settings, prof.get("proxy_id")) if prof.get("proxy_id") else None
@@ -1411,9 +1651,10 @@ def overview(
                      proxy_route=db.proxy_label(settings,prof),
                      proxy_key=_proxy_filter_key(settings,prof),
                      proxy_region=pnode.get("region") if pnode and pnode.get("enabled",True) else None,
-                     suspended=db.dispatch_paused(c,a["aid"]))
-            last=c.execute("SELECT status,created_at FROM runs WHERE account_id=? AND kind='chat' ORDER BY id DESC LIMIT 1",(a["aid"],)).fetchone()
-            a["test"]=dict(last) if last else None
+                     suspended=bool(paused_page.get(a["aid"], False)))
+            last=last_chat.get(a["aid"])
+            a["test"]=({"status": last["status"], "created_at": last["created_at"]}
+                       if last else None)
         c.execute("CREATE TEMP TABLE IF NOT EXISTS host_page(id INTEGER PRIMARY KEY)")
         c.execute("DELETE FROM host_page")
         c.executemany("INSERT INTO host_page VALUES(?)",[(i,) for i in visible])
@@ -1422,16 +1663,38 @@ def overview(
             if aid in visible:
                 visible[aid]["groups"].append(name if enabled else name+"（停用）")
         _apply_account_states(c, accounts)
-        _attach_quality(c, accounts)
-        _attach_review_flags(c, accounts)
         _attach_prechecks(c, accounts)
         summary = queues = None
+        summary_cache = {}
         try:
             summary_conditions = ["d.aid IS NULL"] if manage else ["h.owner=? AND (h.shared=1 OR ?)"]
             summary_args = [] if manage else [uid, user["role"] == "superadmin"]
-            summary, queues = _overview_summary(c, summary_conditions, summary_args, use_new_state)
+            summary, queues = _overview_summary(
+                c, summary_conditions, summary_args, use_new_state, cache=summary_cache
+            )
         except Exception as exc:
             logging.getLogger(__name__).warning("hosting overview summary skipped: %s", exc)
+            summary_cache = {}
+        cached_states = summary_cache.get("states") or {}
+        cached_quality = summary_cache.get("quality") or {}
+        if summary_cache and all(
+            a["aid"] in cached_quality and cached_states.get(a["aid"]) == a.get("state")
+            for a in accounts
+        ):
+            page_quality = _attach_quality(c, accounts, scores=cached_quality)
+            cached_review = summary_cache.get("review") or {}
+            for a in accounts:
+                info = cached_review.get(a["aid"])
+                if info is None:
+                    continue
+                a["review_flag"] = bool(info.get("review_flag"))
+                a["review_reasons"] = list(info.get("review_reasons") or [])
+                a["degraded_reason"] = info.get("degraded_reason")
+                if info.get("review_detail") is not None:
+                    a["review_detail"] = info["review_detail"]
+        else:
+            page_quality = _attach_quality(c, accounts)
+            _attach_review_flags(c, accounts, quality_map=page_quality)
         badges={}
         for gid,name,visibility,factor,app_id in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
                 FROM account_groups g JOIN account_group_members m ON m.group_id=g.id

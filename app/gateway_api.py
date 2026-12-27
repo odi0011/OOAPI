@@ -819,8 +819,12 @@ async def _prefetch_models(account_ids: list[int], *, timeout: float = 8.0, conc
         pass
 
 
-async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[dict]:
-    group = await asyncio.to_thread(gateway_db.get_group, key['group_id'])
+async def _candidates(
+    req: proto.CanonicalRequest, key: dict[str, Any], *, settings: dict[str, Any] | None = None
+) -> list[dict]:
+    group = await asyncio.to_thread(
+        gateway_db.get_group, key['group_id'], include_spend=False, settings=settings
+    )
     if not group or not group['enabled']:
         raise router.GatewayError('账户分组不可用', status_code=503)
     # Resolve opaque IDs from the native directory even for the first request
@@ -834,7 +838,10 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
         allowed = advanced if allowed else advanced | {'trae','trae_global'}
     missing, official_ids = [], []
     from . import sharing
-    for m in await asyncio.to_thread(sharing.candidates,group["members"],key.get("user_id")):
+    enabled_members = await asyncio.to_thread(
+        sharing.candidates, group["members"], key.get("user_id")
+    )
+    for m in enabled_members:
         if not m['enabled'] or m.get('_paused') or (allowed and m['app'] not in allowed):
             continue
         aid = m['account_id']
@@ -867,7 +874,9 @@ async def _candidates(req: proto.CanonicalRequest, key: dict[str, Any]) -> list[
                                    input_estimate=_input_estimate(req),
                                    output_limit=req.max_tokens or 0, smart_adapt=key.get("smart_adapt") is True,
                                    allowed_apps=allowed, scope=_scope(req),
-                                   options=req.extra, requested_effort=req.reasoning_effort)
+                                   options=req.extra, requested_effort=req.reasoning_effort,
+                                   prefetched_group=group, prefetched_members=enabled_members,
+                                   settings=settings)
     except router.GatewayError as exc:
         key["_route"]["steps"].append(dict(account="—",reason=exc.code))
         key["_log_id"] = await asyncio.to_thread(
@@ -922,12 +931,19 @@ def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request
             output = min(output, req.max_tokens)
         prompt = _estimate_prompt_tokens(req)
     key.setdefault('_price_time', time.time())
-    if "_tariff" not in key:
-        key["_tariff"] = pricing.request_tariff(key["group_id"], req.model, key["_price_time"], key.get("_official_market"))
-    if key.get("_cost_account") != aid:
+    need_tariff = "_tariff" not in key
+    need_cost = key.get("_cost_account") != aid
+    if need_tariff or need_cost:
         from . import platform_db
-        key["_cost_config"] = platform_db.get_account_billing(aid)
-        key["_cost_account"] = aid
+        with db.db() as conn:
+            if need_tariff:
+                key["_tariff"] = pricing.request_tariff(
+                    key["group_id"], req.model, key["_price_time"],
+                    key.get("_official_market"), conn=conn,
+                )
+            if need_cost:
+                key["_cost_config"] = platform_db.get_account_billing(aid, conn=conn)
+                key["_cost_account"] = aid
     quote = pricing.calculate_request_billing(key["group_id"], aid, req.model, key_prefs=key.get("model_price_prefs"),
                                               price_at=key["_price_time"], prompt_tokens=prompt, completion_tokens=output, upstream_model=upstream_model, **_market_kw(key))
     amount = quote["sale_cost_od"]
@@ -994,8 +1010,13 @@ async def _execute_nonstream(
     req: proto.CanonicalRequest,
     key_info: dict[str, Any],
     client_ip: str,
+    *,
+    settings: dict[str, Any] | None = None,
 ) -> JSONResponse:
-    settings = await asyncio.to_thread(db.load_settings)
+    if settings is None and isinstance(key_info, dict):
+        settings = key_info.pop("_settings_snapshot", None)
+    if settings is None:
+        settings = await asyncio.to_thread(db.load_settings)
     gw = settings.get("gateway") or {}
     timeout_sec = float(gw.get("request_timeout_sec") or 120.0)
     max_accounts = max(1, min(10, int(gw.get("max_failover_attempts") or 3)))
@@ -1006,7 +1027,7 @@ async def _execute_nonstream(
     cb_thresh = int(gw.get("circuit_breaker_threshold") or 3)
     cb_cool = int(gw.get("circuit_breaker_cooldown_sec") or 60)
 
-    candidates = await _candidates(req, key_info)
+    candidates = await _candidates(req, key_info, settings=settings)
     last_err: Exception | None = None
     req_id = proto.new_req_id()
     last_route = {"account_id": None, "latency_ms":0, "prompt_tokens":0, "completion_tokens":0}
@@ -1377,13 +1398,18 @@ async def _execute_stream(
     req: proto.CanonicalRequest,
     key_info: dict[str, Any],
     client_ip: str,
+    *,
+    settings: dict[str, Any] | None = None,
 ) -> StreamingResponse | JSONResponse:
-    settings = await asyncio.to_thread(db.load_settings)
+    if settings is None and isinstance(key_info, dict):
+        settings = key_info.pop("_settings_snapshot", None)
+    if settings is None:
+        settings = await asyncio.to_thread(db.load_settings)
     gw = settings.get("gateway") or {}
     timeout_sec = float(gw.get("request_timeout_sec") or 120.0)
     cb_thresh = int(gw.get("circuit_breaker_threshold") or 3)
     cb_cool = int(gw.get("circuit_breaker_cooldown_sec") or 60)
-    candidates = await _candidates(req, key_info)
+    candidates = await _candidates(req, key_info, settings=settings)
     req_id = proto.new_req_id()
 
     def _sse_err(err_msg: str, status_code: int, code: str = "gateway_error") -> str:
@@ -1958,7 +1984,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
 
         # Authenticate and verify quota/IP before reading or parsing a request body.
         key_info = await asyncio.to_thread(
-            router.precheck_gateway_request, raw_key, client_ip=client_ip
+            router.precheck_gateway_request, raw_key, client_ip=client_ip, settings=settings
         )
         client_meta = client_detect.extract_client(request)
         key_info["_client"] = client_meta
@@ -2057,8 +2083,11 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         key_info["_session"] = _session_key(request.headers, key_info, canonical)
         if body.get("previous_response_id") and canonical.protocol == "openai_responses":
             raise router.GatewayError("当前适配器无法恢复 previous_response_id，请提供完整历史", status_code=400, code="unsupported_state")
-        execute = _execute_stream if canonical.stream else _execute_nonstream
-        response = await execute(canonical, key_info, client_ip)
+        key_info["_settings_snapshot"] = settings
+        if canonical.stream:
+            response = await _execute_stream(canonical, key_info, client_ip)
+        else:
+            response = await _execute_nonstream(canonical, key_info, client_ip)
         return trace_store.attach(response, key_info, body, request)
     except ClientDisconnect:
         return Response(status_code=499)
