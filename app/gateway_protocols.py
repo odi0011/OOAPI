@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from contextvars import ContextVar
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -29,6 +30,8 @@ class CanonicalRequest:
     native_input: dict = field(default_factory=dict)
     use_native: bool = False
     raw_tools: bool = False
+    seed: int | None = None
+    response_format: dict[str, Any] | None = None
 
     def to_openai_body(self, *, force_stream: bool | None = None) -> dict[str, Any]:
         stream = self.stream if force_stream is None else force_stream
@@ -47,6 +50,12 @@ class CanonicalRequest:
             body["max_tokens"] = self.max_tokens
         if self.stop:
             body["stop"] = self.stop
+        if self.seed is not None:
+            body["seed"] = self.seed
+        if self.response_format is not None:
+            body["response_format"] = self.response_format
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
         if self.tools:
             body["tools"] = self.tools
         if self.tool_choice is not None:
@@ -292,6 +301,140 @@ def _extract_text(content: Any) -> str:
     return str(content or "")
 
 
+def _pick_value(source: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in source and source[key] is not None:
+            return source[key]
+    return None
+
+
+def _nested(source: Any, *keys: str) -> Any:
+    current = source
+    for key in keys:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _optional_number(name: str, value: Any, *, minimum: float = 0.0,
+                     maximum: float | None = None) -> int | float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 必须为数字")
+    number = float(value)
+    if not math.isfinite(number) or number < minimum or (maximum is not None and number > maximum):
+        raise ValueError(f"{name} 超出有效范围")
+    return value
+
+
+def _optional_positive_int(name: str, value: Any) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} 必须为正整数")
+    return value
+
+
+def _optional_int(name: str, value: Any) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise ValueError(f"{name} 必须为整数")
+    return value
+
+
+def _optional_stop(value: Any, *, name: str = "stop") -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        if any(not isinstance(item, str) for item in value):
+            raise ValueError(f"{name} 必须为字符串数组")
+        return list(value)
+    raise ValueError(f"{name} 必须为字符串或字符串数组")
+
+
+def _optional_effort(*values: Any) -> str:
+    for value in values:
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise ValueError("reasoning_effort 必须为字符串")
+        level = value.strip().lower()
+        if level:
+            return level
+    return ""
+
+
+def _normalize_response_format(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("response_format 必须为对象")
+    kind = value.get("type")
+    if kind in ("text", "json_object"):
+        return {"type": kind}
+    if kind == "json_schema":
+        inner = value.get("json_schema")
+        if isinstance(inner, dict):
+            return {"type": "json_schema", "json_schema": dict(inner)}
+        name = value.get("name")
+        schema = value.get("schema")
+        if isinstance(name, str) and name.strip() and isinstance(schema, dict):
+            normalized: dict[str, Any] = {"name": name.strip(), "schema": schema}
+            if isinstance(value.get("strict"), bool):
+                normalized["strict"] = value["strict"]
+            if isinstance(value.get("description"), str):
+                normalized["description"] = value["description"]
+            return {"type": "json_schema", "json_schema": normalized}
+        raise ValueError("response_format.json_schema 缺少有效定义")
+    raise ValueError("response_format 仅支持 text、json_object 或 json_schema")
+
+
+def _responses_response_format(body: dict[str, Any]) -> dict[str, Any] | None:
+    if body.get("response_format") is not None:
+        return _normalize_response_format(body.get("response_format"))
+    text = body.get("text")
+    if isinstance(text, dict) and text.get("format") is not None:
+        return _normalize_response_format(text.get("format"))
+    return None
+
+
+def _gemini_response_format(gen: dict[str, Any]) -> dict[str, Any] | None:
+    if gen.get("response_format") is not None:
+        return _normalize_response_format(gen.get("response_format"))
+    mime = _pick_value(gen, ("responseMimeType", "response_mime_type"))
+    schema = _pick_value(gen, ("responseSchema", "response_schema"))
+    if mime is not None and not isinstance(mime, str):
+        raise ValueError("responseMimeType 必须为字符串")
+    if schema is not None and not isinstance(schema, dict):
+        raise ValueError("responseSchema 必须为对象")
+    json_requested = isinstance(mime, str) and mime.strip().lower().startswith("application/json")
+    if isinstance(schema, dict):
+        title = schema.get("title")
+        name = title.strip() if isinstance(title, str) and title.strip() else "response"
+        return {"type": "json_schema", "json_schema": {"name": name, "schema": schema}}
+    if json_requested:
+        return {"type": "json_object"}
+    return None
+
+
+def _tool_arguments_object(fn: dict[str, Any]) -> dict[str, Any]:
+    raw = fn.get("arguments")
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 # ---------------------------------------------------------------------------
 # Inbound Parsers（四端请求 -> 统一内部格式）
 # ---------------------------------------------------------------------------
@@ -324,19 +467,25 @@ def parse_openai_chat(body: dict[str, Any]) -> CanonicalRequest:
         raise ValueError("缺少 model 字段")
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages 必须为非空数组")
-    stop = body.get("stop")
-    stop_list = [stop] if isinstance(stop, str) else (list(stop) if isinstance(stop, list) else None)
+    raw_choice = body.get("tool_choice")
     return CanonicalRequest(
         protocol="openai",
         model=model,
         messages=messages,
         stream=bool(body.get("stream")),
-        temperature=body.get("temperature"),
-        top_p=body.get("top_p"),
-        max_tokens=body.get("max_completion_tokens") or body.get("max_tokens"),
-        stop=stop_list,
+        temperature=_optional_number("temperature", body.get("temperature")),
+        top_p=_optional_number("top_p", body.get("top_p"), maximum=1.0),
+        max_tokens=_optional_positive_int(
+            "max_tokens", _pick_value(body, ("max_completion_tokens", "max_tokens"))
+        ),
+        stop=_optional_stop(body.get("stop")),
+        seed=_optional_int("seed", body.get("seed")),
+        response_format=_normalize_response_format(body.get("response_format")),
+        reasoning_effort=_optional_effort(
+            body.get("reasoning_effort"), _nested(body, "reasoning", "effort")
+        ),
         tools=body.get("tools") if isinstance(body.get("tools"), list) else None,
-        tool_choice=body.get("tool_choice"),
+        tool_choice=normalize_tool_choice(raw_choice) if raw_choice is not None else None,
     )
 
 
@@ -406,10 +555,12 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
                     # Provider reasoning metadata is not a user turn.
                     continue
                 if item.get('type') == 'function_call':
-                    if not messages or not messages[-1].get('tool_calls'):
-                        messages.append({'role': 'assistant', 'content': '', 'tool_calls': []})
-                    messages[-1]['tool_calls'].append({'type': 'function', 'id': item.get('call_id'),
-                        'function': {'name': item.get('name'), 'arguments': item.get('arguments') or '{}'}})
+                    call = {'type': 'function', 'id': item.get('call_id'),
+                            'function': {'name': item.get('name'), 'arguments': item.get('arguments') or '{}'}}
+                    if messages and messages[-1].get('role') == 'assistant':
+                        messages[-1].setdefault('tool_calls', []).append(call)
+                    else:
+                        messages.append({'role': 'assistant', 'content': '', 'tool_calls': [call]})
                     continue
                 if item.get('type') == 'function_call_output':
                     messages.append({'role': 'tool', 'tool_call_id': item.get('call_id'), 'content': _extract_text(item.get('output'))})
@@ -433,9 +584,18 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
         model=model,
         messages=messages,
         stream=bool(body.get("stream")),
-        temperature=body.get("temperature"),
-        top_p=body.get("top_p"),
-        max_tokens=body.get("max_output_tokens") or body.get("max_tokens"),
+        temperature=_optional_number("temperature", body.get("temperature")),
+        top_p=_optional_number("top_p", body.get("top_p"), maximum=1.0),
+        max_tokens=_optional_positive_int(
+            "max_output_tokens",
+            _pick_value(body, ("max_output_tokens", "max_tokens", "max_completion_tokens")),
+        ),
+        stop=_optional_stop(_pick_value(body, ("stop", "stop_sequences"))),
+        seed=_optional_int("seed", body.get("seed")),
+        response_format=_responses_response_format(body),
+        reasoning_effort=_optional_effort(
+            body.get("reasoning_effort"), _nested(body, "reasoning", "effort")
+        ),
         tools=[{'type': 'function', 'function': {k: v for k, v in t.items() if k != 'type'}}
                if 'function' not in t else t
                for t in body.get('tools') or [] if isinstance(t, dict) and t.get('type')=='function'] or None,
@@ -571,16 +731,23 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
             tool_choice = {'type': 'function', 'function': {'name': name}}
         else:
             raise ValueError('不支持的 Claude tool_choice 类型')
-    stop = body.get("stop_sequences")
+    stop_raw = body.get("stop_sequences") if body.get("stop_sequences") is not None else body.get("stop")
     return CanonicalRequest(
         protocol="claude",
         model=model,
         messages=messages,
         stream=bool(body.get("stream")),
-        temperature=body.get("temperature"),
-        top_p=body.get("top_p"),
-        max_tokens=body.get("max_tokens"),
-        stop=list(stop) if isinstance(stop, list) else None,
+        temperature=_optional_number("temperature", body.get("temperature")),
+        top_p=_optional_number("top_p", body.get("top_p"), maximum=1.0),
+        max_tokens=_optional_positive_int("max_tokens", body.get("max_tokens")),
+        stop=_optional_stop(stop_raw, name="stop_sequences"),
+        seed=_optional_int("seed", body.get("seed")),
+        response_format=_normalize_response_format(body.get("response_format")),
+        reasoning_effort=_optional_effort(
+            body.get("reasoning_effort"),
+            _nested(body, "reasoning", "effort"),
+            _nested(body, "output_config", "effort"),
+        ),
         tools=tools or None,
         tool_choice=tool_choice,
     )
@@ -613,26 +780,38 @@ def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = Fa
         for p in parts:
             if not isinstance(p, dict):
                 continue
-            if isinstance(p.get('functionCall'),dict):
-                call = p['functionCall']
+            function_call = p.get("functionCall") if isinstance(p.get("functionCall"), dict) else (
+                p.get("function_call") if isinstance(p.get("function_call"), dict) else None)
+            function_response = p.get("functionResponse") if isinstance(p.get("functionResponse"), dict) else (
+                p.get("function_response") if isinstance(p.get("function_response"), dict) else None)
+            inline = p.get("inlineData") if isinstance(p.get("inlineData"), dict) else (
+                p.get("inline_data") if isinstance(p.get("inline_data"), dict) else None)
+            file_data = p.get("fileData") if isinstance(p.get("fileData"), dict) else (
+                p.get("file_data") if isinstance(p.get("file_data"), dict) else None)
+            if function_call is not None:
+                call = function_call
                 cid = call.get('id') or 'call_'+uuid.uuid4().hex
                 name = call.get('name')
                 pending.append((cid,name))
                 calls.append({'id':cid,'type':'function','function':{'name':name,'arguments':json.dumps(call.get('args') or {})}})
-            elif isinstance(p.get('functionResponse'),dict):
-                result = p['functionResponse']
+            elif function_response is not None:
+                result = function_response
                 match = next(((cid,name) for cid,name in pending
                               if (cid==result['id'] if result.get('id') else name==result.get('name'))),None)
                 if match is None:
                     raise ValueError('Gemini 工具结果缺少对应调用')
                 pending.remove(match)
                 messages.append({'role':'tool','tool_call_id':match[0],'content':json.dumps(result.get('response') or {},ensure_ascii=False)})
-            elif "text" in p:
+            elif "text" in p and p.get("text") is not None:
                 out_parts.append({"type": "text", "text": str(p["text"])})
-            elif isinstance(p.get("inlineData"), dict):
-                inl = p["inlineData"]
-                url = f"data:{inl.get('mimeType', 'image/png')};base64,{inl.get('data', '')}"
+            elif inline is not None:
+                mime = inline.get('mimeType') or inline.get('mime_type') or 'image/png'
+                url = f"data:{mime};base64,{inline.get('data', '')}"
                 out_parts.append({"type": "image_url", "image_url": {"url": url}})
+            elif file_data is not None:
+                uri = file_data.get('fileUri') or file_data.get('file_uri') or file_data.get('url')
+                if isinstance(uri, str) and uri.strip():
+                    out_parts.append({"type": "image_url", "image_url": {"url": uri.strip()}})
         if calls:
             messages.append({'role':role,'content':out_parts or '', 'tool_calls':calls})
         elif len(out_parts) == 1 and out_parts[0]["type"] == "text":
@@ -641,34 +820,91 @@ def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = Fa
             messages.append({"role": role, "content": out_parts})
 
     gen = body.get("generationConfig") if isinstance(body.get("generationConfig"), dict) else {}
+    if not gen and isinstance(body.get("generation_config"), dict):
+        gen = body["generation_config"]
     tools: list[dict[str, Any]] | None = None
     if isinstance(body.get("tools"), list):
         decls = []
         for t in body["tools"]:
-            if isinstance(t, dict) and isinstance(t.get("functionDeclarations"), list):
-                for fd in t["functionDeclarations"]:
-                    if isinstance(fd, dict) and fd.get("name"):
-                        decls.append(
-                            {
-                                "type": "function",
-                                "function": {
-                                    "name": fd["name"],
-                                    "description": str(fd.get("description") or ""),
-                                    "parameters": fd.get("parameters") or {"type": "object", "properties": {}},
-                                },
-                            }
-                        )
+            if not isinstance(t, dict):
+                continue
+            declarations = t.get("functionDeclarations")
+            if not isinstance(declarations, list):
+                declarations = t.get("function_declarations")
+            if not isinstance(declarations, list):
+                continue
+            for fd in declarations:
+                if isinstance(fd, dict) and fd.get("name"):
+                    parameters = (fd.get("parameters") or fd.get("parametersJsonSchema")
+                                  or fd.get("parameters_json_schema")
+                                  or {"type": "object", "properties": {}})
+                    decls.append(
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": fd["name"],
+                                "description": str(fd.get("description") or ""),
+                                "parameters": parameters,
+                            },
+                        }
+                    )
         tools = decls or None
+    tool_choice: Any = None
+    tool_config = body.get("toolConfig") if isinstance(body.get("toolConfig"), dict) else body.get("tool_config")
+    if isinstance(tool_config, dict):
+        calling = tool_config.get("functionCallingConfig")
+        if not isinstance(calling, dict):
+            calling = tool_config.get("function_calling_config")
+        if isinstance(calling, dict):
+            mode = calling.get("mode")
+            if isinstance(mode, str):
+                normalized_mode = mode.strip().upper()
+                if normalized_mode == "NONE":
+                    tool_choice = "none"
+                elif normalized_mode == "AUTO":
+                    tool_choice = "auto"
+                elif normalized_mode == "ANY":
+                    allowed = calling.get("allowedFunctionNames")
+                    if not isinstance(allowed, list):
+                        allowed = calling.get("allowed_function_names")
+                    names = [str(name).strip() for name in allowed or []
+                             if isinstance(name, str) and name.strip()]
+                    if len(names) == 1:
+                        tool_choice = {"type": "function", "function": {"name": names[0]}}
+                    else:
+                        tool_choice = "required"
+    if tool_choice is None and body.get("tool_choice") is not None:
+        raw_choice = body.get("tool_choice")
+        if isinstance(raw_choice, str) and raw_choice.strip().upper() in ("AUTO", "ANY", "NONE"):
+            upper_choice = raw_choice.strip().upper()
+            tool_choice = {"AUTO": "auto", "ANY": "required", "NONE": "none"}[upper_choice]
+        else:
+            tool_choice = normalize_tool_choice(raw_choice)
+    stop_raw = _pick_value(gen, ("stopSequences", "stop_sequences"))
+    if stop_raw is None:
+        stop_raw = _pick_value(body, ("stop", "stop_sequences"))
     return CanonicalRequest(
         protocol="gemini",
         model=clean_model,
         messages=messages,
         stream=stream,
-        temperature=gen.get("temperature"),
-        top_p=gen.get("topP"),
-        max_tokens=gen.get("maxOutputTokens"),
-        stop=gen.get("stopSequences") if isinstance(gen.get("stopSequences"), list) else None,
+        temperature=_optional_number("temperature", gen.get("temperature")),
+        top_p=_optional_number("topP", _pick_value(gen, ("topP", "top_p")), maximum=1.0),
+        max_tokens=_optional_positive_int(
+            "maxOutputTokens", _pick_value(gen, ("maxOutputTokens", "max_output_tokens"))
+        ),
+        stop=_optional_stop(stop_raw, name="stopSequences"),
+        seed=_optional_int("seed", _pick_value(gen, ("seed",)) if gen.get("seed") is not None
+                           else body.get("seed")),
+        response_format=_gemini_response_format(gen),
+        reasoning_effort=_optional_effort(
+            body.get("reasoning_effort"),
+            _nested(body, "reasoning", "effort"),
+            _nested(gen, "thinkingConfig", "thinkingLevel"),
+            _nested(gen, "thinking_config", "thinking_level"),
+        ),
         tools=tools,
+        tool_choice=tool_choice,
     )
 
 
@@ -829,11 +1065,7 @@ def format_claude_message(
         blocks.append({"type": "text", "text": text})
     for tc in tool_calls or []:
         fn = tc.get("function") or {}
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except ValueError:
-            args = {}
-        blocks.append({"type": "tool_use", "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}", "name": fn.get("name", ""), "input": args})
+        blocks.append({"type": "tool_use", "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}", "name": fn.get("name", ""), "input": _tool_arguments_object(fn)})
     if not blocks:
         blocks.append({"type": "text", "text": ""})
     return {
@@ -852,8 +1084,9 @@ def format_gemini_response(model: str, text: str, usage: dict[str, int], *, fini
                            tool_calls=None, reasoning_content: str = "") -> dict[str, Any]:
     parts = ([{'text': reasoning_content, 'thought': True}] if reasoning_content else []) + ([{'text':text}] if text else [])
     for call in tool_calls or []:
-        fn=call['function']
-        parts.append({'functionCall':{'id':call['id'],'name':fn['name'],'args':json.loads(fn['arguments'] or '{}')}})
+        fn = call.get('function') or {}
+        parts.append({'functionCall': {'id': call.get('id'), 'name': fn.get('name', ''),
+                                       'args': _tool_arguments_object(fn)}})
     reason = "MAX_TOKENS" if finish_reason == "length" else "STOP"
     return {
         "candidates": [
