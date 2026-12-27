@@ -832,7 +832,8 @@ body {
 }
 .account-apps button + button { margin-inline-start: -11px; }
 .account-apps[data-open=true] button + button { margin-inline-start: 6px; }
-.account-apps button:is(:hover,:focus-visible) { border-color: #a6bdff; outline: none; }
+.account-apps button:hover { border-color: #a6bdff; }
+.account-apps button:focus-visible { border-color: #a6bdff; outline: 2px solid var(--primary); outline-offset: 2px; }
 .account-apps button[aria-pressed=true] { border-color: #4267ff; }
 .app-header:has(.account-apps) .header-account { flex: none; }
 @media (prefers-reduced-motion: reduce) {
@@ -2131,4 +2132,25 @@ button.spec-chip:hover { border-color:#93b4f5; color:#1d4ed8; }
   .app-sider-glass .console-nav .ant-menu-item-group-title {
     transition: none !important;
   }
+}
+
+/* Keyboard focus visibility fallback (does not affect mouse focus/clicks). */
+button:focus-visible,
+a:focus-visible,
+[role="button"]:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+button:focus:not(:focus-visible),
+a:focus:not(:focus-visible),
+[role="button"]:focus:not(:focus-visible),
+input:focus:not(:focus-visible),
+select:focus:not(:focus-visible),
+textarea:focus:not(:focus-visible),
+[tabindex]:focus:not(:focus-visible) {
+  outline: none;
 }

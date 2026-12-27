@@ -74,7 +74,7 @@ export default function HostingLimits({account, app, onClose, onDone}) {
       <Flex gap={9} align="center">
         <LoadingIcon src={app?.icon} size={28} fallback={account.app}/>
         <Typography.Text strong ellipsis>{account.name}</Typography.Text>
-        <Button type="text" aria-label="刷新额度" style={{marginLeft:'auto'}} icon={<ReloadOutlined/>}
+        <Button type="text" aria-label="刷新额度" style={{marginLeft:'auto'}} icon={<ReloadOutlined aria-hidden />}
           loading={loading} disabled={saving} onClick={()=>reload(x=>x+1)}/>
       </Flex>
       {draft&&<Flex vertical gap={4} style={{padding:'9px 12px',borderRadius:10,background:'#f5f8ff'}}>
@@ -95,7 +95,7 @@ export default function HostingLimits({account, app, onClose, onDone}) {
             <InputNumber aria-label={draft?'每日让出预算比例':'共享比例'} suffix="%" precision={0} min={0} max={100}
               value={limits.percent} onChange={v=>update('percent',v)}/>
           </Flex>
-          <Slider min={0} max={100} value={limits.percent??0} onChange={v=>update('percent',v)}/>
+          <Slider aria-label={draft?'每日让出预算比例':'共享比例'} min={0} max={100} value={limits.percent??0} onChange={v=>update('percent',v)}/>
           <Typography.Text type="secondary">
             {draft ? (
               limits.percent===0?'每日让出预算为 0（暂停共享）'

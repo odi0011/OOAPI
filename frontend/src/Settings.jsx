@@ -28,7 +28,7 @@ function PromptList({ name, label }) {
   return <Form.List name={name}>{(fields, { add, remove }) => <Flex vertical gap={10}>
     <Flex align="center" justify="space-between">
       <Typography.Text>{label} · 随机选取</Typography.Text>
-      <Button size="small" icon={<PlusOutlined/>} onClick={() => add('')}>添加提示词</Button>
+      <Button size="small" icon={<PlusOutlined aria-hidden />} onClick={() => add('')}>添加提示词</Button>
     </Flex>
     {fields.map(({ key, name: index }) => <Flex key={key} gap={8} align="start">
       <Form.Item name={index} style={{ flex:1, margin:0 }}>
@@ -211,7 +211,7 @@ export default function Settings({ data, catalogs, onClose, onSaved, tools, user
   }
   const sections = [
     ...(user?.role === 'superadmin' ? [{ key: 'game', label: '游戏设置', icon: <AppstoreOutlined aria-hidden />, children: <CommunitySettings key={user.id} actorId={user.id} /> }] : []),
-    {key:'hosting',label:'托管设置',icon:<AppstoreOutlined/>,children:<Policy apps={data.apps}/>},
+    {key:'hosting',label:'托管设置',icon:<AppstoreOutlined aria-hidden />,children:<Policy apps={data.apps}/>},
     { key: 'checkin', label: '定时签到', icon: <CalendarOutlined aria-hidden />, children: <TaskRule kind="checkin" /> },
     { key: 'test', label: '对话测试', icon: <ClockCircleOutlined aria-hidden />, children: <Flex vertical gap={16}><TaskRule kind="test" /><Testing apps={apps} /></Flex> },
     { key: 'image', label: '生图测试', icon: <PictureOutlined aria-hidden />, children: <Flex vertical gap={16}>

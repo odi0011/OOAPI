@@ -9,6 +9,9 @@ import {
   createTooltipGroupRegistry,
   defaultTooltipGroupRegistry,
   createHoverTimer,
+  focusTooltipIntent,
+  tooltipDelayForSource,
+  isEscapeKeyEvent,
   pointInTriangle,
   safeTriangleCorners,
   isMovingTowardSubmenu,
@@ -178,6 +181,28 @@ test('repeated schedule replaces the old timer and dispose cancels it', () => {
   assert.equal(disposedCalls, 0);
 });
 
+test('tooltip focus intent is immediate and ignores hover delay/group warm-up', () => {
+  const intent = focusTooltipIntent();
+  assert.equal(intent.source, 'focus');
+  assert.equal(intent.immediate, true);
+  assert.equal(intent.delayMs, 0);
+  assert.equal(intent.bypassGroupWarmup, true);
+
+  assert.equal(tooltipDelayForSource('focus', 500), 0);
+  assert.equal(tooltipDelayForSource('focus', 5000), 0);
+  assert.equal(tooltipDelayForSource('click', 500), 0);
+  assert.equal(tooltipDelayForSource('hover', 500), 500);
+  assert.equal(tooltipDelayForSource('hover', -10), 0);
+});
+
+test('isEscapeKeyEvent recognizes Escape/Esc keyboard events', () => {
+  assert.equal(isEscapeKeyEvent({ key: 'Escape' }), true);
+  assert.equal(isEscapeKeyEvent({ key: 'Esc' }), true);
+  assert.equal(isEscapeKeyEvent({ key: 'Enter' }), false);
+  assert.equal(isEscapeKeyEvent({ keyCode: 27 }), true);
+  assert.equal(isEscapeKeyEvent(null), false);
+});
+
 test('pointInTriangle includes interior, edges, vertices and excludes outside points', () => {
   const a = { x: 0, y: 0 };
   const b = { x: 10, y: 0 };
@@ -317,4 +342,92 @@ test('AccountApps and StatusBars centralize hover timers and clean them up', () 
   assert.match(statusBars.source, /HOVER_TIMING\.hoverCardDelay/);
   assert.match(statusBars.source, /HOVER_TIMING\.hoverCardLeave/);
   assert.match(statusBars.source, /\.dispose\(\)/);
+});
+
+test('HoverTooltip opens immediately on keyboard focus, closes on blur and Escape', () => {
+  const hoverSource = readFileSync(join(srcDir, 'hoverIntent.jsx'), 'utf8');
+  const start = hoverSource.indexOf('function HoverTooltipImpl');
+  const end = hoverSource.indexOf('export const HoverTooltip');
+  assert.ok(start >= 0 && end > start);
+  const tooltipImpl = hoverSource.slice(start, end);
+  assert.match(tooltipImpl, /requestOpen\(true, focusTooltipIntent\(\)\)/);
+  assert.match(tooltipImpl, /onFocus:\s*handleFocusOpen/);
+  assert.match(tooltipImpl, /onBlur:\s*handleBlurClose/);
+  assert.match(tooltipImpl, /isEscapeKeyEvent/);
+  assert.match(tooltipImpl, /requestOpen\(false, \{ source: 'blur' \}\)/);
+  assert.match(tooltipImpl, /requestOpen\(false, \{ source: 'escape' \}\)/);
+});
+
+test('HoverPopover and HoverDropdown close on Escape and restore trigger focus', () => {
+  const hoverSource = readFileSync(join(srcDir, 'hoverIntent.jsx'), 'utf8');
+  const popoverStart = hoverSource.indexOf('function HoverPopoverImpl');
+  const popoverEnd = hoverSource.indexOf('function createHoverPopover');
+  assert.ok(popoverStart >= 0 && popoverEnd > popoverStart);
+  const popoverImpl = hoverSource.slice(popoverStart, popoverEnd);
+  const dropdownStart = hoverSource.indexOf('function HoverDropdownImpl');
+  const dropdownEnd = hoverSource.indexOf('export const HoverDropdown');
+  assert.ok(dropdownStart >= 0 && dropdownEnd > dropdownStart);
+  const dropdownImpl = hoverSource.slice(dropdownStart, dropdownEnd);
+
+  for (const [name, block] of [['HoverPopover', popoverImpl], ['HoverDropdown', dropdownImpl]]) {
+    assert.match(block, /isEscapeKeyEvent/, `${name} must handle Escape`);
+    assert.match(block, /focusElement\(triggerElRef\.current\)/, `${name} must restore trigger focus`);
+    assert.match(block, /requestOpen\(false, \{ source: 'escape' \}\)/, `${name} must close on Escape`);
+    assert.match(block, /onFocus:\s*recordTrigger/, `${name} must capture trigger focus`);
+  }
+  assert.match(hoverSource, /export const HoverDropdown = forwardRef\(function HoverDropdown[\s\S]*?return <HoverDropdownImpl/);
+  assert.match(createHoverPopoverSource(hoverSource), /<HoverPopoverImpl/);
+});
+
+function createHoverPopoverSource(source) {
+  const start = source.indexOf('function createHoverPopover');
+  assert.ok(start >= 0);
+  return source.slice(start, source.indexOf('export const HoverCard', start));
+}
+
+test('focus-visible fallback and sub-stylesheets keep keyboard focus visible', () => {
+  const styles = readFileSync(join(srcDir, 'styles.css'), 'utf8');
+  const fallbackStart = styles.lastIndexOf('/* Keyboard focus visibility fallback');
+  assert.ok(fallbackStart >= 0, 'styles.css must define a global focus-visible fallback');
+  const fallback = styles.slice(fallbackStart);
+  assert.match(fallback, /button:focus-visible/);
+  assert.match(fallback, /a:focus-visible/);
+  assert.match(fallback, /\[role="button"\]:focus-visible/);
+  assert.match(fallback, /input:focus-visible/);
+  assert.match(fallback, /select:focus-visible/);
+  assert.match(fallback, /textarea:focus-visible/);
+  assert.match(fallback, /\[tabindex\]:focus-visible/);
+  assert.match(fallback, /outline:\s*2px solid var\(--primary\)/);
+  assert.match(fallback, /outline-offset:\s*2px/);
+  assert.match(fallback, /:focus:not\(:focus-visible\)/);
+  assert.doesNotMatch(styles, /\.account-apps button:focus-visible[^{}]*\{[^}]*outline:\s*none/);
+
+  const ownerCss = readFileSync(join(srcDir, 'owner-cards.css'), 'utf8');
+  assert.match(ownerCss, /\.oc-card:focus-visible/);
+  const inboxCss = readFileSync(join(srcDir, 'inbox.css'), 'utf8');
+  assert.match(inboxCss, /\.od-bell:focus-visible/);
+  const communityCss = readFileSync(join(srcDir, 'community.css'), 'utf8');
+  assert.match(communityCss, /:focus-visible/);
+});
+
+test('controlled menus expose correct aria state and return focus on Escape', () => {
+  const sources = new Map(loadSources().map((item) => [item.name, item]));
+  const statusBars = sources.get('StatusBars.jsx').source;
+  assert.match(statusBars, /aria-expanded=\{open\}/);
+  assert.match(statusBars, /strip\.current\?\.focus/);
+  assert.match(statusBars, /event\.key === 'Escape'/);
+
+  const groupRail = sources.get('GroupRail.jsx').source;
+  assert.match(groupRail, /aria-expanded=\{open\}/);
+  assert.match(groupRail, /aria-haspopup="dialog"/);
+
+  const models = sources.get('Models.jsx').source;
+  assert.match(models, /aria-expanded=\{open\}/);
+  assert.match(models, /aria-haspopup="dialog"/);
+
+  const app = sources.get('App.jsx').source;
+  assert.match(app, /aria-expanded=\{sortOpen\}/);
+  assert.match(app, /aria-haspopup="menu"/);
+  assert.match(app, /account-apps-more/);
+  assert.match(app, /Escape/);
 });

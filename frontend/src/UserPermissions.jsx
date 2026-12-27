@@ -101,7 +101,7 @@ export default function UserPermissions({ currentUserId, onAuditChange, asPage =
           <Button
             size="small"
             type="link"
-            icon={<WalletOutlined />}
+            icon={<WalletOutlined aria-hidden />}
             style={{ padding: 0 }}
             onClick={() => { setBalUser(row); setBalDelta(10); setBalReason(''); }}
           >
@@ -136,6 +136,7 @@ export default function UserPermissions({ currentUserId, onAuditChange, asPage =
       key: 'permissions',
       render: (perms, row) => (
         <Checkbox.Group
+          aria-label={`${row.username} 权限`}
           options={permOptions}
           value={perms}
           disabled={row.role === 'superadmin' || savingId === row.id}

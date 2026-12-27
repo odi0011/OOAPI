@@ -95,9 +95,9 @@ export function DailyUsage({ usage = {}, showDetails = true }) {
   const detail = `今日调用 ${formatTokens(calls)} 次 · 总词元 ${formatTokens(input+output)} · 输入 ${formatTokens(input)} · 输出 ${formatTokens(output)} · 缓存读取 ${formatTokens(read)} · 写入 ${formatTokens(write)} · 命中率 ${hit}`;
   const metrics = (
     <span role={showDetails ? undefined : 'group'} tabIndex={showDetails ? 0 : undefined} aria-label={detail} className="daily-usage">
-      <span><Activity size={13}/>{formatTokens(calls,true)}次</span>
-      <span><Layers size={13}/>{formatTokens(input+output,true)}</span>
-      <span className="log-cache-read"><Database size={12}/>{formatTokens(read+write,true)}</span>
+      <span><Activity size={13} aria-hidden="true"/>{formatTokens(calls,true)}次</span>
+      <span><Layers size={13} aria-hidden="true"/>{formatTokens(input+output,true)}</span>
+      <span className="log-cache-read"><Database size={12} aria-hidden="true"/>{formatTokens(read+write,true)}</span>
       <span data-tone={tone}><CacheRing ratio={ratio}/>{hit}</span>
     </span>
   );
@@ -163,7 +163,12 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
     const outside = (event) => {
       if (!strip.current?.contains(event.target) && !popover.current?.popupElement?.contains(event.target)) closeHover();
     };
-    const escape = (event) => { if (event.key === 'Escape') closeHover(); };
+    const escape = (event) => {
+      if (event.key !== 'Escape' && event.key !== 'Esc') return;
+      event.preventDefault();
+      closeHover();
+      strip.current?.focus?.({ preventScroll: true });
+    };
     window.addEventListener('blur', closeHover);
     const scroll = (event) => { if (!popover.current?.popupElement?.contains(event.target)) closeHover(); };
     document.addEventListener('scroll', scroll, true);
@@ -270,7 +275,9 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
     const last = count - 1;
     const moves = { ArrowLeft: Math.max(activeIndex - 1, 0), ArrowRight: Math.min(activeIndex + 1, last), Home: 0, End: last };
     if (event.key === 'Escape') {
+      event.preventDefault();
       closeHover();
+      strip.current?.focus?.({ preventScroll: true });
     } else if (event.key in moves) {
       event.preventDefault();
       showHover(moves[event.key]);
@@ -309,7 +316,7 @@ function StatusBars({ usage, name, row, app, catalog, icons }) {
       <div className="status-bars" ref={strip} data-account={row.id} data-uptime={uptime}
         style={{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }}
         role="slider" tabIndex={0} aria-label={`${name} 账户状态，左右键查看，回车打开详情`}
-        aria-haspopup="dialog" aria-valuemin={1} aria-valuemax={count} aria-valuenow={activeIndex + 1}
+        aria-haspopup="dialog" aria-expanded={open} aria-valuemin={1} aria-valuemax={count} aria-valuenow={activeIndex + 1}
         aria-valuetext={activeRun ? `${activeRun.time} ${kinds[activeRun.kind] || '任务'} ${runLabel(activeRun)}` : '无记录'}
         onKeyDown={changeRun}
         onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) showHover(activeIndex); }}

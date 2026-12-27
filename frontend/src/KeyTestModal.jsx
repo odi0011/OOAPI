@@ -104,7 +104,7 @@ function ModelSpecCard({ spec, mode, effort, thinkingDisabled, onSelectEffort, o
           <small>模型 ID</small>
           <button type="button" className="spec-copy-btn" onClick={() => onCopy(spec.model_id, '模型 ID')}>
             <Tooltip title={spec.model_id}><span>{spec.model_id}</span></Tooltip>
-            <CopyOutlined />
+            <CopyOutlined aria-hidden />
           </button>
         </div>
       </div>
@@ -133,7 +133,7 @@ function ModelSpecCard({ spec, mode, effort, thinkingDisabled, onSelectEffort, o
             <div className="spec-chips">
               {(spec.endpoints || []).map(ep => (
                 <button key={ep} type="button" className="spec-chip is-endpoint" onClick={() => onCopy(ep, '端点')}>
-                  POST {ep} <CopyOutlined />
+                  POST {ep} <CopyOutlined aria-hidden />
                 </button>
               ))}
             </div>
@@ -229,7 +229,7 @@ function ModelSpecCard({ spec, mode, effort, thinkingDisabled, onSelectEffort, o
             <div className="spec-chips">
               {(spec.endpoints || []).map(ep => (
                 <button key={ep} type="button" className="spec-chip is-endpoint" onClick={() => onCopy(ep, '端点')}>
-                  {ep} <CopyOutlined />
+                  {ep} <CopyOutlined aria-hidden />
                 </button>
               ))}
             </div>

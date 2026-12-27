@@ -41,7 +41,7 @@ export function AccountBillingModal({account,open,onClose}) {
   return <Modal title={'成本与毛利 · '+account.name} open={open} onCancel={onClose} onOk={submit} okText="保存成本" confirmLoading={busy} okButtonProps={{disabled:!data}} destroyOnHidden>
     {!data?<Skeleton active/>:<>
       <Form form={form} layout="vertical" requiredMark={false} style={{marginTop:18}}>
-        <Form.Item name="mode"><Segmented block options={[{value:'subscription',label:'订阅制'},{value:'balance',label:'余额制'}]}/></Form.Item>
+        <Form.Item name="mode"><Segmented block aria-label="计费模式" options={[{value:'subscription',label:'订阅制'},{value:'balance',label:'余额制'}]}/></Form.Item>
         <Flex gap={12} wrap>
           <Form.Item style={{flex:1}} name="amount" label={mode==='balance'?'充值成本（OD币）':'订阅成本（OD币）'} rules={required}>
             <InputNumber style={{width:'100%'}} min={0} precision={8}/>
@@ -54,7 +54,7 @@ export function AccountBillingModal({account,open,onClose}) {
         </Flex>
       </Form>
       {mode==='balance'&&data.billing.mode==='balance'&&<p>每 1 上游额度折合 {fmt(data.billing.amount/data.billing.units)} OD 币</p>}
-      {mode==='subscription'&&data.periods.length>0?<Select style={{width:'100%'}} value={period} options={data.periods.map(x=>({value:x.start,label:x.start+' 至 '+x.end}))}
+      {mode==='subscription'&&data.periods.length>0?<Select aria-label="计费周期" style={{width:'100%'}} value={period} options={data.periods.map(x=>({value:x.start,label:x.start+' 至 '+x.end}))}
         onChange={v=>{choose(v);form.setFieldsValue(data.periods.find(x=>x.start===v))}}/>:<b>累计用量</b>}
       <div className="cost-summary">{[['调用',row.calls],['总 Token',row.tokens],['成功生图',row.images],['收入 · OD',row.income],['成本 · OD',cost],['毛利 · OD',profit]].map(([k,v])=>
         <div key={k}><small>{k}</small><strong style={{color:k.startsWith('毛利')&&v!=null?(v<0?'#c03a48':'#07825e'):undefined}}>{fmt(v)}</strong></div>)}</div>

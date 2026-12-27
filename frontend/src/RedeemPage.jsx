@@ -59,7 +59,7 @@ export function RedeemPage({ onBalanceChanged }) {
           </Card>
         </Col>
         <Col xs={24} md={16}>
-          <Card size="small" title={<Space><GiftOutlined /><span>使用兑换码充值 OD币</span></Space>}>
+          <Card size="small" title={<Space><GiftOutlined aria-hidden /><span>使用兑换码充值 OD币</span></Space>}>
             <Form form={form} layout="inline" onFinish={handleRedeem} style={{ width: '100%', gap: 8 }}>
               <Form.Item
                 name="code"
@@ -69,7 +69,7 @@ export function RedeemPage({ onBalanceChanged }) {
                 <Input aria-label="兑换码" placeholder="请输入兑换码" allowClear />
               </Form.Item>
               <Form.Item>
-                <Button type="primary" htmlType="submit" icon={<GiftOutlined />} loading={submitting}>
+                <Button type="primary" htmlType="submit" icon={<GiftOutlined aria-hidden />} loading={submitting}>
                   立即兑换
                 </Button>
               </Form.Item>
@@ -81,7 +81,7 @@ export function RedeemPage({ onBalanceChanged }) {
       <Card
         size="small"
         title="我的兑换记录"
-        extra={<Button size="small" icon={<ReloadOutlined />} onClick={load} loading={loading}>刷新</Button>}
+        extra={<Button size="small" icon={<ReloadOutlined aria-hidden />} onClick={load} loading={loading}>刷新</Button>}
       >
         <Table
           size="small"

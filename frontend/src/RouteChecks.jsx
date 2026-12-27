@@ -46,7 +46,7 @@ export default function RouteChecks({ apps = [], icons = {} }) {
   }
   return <Flex vertical gap={12}>
     <Flex gap={10} wrap>
-      <Input.Search allowClear style={{maxWidth:330}} placeholder="应用、账户或模型" onChange={e=>setQuery(e.target.value.trim().toLowerCase())}/>
+      <Input.Search allowClear aria-label="搜索模型路由" style={{maxWidth:330}} placeholder="应用、账户或模型" onChange={e=>setQuery(e.target.value.trim().toLowerCase())}/>
       <Button loading={busy} onClick={()=>load(true)}>刷新模型目录</Button>
     </Flex>
     <Table size="small" rowKey={key} loading={busy} scroll={{x:900}}

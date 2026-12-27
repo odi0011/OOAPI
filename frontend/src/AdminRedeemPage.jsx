@@ -78,7 +78,7 @@ export function AdminRedeemPage() {
           <Button size="small" type="primary" icon={<PlusOutlined aria-hidden />} onClick={() => setCreateOpen(true)}>
             生成兑换码
           </Button>
-          <Button size="small" icon={<ReloadOutlined />} onClick={load} loading={loading}>
+          <Button size="small" icon={<ReloadOutlined aria-hidden />} onClick={load} loading={loading}>
             刷新
           </Button>
         </Space>

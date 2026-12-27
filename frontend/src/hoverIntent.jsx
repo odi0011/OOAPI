@@ -13,6 +13,8 @@ import {
   HOVER_TIMING,
   createHoverTimer,
   defaultTooltipGroupRegistry,
+  focusTooltipIntent,
+  isEscapeKeyEvent,
   shouldDelayMenuSwitch,
 } from './hoverIntent.js';
 
@@ -40,6 +42,32 @@ function explicitDelayMs(seconds) {
 
 function delayMsOrDefault(seconds, fallbackMs) {
   return explicitDelayMs(seconds) ?? fallbackMs;
+}
+
+function focusElement(element) {
+  if (!element || typeof element.focus !== 'function') return;
+  try {
+    element.focus({ preventScroll: true });
+  } catch {
+    try {
+      element.focus();
+    } catch {
+      // Ignore focus failures on detached/unfocusable nodes.
+    }
+  }
+}
+
+function attachDropdownAria(children, open) {
+  if (!isValidElement(children)) return children;
+  const type = children.type;
+  const typeName = typeof type === 'string' ? type : (type?.displayName || type?.name || '');
+  // Tooltip wrappers do not forward aria state to their trigger child; those
+  // call sites pass aria-expanded explicitly through a controlled open value.
+  if (typeName === 'HoverTooltip' || typeName === 'Tooltip') return children;
+  const next = {};
+  if (children.props?.['aria-expanded'] === undefined) next['aria-expanded'] = open;
+  if (children.props?.['aria-haspopup'] === undefined) next['aria-haspopup'] = 'menu';
+  return Object.keys(next).length ? cloneElement(children, next) : children;
 }
 
 function chainHandlers(existing, ours) {
@@ -349,6 +377,7 @@ function HoverTooltipImpl({ group = 'default', forwardedRef, ...props }) {
   });
   const {
     mergedOpen,
+    requestOpen,
     handleBaseOpenChange,
     scheduleHoverOpen,
     scheduleHoverClose,
@@ -356,6 +385,27 @@ function HoverTooltipImpl({ group = 'default', forwardedRef, ...props }) {
   } = controller;
 
   useGroupTracking(registry, groupId, true, mergedOpen);
+
+  const handleFocusOpen = useCallback(() => {
+    if (!hasTitle) return;
+    // Keyboard focus opens immediately, bypassing the hover delay and group warm-up.
+    requestOpen(true, focusTooltipIntent());
+  }, [hasTitle, requestOpen]);
+
+  const handleBlurClose = useCallback((event) => {
+    if (event?.currentTarget?.contains?.(event.relatedTarget)) return;
+    requestOpen(false, { source: 'blur' });
+  }, [requestOpen]);
+
+  useEffect(() => {
+    if (!mergedOpen || typeof document === 'undefined') return undefined;
+    const onKeyDown = (event) => {
+      if (!isEscapeKeyEvent(event)) return;
+      requestOpen(false, { source: 'escape' });
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [mergedOpen, requestOpen]);
 
   const internalRef = useRef(null);
   const mergedRef = useMergedRefs(forwardedRef, internalRef);
@@ -371,6 +421,8 @@ function HoverTooltipImpl({ group = 'default', forwardedRef, ...props }) {
   const child = attachHoverHandlers(children, {
     onMouseEnter: scheduleHoverOpen,
     onMouseLeave: scheduleHoverClose,
+    onFocus: handleFocusOpen,
+    onBlur: handleBlurClose,
   });
 
   return (
@@ -410,6 +462,7 @@ function HoverPopoverImpl({ Base, forwardedRef, props, showDelay, leaveDelay }) 
     ...popoverRest
   } = props;
 
+  const hasHoverTrigger = triggerIncludesHover(trigger);
   const baseTrigger = stripHoverTrigger(normalizeTriggerList(trigger, ['hover']));
   const showDelayMs = explicitDelayMs(mouseEnterDelay) ?? showDelay;
   const leaveDelayMs = explicitDelayMs(mouseLeaveDelay) ?? leaveDelay;
@@ -426,11 +479,33 @@ function HoverPopoverImpl({ Base, forwardedRef, props, showDelay, leaveDelay }) 
   });
   const {
     mergedOpen,
+    requestOpen,
     handleBaseOpenChange,
     scheduleHoverOpen,
     scheduleHoverClose,
     keepHoverOpen,
   } = controller;
+
+  const triggerElRef = useRef(null);
+  const recordTrigger = useCallback((event) => {
+    if (event?.currentTarget) triggerElRef.current = event.currentTarget;
+  }, []);
+
+  useEffect(() => {
+    if (!mergedOpen || typeof document === 'undefined') return undefined;
+    const onKeyDown = (event) => {
+      if (!isEscapeKeyEvent(event)) return;
+      requestOpen(false, { source: 'escape' });
+      focusElement(triggerElRef.current);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [mergedOpen, requestOpen]);
+
+  const handleTriggerEnter = useCallback((event) => {
+    recordTrigger(event);
+    scheduleHoverOpen();
+  }, [recordTrigger, scheduleHoverOpen]);
 
   const internalRef = useRef(null);
   const mergedRef = useMergedRefs(forwardedRef, internalRef);
@@ -438,14 +513,16 @@ function HoverPopoverImpl({ Base, forwardedRef, props, showDelay, leaveDelay }) 
     const current = internalRef.current;
     return current && current.popupElement ? current.popupElement : null;
   }, []);
-  usePopupDomBinding(getPopupNode, mergedOpen, {
+  usePopupDomBinding(getPopupNode, hasHoverTrigger && mergedOpen, {
     onEnter: keepHoverOpen,
     onLeave: scheduleHoverClose,
   });
 
   const child = attachHoverHandlers(children, {
-    onMouseEnter: scheduleHoverOpen,
-    onMouseLeave: scheduleHoverClose,
+    onFocus: recordTrigger,
+    onClick: recordTrigger,
+    onKeyDown: recordTrigger,
+    ...(hasHoverTrigger ? { onMouseEnter: handleTriggerEnter, onMouseLeave: scheduleHoverClose } : {}),
   });
 
   return (
@@ -463,9 +540,6 @@ function HoverPopoverImpl({ Base, forwardedRef, props, showDelay, leaveDelay }) 
 
 function createHoverPopover(displayName, showDelay, leaveDelay) {
   const Wrapped = forwardRef(function HoverPopover(props, ref) {
-    if (!triggerIncludesHover(props.trigger)) {
-      return <Popover {...props} ref={ref} />;
-    }
     return (
       <HoverPopoverImpl
         Base={Popover}
@@ -526,6 +600,7 @@ function HoverDropdownImpl(props) {
     ...dropdownRest
   } = props;
 
+  const hasHoverTrigger = triggerIncludesHover(trigger);
   const baseTrigger = stripHoverTrigger(normalizeTriggerList(trigger, ['hover']));
   const controller = useHoverIntentController({
     open,
@@ -555,6 +630,22 @@ function HoverDropdownImpl(props) {
   const popupAnchorRef = useRef(null);
   const lastPointRef = useRef(null);
   const prevPointRef = useRef(null);
+
+  const recordTrigger = useCallback((event) => {
+    if (event?.currentTarget) triggerElRef.current = event.currentTarget;
+  }, []);
+
+  useEffect(() => {
+    if (!mergedOpen || typeof document === 'undefined') return undefined;
+    const onKeyDown = (event) => {
+      if (!isEscapeKeyEvent(event)) return;
+      cancelPending();
+      requestOpen(false, { source: 'escape' });
+      focusElement(triggerElRef.current);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [cancelPending, mergedOpen, requestOpen]);
 
   const recordPoint = useCallback((point) => {
     if (!point) return;
@@ -638,13 +729,13 @@ function HoverDropdownImpl(props) {
   }, [mergedOpenRef, scheduleCloseWithSafeTriangle]);
 
   useEffect(() => {
-    if (!mergedOpen || typeof document === 'undefined') return undefined;
+    if (!hasHoverTrigger || !mergedOpen || typeof document === 'undefined') return undefined;
     const onMove = (event) => recordPoint(eventPoint(event));
     document.addEventListener('mousemove', onMove, { passive: true });
     return () => document.removeEventListener('mousemove', onMove);
-  }, [mergedOpen, recordPoint]);
+  }, [hasHoverTrigger, mergedOpen, recordPoint]);
 
-  usePopupDomBinding(getPopupElement, mergedOpen, {
+  usePopupDomBinding(getPopupElement, hasHoverTrigger && mergedOpen, {
     onEnter: handlePopupEnter,
     onLeave: handlePopupLeave,
   });
@@ -662,10 +753,15 @@ function HoverDropdownImpl(props) {
     );
   }, [popupRender, dropdownRender]);
 
-  const child = attachHoverHandlers(children, {
-    onMouseEnter: handleTriggerEnter,
-    onMouseLeave: handleTriggerLeave,
-  });
+  const child = attachDropdownAria(attachHoverHandlers(children, {
+    onFocus: recordTrigger,
+    onClick: recordTrigger,
+    onKeyDown: recordTrigger,
+    ...(hasHoverTrigger ? {
+      onMouseEnter: handleTriggerEnter,
+      onMouseLeave: handleTriggerLeave,
+    } : {}),
+  }), mergedOpen);
 
   // mouseEnterDelay/mouseLeaveDelay remain in dropdownRest for API compatibility;
   // antd's own hover trigger is stripped, so intent is driven by createHoverTimer
@@ -686,9 +782,6 @@ function HoverDropdownImpl(props) {
 }
 
 export const HoverDropdown = forwardRef(function HoverDropdown(props, _ref) {
-  if (!triggerIncludesHover(props.trigger)) {
-    return <Dropdown {...props} />;
-  }
   return <HoverDropdownImpl {...props} />;
 });
 HoverDropdown.displayName = 'HoverDropdown';

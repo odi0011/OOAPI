@@ -43,6 +43,6 @@ export function KeyCopy({ item, address }) {
   }
   return <Tooltip title={label}><button className="key-copy" type="button" disabled={busy}
     aria-label={address ? label : label + ' ' + item.name} onClick={copy}>
-    <code>{address || item.key_prefix}</code><CopyOutlined />
+    <code>{address || item.key_prefix}</code><CopyOutlined aria-hidden />
   </button></Tooltip>;
 }

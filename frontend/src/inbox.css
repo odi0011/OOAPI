@@ -9,4 +9,11 @@
 .od-inbox p{white-space:pre-wrap;margin:7px 0 10px;color:#485874;line-height:1.65}
 .od-inbox time{font-size:12px;color:#62718a;margin-right:auto}
 .app-header .header-account{flex:none;margin-inline-end:3px}
+.od-bell:focus-visible,
+.od-inbox button:focus-visible,
+.od-inbox a:focus-visible,
+.od-inbox [tabindex]:focus-visible {
+  outline: 2px solid var(--primary, #315fde);
+  outline-offset: 2px;
+}
 @media(max-width:520px){.app-header .header-account{gap:5px!important}.app-header .account-apps{min-width:0;overflow-x:auto;scrollbar-width:none}}

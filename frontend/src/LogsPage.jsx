@@ -367,7 +367,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
           <Input
             size="small"
             allowClear
-            prefix={<SearchOutlined />}
+            prefix={<SearchOutlined aria-hidden />}
             placeholder={activeTab === 'usage' ? '模型、KEY、分组、客户端、IP' : '搜索动作或摘要'}
             aria-label="搜索日志"
             value={q}
@@ -394,7 +394,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
               { label: '访问记录', value: 'access' },
             ]}
           />
-          <Button size="small" icon={<ReloadOutlined />} onClick={refresh} loading={loading}>
+          <Button size="small" icon={<ReloadOutlined aria-hidden />} onClick={refresh} loading={loading}>
             刷新
           </Button>
       </Flex>
@@ -410,7 +410,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
               const display=field==='effort'?effortNames[v]||v:field==='status'?({200:'200 成功',400:'400 请求错误',429:'429 限流',503:'503 暂不可用'})[v]||v:v;
               return {value:v,search:v+' '+display,label:facetLabel(field,v,display)};
             })}/>)}
-        <DatePicker.RangePicker size="small" value={dates} onChange={setDates} placeholder={['开始日期','结束日期']}/>
+        <DatePicker.RangePicker size="small" aria-label="按日期筛选日志" value={dates} onChange={setDates} placeholder={['开始日期','结束日期']}/>
         <Button size="small" type="link" onClick={()=>{setFilters({});setDates(null);setQ('');}}>重置</Button>
       </Flex>}
 

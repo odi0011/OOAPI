@@ -228,7 +228,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
                 placeholder="选择允许使用此专属分组的用户"
                 showSearch optionFilterProp="keywords"
                 options={users.map(u => ({ value:u.id, keywords:u.username,
-                  label:<Space size={5}><Avatar size={19} src={u.avatar || undefined} icon={<UserOutlined />} />
+                  label:<Space size={5}><Avatar size={19} src={u.avatar || undefined} icon={<UserOutlined aria-hidden />} />
                     {u.username} ({u.role === 'superadmin' ? '超管' : '普通'})</Space> }))}
               />
             </Form.Item>
@@ -384,7 +384,7 @@ export function PricingSettings({ apps = [], icons = {} }) {
         <Segmented size="small" value={view} onChange={setView} options={[
           { value: 'library', label: '模型定价库' }, { value: 'adapters', label: '模型自动适配' }, {value:'checks',label:'渠道能力'},
         ]} />
-        {view === 'adapters' && <Button size="small" icon={<SyncOutlined />} loading={adapters.loading} onClick={() => loadAdapters(true)}>刷新适配目录</Button>}
+        {view === 'adapters' && <Button size="small" icon={<SyncOutlined aria-hidden />} loading={adapters.loading} onClick={() => loadAdapters(true)}>刷新适配目录</Button>}
       </Flex>
       {view === 'checks' ? <RouteChecks apps={apps} icons={icons} /> : view === 'adapters' ? (
         <Flex vertical gap={10}>
@@ -492,10 +492,10 @@ export function PricingSettings({ apps = [], icons = {} }) {
               { value: 'both', label: '双源合并同步' },
             ]}
           />
-          <Button size="small" icon={<SyncOutlined spin={syncing} />} loading={syncing} onClick={syncOfficial}>
+          <Button size="small" icon={<SyncOutlined aria-hidden spin={syncing} />} loading={syncing} onClick={syncOfficial}>
             同步模型价格
           </Button>
-          <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => openEdit(null)}>
+          <Button size="small" type="primary" icon={<PlusOutlined aria-hidden />} onClick={() => openEdit(null)}>
             自定义单价
           </Button>
         </Space>

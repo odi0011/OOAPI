@@ -10,9 +10,9 @@ export default function AccountFilters({ icons, rows, value, apply, groups }) {
   const [draft, setDraft] = useState(null);
   const open = !!draft;
   const active = Object.values(value).some(v => Array.isArray(v) ? v.length : v != null && v !== '' && v !== false);
-  const trigger = <Tooltip title="筛选账户"><button className="account-filter-button" aria-label="筛选账户"
-    aria-haspopup="dialog" data-active={active} onClick={() => setDraft(value)}>
-    <UnorderedListOutlined />
+  const trigger = <Tooltip title="筛选账户"><button type="button" className="account-filter-button" aria-label="筛选账户"
+    aria-haspopup="dialog" aria-expanded={open} data-active={active} onClick={() => setDraft(value)}>
+    <UnorderedListOutlined aria-hidden />
   </button></Tooltip>;
   if (!open) return trigger;
   const update = patch => setDraft(prev => ({ ...prev, ...patch }));
@@ -53,7 +53,7 @@ export default function AccountFilters({ icons, rows, value, apply, groups }) {
       </Flex>}>
       <Form layout="vertical" className="account-filter-form fine-grid">
         <Form.Item label="搜索" className="wide">
-          <Input allowClear autoFocus prefix={<SearchOutlined />} placeholder="名称、邮箱、UID 或应用"
+          <Input allowClear autoFocus prefix={<SearchOutlined aria-hidden />} placeholder="名称、邮箱、UID 或应用"
             value={draft.search || ''} onChange={e => update({ search: e.target.value })} onPressEnter={submit} />
         </Form.Item>
         <Form.Item label="地区">{multi('regions', regions.map(value => ({ value, label: value })))}</Form.Item>

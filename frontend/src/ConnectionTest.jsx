@@ -122,7 +122,7 @@ export default function ConnectionTest({ chatPool, imagePool, imageRule, account
         </Button>}
     </Flex>}>
     <Flex vertical className="probe-form">
-      {<Segmented block aria-label="测试方式" value={mode} options={imageModels.length ? [...modes,{value:'image', label:'生图测试', icon:<PictureOutlined/>}] : modes} disabled={busy}
+      {<Segmented block aria-label="测试方式" value={mode} options={imageModels.length ? [...modes,{value:'image', label:'生图测试', icon:<PictureOutlined aria-hidden/>}] : modes} disabled={busy}
         onChange={(value) => { setMode(value); setImageResult(null); onReset(); }} />}
       {unsupported ? <Alert type="info" showIcon message={`${app.short} 的当前接口不提供 Responses 压缩`}
         description="Compact 需要支持 Responses 的中转站。请在 Sub2API 或 New API 账户中选择 OpenAI 分组的 Key 测试。" /> : <>
@@ -168,7 +168,7 @@ export default function ConnectionTest({ chatPool, imagePool, imageRule, account
             <Select aria-label="图片尺寸" disabled={busy} value={size} onChange={v=>{setSize(v);setImageResult(null)}}
               options={['1024x1024','1536x1024','1024x1536'].map(value=>({value,label:value.replace('x',' × ')}))}/>
             <label>画质</label>
-            <Segmented block disabled={busy} value={quality} onChange={v=>{setQuality(v);setImageResult(null)}}
+            <Segmented block aria-label="画质" disabled={busy} value={quality} onChange={v=>{setQuality(v);setImageResult(null)}}
               options={['low','medium','high'].map((value,i)=>({value,label:['低','中','高'][i]}))}/>
           </>}
           <label htmlFor="image-prompt">图片描述</label>

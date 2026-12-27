@@ -391,7 +391,7 @@ export default function AuthLogoParticles({ size = 64, triggerKey = '' }) {
         onClick={() => ctrlRef.current?.next()}
         onPointerMove={handlePointerMove}
         onPointerLeave={() => ctrlRef.current?.setPointer(-999, -999, false)}
-        aria-label="ODAI"
+        aria-label="切换 ODAI 粒子形变"
       >
         {reducedMotion ? (
           <OdaiLogoSvg size={stageSize - 8} />

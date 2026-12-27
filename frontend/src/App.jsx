@@ -208,6 +208,8 @@ function AccountApps({ accounts, apps, selected, choose }) {
   const [open, setOpen] = useState(false);
   const hoverOpenTimer = useRef(null);
   const hoverCloseTimer = useRef(null);
+  const containerRef = useRef(null);
+  const returnFocusRef = useRef(null);
   if (!hoverOpenTimer.current) hoverOpenTimer.current = createHoverTimer();
   if (!hoverCloseTimer.current) hoverCloseTimer.current = createHoverTimer();
   const openRef = useRef(open);
@@ -239,15 +241,39 @@ function AccountApps({ accounts, apps, selected, choose }) {
     if (!openRef.current) return;
     hoverCloseTimer.current?.schedule(HOVER_TIMING.hoverCardLeave, () => setOpen(false));
   };
+  const closeWithFocus = () => {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    returnFocusRef.current = active && active !== document.body ? active : null;
+    hideNow();
+    if (typeof requestAnimationFrame !== 'function') return;
+    requestAnimationFrame(() => {
+      const target = returnFocusRef.current;
+      if (target && target.isConnected && !target.hidden) {
+        target.focus?.({ preventScroll: true });
+      } else {
+        containerRef.current?.querySelector('.account-apps-more')?.focus?.({ preventScroll: true });
+      }
+    });
+  };
+
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return undefined;
+    const onKeyDown = (event) => {
+      if (event.key !== 'Escape' && event.key !== 'Esc') return;
+      event.preventDefault();
+      closeWithFocus();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open]);
 
   const items = accountGroups(accounts, apps)
     .sort((a, b) => Number(b.id === selected) - Number(a.id === selected));
   if (!items.length) return null;
-  return <div className="account-apps" role="group" aria-label={'\u6309\u5e94\u7528\u7b5b\u9009'}
+  return <div ref={containerRef} className="account-apps" role="group" aria-label="按应用筛选"
     onMouseEnter={hoverEnter}
     onMouseLeave={hoverLeave}
     onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) hideNow(); }}
-    onKeyDown={e => { if (e.key === 'Escape') hideNow(); }}
     data-open={open}>
     {items.map((app, index) => <Tooltip key={app.id} title={app.name || app.short}><button type="button"
       hidden={!open && index >= 4} style={{ zIndex: items.length - index }}
@@ -262,7 +288,17 @@ function AccountApps({ accounts, apps, selected, choose }) {
       }}>
       <AppIcon app={app} size={24} />
     </button></Tooltip>)}
-    {!open && items.length > 4 && <button type="button" onClick={showNow}>+{items.length - 4}</button>}
+    {!open && items.length > 4 && <button type="button" className="account-apps-more"
+      aria-label={`显示其余 ${items.length - 4} 个应用`} aria-haspopup="menu" aria-expanded={open}
+      onClick={e => {
+        returnFocusRef.current = e.currentTarget;
+        showNow();
+        if (typeof requestAnimationFrame !== 'function') return;
+        requestAnimationFrame(() => {
+          const visible = containerRef.current?.querySelectorAll('button:not([hidden])');
+          visible?.[4]?.focus?.({ preventScroll: true });
+        });
+      }}>+{items.length - 4}</button>}
   </div>;
 }
 
@@ -422,6 +458,7 @@ export default function ODAIApp() {
   const canCreate = canRead;
   const [group, setGroup] = useState('all');
   const [filter, setFilter] = useState('all');
+  const [sortOpen, setSortOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [panel, setPanel] = useState(null);
   useTestFeed(activePage === 'accounts' && canRead ? user?.id : null, refresh);
@@ -902,8 +939,8 @@ export default function ODAIApp() {
           <Layout.Header className="app-header">
             {activePage === 'accounts' ? (
               <>
-                {!desktop && <Button type="text" className="mobile-nav-btn" icon={<MenuOutlined />}
-                  aria-label={'\u6253\u5f00\u5bfc\u822a'} aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)} />}
+                {!desktop && <Button type="text" className="mobile-nav-btn" icon={<MenuOutlined aria-hidden />}
+                  aria-label="打开导航" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)} />}
                 {canRead && !data && !error ? <div className="sk-apps" aria-hidden="true"><i/><i/><i/><i/></div> :
                 <AccountApps accounts={accounts} apps={apps} selected={activeGroup}
                   choose={id => { setOrder(defaultOrder); setFine({}); setFilter('all'); setGroup(id); setQuery(''); }} />}
@@ -921,10 +958,12 @@ export default function ODAIApp() {
               {activePage === 'accounts' && <>
                 <AccountFilters icons={data?.settings?.model_icons} rows={rows} value={fine} apply={setFine} groups={[...new Map([...groupsByAccount.values()].flat().map(g=>[g.id,g])).values()]} />
                 <HoverDropdown trigger={['click']} placement="bottomRight"
+                  open={sortOpen} onOpenChange={(next) => setSortOpen(Boolean(next))}
                   menu={{ items: sortItems, selectable: true, selectedKeys: [order], onClick: ({key}) => setOrder(key) }}>
                   <Tooltip title="账户排序">
-                    <button className="account-filter-button" data-active={order !== defaultOrder} aria-label="账户排序">
-                      <SwapOutlined rotate={90} />
+                    <button type="button" className="account-filter-button" data-active={order !== defaultOrder}
+                      aria-label="账户排序" aria-haspopup="menu" aria-expanded={sortOpen}>
+                      <SwapOutlined rotate={90} aria-hidden />
                     </button>
                   </Tooltip>
                 </HoverDropdown>

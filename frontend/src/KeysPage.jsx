@@ -250,14 +250,14 @@ export function KeysPage({ icons, isSuperadmin = false }) {
     const app = { id: 'group', short: '分组' };
     if (!groupCards || (card?.loading && !list.length)) {
       return (
-        <button type="button" className="key-models-trigger" onClick={() => openKeyTest(r)}>
+        <button type="button" className="key-models-trigger" aria-label="加载支持模型，点击打开连接测试" aria-haspopup="dialog" onClick={() => openKeyTest(r)}>
           <span className="model-placeholders rail-foot-sk" aria-label="加载模型"><i /><i /></span>
         </button>
       );
     }
     if (!list.length) {
       return (
-        <button type="button" className="key-models-trigger is-empty" onClick={() => openKeyTest(r)}>
+        <button type="button" className="key-models-trigger is-empty" aria-haspopup="dialog" onClick={() => openKeyTest(r)}>
           <span>点击测试 / 查看模型</span>
         </button>
       );
@@ -270,6 +270,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
           type="button"
           className="key-models-trigger"
           aria-label={`${r.name} 支持 ${list.length} 个模型，点击打开连接测试`}
+          aria-haspopup="dialog"
           onClick={() => openKeyTest(r)}
         >
           <span className="key-models-strip">
@@ -277,7 +278,17 @@ export function KeysPage({ icons, isSuperadmin = false }) {
               <span
                 key={model.id}
                 className="key-model-slot"
+                role="button"
+                tabIndex={0}
+                aria-label={`打开 ${model.name || model.id} 连接测试`}
                 onClick={e => { e.stopPropagation(); openKeyTest(r, model.id); }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openKeyTest(r, model.id);
+                  }
+                }}
               >
                 <ModelTag app={app} icons={icons} model={model} />
               </span>
@@ -290,10 +301,10 @@ export function KeysPage({ icons, isSuperadmin = false }) {
   };
   const actions = r => (
                 <Space size={4}>
-                  <Button type="text" size="small" icon={<EditOutlined />} aria-label={`编辑 ${r.name}`}
+                  <Button type="text" size="small" icon={<EditOutlined aria-hidden />} aria-label={`编辑 ${r.name}`}
                     onClick={() => { setEditing(r); setCreateOpen(true); }} />
                   <Tooltip title="查看分组模型计价并设置该 Key 的路线偏好">
-                    <Button type="text" size="small" aria-label="模型路线与计价" icon={<DollarOutlined />} onClick={() => openPricePrefs(r)} />
+                    <Button type="text" size="small" aria-label="模型路线与计价" icon={<DollarOutlined aria-hidden />} onClick={() => openPricePrefs(r)} />
                   </Tooltip>
                   <Popconfirm title="确认删除此 API Key？" onConfirm={() => deleteKey(r.id)}>
                     <Button size="small" aria-label={`删除 ${r.name}`} danger type="text" icon={<DeleteOutlined aria-hidden />} />
@@ -324,7 +335,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
               disabled={groups.length === 0}
               onAction={openCreateFlow}
             />
-            <Tooltip title="刷新"><Button type="text" aria-label="刷新" icon={<ReloadOutlined />} onClick={load} loading={loading} /></Tooltip>
+            <Tooltip title="刷新"><Button type="text" aria-label="刷新" icon={<ReloadOutlined aria-hidden />} onClick={load} loading={loading} /></Tooltip>
           </Space>
         }
       >
@@ -442,7 +453,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
         open={Boolean(prefKey)}
         title={
           <Space>
-            <SettingOutlined />
+            <SettingOutlined aria-hidden />
             <span>模型路线与计价 · {prefKey?.name}</span>
           </Space>
         }

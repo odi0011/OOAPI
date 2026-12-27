@@ -306,10 +306,10 @@ export function Policy({ apps }) {
     <Flex vertical gap={14} style={{ maxWidth: 640 }}>
       <strong>账户托管</strong>
       允许上传的应用
-      <Select mode="multiple" placeholder="暂不开放" value={c.apps} options={apps.map(appOption)} onChange={(apps) => set({ apps })} />
+      <Select mode="multiple" aria-label="允许上传的应用" placeholder="暂不开放" value={c.apps} options={apps.map(appOption)} onChange={(apps) => set({ apps })} />
       <Space wrap>
-        手续费 <InputNumber min={0} max={100} suffix="%" value={c.fee} onChange={(fee) => set({ fee })} />
-        每人上限 <InputNumber min={0} precision={0} value={c.limit} onChange={(limit) => set({ limit })} /> 0 不限，含待审核
+        手续费 <InputNumber aria-label="托管手续费百分比" min={0} max={100} suffix="%" value={c.fee} onChange={(fee) => set({ fee })} />
+        每人上限 <InputNumber aria-label="每人托管账户上限" min={0} precision={0} value={c.limit} onChange={(limit) => set({ limit })} /> 0 不限，含待审核
       </Space>
       <div>
         <Button type="primary" onClick={() => api(`${url}/policy`, { method: 'PUT', body: c }).then(() => message.success('托管设置已保存')).catch((e) => message.error(e.message))}>
@@ -440,7 +440,7 @@ function OwnerEarnings() {
           <span className="oc-summary-pill">
             <span>手续费合计 <b>{fmtOD(summary.total_fee_od)}</b> OD币</span>
           </span>
-          <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={load}>刷新</Button>
+          <Button size="small" icon={<ReloadOutlined aria-hidden />} loading={loading} onClick={load}>刷新</Button>
         </div>
       </div>
       <div className="oc-earn-stats">
@@ -569,7 +569,7 @@ function AdminEarnings() {
           <span className="oc-summary-pill">
             <span>手续费净额 <b>{fmtOD(summary.total_fee_od)}</b> OD币</span>
           </span>
-          <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={load}>刷新</Button>
+          <Button size="small" icon={<ReloadOutlined aria-hidden />} loading={loading} onClick={load}>刷新</Button>
         </div>
       </div>
       <div className="oc-earn-stats oc-earn-stats--admin">
@@ -630,7 +630,7 @@ export function Invite({ uid, go }) {
   return (
     <Modal open centered width={420} footer={null} onCancel={close}>
       <div style={{ background: 'radial-gradient(ellipse at top,#e0ebff,transparent 75%)', textAlign: 'center', padding: '32px 12px 12px' }}>
-        <Avatar size={56} style={{ background: '#355ce6' }} icon={<CloudUploadOutlined />} />
+        <Avatar size={56} style={{ background: '#355ce6' }} icon={<CloudUploadOutlined aria-hidden />} />
         <h2>让闲置额度变成 OD 币</h2>
         <p>托管账户通过审核后，每收到 100 OD 币调用费，<br />你可获得 <b>{amount(100 - c.fee)} OD 币</b>，平台收取 {c.fee}%。</p>
         <Button type="primary" onClick={() => { close(); go('hosting'); }}>查看我的托管</Button>
@@ -894,17 +894,21 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
       r.state === 'rejected' || r.state === 'withdrawn'
       || ['已驳回', '已撤回'].includes(accountState(r))
     );
+    const closeAfter = (handler) => (event) => {
+      handler(event);
+      setFocus(null);
+    };
     return (
       <Space size={4}>
-        {canReopen && <Button size="small" type="primary" onClick={() => reopen(r)}>重新提交</Button>}
+        {canReopen && <Button size="small" type="primary" onClick={closeAfter(() => reopen(r))}>重新提交</Button>}
         {!admin && (
           <>
-            <Button size="small" type="link" onClick={() => setQueue([r])}>限额</Button>
-            <Button size="small" type="link" onClick={() => api(`${url}/${r.aid}/runs`).then(setRuns).catch((e) => message.error(e.message))}>自检</Button>
+            <Button size="small" type="link" onClick={closeAfter(() => setQueue([r]))}>限额</Button>
+            <Button size="small" type="link" onClick={closeAfter(() => api(`${url}/${r.aid}/runs`).then(setRuns).catch((e) => message.error(e.message)))}>自检</Button>
           </>
         )}
-        <Button size="small" type="link" onClick={() => act(paused ? 'resume' : 'pause', one)}>{paused ? '恢复' : '暂停'}</Button>
-        <Button danger type="link" size="small" onClick={() => confirm(admin ? '删除' : '撤回', admin ? 'delete' : 'withdraw', one)}>
+        <Button size="small" type="link" onClick={closeAfter(() => act(paused ? 'resume' : 'pause', one))}>{paused ? '恢复' : '暂停'}</Button>
+        <Button danger type="link" size="small" onClick={closeAfter(() => confirm(admin ? '删除' : '撤回', admin ? 'delete' : 'withdraw', one))}>
           {admin ? '删除' : '撤回'}
         </Button>
       </Space>
@@ -923,7 +927,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
         {
           value: '__none__',
           keywords: '未分组 无分组',
-          label: <span className="entity-opt"><FolderOutlined style={{ color: '#94a3b8', fontSize: 14 }} /><span>未分组</span></span>,
+          label: <span className="entity-opt"><FolderOutlined aria-hidden style={{ color: '#94a3b8', fontSize: 14 }} /><span>未分组</span></span>,
         },
       ]
     : [
@@ -939,7 +943,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
           ? [{
               value: '__none__',
               keywords: '未分组 无分组',
-              label: <span className="entity-opt"><FolderOutlined style={{ color: '#94a3b8', fontSize: 14 }} /><span>未分组</span></span>,
+              label: <span className="entity-opt"><FolderOutlined aria-hidden style={{ color: '#94a3b8', fontSize: 14 }} /><span>未分组</span></span>,
             }]
           : []),
       ];
@@ -1105,7 +1109,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
             <Input
               size="small"
               allowClear
-              prefix={<SearchOutlined />}
+              prefix={<SearchOutlined aria-hidden />}
               placeholder="搜索名称、编号、所有者"
               aria-label="搜索账户"
               style={{ width: 224 }}
@@ -1116,12 +1120,12 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
             {ids.length > 0 && <span className="oc-selected-pill">已选 <b>{ids.length}</b></span>}
             <div className="oc-toolbar-right">
               <HoverDropdown disabled={!ids.length} trigger={['click']} menu={{ items: batchMenuItems }}>
-                <Button size="small">批量操作{ids.length ? ` (${ids.length})` : ''} ▾</Button>
+                <Button size="small" aria-haspopup="menu">批量操作{ids.length ? ` (${ids.length})` : ''} ▾</Button>
               </HoverDropdown>
-              <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => { load(); refresh(true); }}>
+              <Button size="small" icon={<ReloadOutlined aria-hidden />} loading={loading} onClick={() => { load(); refresh(true); }}>
                 刷新
               </Button>
-              <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => add()}>
+              <Button size="small" type="primary" icon={<PlusOutlined aria-hidden />} onClick={() => add()}>
                 添加账户
               </Button>
             </div>
@@ -1258,7 +1262,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               <Input
                 size="small"
                 allowClear
-                prefix={<SearchOutlined />}
+                prefix={<SearchOutlined aria-hidden />}
                 placeholder="搜索账户 / 编号"
                 aria-label="筛选账户卡片"
                 value={q}
@@ -1314,7 +1318,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
                   <Tooltip title={`开启后可调用自己托管的账户，自用同样收取 ${c.fee}% 手续费`}>
                     <span className="oc-own-toggle">
                       <span>允许自用</span>
-                      <Switch size="small" checked={d.own} onChange={(allowed) => act('own', [], { allowed })} />
+                      <Switch size="small" aria-label="允许自用" checked={d.own} onChange={(allowed) => act('own', [], { allowed })} />
                     </span>
                   </Tooltip>
                 )}
@@ -1327,7 +1331,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
                 <Button
                   size="small"
                   type="primary"
-                  icon={<PlusOutlined />}
+                  icon={<PlusOutlined aria-hidden />}
                   disabled={!admin && (!c.apps.length || (!!c.limit && d.accounts.length >= c.limit))}
                   onClick={() => (admin ? add() : startHosting())}
                 >
@@ -1380,7 +1384,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               <Input
                 size="small"
                 allowClear
-                prefix={<SearchOutlined />}
+                prefix={<SearchOutlined aria-hidden />}
                 placeholder="搜索模型、账户、用户"
                 aria-label="搜索使用记录"
                 style={{ width: 210 }}
@@ -1389,11 +1393,12 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               />
               <DatePicker.RangePicker
                 size="small"
+                aria-label="按日期筛选使用记录"
                 value={logDates}
                 onChange={setLogDates}
                 placeholder={['开始日期', '结束日期']}
               />
-              <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => { load(); refresh(true); }}>
+              <Button size="small" icon={<ReloadOutlined aria-hidden />} loading={loading} onClick={() => { load(); refresh(true); }}>
                 刷新
               </Button>
               {hasLogFilter && (
@@ -1506,7 +1511,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
           canUpdate={false}
           canExecute={false}
           canDelete={false}
-          ownerActions={<div onClick={(e) => { if (e.target.closest('button')) setFocus(null); }}>{ownerActions(focus)}</div>}
+          ownerActions={ownerActions(focus)}
         />
       )}
 

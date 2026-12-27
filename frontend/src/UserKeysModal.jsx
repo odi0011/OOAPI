@@ -139,7 +139,7 @@ export default function UserKeysModal({ open, onClose }) {
       open={open}
       centered
       width={860}
-      title={<Space><KeyOutlined /><span>API 密钥与四端统一网关（1 OD币 = 1 USD）</span></Space>}
+      title={<Space><KeyOutlined aria-hidden /><span>API 密钥与四端统一网关（1 OD币 = 1 USD）</span></Space>}
       footer={null}
       onCancel={onClose}
       destroyOnHidden
@@ -158,7 +158,7 @@ export default function UserKeysModal({ open, onClose }) {
                   <Button
                     type="primary"
                     size="small"
-                    icon={<PlusOutlined />}
+                    icon={<PlusOutlined aria-hidden />}
                     disabled={!groups.length}
                     onClick={() => openEditor(null)}
                   >

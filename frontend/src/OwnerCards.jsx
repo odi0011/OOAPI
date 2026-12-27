@@ -60,7 +60,7 @@ function Balance({ a, c, app }) {
       {v.windows?.map((w, i) => <QuotaRing key={i} period={w} />)}
       {hasImg && (
         <span className="quota-period image-quota" aria-label={`生图剩余${v.image_gen_remaining}次`}>
-          <ImageIcon size={13} />{v.image_gen_remaining}次
+          <ImageIcon size={13} aria-hidden="true" />{v.image_gen_remaining}次
         </span>
       )}
     </div>
@@ -94,7 +94,7 @@ function wheel(e) {
   el.scrollLeft = target < 2 ? 0 : max - target < 2 ? max : target;
 }
 
-function Rail({ className, railRef, children }) {
+function Rail({ className, railRef, children, label = '横向滚动区域' }) {
   const innerRef = useRef(null);
   const ref = railRef || innerRef;
   useEffect(() => {
@@ -116,7 +116,7 @@ function Rail({ className, railRef, children }) {
       el.removeEventListener('wheel', wheel);
     };
   }, [children, ref]);
-  return <div ref={ref} className={className} tabIndex={0}>{children}</div>;
+  return <div ref={ref} className={className} role="region" aria-label={label} tabIndex={0}>{children}</div>;
 }
 
 export default function OwnerCards({
@@ -182,7 +182,7 @@ export default function OwnerCards({
           {a && !r.pending_by && <Button size="small" type="link" onClick={() => openAccount(a, 'test')}>测试</Button>}
           {r.pending_by && <Button size="small" type="link" onClick={() => act('approve', one)}>通过</Button>}
           <HoverDropdown trigger={['click']} menu={{ items: moreItems }}>
-            <Button size="small" type="text" className="oc-row-more" aria-label="更多操作" icon={<MoreOutlined />} />
+            <Button size="small" type="text" className="oc-row-more" aria-label="更多操作" aria-haspopup="menu" icon={<MoreOutlined aria-hidden />} />
           </HoverDropdown>
         </div>
       );
@@ -198,12 +198,21 @@ export default function OwnerCards({
         scroll={{ x: 1800 }}
         locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无匹配账户" /> }}
         onRow={(r) => ({
+          tabIndex: 0,
+          'aria-haspopup': 'dialog',
           style: { cursor: 'pointer' },
           onClick: (e) => {
             if (
               !e.target.closest('button,a,input,label,.ant-table-selection-column,.ant-dropdown,[data-models]')
               && e.currentTarget.contains(e.target)
             ) {
+              details(r);
+            }
+          },
+          onKeyDown: (e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
               details(r);
             }
           },
@@ -403,7 +412,7 @@ export default function OwnerCards({
 
   return (
     <div className="oc-rail-wrap">
-      <Rail className="oc-strip" railRef={stripRef}>
+      <Rail className="oc-strip" railRef={stripRef} label="账户卡片列表">
         {rows.map((r) => {
           const a = lookup.get(r.aid);
           const app = appById.get(r.app);
@@ -420,8 +429,19 @@ export default function OwnerCards({
             <article
               key={r.aid}
               className="oc-card"
+              role="button"
+              tabIndex={0}
+              aria-haspopup="dialog"
+              aria-label={`查看账户详情：${r.name}`}
               onClick={(e) => {
                 if (!e.target.closest('button')) open(r);
+              }}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  open(r);
+                }
               }}
             >
               <header className="oc-card-head">
@@ -460,7 +480,7 @@ export default function OwnerCards({
                 </Tooltip>
               </div>
 
-              <Rail className="oc-groups">
+              <Rail className="oc-groups" label="所属分组">
                 {r.pending_by
                   ? <Tag bordered={false} color="warning">{r.draft ? '设置共享额度' : '等待管理员审核'}</Tag>
                   : r.groups?.length

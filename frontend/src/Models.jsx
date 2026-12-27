@@ -177,12 +177,17 @@ export function ModelRow(props) {
   </Flex>;
   return <HoverPreview trigger="click" open={open} onOpenChange={setOpen} placement="bottom" autoAdjustOverflow={{ shiftX: true }}
     destroyOnHidden content={<ModelList {...props} onTest={props.onTest ? (id) => { setOpen(false); props.onTest(id); } : null} />}>
-    <div role="button" tabIndex={0} onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(v=>!v); } }} className={`model-line${overflow ? ' has-overflow' : ''}`} aria-expanded={open}>
+    <div role="button" tabIndex={0} aria-haspopup="dialog"
+      onKeyDown={e => {
+        if (e.key === 'Escape' && open) { e.preventDefault(); setOpen(false); e.currentTarget.focus(); return; }
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(v=>!v); }
+      }}
+      className={`model-line${overflow ? ' has-overflow' : ''}`} aria-expanded={open}>
       <span className="sr-only">查看全部 {models.length} 个模型：</span>
       <span className="model-track" ref={track}>
         {models.map((model) => <ModelTag key={model.id} hold={account.model_cooldowns?.[model.id]} onResume={props.onResume} {...{ model, app, icons }} />)}
       </span>
-      {overflow && <span className="model-more" aria-hidden="true"><EllipsisOutlined /></span>}
+      {overflow && <span className="model-more" aria-hidden="true"><EllipsisOutlined aria-hidden /></span>}
     </div>
   </HoverPreview>;
 }

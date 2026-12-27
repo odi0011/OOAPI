@@ -11,6 +11,32 @@ export const HOVER_TIMING = Object.freeze({
   menuSwitchDelay: 200,
 });
 
+/**
+ * Keyboard focus must reveal a tooltip immediately: it never waits for the
+ * 500ms hover delay or a warmed tooltip group. Touch/click keeps its own path.
+ */
+export function focusTooltipIntent() {
+  return Object.freeze({
+    source: 'focus',
+    delayMs: 0,
+    immediate: true,
+    bypassGroupWarmup: true,
+  });
+}
+
+/** Resolve the show delay for a hover-intent source (focus/click are instant). */
+export function tooltipDelayForSource(source, hoverDelayMs = HOVER_TIMING.tooltipDelay) {
+  if (source === 'focus' || source === 'click') return 0;
+  const value = Number(hoverDelayMs);
+  return Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
+/** True for Escape/Esc keydown events (also accepts keyboard-event-like objects). */
+export function isEscapeKeyEvent(event) {
+  if (!event) return false;
+  return event.key === 'Escape' || event.key === 'Esc' || event.keyCode === 27;
+}
+
 const DEFAULT_GROUP = 'default';
 const EPSILON = 1e-9;
 
