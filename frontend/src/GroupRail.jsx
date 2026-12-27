@@ -86,16 +86,20 @@ export function GroupRail({groups,groupApps,icons,loading,selected,setSelected,c
     document.addEventListener('visibilitychange',refresh);
     return ()=>{disposed=true;clearTimeout(timer);document.removeEventListener('visibilitychange',refresh);};
   },[groups,managed]);
-  if(!groups.length && !loading) return null;
+  const loadingGroups = Boolean(loading) && !groups.length;
   return <aside className="group-rail" aria-label="分组列表">
     <header className="rail-caption">
       <h2>分组列表 <span>{groups.length || '–'}</span></h2>
       {groups.some(g=>g.id===selected)
         ? <button type="button" onClick={()=>setSelected(null)}>清除筛选</button>
-        : <span>筛选 Key</span>}
+        : groups.length ? <span>筛选 Key</span> : null}
     </header>
     <div className="rail-list">
-    {!groups.length && <Skeleton active title paragraph={{rows:2}}/>}
+    {!groups.length && (loadingGroups
+      ? <div className="rail-card rail-skeleton" role="status" aria-label="正在加载分组" aria-busy="true">
+          <Skeleton active title paragraph={{rows:2}}/>
+        </div>
+      : <div className="rail-empty">暂无分组</div>)}
     {groups.map(g=><RailCard
       key={g.id}
       g={g}

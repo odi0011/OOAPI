@@ -54,7 +54,7 @@ export default function LogDetail({row:r, clientIcons = {}, onClose}) {
     ...(r.price_snapshot?.route?.steps ? [['route','调度过程',<ol>{r.price_snapshot.route.steps.map((step,i)=>
       <li key={i} style={{paddingBlock:6}}>账户 #{step.account} · {step.reason} {step.app || step.model || ''}</li>)}</ol>]] : []),
     ['price','计费快照',<Billing r={r}/>],
-    ['client','客户端',!clientReady ? <Skeleton active avatar title={{width:120}} paragraph={{rows:3,width:['85%','58%','70%']}}/> : <Client r={r} client={client} icons={clientIcons}/>],
+    ['client','客户端',!clientReady ? <div role="status" aria-label="正在加载客户端信息" aria-busy="true"><Skeleton active avatar title={{width:120}} paragraph={{rows:3,width:['85%','58%','70%']}}/></div> : <Client r={r} client={client} icons={clientIcons}/>],
     ...(trace ? [
       ['context','上下文',<Conversation r={r} body={body} messages={messages}/>],
       ['sent','用户发送',<Conversation r={r} messages={latest} mode="sent"/>],

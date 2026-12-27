@@ -143,6 +143,7 @@ export default function OwnerCards({
   P,
   totalRows,
   stripRef,
+  emptyText,
 }) {
   const lookup = new Map(accounts.map((a) => [a.id, a]));
   const appById = new Map(apps.map((a) => [a.id, a]));
@@ -196,7 +197,7 @@ export default function OwnerCards({
         loading={loading}
         dataSource={rows}
         scroll={{ x: 1800 }}
-        locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无匹配账户" /> }}
+        locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyText || '暂无匹配账户'} /> }}
         onRow={(r) => ({
           tabIndex: 0,
           'aria-haspopup': 'dialog',
@@ -407,7 +408,7 @@ export default function OwnerCards({
   }
 
   if (!rows.length) {
-    return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无匹配账户" style={{ marginBlock: 16 }} />;
+    return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyText || '暂无匹配账户'} style={{ marginBlock: 16 }} />;
   }
 
   return (

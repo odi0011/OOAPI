@@ -620,7 +620,7 @@ export default function KeyTestModal({
             </Flex>
 
             {loading ? (
-              <div className="model-spec-card"><Skeleton active paragraph={{ rows: 3 }} title={false} /></div>
+              <div className="model-spec-card" role="status" aria-label="正在加载模型规格" aria-busy="true"><Skeleton active paragraph={{ rows: 3 }} title={false} /></div>
             ) : activeModel ? (
               <ModelSpecCard
                 spec={activeModel}

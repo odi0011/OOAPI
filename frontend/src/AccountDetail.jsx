@@ -262,7 +262,7 @@ export default function AccountDetail(props) {
           <Form.Item label="图片描述" name={['image','prompt']}><Input.TextArea rows={4} maxLength={1000}/></Form.Item></>}
         </>}] : []),
         { key: 'history', label: '运行记录', children: error ? <Alert type="error" message={error} action={<Button onClick={() => setRetry(retry + 1)}>重试</Button>} /> :
-          runs ? <RunHistory runs={runs} /> : <Skeleton title={false} active /> },
+          runs ? <RunHistory runs={runs} /> : <div role="status" aria-label="正在加载运行记录" aria-busy="true"><Skeleton title={false} active /></div> },
       ]} />
     </Form>
     {canBill && <AccountBillingModal account={account} app={app} icons={settings.model_icons} open={billingOpen} onClose={() => setBillingOpen(false)} />}

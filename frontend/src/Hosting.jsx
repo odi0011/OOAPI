@@ -301,7 +301,7 @@ function usePolicy() {
 
 export function Policy({ apps }) {
   const [c, set, message] = usePolicy();
-  if (!c) return <Skeleton active />;
+  if (!c) return <div role="status" aria-label="正在加载托管策略" aria-busy="true"><Skeleton active /></div>;
   return (
     <Flex vertical gap={14} style={{ maxWidth: 640 }}>
       <strong>账户托管</strong>
@@ -337,7 +337,7 @@ function EarningsStat({ label, value, tone }) {
 
 function EarningsEmpty({ loading }) {
   return loading
-    ? <Skeleton active paragraph={{ rows: 3 }} />
+    ? <div role="status" aria-label="正在加载收益记录" aria-busy="true"><Skeleton active paragraph={{ rows: 3 }} /></div>
     : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无收益记录" />;
 }
 
@@ -899,6 +899,53 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
   );
 }
 
+function HostingSkeleton({ manage }) {
+  return (
+    <div className="oc-page hosting-skeleton" role="status"
+      aria-label={manage ? '正在加载账户数据' : '正在加载托管数据'} aria-busy="true">
+      <div className="oc-panel oc-host-summary" aria-hidden="true">
+        <div className="oc-toolbar-row hosting-sk-toolbar">
+          <span className="hosting-sk-line is-title" />
+          <span className="hosting-sk-line is-badge" />
+        </div>
+        <div className="oc-host-stats">
+          {[0, 1, 2, 3].map((item) => (
+            <section key={item} className="oc-host-stat">
+              <div className="oc-host-stat-head">
+                <span className="hosting-sk-line is-label" />
+                <span className="hosting-sk-line is-value" />
+              </div>
+              <span className="hosting-sk-line is-meter" />
+              <span className="hosting-sk-line is-note" />
+            </section>
+          ))}
+        </div>
+      </div>
+      <div className="oc-panel hosting-sk-panel" aria-hidden="true">
+        <div className="oc-toolbar-row hosting-sk-toolbar">
+          <span className="hosting-sk-line is-title" />
+          <div className="oc-toolbar-right">
+            <span className="hosting-sk-line is-btn" />
+            <span className="hosting-sk-line is-btn" />
+          </div>
+        </div>
+        <div className="hosting-sk-facets">
+          {[0, 1, 2, 3, 4].map((item) => (
+            <span key={item} className="hosting-sk-line is-chip" />
+          ))}
+        </div>
+        <div className="hosting-sk-table">
+          {[0, 1, 2, 3, 4, 5].map((row) => (
+            <div key={row} className={`hosting-sk-row${row === 0 ? ' is-head' : ''}`}>
+              {[0, 1, 2, 3, 4, 5].map((cell) => <i key={cell} />)}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function Hosting({ load: loadModels, today, setSubset, manage, settings, catalogs, apps, accounts, add, openAccount, refresh, run }) {
   const [c, , message] = usePolicy();
   const { modal } = App.useApp();
@@ -998,7 +1045,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
     if (!manage) setPage(1);
   }, [manage, logQ, logAccount, logUser, logGroup, logModel, logStatus, logDates]);
 
-  if (!c || !d) return <Skeleton active paragraph={{ rows: 8 }} />;
+  if (!c || !d) return <HostingSkeleton manage={manage} />;
 
   const admin = !!d.admin;
 
@@ -1501,6 +1548,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
             page={page}
             P={setPage}
             totalRows={d.totalRows}
+            emptyText={hasAdminFilter ? '没有符合筛选条件的账户' : '暂无托管账号'}
           />
           </div>
         </>
@@ -1612,6 +1660,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               onReopen={reopen}
               who={who}
               stripRef={stripRef}
+              emptyText={hasCardFilter ? '没有符合筛选条件的托管账号' : '暂无托管账号，点击「添加账户」开始托管'}
               open={(r) => {
                 if (r.draft) { setQueue([r]); return; }
                 const a = accounts.find((item) => item.id === r.aid);
@@ -1741,7 +1790,8 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               scroll={{ x: 1300 }}
               dataSource={d.logs}
               rowClassName={(r) => (r.status_code != null && Number(r.status_code) >= 400 ? 'record-failed-row' : '')}
-              locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无使用记录" /> }}
+              locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description={hasLogFilter ? '当前筛选条件下暂无使用记录' : '暂无使用记录'} /> }}
               pagination={{
                 pageSize: 25,
                 current: page,

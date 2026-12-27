@@ -7,7 +7,7 @@ import { ModelIcon, ModelTag } from './Models';
 import { EditOutlined } from '@ant-design/icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Alert, App, Checkbox, Button, Card, Grid, Flex, Form, Input, InputNumber, Modal, Popconfirm,
+  Alert, App, Checkbox, Button, Card, Empty, Grid, Flex, Form, Input, InputNumber, Modal, Popconfirm,
   Select, Space, Switch, Table, Tag, Typography,
 } from 'antd';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
@@ -49,6 +49,32 @@ function keySupportedModels(key, cards, groupApps) {
     }));
 }
 
+function KeyListSkeleton({ compact }) {
+  if (compact) {
+    return (
+      <div className="key-sk key-sk-compact" role="status" aria-label="正在加载 API Key" aria-busy="true">
+        {Array.from({ length: 3 }, (_, row) => (
+          <div className="key-sk-card" key={row} aria-hidden="true">
+            <i className="w45" /><i className="w80" /><i className="w60" /><i className="w70" />
+          </div>
+        ))}
+      </div>
+    );
+  }
+  return (
+    <div className="key-sk key-sk-table" role="status" aria-label="正在加载 API Key" aria-busy="true">
+      <div className="key-sk-row key-sk-head" aria-hidden="true">
+        {Array.from({ length: 9 }, (_, cell) => <i key={cell} />)}
+      </div>
+      {Array.from({ length: 5 }, (_, row) => (
+        <div className="key-sk-row" key={row} aria-hidden="true">
+          {Array.from({ length: 9 }, (_, cell) => <i key={cell} />)}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function KeysPage({ icons, isSuperadmin = false }) {
   const { message } = App.useApp();
   const [keys, setKeys] = useState([]);
@@ -57,6 +83,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
   const [groups, setGroups] = useState([]);
   const [gwInfo, setGwInfo] = useState({});
   const [loading, setLoading] = useState(true);
+  const [keysLoaded, setKeysLoaded] = useState(false);
 
   const [createOpen, setCreateOpen] = useState(false);
   const createResolve = useRef(null);
@@ -111,6 +138,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
       setGroupApps({...gRes.group_apps,...Object.fromEntries(extra.map(g=>[g.id,g.apps]))});
       setGroups((gRes.groups || []).filter((group) => group.enabled !== false));
       setGwInfo(gRes.gateway || {});
+      setKeysLoaded(true);
     } catch (err) {
       message.error(err.message);
     } finally {
@@ -240,6 +268,13 @@ export function KeysPage({ icons, isSuperadmin = false }) {
   const railGroup = groups.find(g=>g.id===selected);
   const groupMap = Object.fromEntries(groups.map((g) => [g.id, groupLabel(g)]));
   const compact = !Grid.useBreakpoint().md;
+  const initialLoading = loading && !keysLoaded;
+  const visibleKeys = railGroup ? keys.filter(k=>k.group_id===railGroup.id) : keys;
+  const emptyKeysText = !keys.length
+    ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
+        description={groups.length ? '暂无 API Key，点击右上角创建' : '暂无 API Key'} />
+    : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
+        description="当前分组暂无 API Key，可切换分组或点击右上角创建" />;
   const openKeyTest = (keyRow, modelId = '') => {
     setTestingModel(modelId);
     setTestingKey(keyRow);
@@ -340,19 +375,22 @@ export function KeysPage({ icons, isSuperadmin = false }) {
         }
       >
         <Prices key={railGroup?.id??'all'} groups={railGroup?[railGroup]:groups} cards={groupCards} apps={groupApps} icons={icons}/>
+        {initialLoading ? <KeyListSkeleton compact={compact} /> : (
+        <div className="key-table-wrap" aria-busy={loading ? 'true' : undefined}>
         <Table style={{marginInline:16}}
           size="small"
           rowKey="id"
           loading={loading}
-          dataSource={railGroup ? keys.filter(k=>k.group_id===railGroup.id) : keys}
+          dataSource={visibleKeys}
+          locale={{ emptyText: emptyKeysText }}
           scroll={compact ? undefined : { x: 'max-content' }}
           showHeader={!compact}
           pagination={{ pageSize: 15, showSizeChanger: false, hideOnSinglePage:true }}
           columns={compact ? [{ key:'mobile', render:(_,r) => <div className="key-compact">
-            <div><Text strong ellipsis>{r.name}</Text>
+            <div><Text strong ellipsis className="key-compact-name">{r.name}</Text>
               <Switch aria-label={`启用 ${r.name}`} checked={Boolean(r.enabled)} onChange={v=>toggleKey(r,v)} /></div>
-            <KeyCopy item={r} />
-            <div>{groupMap[r.group_id] || r.group_name}{actions(r)}</div>
+            <div className="key-compact-key"><KeyCopy item={r} /></div>
+            <div className="key-compact-meta">{groupMap[r.group_id] || r.group_name}{actions(r)}</div>
             <div className="key-compact-models">{renderSupportedModels(r)}</div>
             <div><span>{fmtOD(r.used_od)} / {r.quota_limit_od == null ? '不限' : fmtOD(r.quota_limit_od)} OD币</span>
               <span>{r.last_used_at || '未使用'}</span></div>
@@ -404,6 +442,8 @@ export function KeysPage({ icons, isSuperadmin = false }) {
             },
           ]}
         />
+        </div>
+        )}
       </Card>
       </div>
 

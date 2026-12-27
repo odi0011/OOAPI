@@ -81,7 +81,7 @@ export default function HostingLimits({account, app, onClose, onDone}) {
         <Typography.Text strong>三步完成托管设置</Typography.Text>
         <Typography.Text type="secondary">1 确认额度 · 2 设置每日让出预算 · 3 提交审核</Typography.Text>
       </Flex>}
-      {loading?<Skeleton active paragraph={{rows:3}}/>:error?
+      {loading?<div role="status" aria-label="正在加载额度" aria-busy="true"><Skeleton active paragraph={{rows:3}}/></div>:error?
         <Typography.Text type="danger">{error}</Typography.Text>:<>
         {quota.kind==='subscription' && quota.windows.map((w,i)=>
           <div key={i}>

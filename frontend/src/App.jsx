@@ -63,6 +63,12 @@ const Hosting = lazyWithRetry(lazyImports.hosting);
 const Invite = lazyWithRetry(lazyImports.invite);
 const AuthView = lazyWithRetry(lazyImports.auth);
 
+const pageLoadingFallback = (
+  <Card aria-busy="true" role="status" aria-label="正在加载页面">
+    <Skeleton active title={false} paragraph={{ rows: 6 }} />
+  </Card>
+);
+
 // Navigation intent preloads reuse the exact loader functions above.
 // `start` also owns the lazy WebGL background; `accounts` owns the lazy
 // filter/inbox widgets rendered outside the header on other routes.
@@ -867,6 +873,10 @@ export default function ODAIApp({ initialAuth } = {}) {
           extra={<Button loading={refreshing} onClick={() => refresh(true)}>重试</Button>} />
       ) : <AccountSkeleton />;
     }
+    const hasFineFilter = Object.values(fine).some((value) => (
+      Array.isArray(value) ? value.length > 0 : value != null && value !== '' && value !== false
+    ));
+    const hasAccountFilter = activeGroup !== 'all' || selected !== 'all' || Boolean(query.trim()) || hasFineFilter;
     return (
       <Flex vertical gap={16}>
         {error && <Alert showIcon type="warning" message={error} action={
@@ -879,8 +889,8 @@ export default function ODAIApp({ initialAuth } = {}) {
           </span>
           <Button size="small" onClick={clearFilters}>清空筛选</Button>
         </Flex>}
-        {!shown.length && !!accounts.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的账户" />}
-        {!accounts.length && !canCreate && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无账户" />}
+        {!shown.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
+          description={hasAccountFilter ? '没有匹配的账户' : '暂无可用账户'} />}
         {isSuperadmin && quickGroup && <Suspense fallback={null}>
           <QuickGroup quick={quickGroup} {...{accounts, apps, catalogs}} icons={data.settings.model_icons}
             onDismiss={() => setQuickGroup(null)}
@@ -913,7 +923,7 @@ export default function ODAIApp({ initialAuth } = {}) {
     if (activePage === 'start') {
       return (
         <ErrorBoundary onReset={() => navigate('accounts')}>
-          <Suspense fallback={null}>
+          <Suspense fallback={pageLoadingFallback}>
             <StartPage />
           </Suspense>
         </ErrorBoundary>
@@ -922,7 +932,7 @@ export default function ODAIApp({ initialAuth } = {}) {
     if (activePage === 'accounts') return renderAccountsView();
     return (
       <ErrorBoundary onReset={() => navigate('accounts')}>
-        <Suspense fallback={<Card aria-busy="true"><Skeleton active title={false} paragraph={{ rows: 6 }} /></Card>}>
+        <Suspense fallback={pageLoadingFallback}>
           {activePage === 'profile' && (
             <ProfilePage
               user={user}
@@ -1067,7 +1077,8 @@ export default function ODAIApp({ initialAuth } = {}) {
           {activePage !== 'community' && renderMainContent()}
           {user && (activePage === 'community' || communityOwner === user.id) && (
             <ErrorBoundary key={user.id} onReset={() => { setCommunityOwner(null); navigate('accounts'); }}>
-              <Suspense fallback={activePage === 'community' ? <Card aria-busy="true"><Skeleton active /></Card> : null}>
+              {/* Off-route persistent community windows must not flash a page skeleton over the current route. */}
+              <Suspense fallback={activePage === 'community' ? pageLoadingFallback : null}>
                 <CommunityPage user={user} visible={activePage === 'community'} onWindowOwner={setCommunityOwner} />
               </Suspense>
             </ErrorBoundary>

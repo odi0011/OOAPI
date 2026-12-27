@@ -39,7 +39,7 @@ export function AccountBillingModal({account,open,onClose}) {
   const cost=mode==='subscription'?p?.cost:data?.billing.mode==='balance'?row?.cost:null;
   const profit=cost==null?null:row.profit;
   return <Modal title={'成本与毛利 · '+account.name} open={open} onCancel={onClose} onOk={submit} okText="保存成本" confirmLoading={busy} okButtonProps={{disabled:!data}} destroyOnHidden>
-    {!data?<Skeleton active/>:<>
+    {!data?<div role="status" aria-label="正在加载成本数据" aria-busy="true"><Skeleton active/></div>:<>
       <Form form={form} layout="vertical" requiredMark={false} style={{marginTop:18}}>
         <Form.Item name="mode"><Segmented block aria-label="计费模式" options={[{value:'subscription',label:'订阅制'},{value:'balance',label:'余额制'}]}/></Form.Item>
         <Flex gap={12} wrap>
