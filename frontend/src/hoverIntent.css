@@ -1,0 +1,31 @@
+/*
+ * Transparent hover bridge for antd overlays.
+ *
+ * The pseudo-element extends a 12px invisible ring around each popup so the
+ * pointer can cross the 4-8px gap between trigger and popup (all placements,
+ * including corner placements) without firing mouseleave. It renders behind
+ * the popup content (z-index -1 inside the popup's own stacking context), has
+ * no background/shadow, and inherits pointer-events from the popup: clickable
+ * while open, disabled when antd sets pointer-events: none during close.
+ */
+:root {
+  --hover-intent-bridge-size: 12px;
+}
+
+.ant-tooltip::after,
+.ant-popover::after,
+.ant-dropdown::after {
+  content: "";
+  position: absolute;
+  inset: calc(var(--hover-intent-bridge-size, 12px) * -1);
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  opacity: 1;
+  z-index: -1;
+  pointer-events: inherit;
+}

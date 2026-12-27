@@ -7,6 +7,7 @@ import '@fontsource-variable/noto-sans-jp';
 import ODAIApp from './App.jsx';
 import ErrorBoundary from './ErrorBoundary.jsx';
 import './styles.css';
+import './hoverIntent.css';
 
 const theme = {
   token: {
