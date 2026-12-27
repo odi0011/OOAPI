@@ -28,6 +28,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Final
 from zoneinfo import ZoneInfo
 
+from .. import notice_events
+
 log = logging.getLogger("signin_panel.hosting.ledger")
 
 _STEP: Final = Decimal("0.00000001")
@@ -74,6 +76,26 @@ def _round_money(value: object) -> float:
     if not number.is_finite():
         number = Decimal(0)
     return float(number.quantize(_STEP, rounding=ROUND_HALF_UP))
+
+
+def _format_amount(value: object) -> str:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return str(value)
+    if not number.is_finite():
+        return str(value)
+    text = format(number.quantize(_STEP, rounding=ROUND_HALF_UP), "f")
+    text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _epoch_for(value: object) -> int | None:
+    try:
+        text = _timestamp(value, "created")
+        return int(datetime.strptime(text, _TIME_FORMAT).replace(tzinfo=_TZ).timestamp())
+    except Exception:
+        return None
 
 
 def _timestamp(value: object, field: str) -> str:
@@ -175,6 +197,7 @@ def record_earn(
     available_at=None,
     now=None,
     detail=None,
+    notify_pending: bool = True,
 ) -> int | None:
     """Insert an ``earn`` ledger row, or return the existing row id.
 
@@ -231,7 +254,20 @@ def record_earn(
         if existing is not None:
             return int(existing[0])
         raise
-    return int(cursor.lastrowid)
+    new_id = int(cursor.lastrowid)
+    if notify_pending and state == "pending":
+        created_epoch = _epoch_for(created_at)
+        notice_events.emit(
+            conn,
+            owner,
+            "hosting",
+            "托管收益待结算",
+            f"托管账户 #{aid} 的收益 {_format_amount(values['income_od'])} 已进入待结算，"
+            f"预计 {available_text} 入账。",
+            created=created_epoch,
+            dedup_key=f"earn_pending:{new_id}",
+        )
+    return new_id
 
 
 def _positive_id(value: object, field: str) -> int:
@@ -502,6 +538,18 @@ def refund_earn(
         "UPDATE hosting_ledger SET detail_json=? WHERE id=?",
         (json.dumps(detail, ensure_ascii=False), refund_id),
     )
+    if orig_owner is not None:
+        state_text = "待结算收益已作废" if orig_state == "pending" else "已入账收益已扣回"
+        notice_events.emit(
+            conn,
+            orig_owner,
+            "hosting",
+            "托管收益已冲正",
+            f"托管账户 #{orig_aid} 的收益 {_format_amount(income)} 已冲正"
+            f"（{state_text}），原因：{reason_text}。",
+            created=_epoch_for(created_at),
+            dedup_key=f"earn_refund:{refund_id}",
+        )
 
     original_row = tuple(original)
     state_after = "voided" if orig_state == "pending" else orig_state
@@ -962,7 +1010,7 @@ def mature_pending(conn: sqlite3.Connection, now=None, *, ledger_id=None) -> int
     ``pending`` so it can never block or lose money for the rest of the batch.
     """
     cutoff = _timestamp(now, "now")
-    query = """SELECT id, owner, income_od, available_at
+    query = """SELECT id, owner, income_od, available_at, aid
              FROM hosting_ledger
             WHERE state='pending'
               AND available_at IS NOT NULL
@@ -983,6 +1031,7 @@ def mature_pending(conn: sqlite3.Connection, now=None, *, ledger_id=None) -> int
     processed = 0
     for row in rows:
         ledger_id, owner, income_raw, available_raw = row[0], row[1], row[2], row[3]
+        aid = row[4] if len(row) > 4 else None
         try:
             if not isinstance(available_raw, str):
                 raise HostingLedgerError("available_at 时间无效")
@@ -1020,5 +1069,14 @@ def mature_pending(conn: sqlite3.Connection, now=None, *, ledger_id=None) -> int
             )
             log.warning("跳过异常托管账本行 %s: %s", ledger_id, exc)
             continue
+        notice_events.emit(
+            conn,
+            owner,
+            "hosting",
+            "托管收益已入账",
+            f"托管账户 #{aid} 的收益 {_format_amount(income)} 已到期入账至余额。",
+            created=_epoch_for(cutoff),
+            dedup_key=f"earn_mature:{ledger_id}",
+        )
         processed += 1
     return processed

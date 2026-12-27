@@ -7,7 +7,7 @@ import sqlite3
 import time
 from decimal import Decimal, ROUND_HALF_UP
 from fastapi import APIRouter, Depends, HTTPException
-from . import auth, db, history
+from . import auth, db, history, notice_events
 
 router = APIRouter(prefix="/api/hosting")
 DEFAULT = dict(fee=5, limit=0, apps=[], settlement_hours=24)
@@ -790,6 +790,7 @@ def finish(c,rid,log_id,now,split,charge,archive):
                     "username": archive.get("username"),
                     "group_name": archive.get("group_name"),
                 },
+                notify_pending=(hours != 0),
             )
             if hours == 0 and ledger_id is not None:
                 hosting_ledger.mature_pending(c, now=now, ledger_id=ledger_id)
@@ -832,6 +833,13 @@ def apply_review_decision(c,row,actor,approve,reason=None):
         except sqlite3.OperationalError:
             logging.getLogger(__name__).warning("托管自动分组失败：aid=%s",aid,exc_info=True)
         _safe_transition(c,aid,"active",actor["id"],"admin",expected_from="pending")
+        hosting=c.execute("SELECT owner FROM hosting WHERE aid=?",(aid,)).fetchone()
+        owner=hosting["owner"] if hosting is not None else applicant
+        if owner is not None:
+            notice_events.emit(
+                c,owner,"hosting","托管申请已通过",
+                f'{row["app"]} 账户 #{aid} 托管申请已通过，现已启用。',
+            )
     else:
         text=str(reason).strip()[:500] if reason is not None else ""
         text=text or "已驳回"
@@ -841,9 +849,10 @@ def apply_review_decision(c,row,actor,approve,reason=None):
         hosting=c.execute("SELECT owner FROM hosting WHERE aid=?",(aid,)).fetchone()
         owner=hosting["owner"] if hosting is not None else applicant
         if owner is not None:
-            c.execute("""INSERT INTO notices(recipient,kind,title,body)
-                VALUES(?,?,?,?)""",(owner,"hosting","托管申请已驳回",
-                f'{row["app"]} 账户 #{aid} 托管申请已被驳回，理由：{text}'))
+            notice_events.emit(
+                c,owner,"hosting","托管申请已驳回",
+                f'{row["app"]} 账户 #{aid} 托管申请已被驳回，理由：{text}',
+            )
         _safe_transition(c,aid,"rejected",actor["id"],"admin",text,expected_from="pending")
     db.review_log(c,actor,"approve" if approve else "reject",aid,row["name"],row["app"],applicant)
 
@@ -1122,7 +1131,7 @@ def _auto_approve_enabled(c, app):
         return False
 
 
-def _attempt_auto_approve(c, row, aid):
+def _attempt_auto_approve(c, row, aid, *, notify=True):
     """Auto-approve a freshly submitted account, rolling back on any failure."""
     try:
         c.execute("SAVEPOINT hosting_auto_approve")
@@ -1141,16 +1150,10 @@ def _attempt_auto_approve(c, row, aid):
             c, aid, "active", actor, "admin", expected_from="pending"
         ):
             raise RuntimeError("pending -> active failed")
-        if row["owner"] is not None:
-            c.execute(
-                """INSERT INTO notices(recipient,kind,title,body)
-                   VALUES(?,?,?,?)""",
-                (
-                    row["owner"],
-                    "hosting",
-                    "托管已启用",
-                    f'{row["app"]} 账户 #{aid} 托管申请已自动通过，现已启用。',
-                ),
+        if notify and row["owner"] is not None:
+            notice_events.emit(
+                c,row["owner"],"hosting","托管已启用",
+                f'{row["app"]} 账户 #{aid} 托管申请已自动通过，现已启用。',
             )
     except Exception as exc:
         try:
@@ -1773,6 +1776,8 @@ def save_limits(c, row, body, user, submit):
     c.execute("UPDATE hosting SET percent=?,total=?,calls=?,tokens=?,images=? WHERE aid=?",
               (percent,total,*daily,aid))
     if submit:
+        existing_account = _new_account(c, aid)
+        already_pending = existing_account is not None and existing_account["state"] == "pending"
         _sync_submission(c, aid, row["owner"], percent, quota)
         precheck_result = None
         try:
@@ -1790,11 +1795,15 @@ def save_limits(c, row, body, user, submit):
             and precheck_result.get("passed")
             and _auto_approve_enabled(c, row["app"])
         ):
-            auto_approved = _attempt_auto_approve(c, row, aid)
+            auto_approved = _attempt_auto_approve(
+                c, row, aid, notify=not already_pending
+            )
         if auto_approved:
-            c.execute("""INSERT INTO notices(recipient,kind,title,body)
-                SELECT id,'hosting','托管申请已自动通过',? FROM users WHERE role='superadmin' AND enabled=1""",
-                (f'{user["username"]} 提交的 {row["app"]} 账户 #{aid} 预检全部通过，已自动审核通过并启用。',))
+            if not already_pending:
+                notice_events.emit_admins(
+                    c, "hosting", "托管申请已自动通过",
+                    f'{user["username"]} 提交的 {row["app"]} 账户 #{aid} 预检全部通过，已自动审核通过并启用。',
+                )
         else:
             body = f'{user["username"]} 提交了 {row["app"]} 账户 #{aid}，请前往账户管理审核。'
             if isinstance(precheck_result, dict) and not precheck_result.get("passed"):
@@ -1805,9 +1814,8 @@ def save_limits(c, row, body, user, submit):
                 ]
                 if failed:
                     body += " 预检未通过项：" + "、".join(failed) + "。"
-            c.execute("""INSERT INTO notices(recipient,kind,title,body)
-                SELECT id,'hosting','新的托管申请',? FROM users WHERE role='superadmin' AND enabled=1""",
-                (body,))
+            if not already_pending:
+                notice_events.emit_admins(c, "hosting", "新的托管申请", body)
 
 
 @router.post("/action")
@@ -1848,10 +1856,24 @@ def change(body:dict,user=Depends(read)):
                 apply_review_decision(c,r,user,action=="approve",reason)
             elif action in ("pause","resume"):
                 field="stopped" if user["role"]=="superadmin" else "paused"
-                c.execute(f"UPDATE hosting SET {field}=? WHERE aid=?",(int(action=="pause"),aid))
+                target=int(action=="pause")
+                previous=c.execute(f"SELECT {field} FROM hosting WHERE aid=?",(aid,)).fetchone()
+                changed = previous is None or int(previous[0] or 0) != target
+                c.execute(f"UPDATE hosting SET {field}=? WHERE aid=?",(target,aid))
                 if user["role"]!="superadmin":
                     _safe_transition(c,aid,"paused" if action=="pause" else "active",
                                      user["id"],"owner")
+                elif changed and r["shared"] and r["owner"] is not None:
+                    if action=="pause":
+                        notice_events.emit(
+                            c,r["owner"],"hosting",f"托管账号 #{aid} 已暂停",
+                            f'管理员已暂停您的托管账号 #{aid}，暂停期间不会分配新的共享请求。',
+                        )
+                    else:
+                        notice_events.emit(
+                            c,r["owner"],"hosting",f"托管账号 #{aid} 已恢复",
+                            f'管理员已恢复您的托管账号 #{aid}，可以继续接收共享请求。',
+                        )
             elif action=="reopen":
                 hosting=c.execute("SELECT * FROM hosting WHERE aid=?",(aid,)).fetchone()
                 if not hosting or not hosting["shared"]:

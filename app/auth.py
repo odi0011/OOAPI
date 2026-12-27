@@ -20,7 +20,7 @@ from typing import Any
 
 from fastapi import Depends, HTTPException, Request, Response
 
-from . import db
+from . import db, notice_events
 
 COOKIE_NAME = "odai_session"
 SESSION_TTL_SEC = int(os.environ.get("ODAI_SESSION_TTL_SEC", "604800"))
@@ -828,6 +828,27 @@ def update_user(
             conn.execute("UPDATE users SET content_audit=? WHERE id=?", (content_audit,user_id))
         if not new_enabled:
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        if current["enabled"] != new_enabled:
+            if new_enabled:
+                notice_events.emit(
+                    conn, user_id, "account", "账号已恢复启用",
+                    "您的账号已被管理员恢复启用，可以重新登录使用。",
+                )
+            else:
+                notice_events.emit(
+                    conn, user_id, "account", "账号已被停用",
+                    "您的账号已被管理员停用，暂时无法登录和使用面板。",
+                )
+        if current["role"] != new_role:
+            notice_events.emit(
+                conn, user_id, "account", "账号权限已变更",
+                f"您的账号角色已由 {current['role']} 调整为 {new_role}。",
+            )
+        elif new_perms != current["permissions"]:
+            notice_events.emit(
+                conn, user_id, "account", "账号权限已更新",
+                "您的账号权限已由管理员更新。",
+            )
         updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         return _row_to_user(updated)
 
