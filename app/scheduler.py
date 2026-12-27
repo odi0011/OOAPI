@@ -16,6 +16,7 @@ from .hosting import ledger as hosting_ledger
 log = logging.getLogger("signin_panel.scheduler")
 
 DEGRADED_EVAL_INTERVAL = 600.0
+HOLD_CLEANUP_INTERVAL = 3600.0
 WAL_CHECKPOINT_INTERVAL = db_maintenance.WAL_CHECKPOINT_INTERVAL
 INTEGRITY_CHECK_INTERVAL = db_maintenance.INTEGRITY_CHECK_INTERVAL
 HEARTBEAT_STALE_SEC = 60.0
@@ -26,6 +27,7 @@ last_tick_ok_at: float | None = None
 _stop_event = threading.Event()
 _thread: threading.Thread | None = None
 _last_cleanup = 0.0
+_last_hold_cleanup = 0.0
 _last_minute: datetime | None = None
 _last_degraded_eval = 0.0
 _last_wal_checkpoint = 0.0
@@ -237,7 +239,7 @@ def tick(now: datetime | None = None) -> None:
     matched a rule. Replaying the bounded recent window uses the existing
     atomic schedule_marks table, so a slot can still fire at most once.
     """
-    global _last_cleanup, _last_minute, last_tick_at, last_tick_ok_at
+    global _last_cleanup, _last_hold_cleanup, _last_minute, last_tick_at, last_tick_ok_at
     global _last_wal_checkpoint, _last_integrity_check
     last_tick_at = time.time()
     now = now or db.now_cn()
@@ -267,6 +269,16 @@ def tick(now: datetime | None = None) -> None:
         except Exception as exc:
             log.warning("数据保留清理失败: %s", exc)
         _last_cleanup = time.time()
+    hold_cleanup_now = time.time()
+    if hold_cleanup_now - _last_hold_cleanup >= HOLD_CLEANUP_INTERVAL:
+        try:
+            deleted = retention.cleanup_expired_holds(now)
+            deleted_total = sum(int(value) for value in deleted.values())
+            if deleted_total > 0:
+                log.info("过期 hold 清理 %d 行", deleted_total)
+        except Exception as exc:
+            log.warning("过期 hold 清理失败: %s", exc)
+        _last_hold_cleanup = hold_cleanup_now
     maintenance_now = time.time()
     if maintenance_now - _last_wal_checkpoint >= WAL_CHECKPOINT_INTERVAL:
         try:

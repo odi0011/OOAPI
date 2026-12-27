@@ -172,7 +172,7 @@ class BadDataDetectionTests(AuditBase):
                    group_id, amount_od, expires_at)
                    VALUES('bad-expired', 1, 1, 1, 1.5, ?),
                          ('settled-1', 1, 1, 1, 0.8, ?)""",
-                (self.now_epoch - 10, self.now_epoch + 100),
+                (self.now_epoch - 7200, self.now_epoch + 100),
             )
             rows = [
                 ("settled-1", 10, 5, 0.3, 200, '{"stream_failure":{"status_code":499}}'),
@@ -204,6 +204,9 @@ class BadDataDetectionTests(AuditBase):
         self.assertEqual(checks["holds"]["status"], "fail")
         holds = self._subs(checks["holds"])
         self.assertEqual(holds["expired_gateway_holds"]["status"], "fail")
+        self.assertEqual(
+            holds["expired_gateway_holds"]["metrics"]["expired_beyond_grace_count"], 1
+        )
         self.assertEqual(holds["settled_residual_gateway_holds"]["status"], "fail")
         self.assertEqual(holds["hold_vs_settlement_difference"]["status"], "fail")
         self.assertEqual(holds["hold_vs_settlement_difference"]["metrics"]["matched_count"], 1)
@@ -554,10 +557,205 @@ class SuccessZeroCostClassificationTests(AuditBase):
         sub = self._subs(self._checks(report)["usage_logs"])["success_with_zero_cost"]
         self.assertEqual(sub["status"], "ok")
         self.assertEqual(sub["metrics"]["zero_cost_free_snapshot_rows"], 2)
+        self.assertEqual(sub["metrics"]["zero_sale_positive_market_rows"], 1)
         self.assertEqual(sub["metrics"]["positive_price_rows"], 0)
         self.assertEqual(sub["metrics"]["zero_cost_no_snapshot_rows"], 0)
         self.assertEqual(report["overall_status"], "ok")
         self.assertEqual(report["exit_code"], 0)
+
+    def test_zero_sale_positive_market_historical_config_is_counted_no_backcharge(self):
+        self._user(1, 0.0)
+        historical_snapshot = json.dumps({
+            "version": 2,
+            "factor": 1,
+            "market": {"input_per_m": 1.5, "output_per_m": 2.5,
+                       "cache_read_per_m": 0.5, "cache_write_per_m": 0},
+            "sale": {"input_per_m": 0, "output_per_m": 0,
+                     "cache_read_per_m": 0, "cache_write_per_m": 0},
+            "cost": {"input_per_m": 0, "output_per_m": 0,
+                     "cache_read_per_m": 0, "cache_write_per_m": 0},
+        })
+        with db.db() as conn:
+            self._insert_usage(
+                conn, "historical-retail-zero", prompt=1000, completion=500,
+                cost=0.0, status=200, snapshot=historical_snapshot,
+                model="deepseek-flash",
+            )
+        report = self._report()
+        usage = self._checks(report)["usage_logs"]
+        sub = self._subs(usage)["success_with_zero_cost"]
+        self.assertEqual(sub["status"], "ok")
+        self.assertEqual(sub["metrics"]["zero_sale_positive_market_rows"], 1)
+        self.assertEqual(sub["metrics"]["positive_price_rows"], 0)
+        note_text = " ".join(usage["notes"])
+        self.assertIn("historical retail-price configuration", note_text)
+        self.assertIn("not back-charged", note_text)
+        self.assertEqual(report["overall_status"], "ok")
+        self.assertEqual(report["exit_code"], 0)
+
+
+class PriceSnapshotEraTests(AuditBase):
+    @staticmethod
+    def _insert(
+        conn, request_id, *, created_at, status=200, cost=1.0,
+        snapshot=None, prompt=10,
+    ):
+        conn.execute(
+            """INSERT INTO gateway_usage_logs(
+                 request_id, key_id, user_id, group_id, account_id, protocol,
+                 model, prompt_tokens, completion_tokens, cost_od,
+                 upstream_cost_od, profit_od, status_code, created_at,
+                 price_snapshot)
+               VALUES(?, 1, 1, 1, 1, 'openai', 'm', ?, 0, ?, 0, 0, ?, ?, ?)""",
+            (request_id, prompt, cost, status, created_at, snapshot),
+        )
+
+    def test_era_layers_before_after_and_missing_failure(self):
+        self._user(1, 0.0)
+        with db.db() as conn:
+            self._insert(
+                conn, "era-anchor", created_at="2026-01-10 00:00:00",
+                snapshot="{}",
+            )
+            self._insert(
+                conn, "before-era", created_at="2026-01-09 23:59:59",
+                snapshot=None,
+            )
+            self._insert(
+                conn, "after-era-1", created_at="2026-01-10 00:00:00",
+                snapshot=None,
+            )
+            self._insert(
+                conn, "after-era-2", created_at="2026-01-11 00:00:00",
+                snapshot="",
+            )
+            self._insert(
+                conn, "failure-missing", created_at="2026-01-12 00:00:00",
+                status=500, cost=0.0, snapshot=None,
+            )
+        report = self._report()
+        sub = self._subs(self._checks(report)["usage_logs"])["price_snapshot_presence"]
+        self.assertEqual(sub["status"], "warn")
+        self.assertEqual(sub["metrics"]["invalid_json_rows"], 0)
+        self.assertEqual(sub["metrics"]["missing_success_before_snapshot_era"], 1)
+        self.assertEqual(sub["metrics"]["missing_success_after_snapshot_era"], 2)
+        self.assertEqual(sub["metrics"]["missing_failure_rows"], 1)
+
+    def test_only_before_era_and_failure_missing_is_ok(self):
+        self._user(1, 0.0)
+        with db.db() as conn:
+            self._insert(
+                conn, "era-anchor", created_at="2026-01-10 00:00:00",
+                snapshot="{}",
+            )
+            self._insert(
+                conn, "before-era", created_at="2026-01-09 23:59:59",
+                snapshot=None,
+            )
+            self._insert(
+                conn, "failure-missing", created_at="2026-01-12 00:00:00",
+                status=422, cost=0.0, snapshot=None,
+            )
+        report = self._report()
+        sub = self._subs(self._checks(report)["usage_logs"])["price_snapshot_presence"]
+        self.assertEqual(sub["status"], "ok")
+        self.assertEqual(sub["metrics"]["missing_rows"], 2)
+        self.assertEqual(sub["metrics"]["missing_success_before_snapshot_era"], 1)
+        self.assertEqual(sub["metrics"]["missing_success_after_snapshot_era"], 0)
+        self.assertEqual(sub["metrics"]["missing_failure_rows"], 1)
+
+    def test_no_snapshot_in_db_all_missing_success_are_before_era(self):
+        self._user(1, 0.0)
+        with db.db() as conn:
+            for index in range(12):
+                self._insert(
+                    conn, f"all-missing-{index}",
+                    created_at="2026-01-09 00:00:00", snapshot=None,
+                )
+        report = self._report()
+        sub = self._subs(self._checks(report)["usage_logs"])["price_snapshot_presence"]
+        self.assertEqual(sub["status"], "ok")
+        self.assertEqual(sub["metrics"]["missing_success_before_snapshot_era"], 12)
+        self.assertEqual(sub["metrics"]["missing_success_after_snapshot_era"], 0)
+        self.assertEqual(sub["metrics"]["missing_failure_rows"], 0)
+
+    def test_invalid_snapshot_json_fails_even_without_after_era_missing(self):
+        self._user(1, 0.0)
+        with db.db() as conn:
+            self._insert(
+                conn, "era-anchor", created_at="2026-01-10 00:00:00",
+                snapshot="{not-json",
+            )
+        report = self._report()
+        sub = self._subs(self._checks(report)["usage_logs"])["price_snapshot_presence"]
+        self.assertEqual(sub["status"], "fail")
+        self.assertEqual(sub["metrics"]["invalid_json_rows"], 1)
+        self.assertEqual(sub["metrics"]["missing_success_after_snapshot_era"], 0)
+
+
+class ExpiredHoldGraceTests(AuditBase):
+    def _seed_references_and_holds(self, *, expires_at):
+        self._user(1, 0.0)
+        with db.db() as conn:
+            conn.execute(
+                """INSERT INTO account_groups(id, name, description, visibility,
+                   allowed_models, strategy, enabled, created_at, updated_at)
+                   VALUES(1, 'group', '', 'public', '[]', 'smart', 1,
+                          '2026-01-01 00:00:00', '2026-01-01 00:00:00')"""
+            )
+            conn.execute(
+                """INSERT INTO gateway_keys(id, user_id, group_id, name, key_prefix,
+                   key_hash, allowed_ips, allowed_models, used_od, enabled,
+                   created_at, updated_at)
+                   VALUES(1, 1, 1, 'key', 'sk-prefix', 'hash',
+                          '[]', '[]', 0, 1,
+                          '2026-01-01 00:00:00', '2026-01-01 00:00:00')"""
+            )
+            conn.execute(
+                """INSERT INTO gateway_charge_holds(request_id, key_id, user_id,
+                   group_id, amount_od, expires_at)
+                   VALUES('grace-gateway', 1, 1, 1, 0.5, ?)""",
+                (expires_at,),
+            )
+            conn.execute(
+                """INSERT INTO hosting_budget_holds(request_id, aid, amount_od,
+                   expires_at, est_tokens, est_images)
+                   VALUES('grace-hosting', 1, 0.25, ?, 0, 0)""",
+                (expires_at,),
+            )
+
+    def test_expired_holds_within_one_hour_warn_and_emit_layers(self):
+        self._seed_references_and_holds(expires_at=self.now_epoch - 3600)
+        report = self._report()
+        holds = self._checks(report)["holds"]
+        subs = self._subs(holds)
+        for check_id in ("expired_gateway_holds", "expired_hosting_holds"):
+            with self.subTest(check_id=check_id):
+                self.assertEqual(subs[check_id]["status"], "warn")
+                self.assertEqual(
+                    subs[check_id]["metrics"]["expired_within_grace_count"], 1
+                )
+                self.assertEqual(
+                    subs[check_id]["metrics"]["expired_beyond_grace_count"], 0
+                )
+                self.assertEqual(subs[check_id]["metrics"]["grace_seconds"], 3600)
+        self.assertEqual(holds["status"], "warn")
+
+    def test_expired_holds_beyond_one_hour_fail_and_emit_layers(self):
+        self._seed_references_and_holds(expires_at=self.now_epoch - 3601)
+        report = self._report()
+        holds = self._checks(report)["holds"]
+        subs = self._subs(holds)
+        for check_id in ("expired_gateway_holds", "expired_hosting_holds"):
+            with self.subTest(check_id=check_id):
+                self.assertEqual(subs[check_id]["status"], "fail")
+                self.assertEqual(
+                    subs[check_id]["metrics"]["expired_within_grace_count"], 0
+                )
+                self.assertEqual(
+                    subs[check_id]["metrics"]["expired_beyond_grace_count"], 1
+                )
+        self.assertEqual(holds["status"], "fail")
 
 
 if __name__ == "__main__":

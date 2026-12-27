@@ -163,3 +163,26 @@ python deploy/reconcile_billing.py --db /path/to/panel.db --format both
 ```
 
 默认输出人读摘要；`--format json` / `--json` 输出结构化报告；`--now <epoch>` 可固定过期/到期判定时间。退出码：`0` 全部 ok，`1` 有 warn 无 fail，`2` 有 fail，`3` 文件/读取错误。可在 Python 中调用 `app.billing_audit.collect_report(db_path, now=...)` 获取同一结构化报告。核查范围包括预扣 hold 与结算、usage_logs、退款冲正、hosting_ledger（状态合计/到期未入账/分成比例与 usage 扣费/冲正对应）以及钱包余额与可观测流水守恒（历史无流水等不可对平原因会在报告 `caveats` 与 `reason` 中明确标注）。
+
+### 历史零扣费与缺 snapshot 治理口径
+
+本节记录只读聚合溯源结论与长期对账口径；不改变任何历史账目金额，不补扣，不追溯手工调整。
+
+#### 溯源分类结论（聚合）
+
+- 74 行零扣费：全部发生在 2026-12-18，模型为 `deepseek-flash`，状态码均为 2xx 且有用量（prompt 合计约 1577 万），`price_snapshot` 存在且 `sale`/`cost` 各价全为 0、`market` 价为正，`pricing_source=optimal`、`billing_mode=cost`、`meter.credits=0`。该类为历史零售价配置下按当时规则零扣费，不是缺 snapshot，也不是结算 bug；钱包守恒已对平。按“不补扣、不改历史金额”原则保留原样。
+- 150 行缺 snapshot：2026-12-16/17 共 127 行（snapshot 功能首行时间为 2026-12-17 22:01，此前成功行正常扣费只是无快照）；2026-12-18 失败行 4 行；2026-12-22 `hy4flash` 422 失败行 19 行。所有成功且缺 snapshot 的行均在 snapshot 功能上线前，属于历史缺口；失败行缺快照单独归类。均不补写快照、不改金额。
+- 过期 hold：历史上存在 1 个已过期 `gateway_charge_holds`（0.0244 OD）长期残留。原过期清理只在新 reserve 时顺带执行，无新请求时会一直残留并影响对账 holds 判定；余额口径本就排除过期 hold，无资金影响。`hosting_budget_holds` 同样只有按账号 reserve 时清理；预算/并发口径只统计 `expires_at > now` 的未过期 hold，删除过期行不影响预算口径。
+
+#### 对账分层口径
+
+- `success_with_zero_cost`：
+  - `positive_price_rows > 0` 仍判定 `fail`（2xx、有用量、零扣费但 snapshot 售价为正，视为当前少扣回归）。
+  - `zero_sale_positive_market_rows` 统计 snapshot `sale`/`cost` 各价全零而 `market` 为正的行；属于历史零售价配置、按规则零扣费、不补扣，不触发告警。
+  - `zero_cost_no_snapshot_rows > 0` 或 `zero_cost_unpriced_snapshot_rows > 0` 判定 `warn`（历史缺快照/未定价需人工确认，不等同于当前少扣）；零 token、零价/免费快照与免费模型单独计数，保持 `ok`。
+- `price_snapshot_presence`：以库中首个非空 `price_snapshot` 的 `created_at` 为 era 起点（库中无任何非空 snapshot 时所有成功缺失均归 before）。`invalid_json_rows > 0` 判定 `fail`；`missing_success_after_snapshot_era > 0` 判定 `warn`（上线后成功行缺快照的新回归信号）；仅 `missing_success_before_snapshot_era` 与 `missing_failure_rows` 缺失时判定 `ok`，但三项指标仍全量展示。
+- `expired_gateway_holds` / `expired_hosting_holds`：按过期时长分层，`expired_within_grace_*`（过期 ≤1 小时）判定 `warn`，`expired_beyond_grace_*`（过期 >1 小时）判定 `fail`；gateway 与 hosting 两处口径一致，指标同时保留总数、宽限内/外计数与金额。
+
+#### 过期 hold 周期清理
+
+`app/retention.py` 提供批量过期 hold 清理（`gateway_charge_holds` 与 `hosting_budget_holds` 的 `expires_at <= now`），按短事务分批执行，表不存在或单表 SQLite 错误容错；`app/scheduler.py` 以独立小时槽节流（`HOLD_CLEANUP_INTERVAL = 3600`，不增加每分钟负担）调用，异常仅记录 warning、不中断 scheduler tick。`run_retention` 的 expiry 表集合也包含这两张 hold 表，数据保留管理页可查看其策略与清理结果。正常周期清理下过期残留不应超过 1 小时宽限。

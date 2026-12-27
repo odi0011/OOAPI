@@ -244,6 +244,49 @@ def _snapshot_price_signal(raw: Any, *, model: Any = None) -> str:
     return "unpriced"
 
 
+def _snapshot_zero_sale_positive_market(raw: Any) -> bool:
+    """Whether sale/cost rates are all zero while the market rates are positive."""
+    if raw is None:
+        return False
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    if isinstance(raw, str):
+        if not raw.strip():
+            return False
+        try:
+            obj = json.loads(raw)
+        except (TypeError, ValueError):
+            return False
+    elif isinstance(raw, dict):
+        obj = raw
+    else:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    rate_sets = []
+    for field in ("sale", "sale_rates", "cost", "cost_rates"):
+        rates = obj.get(field)
+        if isinstance(rates, dict) and any(name in rates for name in _RATE_FIELDS):
+            rate_sets.append(rates)
+    if not rate_sets and any(name in obj for name in _RATE_FIELDS):
+        rate_sets.append(obj)
+    if not rate_sets:
+        return False
+    if any(
+        _d(rates.get(name)) > 0
+        for rates in rate_sets
+        for name in _RATE_FIELDS
+    ):
+        return False
+    market = obj.get("market")
+    if not isinstance(market, dict) or not any(name in market for name in _RATE_FIELDS):
+        return False
+    return any(_d(market.get(name)) > 0 for name in _RATE_FIELDS)
+
+
 # ---------------------------------------------------------------------------
 # Holds vs settlement
 # ---------------------------------------------------------------------------
@@ -251,6 +294,8 @@ def _snapshot_price_signal(raw: Any, *, model: Any = None) -> str:
 
 def _audit_holds(conn: sqlite3.Connection, now_dt: datetime) -> dict[str, Any]:
     now_epoch = int(now_dt.timestamp())
+    hold_grace_seconds = 3600
+    hold_grace_cutoff = now_epoch - hold_grace_seconds
     subchecks: list[dict[str, Any]] = []
     notes = [
         "Only holds still present in the DB are observable; released holds have no history row.",
@@ -262,15 +307,43 @@ def _audit_holds(conn: sqlite3.Connection, now_dt: datetime) -> dict[str, Any]:
     }
 
     if metrics["gateway_holds_available"]:
-        total_count, total_amount, expired_count, expired_amount, active_count, active_amount = conn.execute(
+        (
+            total_count,
+            total_amount,
+            expired_count,
+            expired_amount,
+            active_count,
+            active_amount,
+            expired_within_grace_count,
+            expired_within_grace_amount,
+            expired_beyond_grace_count,
+            expired_beyond_grace_amount,
+        ) = conn.execute(
             """SELECT COUNT(*), COALESCE(SUM(amount_od),0),
                       COALESCE(SUM(CASE WHEN expires_at <= ? THEN 1 ELSE 0 END),0),
                       COALESCE(SUM(CASE WHEN expires_at <= ? THEN amount_od ELSE 0 END),0),
                       COALESCE(SUM(CASE WHEN expires_at > ? THEN 1 ELSE 0 END),0),
-                      COALESCE(SUM(CASE WHEN expires_at > ? THEN amount_od ELSE 0 END),0)
+                      COALESCE(SUM(CASE WHEN expires_at > ? THEN amount_od ELSE 0 END),0),
+                      COALESCE(SUM(CASE WHEN expires_at <= ? AND expires_at >= ? THEN 1 ELSE 0 END),0),
+                      COALESCE(SUM(CASE WHEN expires_at <= ? AND expires_at >= ? THEN amount_od ELSE 0 END),0),
+                      COALESCE(SUM(CASE WHEN expires_at < ? THEN 1 ELSE 0 END),0),
+                      COALESCE(SUM(CASE WHEN expires_at < ? THEN amount_od ELSE 0 END),0)
                  FROM gateway_charge_holds""",
-            (now_epoch, now_epoch, now_epoch, now_epoch),
+            (
+                now_epoch,
+                now_epoch,
+                now_epoch,
+                now_epoch,
+                now_epoch,
+                hold_grace_cutoff,
+                now_epoch,
+                hold_grace_cutoff,
+                hold_grace_cutoff,
+                hold_grace_cutoff,
+            ),
         ).fetchone()
+        expired_within_grace_count = int(expired_within_grace_count or 0)
+        expired_beyond_grace_count = int(expired_beyond_grace_count or 0)
         metrics["gateway_holds"] = {
             "total_count": int(total_count or 0),
             "total_amount_od": _money(total_amount),
@@ -278,15 +351,31 @@ def _audit_holds(conn: sqlite3.Connection, now_dt: datetime) -> dict[str, Any]:
             "active_amount_od": _money(active_amount),
             "expired_count": int(expired_count or 0),
             "expired_amount_od": _money(expired_amount),
+            "expired_within_grace_count": expired_within_grace_count,
+            "expired_within_grace_amount_od": _money(expired_within_grace_amount),
+            "expired_beyond_grace_count": expired_beyond_grace_count,
+            "expired_beyond_grace_amount_od": _money(expired_beyond_grace_amount),
+            "grace_seconds": hold_grace_seconds,
         }
+        if expired_beyond_grace_count > 0:
+            expired_gateway_status = "fail"
+        elif int(expired_count or 0) > 0:
+            expired_gateway_status = "warn"
+        else:
+            expired_gateway_status = "ok"
         subchecks.append(
             _sub(
                 "expired_gateway_holds",
-                "ok" if int(expired_count or 0) == 0 else "fail",
-                "ok: count=0; fail: any expired (expires_at <= now) unreleased hold",
+                expired_gateway_status,
+                "ok: count=0; warn: expired (expires_at <= now) within 1h grace; fail: any expired hold older than 1h",
                 {
                     "expired_count": int(expired_count or 0),
                     "expired_amount_od": _money(expired_amount),
+                    "expired_within_grace_count": expired_within_grace_count,
+                    "expired_within_grace_amount_od": _money(expired_within_grace_amount),
+                    "expired_beyond_grace_count": expired_beyond_grace_count,
+                    "expired_beyond_grace_amount_od": _money(expired_beyond_grace_amount),
+                    "grace_seconds": hold_grace_seconds,
                 },
             )
         )
@@ -383,15 +472,43 @@ def _audit_holds(conn: sqlite3.Connection, now_dt: datetime) -> dict[str, Any]:
         )
 
     if metrics["hosting_holds_available"]:
-        total_count, total_amount, expired_count, expired_amount, active_count, active_amount = conn.execute(
+        (
+            total_count,
+            total_amount,
+            expired_count,
+            expired_amount,
+            active_count,
+            active_amount,
+            expired_within_grace_count,
+            expired_within_grace_amount,
+            expired_beyond_grace_count,
+            expired_beyond_grace_amount,
+        ) = conn.execute(
             """SELECT COUNT(*), COALESCE(SUM(amount_od),0),
                       COALESCE(SUM(CASE WHEN expires_at <= ? THEN 1 ELSE 0 END),0),
                       COALESCE(SUM(CASE WHEN expires_at <= ? THEN amount_od ELSE 0 END),0),
                       COALESCE(SUM(CASE WHEN expires_at > ? THEN 1 ELSE 0 END),0),
-                      COALESCE(SUM(CASE WHEN expires_at > ? THEN amount_od ELSE 0 END),0)
+                      COALESCE(SUM(CASE WHEN expires_at > ? THEN amount_od ELSE 0 END),0),
+                      COALESCE(SUM(CASE WHEN expires_at <= ? AND expires_at >= ? THEN 1 ELSE 0 END),0),
+                      COALESCE(SUM(CASE WHEN expires_at <= ? AND expires_at >= ? THEN amount_od ELSE 0 END),0),
+                      COALESCE(SUM(CASE WHEN expires_at < ? THEN 1 ELSE 0 END),0),
+                      COALESCE(SUM(CASE WHEN expires_at < ? THEN amount_od ELSE 0 END),0)
                  FROM hosting_budget_holds""",
-            (now_epoch, now_epoch, now_epoch, now_epoch),
+            (
+                now_epoch,
+                now_epoch,
+                now_epoch,
+                now_epoch,
+                now_epoch,
+                hold_grace_cutoff,
+                now_epoch,
+                hold_grace_cutoff,
+                hold_grace_cutoff,
+                hold_grace_cutoff,
+            ),
         ).fetchone()
+        expired_within_grace_count = int(expired_within_grace_count or 0)
+        expired_beyond_grace_count = int(expired_beyond_grace_count or 0)
         metrics["hosting_holds"] = {
             "total_count": int(total_count or 0),
             "total_amount_od": _money(total_amount),
@@ -399,15 +516,31 @@ def _audit_holds(conn: sqlite3.Connection, now_dt: datetime) -> dict[str, Any]:
             "active_amount_od": _money(active_amount),
             "expired_count": int(expired_count or 0),
             "expired_amount_od": _money(expired_amount),
+            "expired_within_grace_count": expired_within_grace_count,
+            "expired_within_grace_amount_od": _money(expired_within_grace_amount),
+            "expired_beyond_grace_count": expired_beyond_grace_count,
+            "expired_beyond_grace_amount_od": _money(expired_beyond_grace_amount),
+            "grace_seconds": hold_grace_seconds,
         }
+        if expired_beyond_grace_count > 0:
+            expired_hosting_status = "fail"
+        elif int(expired_count or 0) > 0:
+            expired_hosting_status = "warn"
+        else:
+            expired_hosting_status = "ok"
         subchecks.append(
             _sub(
                 "expired_hosting_holds",
-                "ok" if int(expired_count or 0) == 0 else "fail",
-                "ok: count=0; fail: any expired (expires_at <= now) hosting budget hold",
+                expired_hosting_status,
+                "ok: count=0; warn: expired (expires_at <= now) within 1h grace; fail: any expired hosting budget hold older than 1h",
                 {
                     "expired_count": int(expired_count or 0),
                     "expired_amount_od": _money(expired_amount),
+                    "expired_within_grace_count": expired_within_grace_count,
+                    "expired_within_grace_amount_od": _money(expired_within_grace_amount),
+                    "expired_beyond_grace_count": expired_beyond_grace_count,
+                    "expired_beyond_grace_amount_od": _money(expired_beyond_grace_amount),
+                    "grace_seconds": hold_grace_seconds,
                 },
             )
         )
@@ -555,6 +688,7 @@ def _audit_usage_logs(conn: sqlite3.Connection) -> dict[str, Any]:
     success_zero_count = 0
     zero_positive_price_rows = 0
     zero_free_snapshot_rows = 0
+    zero_sale_positive_market_rows = 0
     zero_no_token_rows = 0
     zero_no_snapshot_rows = 0
     zero_unpriced_snapshot_rows = 0
@@ -578,6 +712,8 @@ def _audit_usage_logs(conn: sqlite3.Connection) -> dict[str, Any]:
             zero_positive_price_rows += 1
         elif signal == "zero":
             zero_free_snapshot_rows += 1
+            if _snapshot_zero_sale_positive_market(row[4]):
+                zero_sale_positive_market_rows += 1
         elif signal == "missing":
             zero_no_snapshot_rows += 1
         else:
@@ -590,6 +726,7 @@ def _audit_usage_logs(conn: sqlite3.Connection) -> dict[str, Any]:
         "zero_cost_no_snapshot_rows": zero_no_snapshot_rows,
         "zero_cost_no_token_rows": zero_no_token_rows,
         "zero_cost_free_snapshot_rows": zero_free_snapshot_rows,
+        "zero_sale_positive_market_rows": zero_sale_positive_market_rows,
         "zero_cost_unpriced_snapshot_rows": zero_unpriced_snapshot_rows,
     }
     if zero_positive_price_rows > 0:
@@ -605,7 +742,7 @@ def _audit_usage_logs(conn: sqlite3.Connection) -> dict[str, Any]:
             "ok: no 2xx zero-cost row with token usage and a positive price_snapshot; "
             "warn: zero_cost_no_snapshot_rows (historical missing snapshot) or unpriced snapshot rows > 0; "
             "fail: any row with token usage, cost_od == 0 and a positive price_snapshot; "
-            "zero-token and zero/free-price snapshot rows are counted separately and stay ok",
+            "zero-token, zero/free-price snapshot and zero-sale-positive-market rows are counted separately and stay ok",
             success_zero_metrics,
         )
     )
@@ -653,20 +790,57 @@ def _audit_usage_logs(conn: sqlite3.Connection) -> dict[str, Any]:
                                     AND NOT json_valid(price_snapshot) THEN 1 ELSE 0 END),0)
                  FROM gateway_usage_logs"""
         ).fetchone()
+        era_row = conn.execute(
+            """SELECT MIN(created_at) FROM gateway_usage_logs
+                WHERE price_snapshot IS NOT NULL AND TRIM(price_snapshot)<>''"""
+        ).fetchone()
+        snapshot_era_start = era_row[0] if era_row and era_row[0] else None
+        missing_where = "(price_snapshot IS NULL OR TRIM(price_snapshot)='')"
     else:
         missing, invalid = total, 0
+        snapshot_era_start = None
+        missing_where = "1=1"
     missing, invalid = int(missing or 0), int(invalid or 0)
     missing_rate = (round(missing / total, 6) if total else 0.0)
+    (
+        missing_success_before_era,
+        missing_success_after_era,
+        missing_failure_rows,
+    ) = conn.execute(
+        f"""SELECT
+              COALESCE(SUM(CASE WHEN status_code BETWEEN 200 AND 299
+                                 AND (? IS NULL OR created_at IS NULL OR created_at < ?)
+                                THEN 1 ELSE 0 END),0),
+              COALESCE(SUM(CASE WHEN status_code BETWEEN 200 AND 299
+                                 AND ? IS NOT NULL AND created_at IS NOT NULL AND created_at >= ?
+                                THEN 1 ELSE 0 END),0),
+              COALESCE(SUM(CASE WHEN status_code IS NULL OR NOT (status_code BETWEEN 200 AND 299)
+                                THEN 1 ELSE 0 END),0)
+            FROM gateway_usage_logs
+           WHERE {missing_where}""",
+        (
+            snapshot_era_start,
+            snapshot_era_start,
+            snapshot_era_start,
+            snapshot_era_start,
+        ),
+    ).fetchone()
+    missing_success_before_era = int(missing_success_before_era or 0)
+    missing_success_after_era = int(missing_success_after_era or 0)
+    missing_failure_rows = int(missing_failure_rows or 0)
     snapshot_metrics = {
         "total_rows": total,
         "missing_rows": missing,
         "missing_rate": missing_rate,
         "invalid_json_rows": invalid,
+        "missing_success_before_snapshot_era": missing_success_before_era,
+        "missing_success_after_snapshot_era": missing_success_after_era,
+        "missing_failure_rows": missing_failure_rows,
     }
     metrics["price_snapshot"] = snapshot_metrics
-    if invalid > 0 or missing_rate > 0.10:
+    if invalid > 0:
         snapshot_status = "fail"
-    elif missing > 0:
+    elif missing_success_after_era > 0:
         snapshot_status = "warn"
     else:
         snapshot_status = "ok"
@@ -674,14 +848,18 @@ def _audit_usage_logs(conn: sqlite3.Connection) -> dict[str, Any]:
         _sub(
             "price_snapshot_presence",
             snapshot_status,
-            "ok: missing=0 and invalid=0; warn: 0 < missing_rate <= 0.10 and invalid=0; fail: missing_rate > 0.10 or any invalid JSON",
+            "ok: invalid=0 and no 2xx success missing snapshot at/after the first non-empty snapshot era; "
+            "warn: any 2xx success missing snapshot at/after snapshot era (new regression); "
+            "fail: any invalid JSON; historical before-era and non-2xx failure missing rows stay report-only and ok",
             snapshot_metrics,
         )
     )
     notes = [
-        "success_with_zero_cost treats 2xx zero-cost rows with token usage and a positive price_snapshot as current undercharge failures.",
-        "Rows counted in zero_cost_no_snapshot_rows are historical pricing gaps without a price_snapshot: they require manual confirmation and are not evidence of a current undercharge.",
-        "2xx zero-cost rows with zero token usage or a zero/free price_snapshot are counted separately and do not alert.",
+        "success_with_zero_cost treats 2xx zero-cost rows with token usage and a positive sale price_snapshot as current undercharge failures.",
+        "zero_sale_positive_market_rows are historical retail-price configuration rows whose snapshot sale/cost rates are all zero while market rates are positive; they were charged zero under the configured rules and are not back-charged.",
+        "Rows counted in zero_cost_no_snapshot_rows are historical pricing gaps without a price_snapshot: they require manual confirmation and are not evidence of a current undercharge; zero-cost rows are not all missing snapshots.",
+        "2xx zero-cost rows with zero token usage, a zero/free price_snapshot, or a free model are counted separately and do not alert.",
+        "price_snapshot_presence uses the first non-empty snapshot created_at as era start; only success rows missing a snapshot at/after that era warn, invalid JSON fails, and historical/failure gaps remain visible but ok.",
     ]
     return _section(
         "usage_logs", "Usage logs consistency", subchecks, metrics=metrics, notes=notes

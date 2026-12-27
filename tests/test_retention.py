@@ -135,6 +135,53 @@ class RetentionBase(unittest.TestCase):
             )
             return log_id
 
+    def _insert_gateway_hold(self, request_id: str, expires_at: int) -> None:
+        with db.db() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM account_groups WHERE id=1"
+            ).fetchone():
+                conn.execute(
+                    """INSERT INTO account_groups(id, name, description, visibility,
+                       allowed_models, strategy, enabled, created_at, updated_at)
+                       VALUES(1, 'retention-group', '', 'public', '[]', 'smart', 1,
+                              '2026-01-01 00:00:00', '2026-01-01 00:00:00')"""
+                )
+            if not conn.execute(
+                "SELECT 1 FROM users WHERE id=1"
+            ).fetchone():
+                conn.execute(
+                    """INSERT INTO users(id, username, password_hash, role,
+                       permissions, created_at, updated_at)
+                       VALUES(1, 'retention-hold-user', 'x', 'viewer', '[]',
+                              '2026-01-01 00:00:00', '2026-01-01 00:00:00')"""
+                )
+            if not conn.execute(
+                "SELECT 1 FROM gateway_keys WHERE id=1"
+            ).fetchone():
+                conn.execute(
+                    """INSERT INTO gateway_keys(id, user_id, group_id, name,
+                       key_prefix, key_hash, allowed_ips, allowed_models, used_od,
+                       enabled, created_at, updated_at)
+                       VALUES(1, 1, 1, 'retention-key', 'sk-prefix', 'retention-hash',
+                              '[]', '[]', 0, 1, '2026-01-01 00:00:00',
+                              '2026-01-01 00:00:00')"""
+                )
+            conn.execute(
+                """INSERT INTO gateway_charge_holds(request_id, key_id, user_id,
+                   group_id, amount_od, expires_at)
+                   VALUES(?, 1, 1, 1, 0.5, ?)""",
+                (request_id, expires_at),
+            )
+
+    def _insert_hosting_hold(self, request_id: str, expires_at: int) -> None:
+        with db.db() as conn:
+            conn.execute(
+                """INSERT INTO hosting_budget_holds(request_id, aid, amount_od,
+                   expires_at, est_tokens, est_images)
+                   VALUES(?, 1, 0.25, ?, 0, 0)""",
+                (request_id, expires_at),
+            )
+
     def _scalar(self, sql: str, params=()) -> int:
         with db.db() as conn:
             return int(conn.execute(sql, params).fetchone()[0])
@@ -256,6 +303,66 @@ class RetentionCleanupTests(RetentionBase):
         self.assertEqual(ids, [trace_live])
         self.assertNotIn(trace_old, ids)
 
+    def test_expired_holds_cleanup_deletes_expired_and_keeps_active(self):
+        now_ts = int(self.now.timestamp())
+        self._insert_gateway_hold("gw-expired-before", now_ts - 1)
+        self._insert_gateway_hold("gw-expired-boundary", now_ts)
+        self._insert_gateway_hold("gw-active", now_ts + 1)
+        self._insert_hosting_hold("hb-expired-before", now_ts - 1)
+        self._insert_hosting_hold("hb-expired-boundary", now_ts)
+        self._insert_hosting_hold("hb-active", now_ts + 1)
+
+        counts = retention.cleanup_expired_holds(now=self.now)
+        self.assertEqual(counts, {
+            "gateway_charge_holds": 2,
+            "hosting_budget_holds": 2,
+        })
+        self.assertEqual(
+            self._scalar("SELECT COUNT(*) FROM gateway_charge_holds"), 1
+        )
+        self.assertEqual(
+            self._scalar("SELECT COUNT(*) FROM hosting_budget_holds"), 1
+        )
+        with db.db() as conn:
+            gateway_left = [
+                row[0] for row in conn.execute(
+                    "SELECT request_id FROM gateway_charge_holds"
+                )
+            ]
+            hosting_left = [
+                row[0] for row in conn.execute(
+                    "SELECT request_id FROM hosting_budget_holds"
+                )
+            ]
+        self.assertEqual(gateway_left, ["gw-active"])
+        self.assertEqual(hosting_left, ["hb-active"])
+
+        # The regular retention path also includes expired hold tables.
+        self._insert_gateway_hold("gw-retention-old", now_ts - 10)
+        self._insert_hosting_hold("hb-retention-old", now_ts - 10)
+        counts = retention.run_retention(now=self.now)
+        self.assertEqual(counts["gateway_charge_holds"], 1)
+        self.assertEqual(counts["hosting_budget_holds"], 1)
+        self.assertEqual(
+            self._scalar("SELECT COUNT(*) FROM gateway_charge_holds"), 1
+        )
+        self.assertEqual(
+            self._scalar("SELECT COUNT(*) FROM hosting_budget_holds"), 1
+        )
+
+    def test_expired_holds_cleanup_tolerates_missing_tables(self):
+        with db.db() as conn:
+            conn.execute("DROP TABLE gateway_charge_holds")
+            conn.execute("DROP TABLE hosting_budget_holds")
+        counts = retention.cleanup_expired_holds(now=self.now)
+        self.assertEqual(counts, {
+            "gateway_charge_holds": 0,
+            "hosting_budget_holds": 0,
+        })
+        counts = retention.run_retention(now=self.now)
+        self.assertEqual(counts["gateway_charge_holds"], 0)
+        self.assertEqual(counts["hosting_budget_holds"], 0)
+
     def test_missing_tables_are_skipped_without_error(self):
         with db.db() as conn:
             conn.execute("DROP TABLE sessions")
@@ -287,6 +394,7 @@ class RetentionSchedulerTests(RetentionBase):
         with (
             patch.object(scheduler, "time", type("Clock", (), {"time": staticmethod(lambda: 100000.0)})()),
             patch.object(scheduler, "_last_cleanup", 0.0),
+            patch.object(scheduler, "_last_hold_cleanup", 0.0),
             patch.object(scheduler, "_last_minute", None),
             patch.object(scheduler, "_mature_pending", return_value=0),
             patch.object(scheduler, "_evaluate_degraded_throttled", return_value=[]),
@@ -309,6 +417,30 @@ class RetentionSchedulerTests(RetentionBase):
             with self.assertLogs("signin_panel.scheduler", level="WARNING") as logs:
                 self._tick(self.now)
         self.assertTrue(any("数据保留清理失败" in line for line in logs.output))
+        self.assertEqual(scheduler.last_tick_ok_at, 100000.0)
+
+    def test_scheduler_runs_hourly_expired_hold_cleanup(self):
+        now_ts = int(self.now.timestamp())
+        self._insert_gateway_hold("gw-expired", now_ts - 5)
+        self._insert_hosting_hold("hb-expired", now_ts - 5)
+        with patch.object(retention, "run_retention", return_value={}):
+            self._tick(self.now)
+        self.assertEqual(
+            self._scalar("SELECT COUNT(*) FROM gateway_charge_holds"), 0
+        )
+        self.assertEqual(
+            self._scalar("SELECT COUNT(*) FROM hosting_budget_holds"), 0
+        )
+
+    def test_scheduler_hold_cleanup_exception_only_warns_and_tick_succeeds(self):
+        with patch.object(
+            retention,
+            "cleanup_expired_holds",
+            side_effect=RuntimeError("hold cleanup boom"),
+        ):
+            with self.assertLogs("signin_panel.scheduler", level="WARNING") as logs:
+                self._tick(self.now)
+        self.assertTrue(any("过期 hold 清理失败" in line for line in logs.output))
         self.assertEqual(scheduler.last_tick_ok_at, 100000.0)
 
 

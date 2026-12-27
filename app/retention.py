@@ -11,6 +11,7 @@ values fall back to the default, and values ``<= 0`` disable that cleanup.
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -19,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from . import db
+
+log = logging.getLogger("signin_panel.retention")
 
 BATCH_SIZE = 1000
 MAX_BATCHES = 20
@@ -30,6 +33,11 @@ DAY_POLICIES: dict[str, tuple[int, str]] = {
     "audit_logs": (365, "ODAI_RETENTION_AUDIT_LOGS_DAYS"),
 }
 
+HOLD_EXPIRY_TABLES: tuple[str, ...] = (
+    "gateway_charge_holds",
+    "hosting_budget_holds",
+)
+
 EXPIRY_TABLES: tuple[str, ...] = (
     "sessions",
     "email_codes",
@@ -37,6 +45,7 @@ EXPIRY_TABLES: tuple[str, ...] = (
     "request_limits",
     "gateway_rpm_events",
     "test_traces",
+    *HOLD_EXPIRY_TABLES,
 )
 
 MANAGED_TABLES: tuple[str, ...] = (*DAY_POLICIES.keys(), *EXPIRY_TABLES)
@@ -90,6 +99,8 @@ def _expiry_query(table: str, now: datetime) -> tuple[str, tuple[Any, ...]]:
         return "ts < ?", (now_ts - 3600.0,)
     if table == "test_traces":
         return "expires <= ?", (int(now_ts),)
+    if table in HOLD_EXPIRY_TABLES:
+        return "expires_at <= ?", (int(now_ts),)
     raise ValueError(f"unknown expiry table: {table}")
 
 
@@ -126,6 +137,27 @@ def _delete_batched(
         if deleted < BATCH_SIZE:
             break
     return total
+
+
+def cleanup_expired_holds(now: datetime | None = None) -> dict[str, int]:
+    """Delete expired gateway/hosting holds in bounded short transactions.
+
+    Hosting budget/concurrency checks and gateway charge checks already ignore
+    expired holds (``expires_at > now``); deleting them only reclaims stale rows.
+    Missing tables and per-table SQLite errors are tolerated.
+    """
+    current = _normalize_now(now)
+    counts: dict[str, int] = {}
+    for table in HOLD_EXPIRY_TABLES:
+        condition, params = _expiry_query(table, current)
+        try:
+            counts[table] = _delete_batched(
+                table, condition, params, key_column="rowid"
+            )
+        except sqlite3.Error as exc:
+            log.warning("过期 hold 清理失败 %s: %s", table, type(exc).__name__)
+            counts[table] = 0
+    return counts
 
 
 def _last_cleanup_copy() -> dict[str, Any] | None:
