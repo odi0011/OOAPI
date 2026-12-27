@@ -15,6 +15,7 @@ from typing import Any, AsyncIterator
 import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.requests import ClientDisconnect
 
 from . import usage as usage_meter, openai_provider, dot_bridge
 from .gateway_errors import public_error
@@ -1971,10 +1972,14 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         if declared > max_body:
             raise router.GatewayError("请求体过大", status_code=413, code="request_too_large")
         raw_body = bytearray()
-        async for chunk in request.stream():
-            raw_body.extend(chunk)
-            if len(raw_body) > max_body:
-                raise router.GatewayError("请求体过大", status_code=413, code="request_too_large")
+        try:
+            async for chunk in request.stream():
+                raw_body.extend(chunk)
+                if len(raw_body) > max_body:
+                    raise router.GatewayError("请求体过大", status_code=413, code="request_too_large")
+        except ClientDisconnect:
+            # Client went away before the body was fully read; nothing was dispatched or billed.
+            return Response(status_code=499)
         try:
             body = json.loads(raw_body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -2053,5 +2058,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         execute = _execute_stream if canonical.stream else _execute_nonstream
         response = await execute(canonical, key_info, client_ip)
         return trace_store.attach(response, key_info, body, request)
+    except ClientDisconnect:
+        return Response(status_code=499)
     except router.GatewayError as exc:
         return _public_response(protocol_hint, exc.status_code, exc.code, _retry_headers(exc))

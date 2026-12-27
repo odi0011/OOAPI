@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
 from app import auth, chat, db, gateway_api, gateway_db, gateway_protocols as proto, gateway_router as router, main, platform_db, pricing, scheduler
 
@@ -420,6 +421,38 @@ class CacheAndFailover(Base):
             await it.aclose()
         asyncio.run(take_one())
         self.assertEqual(closed, [True])
+
+
+class GatewayClientDisconnect(Base):
+    class FakeRequest:
+        def __init__(self, raw_key, chunks=()):
+            self.method = "POST"
+            self.headers = {
+                "authorization": f"Bearer {raw_key}",
+                "content-type": "application/json",
+            }
+            self.query_params = {}
+            self.client = type("Client", (), {"host": "127.0.0.1"})()
+            self._chunks = tuple(chunks)
+
+        async def stream(self):
+            for chunk in self._chunks:
+                yield chunk
+            raise ClientDisconnect()
+
+    def test_body_stream_disconnect_returns_499_without_usage(self):
+        aid = self.make_account()
+        _, key, raw, _ = self.make_group_key(aid)
+        for chunks in ((), (b'{"model":',)):
+            with self.subTest(chunks=chunks):
+                request = self.FakeRequest(raw, chunks)
+                response = asyncio.run(
+                    gateway_api.dispatch_gateway_request(request, "v1/chat/completions")
+                )
+                self.assertIsNotNone(response)
+                self.assertEqual(response.status_code, 499)
+                self.assertEqual(response.body, b"")
+                self.assertEqual(gateway_db.list_usage_logs(key_id=key["id"]), [])
 
 
 class RPMAndScheduler(Base):
