@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import os
 import random
 import threading
 import time
@@ -109,6 +110,18 @@ class _SlidingRpmLimiter:
 _rpm_limiter = _SlidingRpmLimiter()
 
 
+def _default_key_rpm() -> int | None:
+    """Default per-key RPM ceiling when a key has no explicit rpm_limit."""
+    raw = os.environ.get("ODAI_GATEWAY_KEY_RPM", "").strip()
+    if not raw:
+        return 600
+    try:
+        limit = int(raw)
+    except ValueError:
+        return 600
+    return None if limit <= 0 else limit
+
+
 def _precheck_key_info(key_info: dict[str, Any] | None, *, client_ip: str, missing_msg: str = "API Key 无效") -> dict[str, Any]:
     """Validate an already looked-up gateway key against enabled state, quotas, IP, and balance."""
     settings = db.load_settings()
@@ -172,7 +185,10 @@ def _finalize_gateway_request(key_info: dict[str, Any], *, model: str | None = N
             raise GatewayError(f"分组不允许调用模型 {model}", status_code=403, code="model_not_allowed")
         if not model_matches_rules(model, key_info["allowed_models"]):
             raise GatewayError(f"该 API Key 不允许调用模型 {model}", status_code=403, code="model_not_allowed")
-    if not gateway_db.consume_rpm(f"key:{key_info['id']}", key_info["rpm_limit"]):
+    key_rpm_limit = key_info["rpm_limit"]
+    if key_rpm_limit is None:
+        key_rpm_limit = _default_key_rpm()
+    if not gateway_db.consume_rpm(f"key:{key_info['id']}", key_rpm_limit):
         error = GatewayError("已触发该 API Key 的 RPM 频率限制，请稍后重试", status_code=429, code="key_rpm_limited")
         error.retry_after = 60
         raise error

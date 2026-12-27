@@ -553,6 +553,7 @@ def api_auth_login_email(
     email = str(body.get("email") or "").strip()
     code = str(body.get("code") or "").strip()
     auth.limit_attempts(request, "login", email)
+    auth.limit_attempts(request, "verify-code", email)
     try:
         user = auth.authenticate_email_code(email, code)
     except ValueError as exc:

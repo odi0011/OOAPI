@@ -440,6 +440,8 @@ def api_auth_send_code(body: SendCodeBody, request: Request) -> dict[str, Any]:
 @app.post("/api/auth/register")
 def api_auth_register(body: RegisterBody, request: Request, response: Response) -> dict[str, Any]:
     auth.limit_attempts(request, 'register', body.username)
+    if body.email_code:
+        auth.limit_attempts(request, 'verify-code', body.email or "")
     try:
         user = auth.register_user(
             body.username,
@@ -467,6 +469,8 @@ def api_auth_profile(
     response: Response,
     user: dict[str, Any] = Depends(auth.get_current_user),
 ) -> dict[str, Any]:
+    if body.new_password:
+        auth.limit_attempts(request, "profile-password", str(user["id"]))
     try:
         updated = auth.update_profile(
             user["id"],

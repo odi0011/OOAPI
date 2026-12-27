@@ -72,7 +72,14 @@ def _token_hash(token: str) -> str:
 def limit_attempts(request: Request, action: str, subject: str = "") -> None:
     """Shared counters across workers. Store neither account names nor attempted codes."""
     peer = request.client.host if request.client else "unknown"
-    limits = {"login": (30, 8), "register": (12, 6), "send-code": (10, 4), "redeem": (30, 10)}
+    limits = {
+        "login": (30, 8),
+        "register": (12, 6),
+        "send-code": (10, 4),
+        "redeem": (30, 10),
+        "profile-password": (20, 5),
+        "verify-code": (20, 5),
+    }
     ip_limit, subject_limit = limits[action]
     buckets = [(f"{action}:ip:{peer}", ip_limit)]
     if subject:
