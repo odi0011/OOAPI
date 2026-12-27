@@ -58,6 +58,72 @@ def _app_wide_terminal(exc: Exception) -> bool:
     )
 
 
+def _attempt_budget(remaining: float, timeout_sec: float, *, has_other_accounts: bool) -> float:
+    """Compute one attempt's timeout budget from the remaining overall budget.
+
+    With another distinct account candidate still reachable, cap this attempt at
+    60% of the available time so failover keeps a geometrically shrinking share.
+    Short budgets get a floor of min(available, 10s). When no other account
+    remains (only same-account model variants), give the attempt all available
+    time so single-account long generations are not cut short. Never exceed
+    remaining (or an explicit positive configured timeout).
+    """
+    remaining = max(0.0, float(remaining))
+    configured = max(0.0, float(timeout_sec)) if timeout_sec is not None else remaining
+    available = min(remaining, configured) if configured > 0 else remaining
+    if available <= 0:
+        return 0.0
+    if not has_other_accounts:
+        return available
+    cap = available * 0.6
+    floor = min(available, 10.0)
+    return min(available, max(cap, floor))
+
+
+def _first_token_budget(attempt_timeout: float, timeout_sec: float) -> float:
+    cap = max(15.0, min(45.0, float(timeout_sec) * 0.375))
+    return min(max(0.0, float(attempt_timeout)), cap)
+
+
+def _has_other_account_candidate(
+    candidates: list[dict[str, Any]],
+    start: int,
+    current_aid: int,
+    *,
+    blocked_accounts: set[int],
+    blocked_apps: set[str],
+    attempted_accounts: set[int],
+    max_accounts: int,
+) -> bool:
+    """Rough lookahead for a reachable different-account candidate.
+
+    Candidates contain model variants for the same account, so only distinct
+    account_id values count. Blocked accounts/apps are ignored, and once
+    max_accounts distinct accounts have been attempted a new account can no
+    longer start (already-attempted accounts may still retry another variant
+    because that does not consume a new account slot).
+    """
+    can_add_account = len(attempted_accounts) < max_accounts
+    for member in candidates[start + 1:]:
+        other = member.get("account_id")
+        if other is None or other == current_aid or other in blocked_accounts:
+            continue
+        if member.get("app") in blocked_apps:
+            continue
+        if other in attempted_accounts or can_add_account:
+            return True
+    return False
+
+
+def _relay_http_timeout(seconds: float) -> httpx.Timeout:
+    seconds = max(0.001, float(seconds))
+    return httpx.Timeout(seconds, connect=min(10.0, seconds))
+
+
+def _relay_deadline_error() -> router.GatewayError:
+    return router.GatewayError("上游中转请求超时", status_code=504, code="upstream_timeout")
+
+
 def _public_response(protocol, status, code="", headers=None):
     status, code, message = public_error(status, code)
     return JSONResponse(proto.format_protocol_error(protocol, message, status_code=status, code=code),
@@ -160,13 +226,20 @@ async def _call_relay_nonstream(
     req: proto.CanonicalRequest,
     settings: dict[str, Any],
     timeout_sec: float,
+    *,
+    deadline: float | None = None,
 ) -> tuple[str, list[dict[str, Any]] | None, str, dict[str, int], str]:
+    if deadline is None:
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
     candidates = chat.relay_route_candidates(secret["id"], req.model)
     if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
     client = router.get_async_client(_account_proxy(secret, settings), timeout_sec, candidates[0]["base_url"])
     last_err: Exception | None = None
     for cand in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _relay_deadline_error()
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -175,8 +248,14 @@ async def _call_relay_nonstream(
             "Authorization": f"Bearer {cand['key']}",
         }
         try:
-            resp = await client.post(cand["base_url"] + "/v1/chat/completions", headers=headers,
-                                     json=req.to_openai_body(force_stream=False))
+            resp = await asyncio.wait_for(
+                client.post(cand["base_url"] + "/v1/chat/completions", headers=headers,
+                            json=req.to_openai_body(force_stream=False),
+                            timeout=_relay_http_timeout(remaining)),
+                timeout=remaining,
+            )
+        except TimeoutError:
+            raise _relay_deadline_error() from None
         except httpx.HTTPError as exc:
             last_err = router.GatewayError(f"上游连接失败（{type(exc).__name__}）", status_code=502, code="upstream_retryable")
             continue
@@ -221,13 +300,20 @@ async def _stream_relay(
     req: proto.CanonicalRequest,
     settings: dict[str, Any],
     timeout_sec: float,
+    *,
+    deadline: float | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
+    if deadline is None:
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
     candidates = chat.relay_route_candidates(secret["id"], req.model)
     if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
     client = router.get_async_client(_account_proxy(secret, settings), timeout_sec, candidates[0]["base_url"])
     last_err: Exception | None = None
     for cand in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _relay_deadline_error()
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
@@ -244,7 +330,8 @@ async def _stream_relay(
         data = native_stream.payload(req) if decoder else req.to_openai_body(force_stream=True)
         headers['Accept']='text/event-stream'
         try:
-            async with client.stream("POST", cand["base_url"] + path, headers=headers, json=data) as resp:
+            async with client.stream("POST", cand["base_url"] + path, headers=headers, json=data,
+                                     timeout=_relay_http_timeout(remaining)) as resp:
                 if resp.is_redirect:
                     raise router.GatewayError("中转站返回重定向，请核对站点地址", status_code=502)
                 if resp.status_code in (429, 500, 502, 503, 504):
@@ -649,28 +736,42 @@ def _record_output(bill, req, text, calls, finish):
         }
 
 
-async def _with_keepalive(source, timeout, *, total_timeout=None, total_error=None):
+async def _with_keepalive(source, timeout, *, total_timeout=None, total_error=None, first_timeout=None):
     # Comments do not commit a model response. Only one upstream read is
     # pending at a time, and it is cancelled when the client disconnects.
     it = aiter(source)
-    absolute = time.monotonic() + total_timeout if total_timeout is not None else None
+    started_at = time.monotonic()
+    absolute = started_at + total_timeout if total_timeout is not None else None
+    first_deadline = started_at + max(0.0, float(first_timeout)) if first_timeout is not None else None
+    awaiting_first = first_deadline is not None
     timeout_error = total_error or router.GatewayError(
         "上游总响应时间超限", status_code=504, code="upstream_timeout"
     )
+    first_error = router.GatewayError(
+        "上游首字响应超时", status_code=504, code="upstream_first_token_timeout"
+    )
     try:
         while True:
-            if absolute is not None and time.monotonic() >= absolute:
+            now = time.monotonic()
+            if absolute is not None and now >= absolute:
                 raise timeout_error
+            if awaiting_first and first_deadline is not None and now >= first_deadline:
+                raise first_error
             task = asyncio.ensure_future(anext(it))
-            deadline = time.monotonic() + timeout
+            deadline = now + timeout
+            if awaiting_first and first_deadline is not None:
+                deadline = min(deadline, first_deadline)
             if absolute is not None:
                 deadline = min(deadline, absolute)
             try:
                 while not task.done():
-                    remaining = deadline - time.monotonic()
+                    now = time.monotonic()
+                    remaining = deadline - now
                     if remaining <= 0:
-                        if absolute is not None and time.monotonic() >= absolute:
+                        if absolute is not None and now >= absolute:
                             raise timeout_error
+                        if awaiting_first and first_deadline is not None and now >= first_deadline:
+                            raise first_error
                         raise router.GatewayError('上游响应超时', status_code=504)
                     done, _ = await asyncio.wait({task}, timeout=min(10,remaining))
                     if not done and remaining > 10:
@@ -679,6 +780,8 @@ async def _with_keepalive(source, timeout, *, total_timeout=None, total_error=No
                     event = task.result()
                 except StopAsyncIteration:
                     return
+                if awaiting_first and not (isinstance(event, dict) and event.get('type') == 'keepalive'):
+                    awaiting_first = False
                 yield event
             finally:
                 if not task.done():
@@ -909,7 +1012,7 @@ async def _execute_nonstream(
     blocked_accounts: set[int] = set()
     blocked_apps: set[str] = set()
 
-    for member in candidates:
+    for index, member in enumerate(candidates):
         aid = member["account_id"]
         if aid in blocked_accounts:
             key_info.setdefault("_route", {"steps": []})["steps"].append(
@@ -933,15 +1036,23 @@ async def _execute_nonstream(
             attempted_accounts.add(aid)
         if attempts >= max_total_attempts:
             break
-        remaining = overall_deadline - time.monotonic()
+        t0 = time.monotonic()
+        remaining = overall_deadline - t0
         if remaining <= 0:
             last_err = last_err or router.GatewayError(
                 "上游总响应时间超限", status_code=504, code="upstream_timeout"
             )
             break
         attempts += 1
-        attempt_timeout = max(0.5, min(timeout_sec, remaining))
-        t0 = time.monotonic()
+        has_other_accounts = _has_other_account_candidate(
+            candidates, index, aid,
+            blocked_accounts=blocked_accounts, blocked_apps=blocked_apps,
+            attempted_accounts=attempted_accounts, max_accounts=max_accounts,
+        )
+        attempt_timeout = _attempt_budget(
+            remaining, timeout_sec, has_other_accounts=has_other_accounts
+        )
+        attempt_deadline = t0 + attempt_timeout
         pending = False
         official = secret["app"] == db.OPENAI_APP and not dot_route
         official_budget = None
@@ -1017,7 +1128,7 @@ async def _execute_nonstream(
                     raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
             elif secret["app"] in db.RELAY_APPS and secret["app"] != "sub2api":
                 text, tool_calls, finish, usage, reasoning = await _call_relay_nonstream(
-                    secret, native, settings, attempt_timeout
+                    secret, native, settings, attempt_timeout, deadline=attempt_deadline
                 )
             else:
                 chunks: list[str] = []
@@ -1025,6 +1136,8 @@ async def _execute_nonstream(
                 calls = {}
                 usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
                 finish = 'stop'
+                # Non-streaming consumes the full result under one attempt budget;
+                # there is no separate streaming first-token deadline here.
                 async for ev in _with_keepalive(
                     _stream_ide_bridge(aid, native), attempt_timeout,
                     total_timeout=max(0.5, overall_deadline - time.monotonic()),
@@ -1318,7 +1431,7 @@ async def _execute_stream(
             except Exception:
                 return False
 
-        for member in candidates:
+        for index, member in enumerate(candidates):
             aid = member["account_id"]
             if aid in blocked_accounts:
                 key_info.setdefault("_route", {"steps": []})["steps"].append(
@@ -1342,15 +1455,23 @@ async def _execute_stream(
                 attempted_accounts.add(aid)
             if attempts >= max_total_attempts:
                 break
-            remaining = overall_deadline - time.monotonic()
+            t0 = time.monotonic()
+            remaining = overall_deadline - t0
             if remaining <= 0:
                 last_err = last_err or router.GatewayError(
                     "上游总响应时间超限", status_code=504, code="upstream_timeout"
                 )
                 break
             attempts += 1
-            attempt_timeout = max(0.5, min(timeout_sec, remaining))
-            t0 = time.monotonic()
+            has_other_accounts = _has_other_account_candidate(
+                candidates, index, aid,
+                blocked_accounts=blocked_accounts, blocked_apps=blocked_apps,
+                attempted_accounts=attempted_accounts, max_accounts=max_accounts,
+            )
+            attempt_timeout = _attempt_budget(
+                remaining, timeout_sec, has_other_accounts=has_other_accounts
+            )
+            attempt_deadline = t0 + attempt_timeout
             ttft_ms = 0
             started = False
             pending = False
@@ -1403,10 +1524,15 @@ async def _execute_stream(
                 pending = True
                 activity.change(aid, key_info, 1)
                 tracking = True
+                stream_total_timeout = max(0.5, overall_deadline - time.monotonic())
                 stream_iter = (
-                    _stream_dot(aid, native, attempt_timeout) if dot_route else
+                    # dot_bridge.stream's timeout is a total task deadline, not a
+                    # per-read idle timeout; keep the overall budget there so a
+                    # started long stream is not cut at the attempt cap. The
+                    # first-token deadline below still bounds pre-output wait.
+                    _stream_dot(aid, native, stream_total_timeout) if dot_route else
                     _stream_official(native, secret, attempt_timeout) if secret["app"] == "openai" else
-                    _stream_relay(secret, native, settings, attempt_timeout)
+                    _stream_relay(secret, native, settings, attempt_timeout, deadline=attempt_deadline)
                     if secret["app"] in db.RELAY_APPS and (secret["app"] != "sub2api" or native.use_native)
                     else _stream_ide_bridge(aid, native)
                 )
@@ -1417,8 +1543,9 @@ async def _execute_stream(
                 )
                 stream_events = _with_keepalive(
                     stream_iter, timeout_sec,
-                    total_timeout=max(0.5, overall_deadline - time.monotonic()),
+                    total_timeout=stream_total_timeout,
                     total_error=official_timeout_error,
+                    first_timeout=_first_token_budget(attempt_timeout, timeout_sec),
                 )
                 async for ev in stream_events:
                     if ev['type']=='keepalive':

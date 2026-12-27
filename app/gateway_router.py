@@ -929,13 +929,17 @@ _async_clients: dict[tuple, httpx.AsyncClient] = {}
 
 def get_async_client(proxy: str | None, timeout_sec: float, base_url: str) -> httpx.AsyncClient:
     # Never reuse a pinned TLS connection for a different hostname at the same IP.
-    key = (proxy, timeout_sec, httpx.URL(base_url).netloc)
+    # The pool key intentionally excludes timeout_sec: callers pass per-request
+    # httpx timeout overrides from their remaining budget, so varying budgets
+    # must not create a new connection pool. The client keeps a fixed baseline.
+    del timeout_sec
+    key = (proxy, httpx.URL(base_url).netloc)
     with _pool_lock:
         client = _async_clients.get(key)
         if client is not None and not client.is_closed:
             return client
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=40, keepalive_expiry=60.0)
-        timeout = httpx.Timeout(connect=10.0, read=timeout_sec, write=30.0, pool=10.0)
+        timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
         client = httpx.AsyncClient(
             proxy=proxy or None,
             limits=limits,
