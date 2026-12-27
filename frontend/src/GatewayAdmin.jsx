@@ -582,9 +582,180 @@ export function PricingSettings({ apps = [], icons = {} }) {
   );
 }
 
+function summaryMs(value) {
+  if (value == null) return '—';
+  return `${Math.round(Number(value))} ms`;
+}
+
+function summaryRate(value) {
+  if (value == null) return '—';
+  return `${(Number(value) * 100).toFixed(1)}%`;
+}
+
+const ERROR_SUMMARY_FIELDS = [
+  ['client_4xx', '4xx 客户端', 'default'],
+  ['rate_limited_429', '429 限流', 'orange'],
+  ['upstream_5xx', '5xx 上游', 'red'],
+  ['interrupted_499', '499 中断', 'purple'],
+  ['other', '其他', 'default'],
+];
+
+function HealthMetric({ label, value, hint }) {
+  return (
+    <Flex vertical gap={1} style={{ minWidth: 122 }}>
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>{label}</Typography.Text>
+      <Typography.Text strong style={{ fontSize: 18, lineHeight: 1.2, fontVariantNumeric: 'tabular-nums' }}>
+        {value}
+      </Typography.Text>
+      {hint && <Typography.Text type="secondary" style={{ fontSize: 11 }}>{hint}</Typography.Text>}
+    </Flex>
+  );
+}
+
+export function GatewayHealthPanel() {
+  const [range, setRange] = useState('1h');
+  const [summary, setSummary] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      setLoading(true);
+      setError('');
+      try {
+        const res = await api('/api/gateway/health-summary');
+        if (active) setSummary(res);
+      } catch (err) {
+        if (active) {
+          setSummary(null);
+          setError(err?.message || '加载网关健康汇总失败');
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+    load();
+    return () => { active = false; };
+  }, [reloadKey]);
+
+  const current = summary?.windows?.[range] || null;
+  const health = summary?.health || null;
+
+  return (
+    <div
+      aria-label="网关健康概览"
+      style={{
+        border: '1px solid var(--border, #e4e9f2)',
+        borderRadius: 10,
+        padding: '12px 14px',
+        background: 'var(--card, #fff)',
+      }}
+    >
+      <Flex justify="space-between" align="center" wrap gap={8}>
+        <Space size={8} wrap>
+          <Typography.Text strong>网关健康概览</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            来自调用日志与熔断状态 · 成功率按 2xx 计算，499 计入中断，分位仅统计 &gt;0 样本
+          </Typography.Text>
+        </Space>
+        <Space size={8}>
+          <Segmented
+            size="small"
+            value={range}
+            onChange={setRange}
+            options={[
+              { value: '1h', label: '近 1 小时' },
+              { value: '24h', label: '近 24 小时' },
+            ]}
+          />
+          <Button
+            size="small"
+            icon={<SyncOutlined aria-hidden />}
+            loading={loading}
+            onClick={() => setReloadKey(key => key + 1)}
+          >
+            刷新
+          </Button>
+        </Space>
+      </Flex>
+      {error ? (
+        <Alert
+          style={{ marginTop: 10 }}
+          type="error"
+          showIcon
+          message="网关健康汇总加载失败"
+          description={error}
+        />
+      ) : loading && !summary ? (
+        <Typography.Text type="secondary" style={{ display: 'block', marginTop: 10 }}>加载中…</Typography.Text>
+      ) : !current ? (
+        <Typography.Text type="secondary" style={{ display: 'block', marginTop: 10 }}>暂无数据</Typography.Text>
+      ) : (
+        <Flex vertical gap={10} style={{ marginTop: 10 }}>
+          <Flex wrap gap={18} rowGap={10}>
+            <HealthMetric
+              label="成功率"
+              value={summaryRate(current.success_rate)}
+              hint={current.success_rate == null
+                ? '暂无请求'
+                : `${current.success} 成功 / ${current.total} 请求`}
+            />
+            <HealthMetric
+              label="请求数"
+              value={Number(current.total || 0).toLocaleString('zh-CN')}
+              hint={current.failed ? `失败 ${current.failed}` : (current.total ? '全部成功' : '窗口内无调用')}
+            />
+            <HealthMetric
+              label="TTFT p50 / p95"
+              value={`${summaryMs(current.ttft_ms?.p50)} / ${summaryMs(current.ttft_ms?.p95)}`}
+              hint={`样本 ${current.ttft_ms?.samples ?? 0}`}
+            />
+            <HealthMetric
+              label="延迟 p50 / p95"
+              value={`${summaryMs(current.latency_ms?.p50)} / ${summaryMs(current.latency_ms?.p95)}`}
+              hint={`样本 ${current.latency_ms?.samples ?? 0}`}
+            />
+          </Flex>
+          <Flex wrap align="center" gap={6} rowGap={6}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>错误分类</Typography.Text>
+            {ERROR_SUMMARY_FIELDS.map(([field, label, color]) => (
+              <Tag key={field} color={current.errors?.[field] ? color : 'default'} bordered={false}>
+                {label} {current.errors?.[field] ?? 0}
+              </Tag>
+            ))}
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              合计 {current.errors?.total ?? 0} 失败
+            </Typography.Text>
+          </Flex>
+          <Flex wrap align="center" gap={6} rowGap={6}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>熔断状态</Typography.Text>
+            <Tag color={health?.circuit_open ? 'red' : 'default'} bordered={false}>
+              熔断 {health?.circuit_open ?? 0}
+            </Tag>
+            <Tag color={health?.denied ? 'orange' : 'default'} bordered={false}>
+              拒绝 {health?.denied ?? 0}
+            </Tag>
+            <Tag color={health?.consecutive_errors_ge_3 ? 'gold' : 'default'} bordered={false}>
+              连续错误 ≥3 {health?.consecutive_errors_ge_3 ?? 0}
+            </Tag>
+            {health?.accounts != null && (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                监控账号 {health.accounts}
+              </Typography.Text>
+            )}
+          </Flex>
+        </Flex>
+      )}
+    </div>
+  );
+}
+
 export function GatewaySettings() {
   return (
     <Flex vertical gap={12} className="gateway-form">
+      <GatewayHealthPanel />
       <Form.Item name={['gateway', 'enabled']} label="启用统一四端 API 网关" valuePropName="checked">
         <Switch />
       </Form.Item>

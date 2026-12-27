@@ -428,6 +428,37 @@ class HealthTracker:
 health_tracker = HealthTracker(persistent=True)
 
 
+def summarize_health(
+    snapshot: dict[int, dict[str, Any]],
+    *,
+    account_id_limit: int = 20,
+) -> dict[str, Any]:
+    """Summarize tracker snapshot counts with bounded account-id lists."""
+    limit = max(0, int(account_id_limit))
+    circuit_open = sorted(
+        int(aid) for aid, state in snapshot.items() if state.get("circuit_open")
+    )
+    denied = sorted(
+        int(aid) for aid, state in snapshot.items() if state.get("denied")
+    )
+    consecutive = sorted(
+        int(aid) for aid, state in snapshot.items()
+        if int(state.get("consecutive_errors") or 0) >= 3
+    )
+    return {
+        "accounts": len(snapshot),
+        "circuit_open": len(circuit_open),
+        "denied": len(denied),
+        "consecutive_errors_ge_3": len(consecutive),
+        "account_id_limit": limit,
+        "account_ids": {
+            "circuit_open": circuit_open[:limit],
+            "denied": denied[:limit],
+            "consecutive_errors_ge_3": consecutive[:limit],
+        },
+    }
+
+
 def _hosting_quality_factor(member: dict[str, Any]) -> float:
     """Return the routing weight multiplier for a hosted account's quality.
 

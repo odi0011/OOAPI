@@ -2659,6 +2659,17 @@ def api_gateway_logs(
     }
 
 
+@app.get("/api/gateway/health-summary")
+def api_gateway_health_summary(
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    summary = gateway_db.gateway_health_summary()
+    summary["health"] = gateway_router.summarize_health(
+        gateway_router.health_tracker.snapshot()
+    )
+    return summary
+
+
 _card_warm_lock = threading.Lock()
 _card_retry = {}
 

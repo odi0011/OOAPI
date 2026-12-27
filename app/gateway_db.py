@@ -15,7 +15,7 @@ import random
 import secrets
 import sqlite3
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from .gateway_errors import redact_log
@@ -1937,6 +1937,161 @@ def user_token_milestone(user_id: int) -> dict[str, Any]:
         "beat_pct": beat_pct,
         "peer_avatars": avatars,
     }
+
+
+HEALTH_TOP_ERROR_LIMIT = 5
+HEALTH_ERROR_KEYS = (
+    "client_4xx",
+    "rate_limited_429",
+    "upstream_5xx",
+    "interrupted_499",
+    "other",
+)
+
+
+def _percentile_point(
+    conn: sqlite3.Connection,
+    column: str,
+    start: str,
+    end: str,
+    samples: int,
+    percentile: int,
+) -> int | None:
+    """Return a nearest-rank percentile using one ordered LIMIT/OFFSET point query."""
+    if samples <= 0:
+        return None
+    if column not in ("latency_ms", "ttft_ms"):
+        raise ValueError("unsupported percentile column")
+    rank = (samples * percentile + 99) // 100
+    offset = max(0, min(samples - 1, rank - 1))
+    row = conn.execute(
+        f"""
+        SELECT {column} FROM gateway_usage_logs
+        WHERE created_at >= ? AND created_at <= ? AND {column} > 0
+        ORDER BY {column} ASC LIMIT 1 OFFSET ?
+        """,
+        (start, end, offset),
+    ).fetchone()
+    return int(row[0]) if row else None
+
+
+def _top_error_values(
+    conn: sqlite3.Connection,
+    column: str,
+    start: str,
+    end: str,
+    limit: int,
+) -> list[dict[str, Any]]:
+    if column not in ("model", "account_id"):
+        raise ValueError("unsupported top error column")
+    status = "COALESCE(status_code, 0)"
+    extra = " AND model != ''" if column == "model" else " AND account_id IS NOT NULL"
+    rows = conn.execute(
+        f"""
+        SELECT {column} AS value, COUNT(*) AS count
+        FROM gateway_usage_logs
+        WHERE created_at >= ? AND created_at <= ?
+          AND NOT ({status} BETWEEN 200 AND 299){extra}
+        GROUP BY {column}
+        ORDER BY count DESC, {column} ASC
+        LIMIT ?
+        """,
+        (start, end, limit),
+    ).fetchall()
+    key = "model" if column == "model" else "account_id"
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        value = row["value"]
+        out.append({
+            key: int(value) if key == "account_id" else str(value),
+            "count": int(row["count"] or 0),
+        })
+    return out
+
+
+def _window_health_summary(
+    conn: sqlite3.Connection,
+    start: str,
+    end: str,
+    *,
+    top_limit: int = HEALTH_TOP_ERROR_LIMIT,
+) -> dict[str, Any]:
+    status = "COALESCE(status_code, 0)"
+    row = conn.execute(
+        f"""
+        SELECT
+            COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN {status} BETWEEN 200 AND 299 THEN 1 ELSE 0 END), 0) AS success,
+            COALESCE(SUM(CASE WHEN {status} BETWEEN 400 AND 499
+                               AND {status} NOT IN (429, 499) THEN 1 ELSE 0 END), 0) AS client_4xx,
+            COALESCE(SUM(CASE WHEN {status} = 429 THEN 1 ELSE 0 END), 0) AS rate_limited_429,
+            COALESCE(SUM(CASE WHEN {status} BETWEEN 500 AND 599 THEN 1 ELSE 0 END), 0) AS upstream_5xx,
+            COALESCE(SUM(CASE WHEN {status} = 499 THEN 1 ELSE 0 END), 0) AS interrupted_499,
+            COALESCE(SUM(CASE WHEN NOT ({status} BETWEEN 200 AND 299)
+                               AND NOT ({status} BETWEEN 400 AND 499)
+                               AND NOT ({status} BETWEEN 500 AND 599) THEN 1 ELSE 0 END), 0) AS other,
+            COALESCE(SUM(CASE WHEN latency_ms > 0 THEN 1 ELSE 0 END), 0) AS latency_samples,
+            COALESCE(SUM(CASE WHEN ttft_ms > 0 THEN 1 ELSE 0 END), 0) AS ttft_samples
+        FROM gateway_usage_logs
+        WHERE created_at >= ? AND created_at <= ?
+        """,
+        (start, end),
+    ).fetchone()
+    total = int(row["total"] or 0)
+    success = int(row["success"] or 0)
+    failed = total - success
+    errors: dict[str, int] = {"total": failed}
+    for key in HEALTH_ERROR_KEYS:
+        errors[key] = int(row[key] or 0)
+    latency_samples = int(row["latency_samples"] or 0)
+    ttft_samples = int(row["ttft_samples"] or 0)
+    return {
+        "total": total,
+        "success": success,
+        "failed": failed,
+        "success_rate": round(success / total, 4) if total else None,
+        "ttft_ms": {
+            "p50": _percentile_point(conn, "ttft_ms", start, end, ttft_samples, 50),
+            "p95": _percentile_point(conn, "ttft_ms", start, end, ttft_samples, 95),
+            "samples": ttft_samples,
+        },
+        "latency_ms": {
+            "p50": _percentile_point(conn, "latency_ms", start, end, latency_samples, 50),
+            "p95": _percentile_point(conn, "latency_ms", start, end, latency_samples, 95),
+            "samples": latency_samples,
+        },
+        "errors": errors,
+        "top_error_models": _top_error_values(conn, "model", start, end, top_limit),
+        "top_error_accounts": _top_error_values(conn, "account_id", start, end, top_limit),
+    }
+
+
+def gateway_health_summary(
+    now: datetime | None = None,
+    *,
+    top_limit: int = HEALTH_TOP_ERROR_LIMIT,
+) -> dict[str, Any]:
+    """Aggregate gateway health for the trailing 1h and 24h windows.
+
+    Success is strictly 2xx (200 <= status_code < 300). Every non-2xx result is
+    a failure and is classified exactly once: 499 -> interrupted_499, 429 ->
+    rate_limited_429, other 4xx -> client_4xx, 5xx -> upstream_5xx, and all
+    remaining non-2xx (1xx/3xx/other) -> other. Percentiles use only >0 samples
+    and return None when a metric has no samples. Each window uses the inclusive
+    Beijing-time string range [start, end], with start/end derived from now_cn().
+    """
+    current = now or db.now_cn()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=db.TZ)
+    end = current.strftime("%Y-%m-%d %H:%M:%S")
+    limit = max(1, min(20, int(top_limit)))
+    windows: dict[str, dict[str, Any]] = {}
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        for label, hours in (("1h", 1), ("24h", 24)):
+            start = (current - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+            windows[label] = _window_health_summary(conn, start, end, top_limit=limit)
+    return {"generated_at": end, "windows": windows}
 
 
 def list_usage_logs(
