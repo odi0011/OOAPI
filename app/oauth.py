@@ -78,20 +78,27 @@ def _pkce_challenge(verifier: str) -> str:
 _request_secure = auth.request_is_secure
 
 
+def _public_base_url_setting(settings: dict[str, Any]) -> str:
+    return str((settings.get("gateway") or {}).get("public_base_url") or "").strip()
+
+
 def _configured_origin(settings: dict[str, Any]) -> str:
-    """Return the explicit public origin, never a request-supplied host."""
-    configured = str((settings.get("gateway") or {}).get("public_base_url") or "").strip().rstrip("/")
+    """Return the explicit public origin; empty when unset or invalid."""
+    configured = _public_base_url_setting(settings).rstrip("/")
     if not configured:
         return ""
     if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in configured):
         return ""
     try:
         parsed = urlsplit(configured)
+        hostname = parsed.hostname
+        _ = parsed.port
     except ValueError:
         return ""
-    if (parsed.scheme.lower() not in ("http", "https") or not parsed.hostname
+    if (parsed.scheme.lower() not in ("http", "https") or not hostname
             or parsed.username is not None or parsed.password is not None
-            or parsed.query or parsed.fragment):
+            or parsed.query or parsed.fragment
+            or "?" in configured or "#" in configured):
         return ""
     return configured
 
@@ -141,15 +148,14 @@ def _request_host(request: Request) -> str:
 
 
 def _public_origin(request: Request, settings: dict[str, Any]) -> str:
-    configured = _configured_origin(settings)
-    if configured:
-        return configured
-    # Fall back to the validated Host header so deployments that rely on the
-    # proxy-provided Host (production currently has public_base_url="") continue
-    # to work. X-Forwarded-Host is deliberately ignored to prevent header
-    # poisoning. Residual risk: a forged Host can only yield a redirect_uri that
-    # the OAuth provider has registered for this client; administrators should
-    # still configure gateway.public_base_url to remove that ambiguity.
+    if _public_base_url_setting(settings):
+        # A configured public_base_url is authoritative. If it is malformed,
+        # fail closed instead of falling back to a request-supplied Host.
+        return _configured_origin(settings)
+    # Fall back to the validated Host header only when public_base_url is unset
+    # (development or deployments that have not configured it yet). Production
+    # sets gateway.public_base_url, so invalid configuration never trusts Host.
+    # X-Forwarded-Host is deliberately ignored to prevent header poisoning.
     host = _request_host(request)
     if not host:
         return ""

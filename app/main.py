@@ -134,52 +134,93 @@ def _origin_from_url(value: str | None) -> str | None:
     return _canonical_origin(f"{scheme}://{parsed.netloc}")
 
 
-def _configured_origin(settings: dict[str, Any] | None) -> str | None:
+def _public_base_url_setting(settings: dict[str, Any] | None) -> str:
     if not isinstance(settings, dict):
-        return None
-    raw = str((settings.get("gateway") or {}).get("public_base_url") or "").strip()
+        return ""
+    return str((settings.get("gateway") or {}).get("public_base_url") or "").strip()
+
+
+def _validate_public_base_url(raw: str) -> str:
+    """Validate a configured public_base_url, returning it without trailing slash or ''."""
+    value = str(raw or "").strip().rstrip("/")
+    if not value:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value):
+        return ""
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return ""
+    if (parsed.scheme.lower() not in ("http", "https") or not hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment
+            or "?" in value or "#" in value):
+        return ""
+    return value
+
+
+def _configured_origin_state(settings: dict[str, Any] | None) -> tuple[bool, str | None]:
+    """Return (is_configured, origin); invalid non-empty config yields (True, None)."""
+    raw = _public_base_url_setting(settings)
     if not raw:
-        return None
-    return _origin_from_url(raw)
+        return False, None
+    validated = _validate_public_base_url(raw)
+    if not validated:
+        return True, None
+    return True, _origin_from_url(validated)
+
+
+def _configured_origin(settings: dict[str, Any] | None) -> str | None:
+    _, origin = _configured_origin_state(settings)
+    return origin
 
 
 _ORIGIN_CACHE_TTL_SEC = 30.0
 _origin_cache_lock = threading.Lock()
 _origin_cache_key: tuple[str, str] | None = None
-_origin_cache_value: str | None = None
+_origin_cache_state: tuple[bool, str | None] | None = None
 _origin_cache_expires = 0.0
 
 
 def _clear_origin_cache() -> None:
-    global _origin_cache_key, _origin_cache_value, _origin_cache_expires
+    global _origin_cache_key, _origin_cache_state, _origin_cache_expires
     with _origin_cache_lock:
         _origin_cache_key = None
-        _origin_cache_value = None
+        _origin_cache_state = None
         _origin_cache_expires = 0.0
 
 
-def _configured_origin_cached() -> str | None:
-    """Cache the DB-backed configured origin for a short TTL (including None)."""
-    global _origin_cache_key, _origin_cache_value, _origin_cache_expires
+def _configured_origin_state_cached() -> tuple[bool, str | None]:
+    """Cache the configured origin state (unset vs configured valid/invalid) for a short TTL."""
+    global _origin_cache_key, _origin_cache_state, _origin_cache_expires
     key = (str(db.DB_PATH), str(db.DATA_DIR))
     now = time.monotonic()
     with _origin_cache_lock:
-        if _origin_cache_key == key and now < _origin_cache_expires:
-            return _origin_cache_value
+        if _origin_cache_key == key and _origin_cache_state is not None and now < _origin_cache_expires:
+            return _origin_cache_state
     try:
-        configured = _configured_origin(db.load_settings())
+        state = _configured_origin_state(db.load_settings())
     except Exception:
-        configured = None
+        state = (True, None)
     with _origin_cache_lock:
         _origin_cache_key = key
-        _origin_cache_value = configured
+        _origin_cache_state = state
         _origin_cache_expires = time.monotonic() + _ORIGIN_CACHE_TTL_SEC
-    return configured
+    return state
+
+
+def _configured_origin_cached() -> str | None:
+    _, origin = _configured_origin_state_cached()
+    return origin
 
 
 def _request_origin(request: Request) -> str | None:
-    configured = _configured_origin_cached()
-    if configured:
+    is_configured, configured = _configured_origin_state_cached()
+    if is_configured:
+        # Non-empty public_base_url is authoritative; invalid values fail closed
+        # instead of trusting a request-supplied Host header.
         return configured
     host = str(request.headers.get("host") or "").strip()
     if not host or len(host) > 255:
@@ -1200,10 +1241,12 @@ def api_account_models(
 
 def _dot_base_url(request: Request) -> str:
     settings = db.load_settings()
-    base = str(((settings.get("gateway") or {}).get("public_base_url") or "")).strip().rstrip("/")
-    if not base:
-        base = str(request.base_url).rstrip("/")
-    return base
+    raw = _public_base_url_setting(settings)
+    if raw:
+        # Keep path-prefix semantics for a valid configured base URL; fail
+        # closed (empty base) instead of emitting an invalid URL.
+        return _validate_public_base_url(raw)
+    return str(request.base_url).rstrip("/")
 
 
 def _dot_connection_payload(request: Request, account_id: int) -> dict[str, Any]:

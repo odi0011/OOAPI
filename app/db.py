@@ -1078,6 +1078,35 @@ def _normalize_smtp_settings(raw: Any, *, existing: dict[str, Any] | None = None
 
 
 _API_PREFIX_RE = re.compile(r"^/[A-Za-z0-9/_-]{1,48}$")
+_PUBLIC_BASE_URL_ERROR = "网关参数 public_base_url 格式无效（需为 http/https URL，不能包含空白、用户信息、查询参数或片段）"
+
+
+def _normalize_public_base_url(raw: Any) -> str:
+    value = str(raw or "").strip().rstrip("/")
+    if not value:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value):
+        raise ValueError(_PUBLIC_BASE_URL_ERROR)
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        raise ValueError(_PUBLIC_BASE_URL_ERROR) from None
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or "?" in value
+        or "#" in value
+    ):
+        raise ValueError(_PUBLIC_BASE_URL_ERROR)
+    if len(value) > 200:
+        raise ValueError(_PUBLIC_BASE_URL_ERROR)
+    return value
 
 
 def _normalize_gateway_settings(raw: Any) -> dict[str, Any]:
@@ -1107,7 +1136,7 @@ def _normalize_gateway_settings(raw: Any) -> dict[str, Any]:
     return {
         "enabled": bool(data.get("enabled", True)),
         "api_prefix": prefix,
-        "public_base_url": str(data.get("public_base_url") or "").strip().rstrip("/")[:200],
+        "public_base_url": _normalize_public_base_url(data.get("public_base_url")),
         "currency_name": "OD币",
         "default_strategy": strategy,
         "max_failover_attempts": _num("max_failover_attempts", 1, 10, True),

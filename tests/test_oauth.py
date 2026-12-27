@@ -320,6 +320,31 @@ class OAuthAndEmailLoginTest(unittest.TestCase):
                 self.assertIn("auth_error=oauth_not_configured", bad.headers["location"])
                 self.assertNotIn("evil", bad.headers["location"])
 
+    def test_oauth_invalid_configured_public_base_url_fails_closed(self):
+        settings = db.load_settings()
+        for bad in (
+            "javascript:alert(1)",
+            "ftp://od10.chat",
+            "https://user:pass@od10.chat",
+            "https://od10.chat?x=1",
+            "https://od10.chat#frag",
+            "https://od10.chat/bad path",
+        ):
+            with self.subTest(url=bad):
+                settings["gateway"]["public_base_url"] = bad
+                with mock.patch.object(db, "load_settings", return_value=settings):
+                    resp = oauth.api_oauth_start("github", _req(
+                        "/api/auth/oauth/github/start",
+                        host="od10.chat",
+                        headers={"x-forwarded-host": "od10.chat"},
+                    ))
+                self.assertEqual(resp.status_code, 302)
+                location = resp.headers["location"]
+                self.assertEqual(location, "/?auth_error=oauth_not_configured")
+                self.assertNotIn("redirect_uri", location)
+                self.assertNotIn("github.com", location)
+                self.assertNotIn("od10.chat", location)
+
     def test_oauth_exchange_error_detail_not_leaked_and_expiry_checked(self):
         start = oauth.api_oauth_start("github", _req("/api/auth/oauth/github/start"))
         state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]

@@ -85,6 +85,39 @@ class CsrfOriginReviewTest(SecurityReviewBase):
             "host": "evil.example", "origin": "https://od10.chat", "x-forwarded-proto": "https",
         })))
 
+    def test_settings_load_error_fails_closed_for_csrf(self):
+        self.addCleanup(main._clear_origin_cache)
+        main._clear_origin_cache()
+        with patch.object(main.db, "load_settings", side_effect=RuntimeError("db unavailable")):
+            req = _request(headers={
+                "host": "od10.chat", "origin": "https://od10.chat", "x-forwarded-proto": "https",
+            })
+            self.assertIsNone(main._request_origin(req))
+            self.assertTrue(main._cross_origin(req))
+
+    def test_invalid_public_base_url_fails_closed_for_csrf(self):
+        self.addCleanup(main._clear_origin_cache)
+        settings = db.load_settings()
+        settings["gateway"]["public_base_url"] = "https://user:pass@od10.chat"
+        main._clear_origin_cache()
+        with patch.object(main.db, "load_settings", return_value=settings):
+            req = _request(headers={
+                "host": "od10.chat", "origin": "https://od10.chat", "x-forwarded-proto": "https",
+            })
+            self.assertIsNone(main._request_origin(req))
+            self.assertTrue(main._cross_origin(req))
+            # Empty config still falls back to the validated Host after cache reset.
+            settings["gateway"]["public_base_url"] = ""
+            main._clear_origin_cache()
+            self.assertEqual(main._request_origin(req), "https://od10.chat")
+            self.assertFalse(main._cross_origin(req))
+            # Valid config remains authoritative over a spoofed Host.
+            settings["gateway"]["public_base_url"] = "https://od10.chat"
+            main._clear_origin_cache()
+            self.assertEqual(main._request_origin(_request(headers={
+                "host": "evil.example", "x-forwarded-proto": "https",
+            })), "https://od10.chat")
+
     def test_cookie_mutating_api_routes_reject_cross_origin(self):
         client = TestClient(main.app)
         self.addCleanup(client.close)
@@ -111,6 +144,68 @@ class CsrfOriginReviewTest(SecurityReviewBase):
             headers={"origin": "http://testserver", "sec-fetch-site": "same-origin"},
         )
         self.assertEqual(ok.status_code, 200, ok.text)
+
+
+class PublicBaseUrlReviewTest(SecurityReviewBase):
+    def test_gateway_settings_public_base_url_validation(self):
+        for bad in (
+            "javascript:alert(1)",
+            "ftp://od10.chat",
+            "https://",
+            "https://user@od10.chat",
+            "https://user:pass@od10.chat",
+            "https://od10.chat?x=1",
+            "https://od10.chat#frag",
+            "https://od10.chat/bad path",
+        ):
+            with self.subTest(url=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    db._normalize_gateway_settings({"public_base_url": bad})
+                self.assertIn("public_base_url", str(ctx.exception))
+        self.assertEqual(db._normalize_gateway_settings({"public_base_url": ""})["public_base_url"], "")
+        self.assertEqual(
+            db._normalize_gateway_settings({"public_base_url": "https://od10.chat"})["public_base_url"],
+            "https://od10.chat",
+        )
+        self.assertEqual(
+            db._normalize_gateway_settings({"public_base_url": "https://od10.chat/"})["public_base_url"],
+            "https://od10.chat",
+        )
+        self.assertEqual(
+            db._normalize_gateway_settings({"public_base_url": "https://od10.chat/base/"})["public_base_url"],
+            "https://od10.chat/base",
+        )
+        with self.assertRaises(ValueError):
+            db.save_settings({"gateway": {"public_base_url": "javascript:alert(1)"}})
+        too_long = "https://od10.chat/" + "a" * 190
+        self.assertGreater(len(too_long), 200)
+        with self.assertRaises(ValueError) as ctx:
+            db._normalize_gateway_settings({"public_base_url": too_long})
+        self.assertIn("public_base_url", str(ctx.exception))
+
+    def test_dot_base_url_rejects_invalid_configured_public_base_url(self):
+        settings = db.load_settings()
+        request = _request(headers={"host": "od10.chat"})
+        for bad in (
+            "javascript:alert(1)",
+            "https://user:pass@od10.chat",
+            "https://od10.chat?x=1",
+        ):
+            with self.subTest(url=bad):
+                settings["gateway"]["public_base_url"] = bad
+                with patch.object(db, "load_settings", return_value=settings):
+                    self.assertEqual(main._dot_base_url(request), "")
+                    with patch.object(main.dot_bridge, "connection_token", return_value="tok"), \
+                         patch.object(main.dot_bridge, "status", return_value={}):
+                        payload = main._dot_connection_payload(request, self.aid)
+                    self.assertEqual(payload["mcp_url"], "/dot/mcp/tok")
+                    self.assertNotIn(bad, payload["mcp_url"])
+        settings["gateway"]["public_base_url"] = "https://od10.chat/base/"
+        with patch.object(db, "load_settings", return_value=settings):
+            self.assertEqual(main._dot_base_url(request), "https://od10.chat/base")
+        settings["gateway"]["public_base_url"] = ""
+        with patch.object(db, "load_settings", return_value=settings):
+            self.assertEqual(main._dot_base_url(request), "http://od10.chat")
 
 
 class AvatarAndUploadReviewTest(SecurityReviewBase):
