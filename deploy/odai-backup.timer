@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Odai SQLite database backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+Unit=odai-backup.service
+
+[Install]
+WantedBy=timers.target

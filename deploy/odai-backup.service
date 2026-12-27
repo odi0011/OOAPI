@@ -1,0 +1,14 @@
+[Unit]
+Description=Odai SQLite database backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+Nice=19
+IOSchedulingClass=idle
+WorkingDirectory=/opt/signin-panel
+ExecStart=/usr/bin/python3 /opt/signin-panel/deploy/backup_db.py
+StandardOutput=journal
+StandardError=journal
