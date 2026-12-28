@@ -62,6 +62,8 @@ def public_error(status, code=""):
         return 402, "insufficient_quota", "可用额度不足"
     if status == 429:
         return 429, "rate_limit_exceeded", "请求过于频繁或已达到用量限制，请稍后重试"
+    if status == 404 and code == "file_not_found":
+        return 404, "file_not_found", "File not found or expired: file_id does not exist"
     if status == 404 and code in ("model_not_found", "key_not_found", "not_found"):
         return 404, "not_found", "请求的资源不存在"
     if status == 413:

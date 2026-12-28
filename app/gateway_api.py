@@ -24,7 +24,7 @@ from . import client_detect, native_stream, trace_store, chat, db, gateway_db, g
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
 
-from . import gateway_rejections, response_history
+from . import gateway_files, gateway_rejections, response_history
 from . import activity, reconciliation, qoder_limits
 
 def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
@@ -2003,8 +2003,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
     method = request.method.upper()
 
     # Identify protocol & endpoint
+    is_files_req, files_id = gateway_files.match_files_path(subpath)
     protocol_hint = "openai"
-    if subpath == "/messages":
+    if subpath == "/messages" or (is_files_req and gateway_files.is_anthropic_files_request(request)):
         protocol_hint = "claude"
     elif _GEMINI_PATH_RE.match(subpath):
         protocol_hint = "gemini"
@@ -2014,11 +2015,11 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
     if method == "OPTIONS":
         requested = request.headers.get("access-control-request-headers") or (
             "Authorization, Content-Type, x-api-key, x-goog-api-key, api-key, anthropic-version, "
-            "session_id, x-session-id, session-id"
+            "anthropic-beta, session_id, x-session-id, session-id"
         )
         return Response(status_code=204, headers={
             "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
             "Access-Control-Allow-Headers": requested,
             "Access-Control-Max-Age": "600",
         })
@@ -2041,6 +2042,23 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             )
             return await _handle_models(key_info)
 
+        if is_files_req and method in ("GET", "POST", "DELETE"):
+            if method == "POST":
+                key_info = await asyncio.to_thread(
+                    router.precheck_gateway_request, raw_key, client_ip=client_ip, settings=settings
+                )
+            else:
+                key_info = await asyncio.to_thread(
+                    router.validate_gateway_request, raw_key, client_ip=client_ip
+                )
+            key_info["_trace_id"] = rid
+            client_meta = client_detect.extract_client(request)
+            key_info["_client"] = client_meta
+            if isinstance(key_info.get("_history"), tuple) and len(key_info["_history"]) == 2 and client_meta:
+                hist_base, hist_members = key_info["_history"]
+                key_info["_history"] = ({**hist_base, "client": client_meta}, hist_members)
+            return await gateway_files.handle_request(request, key_info, method, files_id, rid)
+
         if method != "POST":
             return _public_response(protocol_hint, 404, "not_found")
 
@@ -2054,6 +2072,14 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         if isinstance(key_info.get("_history"), tuple) and len(key_info["_history"]) == 2 and client_meta:
             hist_base, hist_members = key_info["_history"]
             key_info["_history"] = ({**hist_base, "client": client_meta}, hist_members)
+
+        supported_post = (
+            subpath in ("/chat/completions", "/responses", "/responses/compact", "/messages", "/chat")
+            or (subpath == "/images/generations" and not beta_alias)
+            or bool(_GEMINI_PATH_RE.match(subpath))
+        )
+        if not supported_post:
+            raise router.GatewayError("端点不存在", status_code=404, code="not_found")
 
         max_body = 64 * 1024 * 1024
         try:
@@ -2090,10 +2116,12 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
         try:
+            if subpath == "/responses":
+                body = response_history.prepare(key_info, body)
+            body = gateway_files.hydrate_body(key_info, body, subpath)
             if subpath == "/chat/completions":
                 canonical = proto.parse_openai_chat(body)
             elif subpath == "/responses":
-                body = response_history.prepare(key_info, body)
                 canonical = proto.parse_openai_responses(body)
             elif subpath == "/responses/compact":
                 canonical = proto.parse_openai_responses_compact(body)

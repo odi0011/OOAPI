@@ -8,6 +8,7 @@ from . import gateway_db
 _FIELDS = {
     "invalid_json": "body", "request_too_large": "body", "unsupported_state": "previous_response_id",
     "model_not_allowed": "model", "invalid_output_limit": "max_output_tokens",
+    "file_not_found": "file_id", "not_found": "endpoint",
 }
 
 

@@ -3497,7 +3497,7 @@ SPA_ROUTES = frozenset({"/start","/hosting","/admin/accounts",
 })
 
 
-@app.api_route("/{full_path:path}", methods=["GET", "HEAD", "POST", "OPTIONS"], include_in_schema=False)
+@app.api_route("/{full_path:path}", methods=["GET", "HEAD", "POST", "DELETE", "OPTIONS"], include_in_schema=False)
 async def dynamic_gateway_catchall(request: Request, full_path: str) -> Response:
     if request.method != "HEAD":
         res = await gateway_api.dispatch_gateway_request(request, full_path)
