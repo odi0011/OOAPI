@@ -1218,6 +1218,15 @@ def _visible_account_ids(user: dict[str, Any] | None) -> set[int] | None:
     return db._visible_account_ids(user)
 
 
+def _status_visible_account_ids(user: dict[str, Any] | None) -> set[int] | None:
+    """Active pool accounts visible on /accounts (mirrors /api/overview)."""
+    if not user:
+        return set()
+    if user.get("role") == "superadmin":
+        return None
+    return set(db.all_account_ids())
+
+
 def _history_view(data, user):
     if user["role"] == "superadmin":
         return data
@@ -2917,7 +2926,7 @@ def _status_entry(run: dict[str, Any]) -> dict[str, Any]:
 
 @app.get("/api/test-feed")
 async def api_test_feed(_user: dict = Depends(auth.require_permission("accounts:read"))):
-    visible = await asyncio.to_thread(_visible_account_ids, _user)
+    visible = await asyncio.to_thread(_status_visible_account_ids, _user)
     if visible is not None:
         visible = set(visible)
     return StreamingResponse(test_feed.events(visible), media_type="text/event-stream",
@@ -2929,13 +2938,14 @@ def api_status(
     days: int | None = Query(default=None, ge=1, le=120),
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
 ) -> dict[str, Any]:
-    visible = _visible_account_ids(_user)
+    visible = _status_visible_account_ids(_user)
     if days is not None:
         data = _status_daily(days, visible)
         for row in data["accounts"]:
             _mask_account(row, _user)
         if _user["role"] != "superadmin":
             _redact_chat_content(data)
+            _history_view(data, _user)
         return data
     account_ids = db.all_account_ids()
     if visible is not None:
