@@ -1098,7 +1098,8 @@ class SubscriptionGateway(unittest.TestCase):
         wallet,holds,logs=self.snapshot()
         self.assertEqual(logs[-1]["status_code"],403)
         self.assertEqual((wallet,holds),(.95,0))
-        self.assertEqual([l["cost_od"] for l in logs],[.05,0])
+        self.assertEqual([l["status_code"] for l in logs],[403,200,403])
+        self.assertEqual([l["cost_od"] for l in logs],[0,.05,0])
         self.assertEqual(logs[0]["protocol"],"openai_images")
 
     def test_scheduled_and_batch_tests(self):
