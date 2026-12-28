@@ -10,10 +10,11 @@ from urllib.parse import urlencode
 
 import httpx
 
-from . import openai_subscription, usage as usage_meter
+from . import openai_subscription, relay_http, usage as usage_meter
 
 ORIGIN = "https://api.openai.com/v1"
 CHATGPT_ORIGIN = openai_subscription.CODEX_ORIGIN
+FIXED_ORIGINS = frozenset(("api.openai.com", "chatgpt.com"))
 DEFAULT_OUTPUT_TOKENS = 2048
 MAX_OUTPUT_TOKENS = 8192
 # The shared gateway reservation expires after 20 minutes. Do not keep an
@@ -44,7 +45,9 @@ def _client_proxy(credential, proxy):
 
 def _sync_client(timeout, proxy=None):
     kwargs = dict(timeout=httpx.Timeout(timeout, connect=min(timeout, 10)), trust_env=False,
-                  follow_redirects=False, verify=True)
+                  follow_redirects=False, verify=True,
+                  event_hooks=relay_http.request_hooks(
+                      proxy, allowed_hosts=FIXED_ORIGINS, validate_proxy_dns=False))
     if proxy:
         kwargs["proxy"] = proxy
     return httpx.Client(**kwargs)
@@ -52,7 +55,10 @@ def _sync_client(timeout, proxy=None):
 
 def _async_client(timeout, proxy=None):
     kwargs = dict(timeout=httpx.Timeout(timeout, connect=min(timeout, 10)), trust_env=False,
-                  follow_redirects=False, verify=True)
+                  follow_redirects=False, verify=True,
+                  event_hooks=relay_http.request_hooks(
+                      proxy, asynchronous=True, allowed_hosts=FIXED_ORIGINS,
+                      validate_proxy_dns=False))
     if proxy:
         kwargs["proxy"] = proxy
     return httpx.AsyncClient(**kwargs)
