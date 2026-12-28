@@ -431,9 +431,11 @@ def create_redeem_codes(
         for _ in range(count):
             code = custom_code or _gen_redeem_code(prefix)
             code_hash = _redeem_code_hash(code)
+            code_hashes = db.redeem_code_hashes(code)
+            marks = ",".join("?" for _ in code_hashes)
             if conn.execute(
-                "SELECT 1 FROM redeem_codes WHERE code_hash = ? OR code = ? LIMIT 1",
-                (code_hash, code),
+                f"SELECT 1 FROM redeem_codes WHERE code_hash IN ({marks}) OR code = ? LIMIT 1",
+                (*code_hashes, code),
             ).fetchone():
                 raise ValueError(f"兑换码 {_mask_redeem_code(code)} 已存在")
             try:
@@ -720,8 +722,10 @@ def redeem_code_for_user(
         conn.execute("BEGIN IMMEDIATE")
         now = db.now_str()
         code_hash = _redeem_code_hash(code_clean)
+        code_hashes = db.redeem_code_hashes(code_clean)
+        marks = ",".join("?" for _ in code_hashes)
         row = conn.execute(
-            "SELECT * FROM redeem_codes WHERE code_hash = ?", (code_hash,)
+            f"SELECT * FROM redeem_codes WHERE code_hash IN ({marks})", code_hashes
         ).fetchone()
         if not row:
             # Legacy plaintext rows (or partially migrated rows) lack a usable hash.
@@ -740,14 +744,19 @@ def redeem_code_for_user(
                                 break
                         except Exception:
                             continue
-            if row:
+        if row:
+            # Migrate rows matched through an older rotation key (or legacy plaintext/hash).
+            if row["code_hash"] != code_hash or not db.is_encrypted(str(row["code"] or "")):
                 try:
+                    plain = db.decrypt_text(str(row["code"] or ""))
                     conn.execute(
                         "UPDATE redeem_codes SET code = ?, code_hash = ? WHERE id = ?",
-                        (db.encrypt_text(code_clean), code_hash, int(row["id"])),
+                        (db.encrypt_text(plain or code_clean), code_hash, int(row["id"])),
                     )
                 except sqlite3.IntegrityError:
                     raise ValueError("兑换码不存在，请核对后重试") from None
+                except Exception:
+                    pass
         if not row:
             raise ValueError("兑换码不存在，请核对后重试")
         if not row["enabled"]:

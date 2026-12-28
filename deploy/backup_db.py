@@ -437,18 +437,29 @@ def main(argv=None):
         )
         return 1
 
-    sources = [name for name in DATABASES if (data_dir / name).exists()]
+    sources = []
+    for name in DATABASES:
+        source = data_dir / name
+        try:
+            info = source.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            print(
+                "error: cannot inspect database %s: %s" % (source, exc),
+                file=sys.stderr,
+            )
+            return 1
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            print("error: not a regular file: %s" % source, file=sys.stderr)
+            return 1
+        sources.append(name)
     if not sources:
         print(
             "error: no databases found in %s" % data_dir,
             file=sys.stderr,
         )
         return 1
-    for name in sources:
-        source = data_dir / name
-        if not source.is_file():
-            print("error: not a regular file: %s" % source, file=sys.stderr)
-            return 1
 
     try:
         cipher = _load_encryption_cipher()

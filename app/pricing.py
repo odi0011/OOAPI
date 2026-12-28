@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from . import official_rates, db, dot_bridge, gateway_db, model_registry as registry, platform_db, usage as usage_meter
+from . import official_rates, db, dot_bridge, gateway_db, model_registry as registry, platform_db, relay_http, usage as usage_meter
 
 LITELLM_PRICING_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -57,7 +57,10 @@ def _to_count(value: Any, *, maximum: int = 10_000_000_000) -> int:
 
 
 def _fetch_litellm(proxy: str | None = None) -> list[dict[str, Any]]:
-    with httpx.Client(timeout=30.0, follow_redirects=True, proxy=proxy or None) as client:
+    with httpx.Client(
+        timeout=30.0, follow_redirects=True, proxy=proxy or None,
+        trust_env=False, event_hooks=relay_http.request_hooks(proxy or None),
+    ) as client:
         resp = client.get(LITELLM_PRICING_URL, headers={"User-Agent": "ODAI/1.0"})
         resp.raise_for_status()
         raw = resp.json()
@@ -91,7 +94,10 @@ def _fetch_litellm(proxy: str | None = None) -> list[dict[str, Any]]:
 
 
 def _fetch_openrouter(proxy: str | None = None) -> list[dict[str, Any]]:
-    with httpx.Client(timeout=30.0, follow_redirects=True, proxy=proxy or None) as client:
+    with httpx.Client(
+        timeout=30.0, follow_redirects=True, proxy=proxy or None,
+        trust_env=False, event_hooks=relay_http.request_hooks(proxy or None),
+    ) as client:
         resp = client.get(OPENROUTER_MODELS_URL, headers={"User-Agent": "ODAI/1.0"})
         resp.raise_for_status()
         payload = resp.json()
