@@ -531,7 +531,7 @@ def select_candidates(
     allowed_apps: set[str] | None = None,
     scope: tuple | None = None, affinity=None, trace=None, input_estimate=0, output_limit=0,
     options=None, requested_effort="", smart_adapt=False, caller=None,
-    prefetched_group=None, prefetched_members=None, settings=None, seed=None,
+    prefetched_group=None, prefetched_members=None, settings=None, seed=None, require_catalog=False,
 ) -> list[dict[str, Any]]:
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
@@ -608,7 +608,7 @@ def select_candidates(
                     continue
         elif not m.get('model_routes') and chat.cached_model_ids(aid) is None:
             # Public aliases on IDE channels are not necessarily native IDs.
-            if m["app"] not in db.RELAY_APPS:
+            if require_catalog or m["app"] not in db.RELAY_APPS:
                 missing_directory = True
                 if trace is not None:
                     trace.append(dict(account=aid, reason="目录未就绪，未确认上游模型 ID"))

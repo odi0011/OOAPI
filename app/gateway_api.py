@@ -913,6 +913,7 @@ async def _candidates(
                                    allowed_apps=allowed, scope=_scope(req),
                                    options=req.extra, requested_effort=req.reasoning_effort,
                                    prefetched_group=group, prefetched_members=enabled_members,
+                                   **({"require_catalog": True} if key.get("_variant") else {}),
                                    settings=settings)
     except router.GatewayError as exc:
         key["_route"]["steps"].append(dict(account="—",reason=exc.code))
