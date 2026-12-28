@@ -30,6 +30,7 @@ class CanonicalRequest:
     native_input: dict = field(default_factory=dict)
     use_native: bool = False
     raw_tools: bool = False
+    public_alias: str = ""
     seed: int | None = None
     response_format: dict[str, Any] | None = None
 

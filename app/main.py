@@ -27,6 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import flash_variant as fv
 from . import api_errors, route_checks, notices, test_feed, auth, chat, db, db_maintenance, dot_bridge, gateway_api, gateway_db, gateway_router, login, model_registry, openai_subscription, platform_api, platform_db, pricing, providers, scheduler, service, venv_health, wallet_hub
 
 logging.basicConfig(
@@ -3304,7 +3305,7 @@ def group_cards(user: dict = Depends(auth.require_permission("keys:manage"))):
             FROM gateway_usage_logs WHERE created_at>=? AND created_at<? GROUP BY group_id
         """, (today, today+" 24:00:00"))}
         members = conn.execute("""
-            SELECT g.id, g.price_factor, g.allowed_models, m.account_id, a.app, a.profile AS account_profile,
+            SELECT g.id, g.price_factor, g.flash_variant, g.allowed_models, m.account_id, a.app, a.profile AS account_profile,
                    m.model_routes
             FROM account_groups g LEFT JOIN account_group_members m ON m.group_id=g.id AND m.enabled=1
             LEFT JOIN accounts a ON a.id=m.account_id WHERE g.enabled=1
@@ -3340,6 +3341,8 @@ def group_cards(user: dict = Depends(auth.require_permission("keys:manage"))):
                 cards[gid]["loading"] = True
                 cold.setdefault(k[0], None)
         for mid in catalogs[k]:
+            if mid == fv.ALIAS:
+                continue
             if gateway_router.model_matches_rules(mid, rules[gid]):
                 cards[gid]["models"].setdefault(mid, r["app"])
                 if mid in cards[gid]["prices"]:
@@ -3352,6 +3355,12 @@ def group_cards(user: dict = Depends(auth.require_permission("keys:manage"))):
                 market = markets.get((mid,native))
                 if image or market:
                     cards[gid]["prices"][mid] = pricing.tariff(mid,r["price_factor"],market=market,image=image)
+    for gid in {r["id"] for r in members if r["flash_variant"]}:
+        card = cards.get(gid)
+        if card and fv.BASE in card["models"]:
+            card["models"][fv.ALIAS] = card["models"][fv.BASE]
+            if fv.BASE in card["prices"]:
+                card["prices"][fv.ALIAS] = card["prices"][fv.BASE]
     if cold and not _card_warm_lock.locked():
         threading.Thread(target=_warm_group_catalogs,args=(cold,),daemon=True).start()
     return {"cards":cards}

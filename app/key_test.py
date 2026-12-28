@@ -12,6 +12,7 @@ from typing import Any, AsyncIterator
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from . import flash_variant as fv
 from . import (
     auth,
     chat,
@@ -530,6 +531,10 @@ def build_key_model_specs(key_info: dict[str, Any], *, warm: bool = True) -> dic
         for mid, meta in cat.items():
             if not router_mod.model_matches_rules(mid, key_info["group_allowed_models"]):
                 continue
+            if mid == fv.ALIAS:
+                continue
+            if mid == fv.BASE and fv.available(group) and fv.visible(fv.ALIAS, key_info):
+                by_model.setdefault(fv.ALIAS, []).append((m["app"], meta))
             if not router_mod.model_matches_rules(mid, key_info["allowed_models"]):
                 continue
             by_model.setdefault(mid, []).append((m["app"], meta))
@@ -546,7 +551,8 @@ def build_key_model_specs(key_info: dict[str, Any], *, warm: bool = True) -> dic
 
     all_ids = sorted(set(by_model.keys()) | set(preview_map.keys()), key=str.lower)
     models = [
-        _merge_model_spec(mid, by_model.get(mid, []), preview_map.get(mid), image_prices.get(mid), prefix)
+        dict(_merge_model_spec(fv.BASE if mid == fv.ALIAS else mid, by_model.get(mid, []),
+                               preview_map.get(mid), image_prices.get(mid), prefix), model_id=mid, name=mid)
         for mid in all_ids
     ]
     return {
@@ -657,6 +663,7 @@ async def api_key_test_chat(
         canonical.native_input = native_stream.safe_fields(canonical.protocol, gw_body)
         canonical.reasoning_effort = gateway_api._effort(gw_body)
         canonical.model = registry.canonical(canonical.model)
+        fv.resolve(canonical, key_info)
         if canonical.model in openai_provider.IMAGE_TEST_MODELS:
             raise router_mod.GatewayError("生图模型请切换到「生图」模式测试", status_code=400, code="wrong_endpoint")
         try:

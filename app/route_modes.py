@@ -4,6 +4,7 @@ from functools import lru_cache
 import math
 import time
 
+from . import flash_variant as fv
 from . import db, gateway_db, gateway_router, pricing
 
 LABELS = dict(balanced="综合推荐", cache="缓存优先", price="价格优先",
@@ -71,6 +72,10 @@ def preview(group_id, prefs, allowed, *, with_routes):
     group = gateway_db.get_group(group_id)
     if not group or not group["enabled"]:
         return []
+    requested = allowed
+    include_alias = fv.available(group) and gateway_router.model_matches_rules(fv.ALIAS, requested)
+    if include_alias and allowed:
+        allowed = [*allowed, fv.BASE]
     stats = samples(group_id) if with_routes else {}
     models = {}
     markets = {}
@@ -125,4 +130,9 @@ def preview(group_id, prefs, allowed, *, with_routes):
                 models.setdefault(mid, dict(model_id=mid, name=mid, routes={}))
     for row in models.values():
         row["routes"] = {key:value[1] for key,value in row["routes"].items()}
+    models.pop(fv.ALIAS, None)
+    if include_alias and fv.BASE in known_catalog_ids and fv.BASE in models:
+        models[fv.ALIAS] = dict(models[fv.BASE], model_id=fv.ALIAS, name=fv.ALIAS)
+    if not gateway_router.model_matches_rules(fv.BASE, requested):
+        models.pop(fv.BASE, None)
     return sorted(models.values(), key=lambda r:r["model_id"].lower())

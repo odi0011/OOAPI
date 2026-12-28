@@ -17,6 +17,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
+from . import flash_variant as fv
 from . import usage as usage_meter, openai_provider, dot_bridge
 from .gateway_errors import public_error
 from . import client_detect, native_stream, trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
@@ -582,7 +583,7 @@ _sessions = {}
 def _session_key(headers, key, req):
     sid = headers.get("session_id") or headers.get("x-session-id") or headers.get("session-id")
     tag = hashlib.sha256(sid.encode()).digest() if sid and len(sid) <= 256 else None
-    return (key["user_id"], key["id"], key["group_id"], req.model, req.protocol, tag)
+    return (key["user_id"], key["id"], key["group_id"], fv.public(req), req.protocol, tag)
 
 
 def _remember(key, aid):
@@ -859,6 +860,8 @@ async def _candidates(
     )
     if not group or not group['enabled']:
         raise router.GatewayError('账户分组不可用', status_code=503)
+    if key.get("_variant") and not fv.available(group):
+        raise router.GatewayError("分组未启用此模型", status_code=403, code="model_not_allowed")
     # Resolve opaque IDs from the native directory even for the first request
     # after a restart. Explicit routes never depend on a directory refresh.
     tools = req.tools or any(turn.get('tool_calls') or turn.get('role') == 'tool' for turn in req.messages)
@@ -899,6 +902,8 @@ async def _candidates(
         if strategy == "weighted_rr":
             preferred = None
     key["_route"] = {"scope": _scope(req), "steps": []}
+    if key.get("_variant"):
+        key["_route"]["variant"] = key["_variant"]
     try:
         return await asyncio.to_thread(router.select_candidates, key['group_id'], caller=key.get('user_id'), trace=key["_route"]["steps"],
                                    affinity=preferred if expires > time.monotonic() else None, model=req.model,
@@ -914,7 +919,7 @@ async def _candidates(
         key["_log_id"] = await asyncio.to_thread(
             gateway_db.record_usage,
             request_id=key.get("_trace_id"), captured=key.get("_history"), key_id=key["id"],user_id=key["user_id"],group_id=key["group_id"],account_id=None,
-            model=req.model,protocol=req.protocol,endpoint=req.endpoint,is_stream=req.stream,
+            model=fv.public(req),protocol=req.protocol,endpoint=req.endpoint,is_stream=req.stream,
             reasoning_effort=req.reasoning_effort,client_ip=key.get("_ip",""),
             prompt_tokens=0,completion_tokens=0,status_code=exc.status_code,error=exc.message,
             price_snapshot={"route":key["_route"]})
@@ -1129,7 +1134,7 @@ async def _execute_nonstream(
             await asyncio.to_thread(
                 gateway_db.record_usage,
                 **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
-                protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
+                protocol=req.protocol, endpoint=req.endpoint, model=fv.public(req), is_stream=req.stream,
                 status_code=getattr(last_err, "status_code", 502),
                 error="上游失败，切换模型变体" if last_route.get("account_id") == aid else "上游失败，切换账户")
         native_mult = _member_multiplier(member, aid, native.model)
@@ -1265,7 +1270,7 @@ async def _execute_nonstream(
                 group_id=key_info["group_id"],
                 account_id=aid,
                 protocol=req.protocol,
-                model=req.model,
+                model=fv.public(req),
                 cost_od=cost_od,
                 upstream_cost_od=bill["upstream_cost_od"],
                 profit_od=bill["profit_od"],
@@ -1284,20 +1289,20 @@ async def _execute_nonstream(
             )
             _remember(key_info, aid)
             if req.protocol == "claude":
-                body = proto.format_claude_message(req_id, req.model, text, usage, tool_calls=tool_calls,
+                body = proto.format_claude_message(req_id, fv.public(req), text, usage, tool_calls=tool_calls,
                                                    finish_reason=finish, reasoning_content=reasoning)
             elif req.protocol == "gemini":
-                body = proto.format_gemini_response(req.model, text, usage, finish_reason=finish,
+                body = proto.format_gemini_response(fv.public(req), text, usage, finish_reason=finish,
                                                     tool_calls=tool_calls, reasoning_content=reasoning)
             elif req.protocol == "openai_responses":
-                body = proto.format_openai_responses(req_id, req.model, text, usage, tool_calls=tool_calls,
+                body = proto.format_openai_responses(req_id, fv.public(req), text, usage, tool_calls=tool_calls,
                                                       finish_reason=finish, reasoning_content=reasoning)
             elif req.protocol == "openai_responses_compact":
-                body = proto.format_openai_responses_compact(req_id, req.model, text, usage)
+                body = proto.format_openai_responses_compact(req_id, fv.public(req), text, usage)
             elif req.protocol == "plain":
-                body = proto.format_plain_response(req_id, req.model, text, usage, cost_od, reasoning_content=reasoning)
+                body = proto.format_plain_response(req_id, fv.public(req), text, usage, cost_od, reasoning_content=reasoning)
             else:
-                body = proto.format_openai_chat(req_id, req.model, text, usage, tool_calls=tool_calls, finish_reason=finish,
+                body = proto.format_openai_chat(req_id, fv.public(req), text, usage, tool_calls=tool_calls, finish_reason=finish,
                                                 reasoning_content=reasoning if req.protocol == 'openai' else '')
             if req.protocol == "openai_responses" and not limited:
                 response_history.remember(key_info, req_id, text, tool_calls)
@@ -1368,7 +1373,7 @@ async def _execute_nonstream(
         group_id=key_info["group_id"],
         **last_route, price_snapshot=_failure_price_snapshot(key_info),
         protocol=req.protocol,
-        model=req.model,
+        model=fv.public(req),
         status_code=status,
         error=msg,
         client_ip=client_ip,
@@ -1433,7 +1438,7 @@ def _settle_stream(
         native_model=native.model, native_app=secret["app"], native_multiplier=native_mult,
         request_id=request_id, captured=key_info.get("_history"), key_id=key_info["id"],
         user_id=key_info["user_id"], group_id=key_info["group_id"], account_id=aid,
-        protocol=req.protocol, model=req.model, cost_od=bill["sale_cost_od"],
+        protocol=req.protocol, model=fv.public(req), cost_od=bill["sale_cost_od"],
         upstream_cost_od=bill["upstream_cost_od"], profit_od=bill["profit_od"],
         pricing_source=bill["pricing_source"], price_snapshot=bill.get("price_snapshot"),
         billing_mode=bill["billing_mode"], latency_ms=latency_ms, ttft_ms=ttft_ms,
@@ -1464,7 +1469,7 @@ async def _execute_stream(
     def _sse_err(err_msg: str, status_code: int, code: str = "gateway_error") -> str:
         status_code, code, err_msg = public_error(status_code, code)
         if req.protocol == "openai_responses":
-            return proto.response_failure(req_id, req.model, err_msg, code=code)
+            return proto.response_failure(req_id, fv.public(req), err_msg, code=code)
         payload = proto.format_protocol_error(req.protocol, err_msg, status_code=status_code,
                                               code=code)
         return proto.sse_event("error", payload) if req.protocol == "claude" else proto.sse_data(payload)
@@ -1568,7 +1573,7 @@ async def _execute_stream(
                 await asyncio.to_thread(
                     gateway_db.record_usage,
                     **last_route, captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
-                    protocol=req.protocol, endpoint=req.endpoint, model=req.model, is_stream=req.stream,
+                    protocol=req.protocol, endpoint=req.endpoint, model=fv.public(req), is_stream=req.stream,
                     status_code=getattr(last_err, "status_code", 502),
                     error="上游失败，切换模型变体" if last_route.get("account_id") == aid else "上游失败，切换账户")
             native_mult = _member_multiplier(member, aid, native.model)
@@ -1669,10 +1674,10 @@ async def _execute_stream(
                         if not started:
                             started = True
                             ttft_ms = int((time.monotonic() - t0) * 1000)
-                            for s in proto.stream_start_chunks(req.protocol, req_id, req.model):
+                            for s in proto.stream_start_chunks(req.protocol, req_id, fv.public(req)):
                                 yield s
                         reasoning_chunk = proto.stream_reasoning_chunk(
-                            req_id, req.model, piece, protocol=req.protocol
+                            req_id, fv.public(req), piece, protocol=req.protocol
                         )
                         if reasoning_chunk:
                             yield reasoning_chunk
@@ -1710,16 +1715,16 @@ async def _execute_stream(
                         if not started:
                             started = True
                             ttft_ms = int((time.monotonic() - t0) * 1000)
-                            for s in proto.stream_start_chunks(req.protocol, req_id, req.model):
+                            for s in proto.stream_start_chunks(req.protocol, req_id, fv.public(req)):
                                 yield s
                         if ev['type'] == 'tool_calls':
                             proto.merge_tool_deltas(calls, piece_calls)
                             if req.protocol == 'openai':
                                 yield proto.sse_data({'id': req_id, 'object': 'chat.completion.chunk', 'created': int(time.time()),
-                                    'model': req.model, 'choices': [{'index': 0, 'delta': {'tool_calls': piece_calls}, 'finish_reason': None}]})
+                                    'model': fv.public(req), 'choices': [{'index': 0, 'delta': {'tool_calls': piece_calls}, 'finish_reason': None}]})
                         else:
                             chunks.append(piece_text)
-                            yield proto.stream_delta_chunk(req.protocol, req_id, req.model, piece_text)
+                            yield proto.stream_delta_chunk(req.protocol, req_id, fv.public(req), piece_text)
 
                 finish = _normalize_finish(finish)
                 if official_budget is not None:
@@ -1754,7 +1759,7 @@ async def _execute_stream(
                         group_id=key_info["group_id"],
                         account_id=aid,
                         protocol=req.protocol,
-                        model=req.model,
+                        model=fv.public(req),
                         cost_od=bill["sale_cost_od"],
                         upstream_cost_od=bill["upstream_cost_od"],
                         profit_od=bill["profit_od"],
@@ -1790,9 +1795,9 @@ async def _execute_stream(
                 if limited and not started:
                     # A budget cutoff may spend reasoning tokens without visible text. Open the
                     # protocol lifecycle before its incomplete terminal, without inventing a delta.
-                    for chunk in proto.stream_start_chunks(req.protocol, req_id, req.model):
+                    for chunk in proto.stream_start_chunks(req.protocol, req_id, fv.public(req)):
                         yield chunk
-                for end_chunk in proto.stream_end_chunks(req.protocol, req_id, req.model, full_text, usage, cost_od,
+                for end_chunk in proto.stream_end_chunks(req.protocol, req_id, fv.public(req), full_text, usage, cost_od,
                                                         tool_calls=list(calls.values()),finish_reason=finish,
                                                         reasoning_content=''.join(reasoning_parts)):
                     yield end_chunk
@@ -1805,7 +1810,7 @@ async def _execute_stream(
                             gateway_db.record_usage,
                             captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                             **last_route, **_failed_usage(req,key_info,aid,native,usage,credits),
-                            endpoint=req.endpoint, protocol=req.protocol, model=req.model, is_stream=True,
+                            endpoint=req.endpoint, protocol=req.protocol, model=fv.public(req), is_stream=True,
                             latency_ms=int((time.monotonic()-t0)*1000), ttft_ms=ttft_ms, client_ip=client_ip,
                             price_snapshot=_failure_price_snapshot(key_info), status_code=499, error="客户端取消")
                     elif _stream_has_output(chunks, calls, reasoning_parts):
@@ -1823,7 +1828,7 @@ async def _execute_stream(
                             gateway_db.record_usage,
                             captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                             **last_route, **_failed_usage(req,key_info,aid,native,usage,credits),
-                            endpoint=req.endpoint, protocol=req.protocol, model=req.model, is_stream=True,
+                            endpoint=req.endpoint, protocol=req.protocol, model=fv.public(req), is_stream=True,
                             latency_ms=int((time.monotonic()-t0)*1000), ttft_ms=ttft_ms, client_ip=client_ip,
                             price_snapshot=_failure_price_snapshot(key_info), status_code=499, error="客户端取消")
                 raise
@@ -1896,7 +1901,7 @@ async def _execute_stream(
                                 gateway_db.record_usage,
                                 endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                                 captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
-                                **last_route, protocol=req.protocol, model=req.model, ttft_ms=ttft_ms,
+                                **last_route, protocol=req.protocol, model=fv.public(req), ttft_ms=ttft_ms,
                                 price_snapshot=_failure_price_snapshot(key_info), status_code=status, error=err_msg, client_ip=client_ip,
                             )
                     else:
@@ -1904,7 +1909,7 @@ async def _execute_stream(
                             gateway_db.record_usage,
                             endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                             captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
-                            **last_route, protocol=req.protocol, model=req.model, ttft_ms=ttft_ms,
+                            **last_route, protocol=req.protocol, model=fv.public(req), ttft_ms=ttft_ms,
                             price_snapshot=_failure_price_snapshot(key_info), status_code=status, error=err_msg, client_ip=client_ip,
                         )
                     yield _sse_err(err_msg, status, getattr(exc, "code", "gateway_error"))
@@ -1921,7 +1926,7 @@ async def _execute_stream(
             gateway_db.record_usage,
             endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
             captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
-            **last_route, price_snapshot=_failure_price_snapshot(key_info), protocol=req.protocol, model=req.model,
+            **last_route, price_snapshot=_failure_price_snapshot(key_info), protocol=req.protocol, model=fv.public(req),
             status_code=status, error=msg, client_ip=client_ip,
         )
         code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
@@ -1969,7 +1974,10 @@ async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
         except Exception:
             continue
         for mid in models:
-            if not mid or mid in seen:
+            if mid == fv.BASE and fv.available(group) and fv.visible(fv.ALIAS, key_info) and fv.ALIAS not in seen:
+                seen.add(fv.ALIAS)
+                items.append(dict(id=fv.ALIAS, object="model", created=int(time.time()), owned_by=registry.vendor(mid) or "odai"))
+            if not mid or mid in seen or mid == fv.ALIAS:
                 continue
             if not router.model_matches_rules(mid, key_info["group_allowed_models"]):
                 continue
@@ -2143,6 +2151,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                 body.get("tools") or body.get("functions") or body.get("tool_choice") is not None
             )
             canonical.model = registry.canonical(canonical.model)
+            fv.resolve(canonical, key_info)
             if canonical.model == dot_bridge.MODEL and (
                 body.get("tools") or body.get("functions") or body.get("tool_choice") is not None
             ):

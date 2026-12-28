@@ -484,6 +484,29 @@ class GatewayFailoverSimulationTests(unittest.IsolatedAsyncioTestCase):
             for aid, native in pairs
         ]
 
+    async def test_virtual_flash_uses_real_model_for_billing_and_native_for_transport(self):
+        from app import flash_variant as fv
+        async def source(aid, native):
+            self.assertEqual(native.model, "deepseek-v4.1-flash")
+            self.assertEqual(native.messages[0],dict(role="system",content="Concise"))
+            self.assertEqual(native.messages[1]["content"],"hi")
+            yield {"type":"delta","text":"ok"}
+            yield {"type":"usage","usage":{"prompt_tokens":10,"completion_tokens":5}}
+            yield {"type":"finish","reason":"stop"}
+        for stream in (False,True):
+            req = proto.CanonicalRequest("openai",fv.ALIAS,[dict(role="user",content="hi")],stream=stream)
+            key = dict(id=1,user_id=1,group_id=1,flash_variant=True,flash_style="Concise",_route={"steps":[]})
+            fv.resolve(req,key)
+            self.assertEqual(req.model,fv.BASE)
+            with (patch.object(api,"_candidates",AsyncMock(return_value=self.candidates([(1,"deepseek-v4.1-flash")]))),
+                  patch.object(api,"_reserve",return_value=512),patch.object(api,"_stream_ide_bridge",source)):
+                execute = api._execute_stream if stream else api._execute_nonstream
+                res = await execute(req,key,"127.0.0.1")
+                body = str([x async for x in res.body_iterator]) if stream else str(res.body)
+            self.assertIn(fv.ALIAS,body)
+            self.assertEqual(self.log.call_args.kwargs["model"],fv.ALIAS)
+            self.assertEqual(api.pricing.calculate_request_billing.call_args.args[2],fv.BASE)
+
     async def test_budget_rejection_skips_account_once_and_never_penalizes_health(self):
         candidates = self.candidates([(1, "v1"), (1, "v2"), (2, "v1")])
         reserve_calls = []

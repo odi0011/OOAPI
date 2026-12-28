@@ -251,6 +251,11 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
     )
     if 'model_routes' not in {r['name'] for r in conn.execute('PRAGMA table_info(account_group_members)')}:
         conn.execute("ALTER TABLE account_group_members ADD COLUMN model_routes TEXT NOT NULL DEFAULT '{}'")
+    group_columns = {r["name"] for r in conn.execute("PRAGMA table_info(account_groups)")}
+    if "flash_variant" not in group_columns:
+        conn.execute("ALTER TABLE account_groups ADD COLUMN flash_variant INTEGER NOT NULL DEFAULT 0")
+    if "flash_style" not in group_columns:
+        conn.execute("ALTER TABLE account_groups ADD COLUMN flash_style TEXT NOT NULL DEFAULT ''")
     if "price_factor" not in {r["name"] for r in conn.execute("PRAGMA table_info(account_groups)")}:
         conn.execute("ALTER TABLE account_groups ADD COLUMN price_factor REAL NOT NULL DEFAULT 1")
     key_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_keys)")}
@@ -779,6 +784,8 @@ def _serialize_group(
         ).fetchall()
     ]
     result = {
+        "flash_variant": bool(row["flash_variant"]),
+        "flash_style": row["flash_style"],
         "price_factor": sanitize_price_factor(row["price_factor"], context="分组倍率"),
         "id": gid,
         "name": row["name"],
@@ -957,6 +964,15 @@ def _replace_group_relations(
 
 
 def _set_factor(conn, gid, payload):
+    if "flash_variant" in payload:
+        if type(payload["flash_variant"]) is not bool:
+            raise ValueError("模型开关必须为布尔值")
+        conn.execute("UPDATE account_groups SET flash_variant=? WHERE id=?", (int(payload["flash_variant"]), gid))
+    if "flash_style" in payload:
+        style = payload["flash_style"]
+        if not isinstance(style, str) or len(style) > 1000:
+            raise ValueError("回复风格最多 1000 字")
+        conn.execute("UPDATE account_groups SET flash_style=? WHERE id=?", (style.strip(), gid))
     if "price_factor" in payload:
         factor = payload["price_factor"]
         if (type(factor) not in (float, int) or not math.isfinite(factor)
@@ -1307,7 +1323,7 @@ _KEY_LOOKUP_SQL = """
            g.daily_limit_od AS group_daily_limit_od,
            g.weekly_limit_od AS group_weekly_limit_od,
            g.rpm_limit AS group_rpm_limit,
-           g.allowed_models AS group_allowed_models,
+           g.allowed_models AS group_allowed_models, g.flash_variant, g.flash_style,
            g.strategy AS group_strategy,
            u.username AS username, u.enabled AS user_enabled,
            u.content_audit AS audit_state, u.role AS user_role, u.balance_od AS user_balance_od
@@ -1337,6 +1353,8 @@ def _serialize_key_lookup(conn, row) -> dict[str, Any]:
         "group_weekly_limit_od": row["group_weekly_limit_od"],
         "group_rpm_limit": row["group_rpm_limit"],
         "group_allowed_models": normalize_model_list(_parse_json_list(row["group_allowed_models"])),
+        "flash_variant": bool(row["flash_variant"]),
+        "flash_style": row["flash_style"],
         "group_strategy": row["group_strategy"],
         "name": row["name"],
         "allowed_ips": _parse_json_list(row["allowed_ips"]),

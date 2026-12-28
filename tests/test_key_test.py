@@ -60,6 +60,30 @@ class KeyTestApiUnitTest(unittest.IsolatedAsyncioTestCase):
         db.DB_PATH = self._orig_db
         self.tmp.cleanup()
 
+    async def test_flash_variant_directory_and_permissions(self):
+        from app import flash_variant as fv, gateway_api as api, gateway_router as router
+        import json
+        def lookup():
+            return gateway_db.lookup_gateway_key_by_id(self.key_b["id"], user_id=self.user_b["id"])
+        self.assertFalse(lookup()["flash_variant"])
+        gateway_db.update_group(self.gid, {"flash_variant":True,"flash_style":"Concise", "allowed_models":[fv.BASE]})
+        key = lookup()
+        self.assertEqual(key["flash_style"], "Concise")
+        catalog = {fv.BASE:dict(_native="deepseek-v4.1-flash",context_length=123456,max_output_tokens=64000)}
+        with mock.patch.object(api.pricing,"member_catalog",return_value=catalog), mock.patch.object(api,"_prefetch_models",new=mock.AsyncMock()):
+            async def ids(k):
+                return {r["id"] for r in json.loads((await api._handle_models(k)).body)["data"]}
+            self.assertEqual(await ids(key),{fv.ALIAS,fv.BASE})
+            specs = {m["model_id"]:m for m in key_test.build_key_model_specs(key,warm=False)["models"]}
+            self.assertEqual(specs[fv.ALIAS],dict(specs[fv.BASE],model_id=fv.ALIAS,name=fv.ALIAS))
+            self.assertEqual(await ids(dict(key,allowed_models=[fv.BASE])),{fv.BASE})
+            self.assertEqual(await ids(dict(key,allowed_models=[fv.ALIAS])),{fv.ALIAS})
+            self.assertFalse(await ids(dict(key,group_allowed_models=["gpt-*"])))
+            gateway_db.update_group(self.gid,{"flash_variant":False})
+            self.assertEqual(await ids(lookup()),{fv.BASE})
+        with self.assertRaises(router.GatewayError):
+            fv.resolve(api.proto.CanonicalRequest("openai",fv.ALIAS,[]),lookup())
+
     def test_key_models_specs_respect_allowed_models_and_user_isolation(self):
         fake_catalog = {
             "deepseek-flash": {

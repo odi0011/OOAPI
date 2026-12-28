@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
+from . import flash_variant as fv
 from . import auth, chat, db, gateway_db, gateway_router, model_registry, platform_db, pricing
 
 router = APIRouter()
@@ -530,8 +531,12 @@ def api_update_key_price_prefs(
                 unknown_members.add(aid)
         elif not member.get("model_routes") and chat.cached_model_ids(aid) is None:
             unknown_members.add(aid)
+    if fv.available(group) and fv.BASE in available_ids:
+        available_ids.add(fv.ALIAS)
     for model_id in normalized:
-        if (not gateway_router.model_matches_rules(model_id, group_rules)
+        base = fv.BASE if model_id == fv.ALIAS else model_id
+        if (model_id == fv.ALIAS and not fv.available(group)
+                or not gateway_router.model_matches_rules(base, group_rules)
                 or not gateway_router.model_matches_rules(model_id, key_rules)):
             raise HTTPException(400, f"模型 {model_id} 已被分组或 API Key 禁用")
         if model_id not in available_ids and not unknown_members:

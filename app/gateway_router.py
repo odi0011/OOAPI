@@ -196,7 +196,7 @@ def _finalize_gateway_request(key_info: dict[str, Any], *, model: str | None = N
     if model is not None:
         if not model_matches_rules(model, key_info["group_allowed_models"]):
             raise GatewayError(f"分组不允许调用模型 {model}", status_code=403, code="model_not_allowed")
-        if not model_matches_rules(model, key_info["allowed_models"]):
+        if not model_matches_rules((key_info.get("_variant") or {}).get("alias", model), key_info["allowed_models"]):
             raise GatewayError(f"该 API Key 不允许调用模型 {model}", status_code=403, code="model_not_allowed")
     key_rpm_limit = key_info["rpm_limit"]
     if key_rpm_limit is None:
