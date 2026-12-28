@@ -1687,11 +1687,18 @@ def test_image_preview(account_id: int, run_id: int,
             (account_id, run_id, account_id)).fetchone()
     if not visible:
         raise HTTPException(404)
+    # Never follow a symlink out of the managed preview directory.
     try:
-        return Response(path.read_bytes(), media_type="image/png",
-                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
-    except FileNotFoundError:
+        root = (Path(db.DATA_DIR) / "test-images").resolve(strict=True)
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(root)
+        if path.is_symlink() or not resolved.is_file():
+            raise HTTPException(404)
+        data = resolved.read_bytes()
+    except (OSError, RuntimeError, ValueError):
         raise HTTPException(404) from None
+    return Response(data, media_type="image/png",
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 class ImageProbe(BaseModel):

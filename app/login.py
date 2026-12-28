@@ -285,8 +285,12 @@ def _request(
     proxy = _LOGIN_PROXY.get()
     if relay:
         client_kwargs["event_hooks"] = relay_http.request_hooks(proxy)
-    elif proxy:
-        client_kwargs["mounts"] = codebuddy_proxy.mounts(url, proxy)
+    else:
+        mounts = codebuddy_proxy.mounts(url, proxy) if proxy else {}
+        if mounts:
+            client_kwargs["mounts"] = mounts
+        else:
+            client_kwargs["event_hooks"] = relay_http.request_hooks(proxy)
     if proxy:
         client_kwargs["proxy"] = proxy
     hdrs = dict(headers or {})

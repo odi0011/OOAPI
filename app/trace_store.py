@@ -57,7 +57,7 @@ def read_admin(log_id):
     with db.db() as conn:
         row = conn.execute("SELECT payload FROM test_traces WHERE log_id=? AND expires>?",
                            (log_id,time.time())).fetchone()
-    return json.loads(zlib.decompress(gateway_db._vault().decrypt(row[0]))) if row else None
+    return json.loads(zlib.decompress(gateway_db._vault_decrypt(row[0]))) if row else None
 
 
 def _worker():
