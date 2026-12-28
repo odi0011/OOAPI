@@ -15,6 +15,7 @@ import math
 import random
 import secrets
 import sqlite3
+import stat
 import time
 from datetime import datetime, timedelta
 from typing import Any
@@ -461,14 +462,46 @@ def consume_rpm(bucket: str, limit: int | None, now: float | None = None) -> boo
         return True
 
 
-def _compaction_fernet(create: bool = False) -> Fernet:
-    """Authenticated encryption for Responses Compact context, keyed separately from API-key vault."""
+def _gateway_vault_paths():
+    return (
+        db.DATA_DIR / ".gateway-vault",
+        db.DATA_DIR / ".gateway-vault.previous",
+    )
+
+
+def _read_vault_key_file(path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise OSError("gateway vault key must be a regular file")
+    return path.read_bytes()
+
+
+def _compaction_fernets(create: bool = False):
+    """Return current and previous compaction ciphers, current first."""
     path = db.DATA_DIR / ".gateway-vault"
     if create and not path.exists():
         _vault(create=True)
-    raw = path.read_bytes()
-    key = base64.urlsafe_b64encode(hashlib.sha256(raw + b"odai-compaction-v1").digest())
-    return Fernet(key)
+    ciphers = []
+    for candidate in _gateway_vault_paths():
+        try:
+            raw = _read_vault_key_file(candidate)
+        except OSError:
+            continue
+        try:
+            key = base64.urlsafe_b64encode(
+                hashlib.sha256(raw + b"odai-compaction-v1").digest()
+            )
+            ciphers.append(Fernet(key))
+        except (ValueError, TypeError):
+            continue
+    if not ciphers:
+        _read_vault_key_file(path)
+    return ciphers
+
+
+def _compaction_fernet(create: bool = False) -> Fernet:
+    """Authenticated encryption for Responses Compact context, keyed separately from API-key vault."""
+    return _compaction_fernets(create=create)[0]
 
 
 def seal_compaction(text: str) -> str:
@@ -480,13 +513,18 @@ def unseal_compaction(token: str) -> str:
     if not isinstance(token, str) or not token.startswith("odai1_"):
         raise ValueError("压缩上下文格式无效，请重新生成")
     try:
-        raw = _compaction_fernet().decrypt(token[6:].encode("ascii"))
-        data = json.loads(raw.decode("utf-8"))
-    except Exception:
+        ciphers = _compaction_fernets()
+    except OSError:
         raise ValueError("压缩上下文校验失败，请重新生成") from None
-    if not isinstance(data, dict) or data.get("v") != 1 or not isinstance(data.get("text"), str):
-        raise ValueError("压缩上下文校验失败，请重新生成")
-    return data["text"]
+    for cipher in ciphers:
+        try:
+            raw = cipher.decrypt(token[6:].encode("ascii"))
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("v") == 1 and isinstance(data.get("text"), str):
+            return data["text"]
+    raise ValueError("压缩上下文校验失败，请重新生成")
 
 
 def _vault(create=False):
@@ -500,7 +538,35 @@ def _vault(create=False):
                 os.link(tmp.name, path)
             except FileExistsError:
                 pass
-    return Fernet(path.read_bytes())
+    return Fernet(_read_vault_key_file(path))
+
+
+def _vault_ciphers():
+    ciphers = []
+    for path in _gateway_vault_paths():
+        try:
+            raw = _read_vault_key_file(path)
+        except OSError:
+            continue
+        try:
+            ciphers.append(Fernet(raw))
+        except (ValueError, TypeError):
+            continue
+    if not ciphers:
+        _read_vault_key_file(_gateway_vault_paths()[0])
+    return ciphers
+
+
+def _vault_decrypt(token):
+    last_error = None
+    for cipher in _vault_ciphers():
+        try:
+            return cipher.decrypt(token)
+        except InvalidToken as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise InvalidToken()
 
 
 def owner_key_copy(key_id: int, user_id: int) -> str | None:
@@ -510,7 +576,7 @@ def owner_key_copy(key_id: int, user_id: int) -> str | None:
     if not row or not row["sealed_key"]:
         return None
     try:
-        raw = _vault().decrypt(row["sealed_key"]).decode()
+        raw = _vault_decrypt(row["sealed_key"]).decode()
     except (InvalidToken, OSError, ValueError):
         return None
     return raw if secrets.compare_digest(hash_api_key(raw), row["key_hash"]) else None
