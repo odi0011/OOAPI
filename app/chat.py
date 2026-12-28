@@ -2290,7 +2290,11 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
         profile = {**(secret.get("profile") or {}), "_account_id": account_id}
         settings = db.load_settings()
         if app in ("workbuddy", "workbuddy_ai", "codebuddy_ai"):
-            models = _wb_models(app, credential, profile, settings)
+            try:
+                models = _wb_models(app, credential, profile, settings)
+            except ChatError as exc:
+                db.note_chat_auth_error(account_id, exc)
+                raise
         elif app in ("qoder", "qoder_global"):
             models = _qoder_models(app, credential, profile, settings)
         elif app in ("trae", "trae_global"):

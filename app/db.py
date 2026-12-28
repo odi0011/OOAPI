@@ -788,7 +788,50 @@ def normalize_rule(kind: str, raw: dict[str, Any], *, account: bool = False) -> 
     return result
 
 
+def auth_failure(result="", message="", details=None):
+    details = details if isinstance(details, dict) else {}
+    return (result in ("AUTH_EXPIRED", "REAUTH_REQUIRED")
+            or details.get("status_code") == 401 or details.get("http") == 401
+            or details.get("code") in ("subscription_reauth_required", "invalid_upstream_credential", "token_revoked")
+            or bool(re.search(r"\bHTTP\s+401\b", str(message), re.I)))
+
+
+def _init_auth_holds(conn):
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_auth_holds'").fetchone():
+        return
+    conn.execute("""CREATE TABLE IF NOT EXISTS chat_auth_holds(
+        account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        since REAL NOT NULL)""")
+    # Adopt recent unrecovered failures when upgrading an existing installation.
+    for aid, in conn.execute("SELECT id FROM accounts"):
+        for status, result, message in conn.execute(
+            "SELECT status,result,message FROM runs WHERE account_id=? AND kind='chat' "
+            "AND status IN ('failed','success','already') ORDER BY id DESC LIMIT 4", (aid,)):
+            if status != "failed":
+                break
+            if auth_failure(result,message):
+                _hold_auth(conn, aid)
+                break
+
+
+def _hold_auth(conn, aid):
+    conn.execute("INSERT OR REPLACE INTO chat_auth_holds(account_id,since) "
+                 "SELECT id,? FROM accounts WHERE id=?", (time.time(),aid))
+
+
+def auth_holds(conn):
+    # Some offline reports read databases created before this migration.
+    try:
+        return {r[0] for r in conn.execute("SELECT account_id FROM chat_auth_holds")}
+    except sqlite3.OperationalError as exc:
+        if 'no such table' not in str(exc):
+            raise
+        return set()
+
+
 def dispatch_paused(conn, aid):
+    if aid in auth_holds(conn):
+        return True
     # A non-diagnostic run must never clear or cause a chat suspension.
     rows = conn.execute("SELECT status FROM runs WHERE account_id=? AND kind='chat' "
                         "AND status IN ('success','already','failed') ORDER BY id DESC LIMIT 4", (aid,))
@@ -829,8 +872,9 @@ def dispatch_paused_many(conn, aids):
                     bucket.append(status)
     except sqlite3.Error:
         return {aid: False for aid in aid_list}
+    held = auth_holds(conn)
     return {
-        aid: states == ["failed"] * 4
+        aid: aid in held or states == ["failed"] * 4
         for aid, states in statuses.items()
     }
 
@@ -2111,6 +2155,7 @@ def init_db() -> None:
                          AND json_extract(details,'$.metrics.requests')=0 ELSE 0 END''')
         from . import dot_bridge
         dot_bridge.ensure_schema(conn)
+        _init_auth_holds(conn)
         history.migrate(conn)
         migrate_encrypt_secrets(conn)
         current_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -2699,6 +2744,15 @@ def insert_run(
         )
         row = conn.execute("SELECT * FROM runs WHERE id = ?", (cur.lastrowid,)).fetchone()
         result_row = row_to_run(row)
+        if kind == "chat":
+            if status == "failed" and auth_failure(result, message, details):
+                _hold_auth(conn, account_id)
+            elif status == "success":
+                # An older in-flight test cannot clear a newer authentication failure.
+                started = time.time() - max(0, int(duration_ms))/1000
+                conn.execute("DELETE FROM chat_auth_holds WHERE account_id=? AND since <= ?", (account_id, started))
+            result_row["auth_paused"] = account_id in auth_holds(conn)
+            result_row["dispatch_paused"] = dispatch_paused(conn, account_id)
     if kind in ("chat", "image"):
         try:
             if image_png and kind == "image" and status == "success":
@@ -2880,6 +2934,15 @@ def _cooldown_retry_after(exc) -> int:
     except (TypeError, ValueError, OverflowError):
         return 0
     return max(1, min(seconds, 86400)) if seconds > 0 else 0
+
+
+def note_chat_auth_error(aid, exc):
+    details = getattr(exc, "details", None)
+    if getattr(exc, "status_code", None) == 401 or auth_failure(getattr(exc,"result",""), str(exc), details):
+        with db() as conn:
+            _hold_auth(conn, aid)
+        return True
+    return False
 
 
 def cool_on_error(aid, model, exc):

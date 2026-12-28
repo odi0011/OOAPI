@@ -13,10 +13,16 @@ def bind(loop):
     _loop = loop
 
 
-def publish(aid, text, done=False, run_id=None, model=None):
+def publish(aid, text, done=False, run_id=None, model=None, *, run=None):
     loop = _loop
     if loop and not loop.is_closed():
-        loop.call_soon_threadsafe(_deliver, aid, dict(model=model, text=text[:400], done=done, runId=run_id))
+        item = dict(model=model, text=text[:400], done=done, runId=run_id)
+        if done and run_id and run and run.get("kind") == "chat":
+            item["run"] = {k:run.get(k) for k in ("id","kind","trigger","status","duration_ms")}
+            item["run"].update(time=run.get("created_at"), model=model, message=text[:300])
+            item["auth_paused"] = bool(run.get("auth_paused"))
+            item["dispatch_paused"] = bool(run.get("dispatch_paused"))
+        loop.call_soon_threadsafe(_deliver, aid, item)
 
 
 def _deliver(aid, item):

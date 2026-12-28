@@ -246,6 +246,8 @@ def _model_test(secret: dict[str, Any], settings: dict[str, Any], rule: dict[str
         details["response"] = response
         return {"status": "success", "result": "OK", "message": response, "details": details}
     except chat.ChatError as exc:
+        if db.auth_failure(exc.result, exc.message, exc.details):
+            exc.details.update(terminal=True)
         until = db.cool_on_error(account_id, model, exc)
         if until:
             exc.details.update(terminal=True, cooldown_until=until)
@@ -480,7 +482,8 @@ def run_account_job(
 
         outcome, attempts, risk_events = _run_with_risk(secret, kind, settings, progress)
         details = outcome["details"]
-        if run_kind == "chat" and not details.get("metrics", {}).get("requests"):
+        if (run_kind == "chat" and not details.get("metrics", {}).get("requests")
+                and not db.auth_failure(outcome.get("result"), outcome.get("message"), details)):
             run_kind = "test"
         raw_message = str(outcome.get("message") or "")
 
@@ -583,7 +586,8 @@ def _broadcast_test(aid, trigger):
     finally:
         run = run or {}
         response = (run.get("details") or {}).get("response") if run.get("status") != "failed" else None
-        test_feed.publish(aid, str(response or run.get("message") or "测试未完成"), True, run.get("id"), model or (run.get("details") or {}).get("model"))
+        test_feed.publish(aid, str(response or run.get("message") or "测试未完成"), True, run.get("id"),
+                          model or (run.get("details") or {}).get("model"), run=run)
 
 
 def run_accounts_async(

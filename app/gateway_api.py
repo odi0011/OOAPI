@@ -1321,6 +1321,8 @@ async def _execute_nonstream(
             last_err = exc
             last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
             _note_rejection(aid, req, exc)
+            if await asyncio.to_thread(db.note_chat_auth_error, aid, exc):
+                blocked_accounts.add(aid)
             held = await asyncio.to_thread(db.cool_on_error, aid, native.model, exc)
             last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
             if official and pending:
@@ -1844,6 +1846,8 @@ async def _execute_stream(
                 last_err = exc
                 last_route["latency_ms"]=int((time.monotonic()-t0)*1000)
                 _note_rejection(aid, req, exc)
+                if await asyncio.to_thread(db.note_chat_auth_error, aid, exc):
+                    blocked_accounts.add(aid)
                 held = await asyncio.to_thread(db.cool_on_error, aid, native.model, exc)
                 last_route.update(_failed_usage(req,key_info,aid,native,usage,credits))
                 if official and pending:

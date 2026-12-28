@@ -1910,7 +1910,7 @@ def _chat_sse(account_id: int, body: ChatBody):
             metrics["credits"] = credits
         details = {**error_details, "model": model, "mode": body.mode, "endpoint": endpoint, "prompt": prompt,
                    "response": response_text, "description": prompt[:200], "error": error, "metrics": metrics}
-        kind = "compact" if compact else "chat" if requests else "test"
+        kind = "compact" if compact else "chat" if requests or db.auth_failure(failure, error, error_details) else "test"
         if kind == "chat":
             result = db.insert_chat(account_id, model, prompt, response_text, status, error, duration_ms, tokens, credits)
             details["chat_id"] = result["id"]
@@ -2952,9 +2952,10 @@ def api_status(
         account_ids = [aid for aid in account_ids if aid in visible]
     recent = db.recent_runs(account_ids)
     with db.db() as conn:
-        paused = {aid: db.dispatch_paused(conn, aid) for aid in recent}
+        paused = db.dispatch_paused_many(conn, recent)
+        held = db.auth_holds(conn)
     data = {"scope": "chat", "limit": 60, "accounts": [
-        {"id": aid, "dispatch_paused": paused[aid], "runs": [_status_entry(run) for run in runs]} for aid, runs in recent.items()
+        {"id": aid, "dispatch_paused": paused[aid], "auth_paused": aid in held, "runs": [_status_entry(run) for run in runs]} for aid, runs in recent.items()
     ]}
     if _user["role"] != "superadmin":
         _redact_chat_content(data)
