@@ -17,6 +17,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
+from . import relay_http
+
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize"
 TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -210,6 +212,8 @@ def _token_request(form: dict[str, str], proxy: str | None, timeout: float = 20.
         "follow_redirects": False,
         "verify": True,
         "headers": headers,
+        "event_hooks": relay_http.request_hooks(
+            proxy, allowed_hosts={"auth.openai.com"}, validate_proxy_dns=False),
     }
     if proxy:
         kwargs["proxy"] = proxy
