@@ -187,6 +187,9 @@ def _store_cache(result: dict[str, Any], path: Any = None) -> None:
         _last_result = dict(result)
         _last_result_path = key
     try:
+        # db.db() always writes the primary; alternate checks are in-memory only.
+        if key != _cache_path_key():
+            return
         payload = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         with db.db() as conn:
             conn.execute(
