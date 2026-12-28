@@ -2079,7 +2079,7 @@ def today_usage_summary(uid: int | None) -> dict[str, Any]:
         if uid is not None:
             clauses.append("user_id = ?")
             params.append(uid)
-        rows = conn.execute(
+        cursor = conn.execute(
             f"""
             SELECT created_at, cost_od, prompt_tokens, completion_tokens,
                    cache_read_tokens, cache_write_tokens, latency_ms, status_code
@@ -2088,7 +2088,10 @@ def today_usage_summary(uid: int | None) -> dict[str, Any]:
             ORDER BY created_at ASC, id ASC
             """,
             params,
-        ).fetchall()
+        )
+        # Fixed-order columns below do not need a sqlite3.Row wrapper per row.
+        cursor.row_factory = None
+        rows = cursor.fetchall()
 
     cost = 0.0
     tokens = 0
@@ -2104,16 +2107,17 @@ def today_usage_summary(uid: int | None) -> dict[str, Any]:
     minute_buckets: dict[str, dict[str, Any]] = {}
     points: list[dict[str, Any]] = []
 
-    for r in rows:
-        created_at = str(r["created_at"] or "")
-        cost += float(r["cost_od"] or 0.0)
-        prompt = max(0, int(r["prompt_tokens"] or 0))
-        completion = max(0, int(r["completion_tokens"] or 0))
-        read = max(0, int(r["cache_read_tokens"] or 0))
-        write = max(0, int(r["cache_write_tokens"] or 0))
+    for (raw_created_at, raw_cost, raw_prompt, raw_completion,
+         raw_read, raw_write, raw_latency, raw_status) in rows:
+        created_at = str(raw_created_at or "")
+        cost += float(raw_cost or 0.0)
+        prompt = max(0, int(raw_prompt or 0))
+        completion = max(0, int(raw_completion or 0))
+        read = max(0, int(raw_read or 0))
+        write = max(0, int(raw_write or 0))
         uncached = max(0, prompt - read - write)
-        latency = float(r["latency_ms"] or 0.0)
-        status = int(r["status_code"] or 0)
+        latency = float(raw_latency or 0.0)
+        status = int(raw_status or 0)
 
         tokens += prompt + completion
         requests += 1
