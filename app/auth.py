@@ -725,6 +725,13 @@ def revoke_other_sessions(user_id: int, current_token: str | None) -> int:
         return int(deleted.rowcount or 0)
 
 
+def revoke_all_sessions() -> int:
+    """Revoke every active session (global logout / rotation drill)."""
+    with db.db() as conn:
+        deleted = conn.execute("DELETE FROM sessions")
+        return int(deleted.rowcount or 0)
+
+
 def _touch_session_last_seen(token_hash: str, previous: Any, now_ts: int) -> None:
     try:
         last = int(previous) if previous not in (None, "") else None

@@ -231,8 +231,16 @@ def _encrypt_text(text: str) -> str:
 
 
 def _decrypt_text(token: str) -> str:
+    vault = _vault()  # keeps the feature gate and primary-key availability check
+    del vault
     try:
-        return _vault().decrypt(str(token).encode("ascii")).decode("utf-8")
+        raw = str(token).encode("ascii")
+        for candidate in db._official_vaults():
+            try:
+                return candidate.decrypt(raw).decode("utf-8")
+            except Exception:
+                continue
+        raise ValueError("invalid ciphertext")
     except DotError:
         raise
     except Exception:
@@ -1303,13 +1311,18 @@ def _webhook_post(url: str, body: bytes, headers: dict[str, str]) -> tuple[int, 
         raise _CallbackError("dns_failed") from None
     if not addresses:
         raise _CallbackError("dns_failed")
+    normalized = []
     for address in addresses:
         try:
-            if not ipaddress.ip_address(address[4][0]).is_global:
-                raise _CallbackError("non_public_address")
+            ip = ipaddress.ip_address(address[4][0])
         except ValueError:
             raise _CallbackError("dns_failed") from None
-    address = addresses[0]
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast or ip.is_reserved:
+            raise _CallbackError("non_public_address")
+        normalized.append((address, ip))
+    address, _ip = normalized[0]
     timeout = WEBHOOK_TIMEOUT
 
     class _PinnedConnection(http.client.HTTPSConnection):

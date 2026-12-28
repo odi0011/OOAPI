@@ -127,13 +127,17 @@ def _prepare_work_dir(work_dir, backup_dir, data_dir, explicit):
     work_real = _resolve_path(work_dir)
     backup_real = _resolve_path(backup_dir)
     data_real = _resolve_path(data_dir)
-    if _is_within(work_real, data_real):
+    if _is_within(work_real, data_real) or _is_within(data_real, work_real):
         raise DrillError(
-            "refusing work directory inside data directory: %s" % work_dir
+            "refusing work directory overlapping data directory: %s" % work_dir
         )
-    if work_real == backup_real or _is_within(work_real, backup_real):
+    if (
+        work_real == backup_real
+        or _is_within(work_real, backup_real)
+        or _is_within(backup_real, work_real)
+    ):
         raise DrillError(
-            "refusing work directory equal to or inside backup directory: %s"
+            "refusing work directory overlapping backup directory: %s"
             % work_dir
         )
     if explicit:
