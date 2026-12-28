@@ -135,6 +135,8 @@ async def run(aid, app, native, model, name):
         await asyncio.to_thread(router.health_tracker.refresh)
     if router.health_tracker.route(aid,scope).denied_until > time.monotonic():
         raise ValueError('该请求类型处于授权拒绝暂停期')
+    if aid in _busy:
+        raise ValueError('该账户正在测试')
     _busy.add(aid)
     start = time.monotonic()
     try:
