@@ -1098,6 +1098,84 @@ def earnings_admin(user=Depends(read)):
         return hosting_ledger.admin_earnings(c)
 
 
+@router.get("/earnings/forecast")
+def earnings_forecast(user=Depends(read)):
+    from .hosting import forecast as hosting_forecast
+    with db.db() as c:
+        payload = hosting_forecast.owner_forecast(c, user["id"])
+    return {**payload, "forecast": payload}
+
+
+@router.get("/earnings/advice")
+@router.get("/earnings/budget-advice")
+def earnings_advice(user=Depends(read)):
+    from .hosting import forecast as hosting_forecast
+    with db.db() as c:
+        payload = hosting_forecast.budget_advice(c, user["id"])
+    return {
+        **payload,
+        "budget_advice": payload,
+        "budget_suggestion": payload,
+    }
+
+
+@router.get("/earnings/insights")
+def earnings_insights(user=Depends(read)):
+    from .hosting import forecast as hosting_forecast
+    with db.db() as c:
+        return hosting_forecast.owner_insights(c, user["id"])
+
+
+@router.get("/review-sla")
+@router.get("/queue-sla")
+@router.get("/sla")
+def review_sla(user=Depends(read)):
+    admin(user)
+    from .hosting import sla as hosting_sla
+    with db.db() as c:
+        return hosting_sla.review_sla(c)
+
+
+def _hosting_account_readable(c, aid, user):
+    if user["role"] == "superadmin":
+        row = c.execute("SELECT 1 FROM accounts WHERE id=?", (aid,)).fetchone()
+        if not row:
+            row = c.execute("SELECT 1 FROM hosting WHERE aid=?", (aid,)).fetchone()
+        if not row:
+            raise HTTPException(404, "账户不存在")
+        return
+    row = c.execute(
+        "SELECT 1 FROM hosting WHERE aid=? AND owner=? AND shared=1",
+        (aid, user["id"]),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "账户不存在")
+
+
+@router.get("/{aid}/quality")
+def account_quality(aid: int, user=Depends(read)):
+    from .hosting import quality as hosting_quality
+    with db.db() as c:
+        _hosting_account_readable(c, aid, user)
+        payload = hosting_quality.quality_explanation(c, aid, now=db.now_cn())
+    return {**payload, "quality": payload, "explanation": payload.get("explanation")}
+
+
+@router.get("/{aid}/guidance")
+@router.get("/{aid}/recovery")
+def account_guidance(aid: int, user=Depends(read)):
+    from .hosting import degraded as hosting_degraded
+    with db.db() as c:
+        _hosting_account_readable(c, aid, user)
+        payload = hosting_degraded.recovery_guidance(c, aid)
+    return {
+        **payload,
+        "guidance": payload,
+        "recovery_guidance": payload,
+        "degraded_guidance": payload,
+    }
+
+
 @router.get("/policy")
 def config(user=Depends(read)):
     from . import providers
@@ -1268,6 +1346,8 @@ def _attach_review_flags(c, accounts, *, quality_map=None):
         a["review_flag"] = False
         a["review_reasons"] = []
         a["degraded_reason"] = None
+        a["recovery_guidance"] = None
+        a["degraded_guidance"] = None
 
     try:
         if _has_hosting_accounts(c):
@@ -1324,6 +1404,37 @@ def _attach_review_flags(c, accounts, *, quality_map=None):
         a["review_flag"] = True
         a["review_reasons"] = list(info.get("reasons") or [])
         a["review_detail"] = info
+
+    try:
+        from .hosting import degraded as hosting_degraded
+        from .hosting import quality as hosting_quality
+
+        for a in accounts:
+            reason = a.get("degraded_reason")
+            if a.get("state") == "degraded":
+                guidance = hosting_degraded.recovery_guidance(
+                    c,
+                    a.get("aid"),
+                    reason="" if reason is None else reason,
+                    state="degraded",
+                )
+                a["recovery_guidance"] = guidance
+                a["degraded_guidance"] = guidance
+            quality_payload = a.get("quality")
+            if isinstance(quality_payload, dict):
+                try:
+                    quality_payload["explanation"] = (
+                        hosting_quality.explain_quality_payload(
+                            quality_payload,
+                            degraded_reason=reason,
+                        )
+                    )
+                except Exception:
+                    pass
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "hosting overview degraded guidance skipped: %s", exc
+        )
 
 
 def _attach_prechecks(c, accounts):
@@ -1461,11 +1572,20 @@ def _queue_item(row):
         "stopped": bool(row.get("stopped")),
         "review_flag": bool(row.get("review_flag")),
         "review_reasons": list(row.get("review_reasons") or []),
+        "review_detail": row.get("review_detail"),
         "degraded_reason": row.get("degraded_reason"),
+        "recovery_guidance": row.get("recovery_guidance"),
+        "degraded_guidance": row.get("degraded_guidance"),
+        "submitted_at": row.get("submitted_at"),
+        "wait_seconds": row.get("wait_seconds"),
+        "waiting_hours": row.get("wait_hours"),
+        "overdue": bool(row.get("overdue")),
     }
 
 
-def _overview_summary(c, conditions, args, use_new_state, *, cache=None):
+def _overview_summary(
+    c, conditions, args, use_new_state, *, cache=None, include_sla=False
+):
     """Aggregate the full account-pool summary and action queues.
 
     Summary counts/percent budgets/quality distribution ignore pagination and
@@ -1497,12 +1617,39 @@ def _overview_summary(c, conditions, args, use_new_state, *, cache=None):
                 "review_reasons": list(row.get("review_reasons") or []),
                 "degraded_reason": row.get("degraded_reason"),
                 "review_detail": row.get("review_detail"),
+                "recovery_guidance": row.get("recovery_guidance"),
             }
             for row in rows
         }
     review_rows = [row for row in rows if row.get("review_flag")]
     degraded_rows = [row for row in rows if row.get("state") == "degraded"]
     pending_rows = [row for row in rows if row.get("state") == "pending"]
+
+    sla_summary = None
+    if include_sla:
+        try:
+            from .hosting import sla as hosting_sla
+
+            now_dt = db.now_cn()
+            wait_details = hosting_sla.pending_wait_details(
+                c, [row["aid"] for row in pending_rows], now=now_dt
+            )
+            for row in pending_rows:
+                info = wait_details.get(row.get("aid"))
+                if not info:
+                    continue
+                row["submitted_at"] = info.get("submitted_at")
+                row["wait_seconds"] = info.get("wait_seconds")
+                row["wait_hours"] = info.get("wait_hours")
+                row["overdue"] = info.get("overdue")
+            sla_summary = hosting_sla.summarize_review_sla(
+                wait_details, now=now_dt
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "hosting review SLA aggregation skipped: %s", exc
+            )
+            sla_summary = None
 
     budget_summary = hosting_budget.budget_summary(c, aids)
     summary = {
@@ -1514,6 +1661,9 @@ def _overview_summary(c, conditions, args, use_new_state, *, cache=None):
         "budget": budget_summary,
         "quality": quality_summary,
     }
+    if sla_summary is not None:
+        summary["review_sla"] = sla_summary
+        summary["sla"] = sla_summary
     queues = {
         "degraded": [_queue_item(row) for row in degraded_rows[:_OVERVIEW_QUEUE_LIMIT]],
         "pending": [_queue_item(row) for row in pending_rows[:_OVERVIEW_QUEUE_LIMIT]],
@@ -1663,7 +1813,8 @@ def overview(
             summary_conditions = ["d.aid IS NULL"] if manage else ["h.owner=? AND (h.shared=1 OR ?)"]
             summary_args = [] if manage else [uid, user["role"] == "superadmin"]
             summary, queues = _overview_summary(
-                c, summary_conditions, summary_args, use_new_state, cache=summary_cache
+                c, summary_conditions, summary_args, use_new_state,
+                cache=summary_cache, include_sla=bool(manage)
             )
         except Exception as exc:
             logging.getLogger(__name__).warning("hosting overview summary skipped: %s", exc)
@@ -1679,12 +1830,31 @@ def overview(
             for a in accounts:
                 info = cached_review.get(a["aid"])
                 if info is None:
+                    a.setdefault("review_flag", False)
+                    a.setdefault("review_reasons", [])
+                    a.setdefault("degraded_reason", None)
+                    a.setdefault("recovery_guidance", None)
+                    a.setdefault("degraded_guidance", None)
                     continue
                 a["review_flag"] = bool(info.get("review_flag"))
                 a["review_reasons"] = list(info.get("review_reasons") or [])
                 a["degraded_reason"] = info.get("degraded_reason")
+                a["recovery_guidance"] = info.get("recovery_guidance")
+                a["degraded_guidance"] = info.get("recovery_guidance")
                 if info.get("review_detail") is not None:
                     a["review_detail"] = info["review_detail"]
+                quality_payload = a.get("quality")
+                if isinstance(quality_payload, dict):
+                    try:
+                        from .hosting import quality as hosting_quality
+                        quality_payload["explanation"] = (
+                            hosting_quality.explain_quality_payload(
+                                quality_payload,
+                                degraded_reason=a.get("degraded_reason"),
+                            )
+                        )
+                    except Exception:
+                        pass
         else:
             page_quality = _attach_quality(c, accounts)
             _attach_review_flags(c, accounts, quality_map=page_quality)

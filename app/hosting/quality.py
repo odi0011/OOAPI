@@ -56,6 +56,7 @@ from __future__ import annotations
 import math
 import sqlite3
 import statistics
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Final
@@ -376,9 +377,367 @@ def _neutral_components() -> dict:
     }
 
 
+_COMPONENT_LABELS: Final = {
+    "success_rate": "成功率",
+    "ttft": "TTFT 延迟",
+    "budget": "预算余量",
+    "concurrency": "并发占用",
+}
+_COMPONENT_DEFAULTS: Final = {
+    "success_rate": WEIGHT_SUCCESS,
+    "ttft": WEIGHT_TTFT,
+    "budget": WEIGHT_BUDGET,
+    "concurrency": WEIGHT_CONCURRENCY,
+}
+
+
+def _recovery_condition(thresholds=None) -> dict:
+    try:
+        from .degraded import normalize_thresholds
+
+        limits = normalize_thresholds(thresholds)
+    except Exception:
+        limits = {
+            "recover_success_rate": 0.8,
+            "recover_min_samples": 10,
+            "ttft_median_ms": 15000,
+            "probe_success_streak": 3,
+        }
+    success_pct = round(float(limits["recover_success_rate"]) * 100, 2)
+    success_text = f"{success_pct:g}%"
+    text = (
+        f"近24h有效样本数达到 {limits['recover_min_samples']} 且成功率不低于 "
+        f"{success_text}（同时 TTFT 中位数低于 {limits['ttft_median_ms']:g}ms），"
+        f"或最近连续探测成功达到 {limits['probe_success_streak']} 次后自动恢复。"
+    )
+    return {
+        "success_rate_min": float(limits["recover_success_rate"]),
+        "success_rate_min_percent": success_pct,
+        "min_samples": int(limits["recover_min_samples"]),
+        "ttft_median_ms_max": float(limits["ttft_median_ms"]),
+        "probe_success_streak": int(limits["probe_success_streak"]),
+        "text": text,
+    }
+
+
+def _format_pct(value: object, digits: int = 1) -> str:
+    try:
+        number = float(value) * 100.0
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(number):
+        return "—"
+    return f"{number:.{digits}f}%"
+
+
+def explain_quality_payload(
+    payload: Mapping | None,
+    *,
+    degraded_reason: str | None = None,
+    thresholds=None,
+) -> dict:
+    """Explain a quality payload using the existing attribution caliber.
+
+    This is a read-only projection: it never re-computes or changes the score
+    and never exposes raw upstream error text.  Every count/rate comes from
+    the same attributed fields returned by ``quality_score`` / ``quality_scores``.
+    """
+    data = payload if isinstance(payload, Mapping) else {}
+    try:
+        score = float(data.get("score", NEUTRAL_SCORE))
+    except (TypeError, ValueError):
+        score = NEUTRAL_SCORE
+    if not math.isfinite(score):
+        score = NEUTRAL_SCORE
+
+    def count(key: str) -> int:
+        try:
+            return max(0, int(data.get(key, 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    samples = count("samples")
+    selected = count("selected_24h")
+    successes = min(samples, count("successes_24h"))
+    owner_faults = count("owner_faults_24h")
+    upstream_faults = count("upstream_faults_24h")
+    unknown_faults = count("unknown_faults_24h")
+    try:
+        attributed = float(data.get("attributed_samples", 0) or 0)
+    except (TypeError, ValueError):
+        attributed = 0.0
+    if not math.isfinite(attributed):
+        attributed = 0.0
+    attributed = max(0.0, attributed)
+    success_rate = data.get("success_rate")
+    if success_rate is not None:
+        try:
+            success_rate = float(success_rate)
+        except (TypeError, ValueError):
+            success_rate = None
+        if success_rate is not None and not math.isfinite(success_rate):
+            success_rate = None
+
+    raw_components = data.get("components")
+    if not isinstance(raw_components, Mapping):
+        raw_components = {}
+    component_details: dict[str, dict] = {}
+    breakdown: list[dict] = []
+    for key in ("success_rate", "ttft", "budget", "concurrency"):
+        item = raw_components.get(key)
+        source = item if isinstance(item, Mapping) else {}
+        weight_raw = source.get("weight", _COMPONENT_DEFAULTS[key])
+        try:
+            weight = float(weight_raw)
+        except (TypeError, ValueError):
+            weight = float(_COMPONENT_DEFAULTS[key])
+        if not math.isfinite(weight) or weight < 0:
+            weight = float(_COMPONENT_DEFAULTS[key])
+        component_raw = source.get("component", NEUTRAL_COMPONENT)
+        try:
+            component_value = float(component_raw)
+        except (TypeError, ValueError):
+            component_value = NEUTRAL_COMPONENT
+        if not math.isfinite(component_value):
+            component_value = NEUTRAL_COMPONENT
+        component_value = max(0.0, min(1.0, component_value))
+        value_raw = source.get("value")
+        try:
+            value = None if value_raw is None else float(value_raw)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and not math.isfinite(value):
+            value = None
+        neutral = bool(source.get("neutral", value is None))
+
+        if key == "success_rate":
+            if success_rate is None:
+                detail = (
+                    f"近24h 暂无有效归因样本，按中性值 {NEUTRAL_COMPONENT:.2f} 计"
+                    f"（权重 {weight:g}）"
+                )
+            else:
+                detail = (
+                    f"归因后有效成功率 {_format_pct(success_rate, 2)}，"
+                    f"按权重 {weight:g} 计"
+                )
+        elif key == "ttft":
+            if value is None:
+                detail = (
+                    f"近24h 暂无成功请求 TTFT 样本，按中性值 "
+                    f"{NEUTRAL_COMPONENT:.2f} 计（权重 {weight:g}）"
+                )
+            else:
+                detail = (
+                    f"成功请求 TTFT 中位数 {value:.2f}ms"
+                    f"（≤{TTFT_GOOD_MS:g}ms 满分，≥{TTFT_BAD_MS:g}ms 为 0），"
+                    f"按权重 {weight:g} 计"
+                )
+        elif key == "budget":
+            if value is None:
+                detail = (
+                    f"暂无可用 OD 日预算口径，按中性值 {NEUTRAL_COMPONENT:.2f} 计"
+                    f"（权重 {weight:g}）"
+                )
+            else:
+                detail = (
+                    f"今日日预算剩余比例 {_format_pct(value, 2)}，"
+                    f"按权重 {weight:g} 计"
+                )
+        else:
+            if value is None:
+                detail = (
+                    f"暂无并发占用信息，按中性值 {NEUTRAL_COMPONENT:.2f} 计"
+                    f"（权重 {weight:g}）"
+                )
+            else:
+                detail = (
+                    f"在途并发占用 {_format_pct(value, 2)}（越接近 0% 越好），"
+                    f"按权重 {weight:g} 计"
+                )
+
+        contribution = round(component_value * weight * 100.0, 2)
+        entry = {
+            "key": key,
+            "label": _COMPONENT_LABELS[key],
+            "weight": weight,
+            "value": value,
+            "component": round(component_value, 6),
+            "contribution": contribution,
+            "neutral": neutral,
+            "explanation": detail,
+        }
+        component_details[key] = entry
+        breakdown.append(entry)
+
+    has_effective_samples = attributed > 0
+    recovery = _recovery_condition(thresholds)
+    reason_text = str(degraded_reason).strip() if degraded_reason is not None else ""
+    reason_value = reason_text or None
+    state = data.get("state")
+    degraded = state == "degraded" or bool(reason_value)
+
+    if not has_effective_samples:
+        if samples > 0 and upstream_faults > 0:
+            summary = (
+                f"近24h 仅检测到 {upstream_faults} 次上游异常（已排除出归因分母），"
+                f"暂无有效样本，质量分按中性值 {NEUTRAL_SCORE:g} 计。"
+            )
+        else:
+            summary = (
+                f"近24h 暂无有效样本，质量分按中性值 {NEUTRAL_SCORE:g} 计。"
+            )
+    else:
+        rate_text = (
+            _format_pct(success_rate, 1)
+            if success_rate is not None
+            else _format_pct(
+                successes / attributed if attributed else 0, 1
+            )
+        )
+        summary = (
+            f"质量分 {score:g}：近24h 有效样本 {attributed:g}（原始 {samples} 条），"
+            f"成功 {successes}，号主侧异常 {owner_faults}，未知失败 {unknown_faults}（半权），"
+            f"上游异常 {upstream_faults} 不计入分母，有效成功率 {rate_text}。"
+        )
+
+    attribution = {
+        "owner_faults_24h": owner_faults,
+        "upstream_faults_24h": upstream_faults,
+        "unknown_faults_24h": unknown_faults,
+        "successes_24h": successes,
+        "attributed_samples": round(attributed, 6),
+        "raw_samples": samples,
+        "selected_24h": selected,
+        "owner": owner_faults,
+        "upstream": upstream_faults,
+        "unknown": unknown_faults,
+        "successes": successes,
+        "attributed": round(attributed, 6),
+        "raw": samples,
+    }
+    demotion = {
+        "degraded": degraded,
+        "state": state,
+        "reason": reason_value,
+        "recovery_condition": recovery["text"],
+        "recovery_thresholds": recovery,
+    }
+    return {
+        "score": score,
+        "level": (
+            "low" if score < 60 else "fair" if score < 80 else "good"
+        ),
+        "summary": summary,
+        "has_samples": samples > 0,
+        "has_effective_samples": has_effective_samples,
+        "neutral": not has_effective_samples,
+        "samples": samples,
+        "selected_24h": selected,
+        "sample_size": {
+            "raw_24h": samples,
+            "selected_24h": selected,
+            "effective": round(attributed, 6),
+            "successes": successes,
+            "owner_faults": owner_faults,
+            "upstream_faults_excluded": upstream_faults,
+            "unknown_faults_half_weight": unknown_faults,
+        },
+        "success_rate": success_rate,
+        "success_rate_formula": (
+            "successes / (successes + owner_faults + 0.5 * unknown_faults)；"
+            "upstream_faults 不计入分子与分母"
+        ),
+        "faults": attribution,
+        "attribution": attribution,
+        "components": component_details,
+        "breakdown": breakdown,
+        "demotion": demotion,
+        "recovery_condition": recovery["text"],
+        "recovery_thresholds": recovery,
+    }
+
+
+def _latest_degraded_reason(conn: sqlite3.Connection, aid: int) -> str | None:
+    if not _table_exists(conn, "hosting_transitions"):
+        return None
+    try:
+        row = conn.execute(
+            """SELECT reason FROM hosting_transitions
+                WHERE aid = ? AND to_state = 'degraded'
+                  AND reason IS NOT NULL AND reason <> ''
+                ORDER BY id DESC LIMIT 1""",
+            (aid,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return str(row[0]) if row and row[0] is not None else None
+
+
+def quality_explanation(
+    conn: sqlite3.Connection,
+    aid,
+    *,
+    now=None,
+    thresholds=None,
+    payload: Mapping | None = None,
+    degraded_reason: str | None = None,
+) -> dict:
+    """Return the explanation block for one account's quality score."""
+    data = payload if isinstance(payload, Mapping) else None
+    if data is None:
+        data = quality_score(conn, aid, now=now)
+    if degraded_reason is None:
+        try:
+            aid_int = int(aid)
+        except (TypeError, ValueError):
+            aid_int = None
+        degraded_reason = (
+            _latest_degraded_reason(conn, aid_int) if aid_int is not None else None
+        )
+    explanation = explain_quality_payload(
+        data, degraded_reason=degraded_reason, thresholds=thresholds
+    )
+    record = dict(data)
+    record["explanation"] = explanation
+    return record
+
+
+def explain_quality(
+    conn_or_payload,
+    aid=None,
+    *,
+    now=None,
+    thresholds=None,
+    payload: Mapping | None = None,
+    degraded_reason: str | None = None,
+) -> dict:
+    """Flexible explanation helper.
+
+    Pass a quality payload mapping to explain it directly, or pass a SQLite
+    connection plus an account id to load fresh quality data/explanation.
+    """
+    if isinstance(conn_or_payload, Mapping):
+        return explain_quality_payload(
+            conn_or_payload,
+            degraded_reason=degraded_reason,
+            thresholds=thresholds,
+        )
+    if aid is None:
+        raise TypeError("aid is required when explaining from a database connection")
+    return quality_explanation(
+        conn_or_payload,
+        aid,
+        now=now,
+        thresholds=thresholds,
+        payload=payload,
+        degraded_reason=degraded_reason,
+    )
+
+
 def neutral_quality(*, state: str | None = None) -> dict:
     """Return the neutral quality payload for new/legacy/missing data."""
-    return {
+    payload = {
         "score": NEUTRAL_SCORE,
         "success_rate": None,
         "samples": 0,
@@ -395,6 +754,8 @@ def neutral_quality(*, state: str | None = None) -> dict:
         "state": state,
         "components": _neutral_components(),
     }
+    payload["explanation"] = explain_quality_payload(payload)
+    return payload
 
 
 def _ttft_component(median_ms: float | None) -> float:
@@ -750,7 +1111,7 @@ def _build_quality(
             "neutral": attributed_samples <= 0,
         },
     }
-    return {
+    payload = {
         "score": score,
         "success_rate": success_rate,
         "samples": samples,
@@ -767,6 +1128,8 @@ def _build_quality(
         "state": state,
         "components": components,
     }
+    payload["explanation"] = explain_quality_payload(payload)
+    return payload
 
 
 def quality_scores(

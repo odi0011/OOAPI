@@ -847,12 +847,19 @@ def owner_earnings(
     now=None,
 ) -> dict:
     """Return the complete owner earnings payload for the panel/API."""
+    from .forecast import owner_insights
+
+    insights = owner_insights(conn, owner, now=now, days=days)
     if not _has_ledger_table(conn):
         return {
             "summary": _empty_summary(),
             "daily": [],
             "entries": [],
             "recent": [],
+            "forecast": insights["forecast"],
+            "budget_advice": insights["budget_advice"],
+            "budget_suggestion": insights["budget_advice"],
+            "insights": insights,
         }
     summary = owner_summary(conn, owner)
     daily = owner_daily(conn, owner, days=days, now=now)
@@ -862,6 +869,10 @@ def owner_earnings(
         "daily": daily,
         "entries": entries,
         "recent": entries,
+        "forecast": insights["forecast"],
+        "budget_advice": insights["budget_advice"],
+        "budget_suggestion": insights["budget_advice"],
+        "insights": insights,
     }
 
 

@@ -20,10 +20,20 @@ from .budget import (
 )
 from .degraded import (
     DEFAULT_THRESHOLDS,
+    degraded_guidance,
+    guidance_for_degraded,
     evaluate_account,
     evaluate_all,
     normalize_thresholds,
+    recovery_guidance,
     review_flags,
+)
+from .forecast import (
+    budget_advice,
+    owner_budget_advice,
+    owner_earnings_forecast,
+    owner_forecast,
+    owner_insights,
 )
 from .ledger import (
     HostingLedgerError,
@@ -51,8 +61,24 @@ from .policy import (
     validate_policy,
 )
 from .precheck import latest_precheck, latest_prechecks, run_precheck
-from .quality import neutral_quality, quality_distribution, quality_score, quality_scores
+from .quality import (
+    explain_quality,
+    explain_quality_payload,
+    neutral_quality,
+    quality_distribution,
+    quality_explanation,
+    quality_score,
+    quality_scores,
+)
 from .schema import ensure_schema
+from .sla import (
+    DEFAULT_OVERDUE_HOURS,
+    pending_wait_details,
+    queue_sla,
+    review_sla,
+    summarize_review_sla,
+    summarize_sla,
+)
 from .state import (
     LEGAL_TRANSITIONS,
     HostingStateError,
@@ -62,6 +88,7 @@ from .state import (
 
 __all__ = [
     "APP_POLICY_FIELDS",
+    "DEFAULT_OVERDUE_HOURS",
     "DEFAULT_POLICY",
     "DEFAULT_THRESHOLDS",
     "HOLD_TTL_SECONDS",
@@ -75,8 +102,24 @@ __all__ = [
     "SUBSCRIPTION_REFERENCE_DEFAULT_OD",
     "admin_earnings",
     "app_policy",
+    "budget_advice",
     "budget_summary",
+    "degraded_guidance",
+    "explain_quality",
+    "explain_quality_payload",
+    "guidance_for_degraded",
     "normalize_policy",
+    "owner_budget_advice",
+    "owner_earnings_forecast",
+    "owner_forecast",
+    "owner_insights",
+    "pending_wait_details",
+    "quality_explanation",
+    "queue_sla",
+    "recovery_guidance",
+    "review_sla",
+    "summarize_review_sla",
+    "summarize_sla",
     "validate_policy",
     "can_transition",
     "daily_usage",

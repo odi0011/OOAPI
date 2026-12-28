@@ -54,7 +54,10 @@ OpenAPI 暴露现状与向后兼容策略。实现与契约测试见：
 - `POST /api/hosting/action` 提交/审核/暂停/恢复/撤回/驳回/分组等
 - `POST /api/hosting/batch` 批量操作
 - `GET /api/hosting/{aid}/runs`、`POST /api/hosting/{aid}/quota`
-- `GET /api/hosting/earnings`、`GET /api/hosting/earnings/admin`
+- `GET /api/hosting/{aid}/quality` 质量分构成解释、`GET /api/hosting/{aid}/guidance` 降权恢复引导（仅本人或超管）
+- `GET /api/hosting/earnings`（附带收益预测与预算建议）、`GET /api/hosting/earnings/admin`
+- `GET /api/hosting/earnings/forecast`、`GET /api/hosting/earnings/advice`、`GET /api/hosting/earnings/insights`
+- `GET /api/hosting/review-sla`（超管待审核队列 SLA 聚合，另有 `/queue-sla`、`/sla` 别名）
 - `GET /api/hosting/policy`、`PUT /api/hosting/policy`
 - `POST /api/hosting/ledger/{ledger_id}/refund` 收益冲正
 

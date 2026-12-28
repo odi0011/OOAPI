@@ -715,6 +715,212 @@ def _evaluate_detail(
     return empty
 
 
+_CREDENTIAL_HINTS: Final = (
+    "凭据",
+    "凭证",
+    "认证",
+    "授权",
+    "登录",
+    "密钥",
+    "令牌",
+    "401",
+    "403",
+    "unauthorized",
+    "invalid api key",
+    "token expired",
+    "credential",
+    "账号被封",
+    "账户被封",
+    "account banned",
+    "account suspended",
+    "account disabled",
+)
+
+_BALANCE_HINTS: Final = (
+    "余额",
+    "零快照",
+    "zero_balance",
+    "zero balance",
+    "balance",
+)
+
+_WAIT_HINTS: Final = (
+    "失败率",
+    "成功率",
+    "failure_rate",
+    "success_rate",
+    "ttft",
+    "延迟",
+    "超时",
+    "timeout",
+    "探测",
+    "自动降权",
+    "probe",
+)
+
+_MANUAL_HINTS: Final = (
+    "管理",
+    "停用",
+    "复审",
+    "风控",
+    "封禁",
+    "人工",
+    "suspend",
+    "manual",
+    "review",
+)
+
+
+def _latest_degraded_reason(conn: sqlite3.Connection, aid: int) -> str | None:
+    if not _table_exists(conn, "hosting_transitions"):
+        return None
+    try:
+        row = conn.execute(
+            """SELECT reason FROM hosting_transitions
+                WHERE aid = ? AND to_state = 'degraded'
+                  AND reason IS NOT NULL AND reason <> ''
+                ORDER BY id DESC LIMIT 1""",
+            (aid,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return str(row[0]) if row and row[0] is not None else None
+
+
+def _guidance_reason_matches(text: str, hints: tuple[str, ...]) -> bool:
+    lowered = text.lower()
+    return any(hint.lower() in lowered for hint in hints)
+
+
+def recovery_guidance(
+    conn: sqlite3.Connection,
+    aid: int,
+    *,
+    reason: str | None = None,
+    state: str | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+    now: object = None,
+) -> dict[str, Any]:
+    """Return read-only next-step guidance for a degraded account.
+
+    Guidance only points to safe existing flows (observe / re-authorize the
+    stored credential / contact an administrator); it never performs a state
+    change and never invents new dangerous operations.
+    """
+    try:
+        aid_int = int(aid)
+    except (TypeError, ValueError):
+        aid_int = None
+    if state is None and aid_int is not None:
+        if _table_exists(conn, "hosting_accounts"):
+            try:
+                row = conn.execute(
+                    "SELECT state FROM hosting_accounts WHERE aid = ?", (aid_int,)
+                ).fetchone()
+                state = str(row[0]) if row and row[0] is not None else None
+            except sqlite3.Error:
+                state = None
+    reason_text = str(reason).strip() if reason is not None else ""
+    if reason is None and aid_int is not None:
+        reason_text = _latest_degraded_reason(conn, aid_int) or ""
+    recovery = _quality._recovery_condition(thresholds)
+    if state != "degraded":
+        return {
+            "needed": False,
+            "applicable": False,
+            "code": "none",
+            "action_code": "none",
+            "title": "无需恢复引导",
+            "summary": "账户当前不在探测恢复中状态。",
+            "steps": [],
+            "reason": reason_text or None,
+            "recovery_condition": recovery["text"],
+            "recovery_thresholds": recovery,
+            "wait_expected": False,
+            "contact_admin": False,
+            "state": state,
+        }
+
+    if reason_text and _guidance_reason_matches(reason_text, _CREDENTIAL_HINTS):
+        code = "reauthorize"
+        title = "重新授权"
+        summary = "检测到凭据/授权相关异常，请检查并更新该账户的登录凭据或密钥。"
+        steps = [
+            "在账户编辑页重新登录或更新该账户的 API Key/登录凭据。",
+            "保存后等待下一轮探测与调度器复核，系统会自动评估是否恢复。",
+            "若更新凭据后仍无法恢复，请联系管理员复核。",
+        ]
+        wait_expected = False
+    elif reason_text and _guidance_reason_matches(reason_text, _BALANCE_HINTS):
+        code = "check_balance"
+        title = "检查余额/额度"
+        summary = "检测到余额或额度长期不足，请先核实并补充上游账户余额或额度。"
+        steps = [
+            "在对应上游服务检查账户余额、配额或订阅是否仍有效。",
+            "补充余额或恢复有效订阅后，等待系统重新采集快照并复核。",
+            "如余额已正常但状态未恢复，请联系管理员复核。",
+        ]
+        wait_expected = True
+    elif reason_text and _guidance_reason_matches(reason_text, _WAIT_HINTS):
+        code = "wait_observe"
+        title = "等待观察"
+        summary = "账户因近期失败率、延迟等指标自动降权，系统会持续探测并在达标后自动恢复。"
+        steps = [
+            "暂无需重复提交或修改配置，先观察近24h成功率与 TTFT 变化。",
+            "保持账户正常可调用，等待探测成功计数或成功率满足恢复条件。",
+            "若长时间未恢复，可联系管理员复核。",
+        ]
+        wait_expected = True
+    elif reason_text and _guidance_reason_matches(reason_text, _MANUAL_HINTS):
+        code = "contact_admin"
+        title = "联系管理员"
+        summary = "检测到管理或风控相关标记，请等待管理员复核处理。"
+        steps = [
+            "查看站内通知中的具体原因，确认是否存在需要补充的材料。",
+            "联系管理员复核或按管理员指引处理，不要重复提交。",
+            "处理完成后等待系统状态同步。",
+        ]
+        wait_expected = True
+    else:
+        code = "contact_admin"
+        title = "联系管理员"
+        summary = "当前降权原因需要人工确认，请联系管理员复核。"
+        steps = [
+            "查看站内通知与账户状态说明，确认降权发生时间。",
+            "联系管理员提供账户编号以便复核。",
+            "复核完成前无需重复操作，系统会保持只读诊断信息。",
+        ]
+        wait_expected = True
+
+    steps_with_condition = list(steps)
+    steps_with_condition.append(f"自动恢复条件：{recovery['text']}")
+    return {
+        "needed": True,
+        "applicable": True,
+        "code": code,
+        "action_code": code,
+        "title": title,
+        "summary": summary,
+        "steps": steps_with_condition,
+        "reason": reason_text or None,
+        "recovery_condition": recovery["text"],
+        "recovery_thresholds": recovery,
+        "wait_expected": wait_expected,
+        "contact_admin": code == "contact_admin",
+        "state": state,
+    }
+
+
+def degraded_guidance(*args, **kwargs) -> dict[str, Any]:
+    """Alias for :func:`recovery_guidance` used by overview/API callers."""
+    return recovery_guidance(*args, **kwargs)
+
+
+def guidance_for_degraded(*args, **kwargs) -> dict[str, Any]:
+    """Alias for :func:`recovery_guidance`."""
+    return recovery_guidance(*args, **kwargs)
+
+
 def evaluate_account(
     conn: sqlite3.Connection,
     aid: int,

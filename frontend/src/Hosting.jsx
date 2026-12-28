@@ -21,6 +21,12 @@ import LoadingIcon from './LoadingIcon';
 import { api } from './api';
 import { fmtOD, fmtTime } from './shared';
 import { formatNumber } from './formatters.mjs';
+import {
+  budgetAdviceTone,
+  formatWaitDuration,
+  qualityComponentRows,
+  qualityFaultItems,
+} from './hostingInsights.mjs';
 import ErrorBoundary from './ErrorBoundary';
 import { HOSTING_CARD_INCREMENT, growLimit, incrementalSlice } from './pagination.mjs';
 import { nonNegativeIntegerError, numberRangeError } from './formValidation.mjs';
@@ -98,8 +104,12 @@ function AccountHealthInfo({ row }) {
   const precheck = row?.precheck && typeof row.precheck === 'object' ? row.precheck : null;
   const reviewFlag = !!row?.review_flag;
   const degradedReason = row?.degraded_reason ? String(row.degraded_reason) : '';
+  const guidance = row?.recovery_guidance || row?.degraded_guidance || null;
+  const qualityExplanation = quality?.explanation && typeof quality.explanation === 'object'
+    ? quality.explanation
+    : null;
 
-  if (!quality && !precheck && !reviewFlag && !degradedReason) return null;
+  if (!quality && !precheck && !reviewFlag && !degradedReason && !guidance) return null;
 
   const rawScore = quality ? Number(quality.score) : NaN;
   const hasScore = Number.isFinite(rawScore);
@@ -117,6 +127,16 @@ function AccountHealthInfo({ row }) {
   const reviewTitle = Array.isArray(row?.review_reasons) && row.review_reasons.length
     ? row.review_reasons.join('；')
     : undefined;
+  const componentRows = qualityComponentRows(quality);
+  const faultItems = qualityFaultItems(quality);
+  const sampleSize = qualityExplanation?.sample_size && typeof qualityExplanation.sample_size === 'object'
+    ? qualityExplanation.sample_size
+    : null;
+  const demotion = qualityExplanation?.demotion && typeof qualityExplanation.demotion === 'object'
+    ? qualityExplanation.demotion
+    : null;
+  const recoveryCondition = qualityExplanation?.recovery_condition || guidance?.recovery_condition;
+  const guidanceSteps = Array.isArray(guidance?.steps) ? guidance.steps.filter(Boolean) : [];
 
   return (
     <div className={`oc-health${row?.__manage ? ' oc-health--admin' : ''}`}>
@@ -144,6 +164,71 @@ function AccountHealthInfo({ row }) {
             </span>
           )}
         </div>
+      )}
+      {guidance && guidance.applicable !== false && (
+        <div className="oc-health-guidance">
+          <span className="oc-health-guidance-title">
+            下一步：{guidance.title || '恢复引导'}
+          </span>
+          {guidance.summary && (
+            <span className="oc-health-guidance-summary">{guidance.summary}</span>
+          )}
+          {guidanceSteps.length > 0 && (
+            <details className="oc-health-details">
+              <summary>查看恢复步骤与条件</summary>
+              <ol className="oc-health-steps">
+                {guidanceSteps.map((step, index) => <li key={index}>{step}</li>)}
+              </ol>
+            </details>
+          )}
+        </div>
+      )}
+      {qualityExplanation && (
+        <details className="oc-health-details oc-health-quality-details">
+          <summary>质量分构成说明</summary>
+          <div className="oc-health-explain-body">
+            {qualityExplanation.summary && (
+              <p>{String(qualityExplanation.summary)}</p>
+            )}
+            {componentRows.length > 0 && (
+              <ul className="oc-health-components">
+                {componentRows.map((item) => (
+                  <li key={item.key}>
+                    <b>{item.label}</b>
+                    <span>权重 {item.weightText}</span>
+                    <span>贡献 {item.contributionText}</span>
+                    {item.neutral && <em>中性值</em>}
+                    <small>{item.detail}</small>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {faultItems.length > 0 && (
+              <div className="oc-health-faults">
+                {faultItems.map((item) => (
+                  <span key={item.key}>{item.label} <b>{item.value}</b></span>
+                ))}
+              </div>
+            )}
+            {sampleSize && (
+              <div className="oc-health-samples">
+                有效样本 <b>{formatNumber(sampleSize.effective)}</b>
+                <span> · 原始 {formatNumber(sampleSize.raw_24h)} 条</span>
+                <span> · 成功 {formatNumber(sampleSize.successes)}</span>
+              </div>
+            )}
+            {demotion?.degraded && (
+              <div className="oc-health-demotion">
+                降权原因：{demotion.reason || degradedReason || '待确认'}
+              </div>
+            )}
+            {recoveryCondition && (
+              <div className="oc-health-recovery">
+                恢复条件：{recoveryCondition}
+              </div>
+            )}
+          </div>
+        </details>
       )}
       {precheck && (
         <div className="oc-health-precheck">
@@ -353,6 +438,125 @@ function EarningsEmpty({ loading }) {
     : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无收益记录" />;
 }
 
+const BUDGET_ACTION_LABELS = {
+  increase: '建议提高',
+  decrease: '建议下调',
+  keep: '建议维持',
+  no_data: '暂无数据',
+};
+
+function EarningsInsights({ forecast, advice }) {
+  const hasData = !!forecast?.has_data;
+  const recommendation = advice?.recommendation && typeof advice.recommendation === 'object'
+    ? advice.recommendation
+    : {};
+  const action = recommendation.action || advice?.action || 'no_data';
+  const actionLabel = recommendation.title || BUDGET_ACTION_LABELS[action] || '暂无数据';
+  const reason = recommendation.reason || advice?.reason || '';
+  if (!hasData) {
+    return (
+      <div className="oc-insights-empty">
+        <span className="oc-earnings-subtitle">收益预测与预算建议</span>
+        <span className="oc-muted">
+          {forecast?.reason || advice?.reason || '暂无收益数据，暂无法生成收益预测与预算建议'}
+        </span>
+      </div>
+    );
+  }
+
+  const windows = forecast?.windows && typeof forecast.windows === 'object' ? forecast.windows : {};
+  const w7 = windows['7d'] && typeof windows['7d'] === 'object' ? windows['7d'] : {};
+  const w30 = windows['30d'] && typeof windows['30d'] === 'object' ? windows['30d'] : {};
+  const expected = forecast?.expected && typeof forecast.expected === 'object' ? forecast.expected : {};
+  const dailyRange = expected.daily && typeof expected.daily === 'object' ? expected.daily : {};
+  const pending = forecast?.pending && typeof forecast.pending === 'object' ? forecast.pending : {};
+  const budget = forecast?.budget && typeof forecast.budget === 'object' ? forecast.budget : {};
+  const current = advice?.current && typeof advice.current === 'object' ? advice.current : {};
+  const currentBudget = current.daily_budget_od ?? budget.daily_budget_od;
+  const suggestedBudget = recommendation.suggested_daily_budget_od ?? advice?.suggested_daily_budget_od;
+  const suggestedPercent = recommendation.suggested_percent ?? advice?.suggested_percent;
+  const adjustment = recommendation.adjustment_percent ?? advice?.adjustment_percent;
+  const explanation = Array.isArray(forecast?.explanation) ? forecast.explanation : [];
+  const adviceReasons = Array.isArray(recommendation.reasons)
+    ? recommendation.reasons
+    : Array.isArray(advice?.reasons) ? advice.reasons : [];
+  const qualityScore = budget.quality_score;
+  const qualityFactor = budget.quality_factor;
+
+  return (
+    <section className="oc-insights" aria-label="收益预测与预算建议">
+      <div className="oc-insights-grid">
+        <div className="oc-insight-card is-forecast">
+          <div className="oc-insight-head">
+            <span className="oc-earnings-subtitle">收益预测</span>
+            <span className="oc-insight-badge is-muted">仅供参考</span>
+          </div>
+          <div className="oc-insight-metrics">
+            <div>
+              <small>近7天日均</small>
+              <b>{fmtOD(w7.avg_daily_od)}</b>
+              <span>OD币</span>
+            </div>
+            <div>
+              <small>近30天日均</small>
+              <b>{fmtOD(w30.avg_daily_od)}</b>
+              <span>OD币</span>
+            </div>
+            <div>
+              <small>预计每日区间</small>
+              <b>{fmtOD(dailyRange.low_od)} ~ {fmtOD(dailyRange.high_od)}</b>
+              <span>OD币</span>
+            </div>
+          </div>
+          <div className="oc-insight-line">
+            <span>待结算 <b>{fmtOD(pending.total_od)}</b> OD币</span>
+            <span>7天内到期 <b>{fmtOD(pending.next_7d_od)}</b> OD币</span>
+            <span>已到期 <b>{fmtOD(pending.overdue_od)}</b> OD币</span>
+          </div>
+          {budget.available && (
+            <div className="oc-insight-line">
+              <span>当前日预算 <b>{fmtOD(budget.daily_budget_od)}</b> OD币</span>
+              {qualityScore != null && <span>质量分均值 <b>{formatNumber(qualityScore, { maximumFractionDigits: 2 })}</b></span>}
+              {qualityFactor != null && <span>质量系数 <b>{formatNumber(qualityFactor, { maximumFractionDigits: 3 })}</b></span>}
+            </div>
+          )}
+          {explanation.length > 0 && (
+            <details className="oc-insight-details">
+              <summary>预测口径与明细</summary>
+              <ul>
+                {explanation.map((line, index) => <li key={index}>{String(line)}</li>)}
+              </ul>
+            </details>
+          )}
+        </div>
+        <div className="oc-insight-card is-advice">
+          <div className="oc-insight-head">
+            <span className="oc-earnings-subtitle">预算建议</span>
+            <span className={`oc-insight-badge is-${budgetAdviceTone(action)}`}>{actionLabel}</span>
+          </div>
+          {reason && <div className="oc-insight-advice-reason">{String(reason)}</div>}
+          <div className="oc-insight-line">
+            {currentBudget != null && <span>当前日预算 <b>{fmtOD(currentBudget)}</b> OD币</span>}
+            {suggestedBudget != null && <span>建议日预算 <b>{fmtOD(suggestedBudget)}</b> OD币</span>}
+            {suggestedPercent != null && <span>建议比例 <b>{formatNumber(suggestedPercent, { maximumFractionDigits: 2 })}%</b></span>}
+            {adjustment != null && Number(adjustment) !== 0 && (
+              <span>调整幅度 <b>{Number(adjustment) > 0 ? '+' : ''}{formatNumber(adjustment, { maximumFractionDigits: 2 })}%</b></span>
+            )}
+          </div>
+          {adviceReasons.length > 0 && (
+            <details className="oc-insight-details">
+              <summary>建议依据</summary>
+              <ul>
+                {adviceReasons.map((line, index) => <li key={index}>{String(line)}</li>)}
+              </ul>
+            </details>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function OwnerEarnings() {
   const { message } = App.useApp();
   const [data, setData] = useState(null);
@@ -460,6 +664,12 @@ function OwnerEarnings() {
         <EarningsStat label="已入账" value={summary.available_od} tone="available" />
         <EarningsStat label="累计收益" value={summary.total_income_od} tone="total" />
       </div>
+      {data && (
+        <EarningsInsights
+          forecast={data.forecast || data.insights?.forecast}
+          advice={data.budget_advice || data.budget_suggestion || data.insights?.budget_advice}
+        />
+      )}
       {loading && !data ? <EarningsEmpty loading /> : (
         <div className="oc-earnings-grid">
           <section className="oc-earnings-section">
@@ -743,6 +953,10 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
   }));
   const qualityNoData = summaryNumber(quality.no_data);
   const qualityTotal = qualityBuckets.reduce((sum, item) => sum + item.count, 0) + qualityNoData;
+  const reviewSla = summary.review_sla && typeof summary.review_sla === 'object'
+    ? summary.review_sla
+    : summary.sla && typeof summary.sla === 'object' ? summary.sla : null;
+  const slaOverdue = reviewSla ? summaryNumber(reviewSla.overdue) : 0;
 
   const queueTotal = summaryNumber(summary.pending) + summaryNumber(summary.degraded) + summaryNumber(summary.review);
   const queueGroups = [
@@ -860,6 +1074,29 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
         </section>
       </div>
 
+      {manage && reviewSla && (
+        <div className="oc-host-sla" aria-label="审核队列 SLA 统计">
+          <div className="oc-host-sla-head">
+            <span>审核队列 SLA</span>
+            <small>超时阈值 &gt;{formatNumber(summaryNumber(reviewSla.overdue_hours) || 24)}h</small>
+          </div>
+          <div className="oc-host-sla-stats">
+            <span>待审核 <b>{summaryNumber(reviewSla.pending)}</b></span>
+            <span>最长等待 <b>{formatWaitDuration(reviewSla.longest_wait_seconds)}</b></span>
+            <span>平均等待 <b>{formatWaitDuration(reviewSla.average_wait_seconds)}</b></span>
+            <span>中位等待 <b>{formatWaitDuration(reviewSla.median_wait_seconds)}</b></span>
+            <span className={slaOverdue > 0 ? 'is-overdue' : 'is-ok'}>
+              超时数量 <b>{slaOverdue}</b>
+            </span>
+            {reviewSla.oldest?.aid != null && (
+              <span className="oc-host-sla-oldest">
+                最久等待 <b>#{reviewSla.oldest.aid}</b>
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       {queueGroups.length > 0 ? (
         <div className="oc-host-queues">
           {queueGroups.map((group) => (
@@ -889,6 +1126,19 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
                       {group.key === 'degraded' && item.degraded_reason && (
                         <Tooltip title={String(item.degraded_reason)}>
                           <span className="oc-host-queue-reason">{String(item.degraded_reason)}</span>
+                        </Tooltip>
+                      )}
+                      {group.key === 'degraded' && item.recovery_guidance?.title && (
+                        <span className="oc-host-queue-guidance">
+                          下一步：{item.recovery_guidance.title}
+                        </span>
+                      )}
+                      {group.key === 'pending' && item.wait_seconds != null && (
+                        <Tooltip title={item.submitted_at ? `提交时间 ${fmtTime(item.submitted_at)}` : undefined}>
+                          <span className={`oc-host-queue-wait${item.overdue ? ' is-overdue' : ''}`}>
+                            等待 {formatWaitDuration(item.wait_seconds)}
+                            {item.overdue ? ' · 已超时' : ''}
+                          </span>
                         </Tooltip>
                       )}
                     </div>
