@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -1250,6 +1251,45 @@ def sanitize_settings(settings: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _sanitize_stored_gateway(raw: Any) -> Any:
+    if not isinstance(raw, dict):
+        return raw
+    data = dict(raw)
+    numeric = (
+        ("max_failover_attempts", 1, 10, True),
+        ("circuit_breaker_threshold", 1, 20, True),
+        ("circuit_breaker_cooldown_sec", 5, 3600, True),
+        ("request_timeout_sec", 10, 600, False),
+        ("fallback_input_per_m", 0, 10000, False),
+        ("fallback_output_per_m", 0, 10000, False),
+    )
+    for key, low, high, is_int in numeric:
+        if key not in data:
+            continue
+        value = data[key]
+        valid = False
+        if not isinstance(value, bool):
+            try:
+                number = float(value)
+                valid = math.isfinite(number) and low <= number <= high
+                if valid and is_int and int(number) != number:
+                    valid = False
+            except (TypeError, ValueError, OverflowError):
+                valid = False
+        if not valid:
+            log.warning("legacy gateway setting %s invalid; fallback to default", key)
+            data[key] = DEFAULT_GATEWAY_SETTINGS[key]
+    source = data.get("price_sync_source")
+    if source is not None and str(source).strip().lower() not in ("litellm", "openrouter", "both"):
+        log.warning("legacy gateway price_sync_source invalid; fallback to default")
+        data["price_sync_source"] = DEFAULT_GATEWAY_SETTINGS["price_sync_source"]
+    strategy = data.get("default_strategy")
+    if strategy is not None and str(strategy).strip().lower() not in ("smart", "weighted_rr", "lowest_latency", "priority"):
+        log.warning("legacy gateway default_strategy invalid; fallback to default")
+        data["default_strategy"] = DEFAULT_GATEWAY_SETTINGS["default_strategy"]
+    return data
+
+
 @lru_cache(maxsize=64)
 def _normalize_stored_settings(raw_text: str) -> dict[str, Any]:
     stored: dict[str, Any] = {}
@@ -1276,9 +1316,13 @@ def _normalize_stored_settings(raw_text: str) -> dict[str, Any]:
                             seeded.append({"id": f"px_seed_{len(seeded) + 1}", "region": default_region, "url": u})
                 stored["proxies"] = seeded
     try:
+        if isinstance(stored, dict) and "gateway" in stored:
+            stored = dict(stored)
+            stored["gateway"] = _sanitize_stored_gateway(stored.get("gateway"))
         return normalize_settings(stored)
-    except ValueError:
+    except ValueError as exc:
         # 手改数据库或旧版本脏数据：只保留安全的调度字段，其余回落默认值
+        log.warning("legacy settings normalization failed; fallback to defaults: %s", exc)
         safe = {
             key: stored.get(key)
             for key in ("checkin_enabled", "checkin_times", "test_enabled", "test_times")

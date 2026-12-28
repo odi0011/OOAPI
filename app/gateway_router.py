@@ -821,13 +821,29 @@ def select_candidates(
     if mode not in gateway_db.ROUTE_MODES:
         mode = None
     ranks = {}
-    if mode and mode != "price" and raw_model:
+    if mode and raw_model:
         samples = route_modes.samples(group_id)
+        market_cache = {}
+        factor = group.get("price_factor", 1)
+
+        def _sale_price(member):
+            market = member.get("_official_market")
+            if not isinstance(market, dict) or not market:
+                if raw_model not in market_cache:
+                    market_cache[raw_model] = pricing.resolve_model_price(raw_model)
+                market = market_cache[raw_model]
+            try:
+                sale = pricing.tariff(raw_model, factor, market=market)["sale"]
+            except Exception:
+                sale = {}
+            return route_modes.composite_price(sale)
+
         for m, h in pool:
             aid = m["account_id"]
             native = m.get("upstream_model")
             stats = samples.get((aid,raw_model,native or raw_model), {})
-            ranks[(aid,native)] = route_modes.rank(mode, stats, 0)
+            price = _sale_price(m) if mode in ("price", "balanced") else 0
+            ranks[(aid,native)] = route_modes.rank(mode, stats, price)
         if trace is not None:
             trace.append(dict(account="—",reason="Key 路线 · " + route_modes.LABELS[mode]))
 
@@ -842,7 +858,10 @@ def select_candidates(
         aid = int(m["account_id"])
         native = m.get("upstream_model")
         mult = m.get('_multiplier')
-        mult_rank = float(mult) if type(mult) in (int, float) else float('inf')
+        if type(mult) in (int, float) and math.isfinite(float(mult)) and mult >= 0:
+            mult_rank = float(mult)
+        else:
+            mult_rank = float('inf')
         score = (m["weight"] * h.success_rate) / (1.0 + delay(h) / 1500.0)
         complex_request = scope and len(scope) > 4 and (scope[3] or scope[4])
         unverified = bool(complex_request and not h.success_count)

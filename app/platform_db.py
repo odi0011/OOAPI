@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -20,6 +21,7 @@ VALID_AUDIT_CATEGORIES = ("auth", "usage", "access", "redeem", "mutate")
 VALID_BILLING_MODES = ("standard", "cost")
 
 DEFAULT_ACCOUNT_BILLING = {"mode": "unconfigured"}
+log = logging.getLogger(__name__)
 
 
 def _d(val: Any, default: str = "0") -> Decimal:
@@ -874,12 +876,56 @@ def normalize_account_billing(raw):
     return cfg
 
 
+def sanitize_account_billing(raw: Any) -> dict[str, Any]:
+    """Validate stored billing config; clamp/fallback corrupt legacy rows."""
+    if not isinstance(raw, dict):
+        return DEFAULT_ACCOUNT_BILLING.copy()
+    mode = raw.get("mode")
+    if mode not in ("balance", "subscription"):
+        return DEFAULT_ACCOUNT_BILLING.copy()
+
+    def clean_number(key: str, *, minimum: Decimal, maximum: Decimal) -> float | None:
+        value = raw.get(key)
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            number = Decimal(str(value))
+        except Exception:
+            return None
+        if not number.is_finite() or number < minimum or number > maximum:
+            return None
+        return float(number)
+
+    max_amount = Decimal("1000000000")
+    amount = clean_number("amount", minimum=Decimal(0), maximum=max_amount)
+    if amount is None:
+        log.warning("account billing %s invalid; clamped amount to 0", mode)
+        amount = 0.0
+    if mode == "balance":
+        units = clean_number("units", minimum=Decimal("0.000001"), maximum=max_amount)
+        if units is None:
+            log.warning("account billing balance has invalid units; fallback to unconfigured")
+            return DEFAULT_ACCOUNT_BILLING.copy()
+        return {"mode": "balance", "amount": amount, "units": units}
+    start, end = raw.get("start"), raw.get("end")
+    if not isinstance(start, str) or not isinstance(end, str) or not start.strip() or not end.strip():
+        log.warning("account billing subscription has invalid period; fallback to unconfigured")
+        return DEFAULT_ACCOUNT_BILLING.copy()
+    return {"mode": "subscription", "amount": amount, "start": start.strip(), "end": end.strip()}
+
+
 def _read_account_billing(conn: sqlite3.Connection, account_id):
     row = conn.execute(
         "SELECT config_json FROM account_billing_configs WHERE account_id=?", (account_id,)
     ).fetchone()
-    cfg = json.loads(row[0]) if row else {}
-    return cfg if cfg.get("mode") in ("balance","subscription") else DEFAULT_ACCOUNT_BILLING.copy()
+    if not row:
+        return DEFAULT_ACCOUNT_BILLING.copy()
+    try:
+        cfg = json.loads(row[0])
+    except (TypeError, ValueError):
+        log.warning("account billing JSON invalid; fallback to unconfigured")
+        return DEFAULT_ACCOUNT_BILLING.copy()
+    return sanitize_account_billing(cfg)
 
 
 def get_account_billing(account_id, *, conn: sqlite3.Connection | None = None):

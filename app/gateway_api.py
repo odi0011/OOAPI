@@ -962,7 +962,16 @@ def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request
             output = min(output, req.max_tokens)
         prompt = _estimate_prompt_tokens(req)
     key.setdefault('_price_time', time.time())
-    need_tariff = "_tariff" not in key
+    official_market = key.get("_official_market")
+    market_key = None
+    if isinstance(official_market, dict):
+        market_key = (
+            official_market.get("model_id"),
+            official_market.get("source"),
+            *(official_market.get(field) for field in pricing.RATE_FIELDS),
+        )
+    tariff_key = (key["group_id"], req.model, market_key)
+    need_tariff = "_tariff" not in key or key.get("_tariff_key") != tariff_key
     need_cost = key.get("_cost_account") != aid
     if need_tariff or need_cost:
         from . import platform_db
@@ -970,8 +979,9 @@ def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request
             if need_tariff:
                 key["_tariff"] = pricing.request_tariff(
                     key["group_id"], req.model, key["_price_time"],
-                    key.get("_official_market"), conn=conn,
+                    official_market, conn=conn,
                 )
+                key["_tariff_key"] = tariff_key
             if need_cost:
                 key["_cost_config"] = platform_db.get_account_billing(aid, conn=conn)
                 key["_cost_account"] = aid

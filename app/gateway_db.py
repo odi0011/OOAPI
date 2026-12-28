@@ -10,6 +10,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import logging
 import math
 import random
 import secrets
@@ -24,6 +25,81 @@ from . import db, model_registry as registry
 
 VALID_VISIBILITY = ("public", "exclusive")
 VALID_STRATEGIES = ("smart", "weighted_rr", "lowest_latency", "priority")
+MAX_PRICE_FACTOR = 1000.0
+MAX_RATE_PER_M = 1_000_000_000.0
+MAX_OD_AMOUNT = 1_000_000_000_000_000.0
+log = logging.getLogger(__name__)
+
+
+def sanitize_price_factor(value: Any, *, default: float = 1.0, context: str = "分组倍率",
+                          warnings: list[str] | None = None) -> float:
+    """Accept legacy integer/float factors; reject/correct corrupt stored values."""
+    def warn(message: str) -> None:
+        log.warning("%s: %s", context, message)
+        if warnings is not None and message not in warnings:
+            warnings.append(message)
+
+    if isinstance(value, bool):
+        warn("倍率类型无效，已回退默认值")
+        return float(default)
+    if value is None or value == "":
+        warn("倍率缺失，已回退默认值")
+        return float(default)
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        warn("倍率不是有效数字，已回退默认值")
+        return float(default)
+    if not math.isfinite(number) or number < 0:
+        warn("倍率为负数或非有限值，已回退默认值")
+        return float(default)
+    if number > MAX_PRICE_FACTOR:
+        warn("倍率超出上限，已钳制到上限")
+        return MAX_PRICE_FACTOR
+    return number
+
+
+def _sanitize_stored_rate(value: Any, field: str) -> tuple[float, bool]:
+    if isinstance(value, bool) or value is None:
+        return 0.0, True
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, True
+    if not math.isfinite(number) or number < 0:
+        log.warning("model price %s invalid; clamped to 0", field)
+        return 0.0, True
+    if number > MAX_RATE_PER_M:
+        log.warning("model price %s exceeds cap; clamped", field)
+        return MAX_RATE_PER_M, True
+    return number, False
+
+
+def _safe_amount(value: Any, *, allow_negative: bool = False) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(number):
+        return 0.0
+    if not allow_negative:
+        number = max(0.0, number)
+    number = max(-MAX_OD_AMOUNT, min(MAX_OD_AMOUNT, number))
+    return round(number, 8)
+
+
+def _snapshot_safe(value: Any) -> Any:
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else 0.0
+    if isinstance(value, dict):
+        return {str(key): _snapshot_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_snapshot_safe(item) for item in value]
+    return value
 
 
 def init_gateway_tables(conn: sqlite3.Connection) -> None:
@@ -463,9 +539,28 @@ def _clean_opt_od(value: Any, label: str) -> float | None:
         num = float(value)
     except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{label}必须是数字") from None
-    if num != num or num < 0 or num > 1_000_000_000:
+    if not math.isfinite(num) or num < 0 or num > 1_000_000_000:
         raise ValueError(f"{label}必须大于等于 0")
     return round(num, 6)
+
+
+def _clean_opt_count(value: Any, label: str, *, maximum: int = 10_000_000) -> int:
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(f"{label}必须是非负整数")
+    try:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError
+        number = float(value)
+        if not math.isfinite(number) or number != int(number):
+            raise ValueError
+        parsed = int(number)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{label}必须是非负整数") from None
+    if parsed < 0 or parsed > maximum:
+        raise ValueError(f"{label}必须是非负整数")
+    return parsed
 
 
 def _clean_opt_rpm(value: Any) -> int | None:
@@ -618,7 +713,7 @@ def _serialize_group(
         ).fetchall()
     ]
     result = {
-        "price_factor": row["price_factor"],
+        "price_factor": sanitize_price_factor(row["price_factor"], context="分组倍率"),
         "id": gid,
         "name": row["name"],
         "description": row["description"],
@@ -659,7 +754,14 @@ def list_groups(*, user_id: int | None = None, is_superadmin: bool = True) -> li
                 """,
                 (user_id,),
             ).fetchall()
-            return [dict(row) for row in rows]
+            out = []
+            for row in rows:
+                item = dict(row)
+                item["price_factor"] = sanitize_price_factor(
+                    item.get("price_factor"), context="分组倍率"
+                )
+                out.append(item)
+            return out
         return [_serialize_group(conn, r) for r in rows]
 
 
@@ -791,7 +893,8 @@ def _replace_group_relations(
 def _set_factor(conn, gid, payload):
     if "price_factor" in payload:
         factor = payload["price_factor"]
-        if type(factor) not in (float, int) or not 0 <= factor <= 1000 or round(factor, 6) != factor:
+        if (type(factor) not in (float, int) or not math.isfinite(factor)
+                or not 0 <= factor <= 1000 or round(factor, 6) != factor):
             raise ValueError("分组倍率应为 0 到 1000，最多六位小数")
         conn.execute("UPDATE account_groups SET price_factor=? WHERE id=?", (factor, gid))
 
@@ -910,9 +1013,24 @@ def _parse_price_prefs(raw: str | None) -> dict[str, str]:
     if not isinstance(values, dict):
         return {}
     # Legacy numeric account preferences are no longer sent to clients or used for routing.
-    return {registry.canonical(k.strip()[:160]): v if v in ROUTE_MODES else "balanced"
-            for k, v in values.items() if k.strip() and (v in ROUTE_MODES or
-            isinstance(v, (int, dict)) or (isinstance(v, str) and v.isdigit()))}
+    out: dict[str, str] = {}
+    for key, value in values.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        model_id = registry.canonical(key.strip()[:160])
+        if not model_id:
+            continue
+        if value in ROUTE_MODES:
+            out[model_id] = value
+        elif isinstance(value, bool):
+            continue
+        elif isinstance(value, int) and value > 0:
+            out[model_id] = "balanced"
+        elif isinstance(value, dict) and value.get("account_id") is not None:
+            out[model_id] = "balanced"
+        elif isinstance(value, str) and value.isdigit() and int(value) > 0:
+            out[model_id] = "balanced"
+    return out
 
 
 def _serialize_key(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
@@ -1228,6 +1346,29 @@ def get_usage_log_summary(log_id: int, *, user_id: int) -> dict[str, Any] | None
 # ---------------------------------------------------------------------------
 
 
+def _listed_price_row(row: sqlite3.Row) -> dict[str, Any]:
+    pairs = [
+        _sanitize_stored_rate(row["input_per_m"], "input_per_m"),
+        _sanitize_stored_rate(row["output_per_m"], "output_per_m"),
+        _sanitize_stored_rate(row["cache_read_per_m"], "cache_read_per_m"),
+        _sanitize_stored_rate(row["cache_write_per_m"], "cache_write_per_m"),
+    ]
+    return {
+        "model_id": row["model_id"],
+        "provider": row["provider"],
+        "input_per_m": pairs[0][0],
+        "output_per_m": pairs[1][0],
+        "cache_read_per_m": pairs[2][0],
+        "cache_write_per_m": pairs[3][0],
+        "context_window": row["context_window"],
+        "max_output": row["max_output"],
+        "source": row["source"],
+        "is_override": bool(row["is_override"]),
+        "updated_at": row["updated_at"],
+        **({"price_sanitized": True} if any(item[1] for item in pairs) else {}),
+    }
+
+
 def list_model_prices(*, search: str = "", overrides_only: bool = False, limit: int = 200, offset: int = 0) -> dict[str, Any]:
     with db.db() as conn:
         _ensure_gateway_tables(conn)
@@ -1247,24 +1388,8 @@ def list_model_prices(*, search: str = "", overrides_only: bool = False, limit: 
         ).fetchall()
         return {
             "total": int(total),
-            "items": [
-                {
-                    "model_id": r["model_id"],
-                    "provider": r["provider"],
-                    "input_per_m": r["input_per_m"],
-                    "output_per_m": r["output_per_m"],
-                    "cache_read_per_m": r["cache_read_per_m"],
-                    "cache_write_per_m": r["cache_write_per_m"],
-                    "context_window": r["context_window"],
-                    "max_output": r["max_output"],
-                    "source": r["source"],
-                    "is_override": bool(r["is_override"]),
-                    "updated_at": r["updated_at"],
-                }
-                for r in rows
-            ],
+            "items": [_listed_price_row(r) for r in rows],
         }
-
 
 def _read_model_price_row(conn: sqlite3.Connection, model_id: str) -> dict[str, Any] | None:
     _ensure_gateway_tables(conn)
@@ -1287,8 +1412,8 @@ def upsert_model_price_override(model_id: str, payload: dict[str, Any]) -> dict[
     out = _clean_opt_od(payload.get("output_per_m", 0), "输出单价（OD币/1M）") or 0.0
     cr = _clean_opt_od(payload.get("cache_read_per_m", 0), "缓存读取单价") or 0.0
     cw = _clean_opt_od(payload.get("cache_write_per_m", 0), "缓存写入单价") or 0.0
-    ctx = max(0, int(payload.get("context_window") or 0))
-    max_out = max(0, int(payload.get("max_output") or 0))
+    ctx = _clean_opt_count(payload.get("context_window"), "上下文窗口")
+    max_out = _clean_opt_count(payload.get("max_output"), "最大输出")
     provider = str(registry.vendor(mid) or payload.get("provider") or "custom").strip()[:64]
     now = db.now_str()
     with db.db() as conn:
@@ -1337,22 +1462,39 @@ def bulk_upsert_official_prices(rows: list[dict[str, Any]]) -> dict[str, int]:
         }
         batch = []
         for item in rows:
+            if not isinstance(item, dict):
+                continue
             mid = str(item.get("model_id") or "").strip()[:160]
             if not mid:
                 continue
             if mid in override_ids:
                 skipped_overrides += 1
                 continue
+            try:
+                rates = []
+                for field in ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m"):
+                    raw = item.get(field, 0)
+                    if isinstance(raw, bool):
+                        raise ValueError(field)
+                    number = float(raw or 0)
+                    if not math.isfinite(number) or number < 0 or number > MAX_RATE_PER_M:
+                        raise ValueError(field)
+                    rates.append(round(number, 6))
+                context_window = _clean_opt_count(item.get("context_window"), "上下文窗口")
+                max_output = _clean_opt_count(item.get("max_output"), "最大输出")
+            except (TypeError, ValueError, OverflowError):
+                log.warning("pricing sync: skipped invalid price row %s", mid)
+                continue
             batch.append(
                 (
                     mid,
                     str(item.get("provider") or "")[:64],
-                    round(float(item.get("input_per_m") or 0), 6),
-                    round(float(item.get("output_per_m") or 0), 6),
-                    round(float(item.get("cache_read_per_m") or 0), 6),
-                    round(float(item.get("cache_write_per_m") or 0), 6),
-                    int(item.get("context_window") or 0),
-                    int(item.get("max_output") or 0),
+                    rates[0],
+                    rates[1],
+                    rates[2],
+                    rates[3],
+                    context_window,
+                    max_output,
                     str(item.get("source") or "litellm")[:32],
                     now,
                 )
@@ -1436,6 +1578,14 @@ def _available_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group
 
 def _check_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group_id: int, cost: float) -> None:
     """Run after acquiring the write lock, never hold the lock across network I/O."""
+    if isinstance(cost, bool):
+        raise SettlementError(503, "计费金额无效")
+    try:
+        cost = float(cost)
+    except (TypeError, ValueError, OverflowError):
+        raise SettlementError(503, "计费金额无效") from None
+    if not math.isfinite(cost) or cost < 0:
+        raise SettlementError(503, "计费金额无效")
     row = conn.execute("""
         SELECT k.quota_limit_od, k.used_od, k.daily_limit_od, k.weekly_limit_od,
                g.daily_limit_od AS group_daily, g.weekly_limit_od AS group_weekly, u.role, u.balance_od
@@ -1465,6 +1615,14 @@ def _check_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group_id:
 
 def reserve_charge(request_id: str, key: dict[str, Any], amount: float, aid=None, image=False) -> None:
     """Reserve estimated usage across workers. Expire abandoned holds after a crash."""
+    if isinstance(amount, bool):
+        raise SettlementError(503, "计费金额无效")
+    try:
+        amount = float(amount)
+    except (TypeError, ValueError, OverflowError):
+        raise SettlementError(503, "计费金额无效") from None
+    if not math.isfinite(amount) or amount < 0 or amount > MAX_OD_AMOUNT:
+        raise SettlementError(503, "计费金额无效")
     from . import sharing
     checked=sharing.probe(aid,request_id) if aid else None
     now = int(time.time())
@@ -1525,9 +1683,10 @@ def record_usage(
     client: dict[str, Any] | None = None,
     allow_partial: bool = False,
 ) -> int:
-    cost_val = round(max(0.0, float(cost_od)), 8)
-    up_cost_val = round(max(0.0, float(upstream_cost_od)), 8)
-    profit_val = round(float(profit_od if profit_od is not None else (cost_val - up_cost_val)), 8)
+    cost_val = _safe_amount(cost_od)
+    up_cost_val = _safe_amount(upstream_cost_od)
+    profit_val = (_safe_amount(profit_od, allow_negative=True)
+                  if profit_od is not None else round(cost_val - up_cost_val, 8))
     prompt_tokens = usage_meter.count(prompt_tokens)
     completion_tokens = usage_meter.count(completion_tokens)
     cache_read_tokens = usage_meter.count(cache_read_tokens)
@@ -1642,7 +1801,9 @@ def record_usage(
         if group_id and (price_snapshot or {}).get("factor") is None:
             row = conn.execute("SELECT price_factor FROM account_groups WHERE id=?", (group_id,)).fetchone()
             if row:
-                archive["group_factor"] = row[0]
+                archive["group_factor"] = sanitize_price_factor(
+                    row[0], context="分组倍率"
+                )
         if type(native_multiplier) in (int,float) and 0 <= native_multiplier < float("inf"):
             archive["native_multiplier"] = native_multiplier
         conn.execute(
@@ -1650,7 +1811,7 @@ def record_usage(
             (
                 profit_val,
                 str(billing_mode or "standard")[:32],
-                json.dumps(price_snapshot) if price_snapshot else None,
+                json.dumps(_snapshot_safe(price_snapshot)) if price_snapshot else None,
                 history.encode(archive),
                 usage_id,
             ),

@@ -108,18 +108,40 @@ def fetch(secret):
         return items,unit,None
 
 
+def _safe_decimal(value, default=Decimal(0)):
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        number = Decimal(str(value))
+    except Exception:
+        return default
+    return number if number.is_finite() else default
+
+
 def settle(c,row,result,state,now):
     snap=json.loads(row['price_snapshot'])
     meter=snap['meter']
-    cost=Decimal(str(row['upstream_cost_od']))
+    cost=_safe_decimal(row['upstream_cost_od'])
+    if cost < 0:
+        cost = Decimal(0)
     due=0
     if result:
         cost,receipt=result
         if snap.get("version") == 2:
             meter.update(upstream_units=str(cost))
             if meter.get("mode") == "balance":
-                cost=(cost*Decimal(str(meter["amount"]))/Decimal(str(meter["units"]))).quantize(STEP)
-                meter["known"]=True
+                amount=_safe_decimal(meter.get("amount"), default=Decimal(-1))
+                units=_safe_decimal(meter.get("units"))
+                if amount >= 0 and units > 0:
+                    cost=(cost*amount/units).quantize(STEP)
+                    meter["known"]=True
+                else:
+                    logging.getLogger(__name__).warning(
+                        "reconciliation: invalid billing meter config; upstream cost unknown"
+                    )
+                    cost=Decimal(0)
+                    meter["known"]=False
+                    meter["meter_error"]="invalid_amount_or_units"
             else:
                 cost=Decimal(0)
         meter.update(basis='receipt',receipt=receipt,reconciliation='matched',

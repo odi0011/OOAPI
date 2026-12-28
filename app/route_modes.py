@@ -1,9 +1,10 @@
 """Rank eligible native routes without publishing upstream account identities."""
 from datetime import timedelta
 from functools import lru_cache
+import math
 import time
 
-from . import db, gateway_db, gateway_router, platform_db, pricing
+from . import db, gateway_db, gateway_router, pricing
 
 LABELS = dict(balanced="综合推荐", cache="缓存优先", price="价格优先",
               speed="速度优先", stable="稳定优先")
@@ -30,8 +31,26 @@ def _samples(database, group_id, minute):
             ms=r["ms"], success=r["ok"]/r["n"], n=r["n"]) for r in rows}
 
 
+def composite_price(sale):
+    if not isinstance(sale, dict):
+        return 0.0
+    def rate(field):
+        value = sale.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0.0
+        number = float(value)
+        return number if math.isfinite(number) and number >= 0 else 0.0
+    return round(rate("input_per_m") * 0.7 + rate("output_per_m") * 0.3, 9)
+
+
 def rank(mode, stats, price):
     hit, ms, success = (stats.get(k) for k in ("hit","ms","success"))
+    try:
+        price = float(price)
+    except (TypeError, ValueError):
+        price = 0.0
+    if not math.isfinite(price) or price < 0:
+        price = 0.0
     # Shrink sparse samples toward neutral priors for stability and balanced scoring.
     n = stats.get("n", 0)
     stable = ((success or 0)*n + 4) / (n + 5)
@@ -55,11 +74,15 @@ def preview(group_id, prefs, allowed, *, with_routes):
     stats = samples(group_id) if with_routes else {}
     models = {}
     markets = {}
-    for m in group["members"]:
-        if not m["enabled"]:
-            continue
+    known_catalog_ids: set[str] = set()
+    enabled_members = [m for m in group["members"] if m["enabled"]]
+    if not enabled_members:
+        return []
+    for m in enabled_members:
         aid = m["account_id"]
-        for mid, meta in pricing.member_catalog(m).items():
+        catalog = pricing.member_catalog(m)
+        for mid, meta in catalog.items():
+            known_catalog_ids.add(mid)
             if not all(gateway_router.model_matches_rules(mid, rules)
                        for rules in (allowed, group.get("allowed_models"))):
                 continue
@@ -83,7 +106,7 @@ def preview(group_id, prefs, allowed, *, with_routes):
                         continue
                 sample = stats.get((aid, mid, native), {})
                 sale=pricing.tariff(mid,group.get("price_factor",1),market=market)["sale"]
-                price=0
+                price=composite_price(sale)
                 for mode in LABELS:
                     score = rank(mode, sample, price) + (price,)
                     best = row["routes"].get(mode)
@@ -91,12 +114,15 @@ def preview(group_id, prefs, allowed, *, with_routes):
                         row["routes"][mode] = (score, dict(sale=sale, **sample))
     # Legacy route editors intentionally show configured IDs before a directory is warm.
     # An official-only group cannot infer entitlements from a key preference or a price row.
-    enabled_apps = {m["app"] for m in group["members"] if m["enabled"]}
-    configured_ids = set(group["allowed_models"]) | set(prefs)
-    for mid in configured_ids if enabled_apps != {"openai"} else ():
-        if "*" not in mid and all(gateway_router.model_matches_rules(mid, r)
-                                   for r in (allowed, group["allowed_models"])):
-            models.setdefault(mid, dict(model_id=mid, name=mid, routes={}))
+    enabled_apps = {m["app"] for m in enabled_members}
+    configured_ids = set(group["allowed_models"])
+    if not known_catalog_ids:
+        configured_ids |= set(prefs)
+    if enabled_apps != {"openai"}:
+        for mid in configured_ids:
+            if "*" not in mid and all(gateway_router.model_matches_rules(mid, r)
+                                       for r in (allowed, group["allowed_models"])):
+                models.setdefault(mid, dict(model_id=mid, name=mid, routes={}))
     for row in models.values():
         row["routes"] = {key:value[1] for key,value in row["routes"].items()}
     return sorted(models.values(), key=lambda r:r["model_id"].lower())

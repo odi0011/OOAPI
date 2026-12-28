@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
-from . import auth, chat, db, gateway_db, gateway_router, platform_db, pricing
+from . import auth, chat, db, gateway_db, gateway_router, model_registry, platform_db, pricing
 
 router = APIRouter()
 
@@ -497,10 +497,46 @@ def api_update_key_price_prefs(
     if not target:
         raise HTTPException(status_code=404, detail="API Key 不存在或无权修改")
     cleaned = body.get("model_price_prefs")
-    if not isinstance(cleaned, dict) or any(not k.strip() or len(k)>160 or v not in gateway_db.ROUTE_MODES
-                                            for k,v in cleaned.items()):
+    if not isinstance(cleaned, dict) or any(
+        not isinstance(k, str) or not k.strip() or len(k) > 160 or v not in gateway_db.ROUTE_MODES
+        for k, v in cleaned.items()
+    ):
         raise HTTPException(400, "请选择有效的模型路线")
-    updated = gateway_db.update_gateway_key(key_id, {"model_price_prefs": cleaned}, user_id=uid)
+    normalized: dict[str, str] = {}
+    for key, value in cleaned.items():
+        model_id = model_registry.canonical(key.strip())
+        if not model_id:
+            raise HTTPException(400, "请选择有效的模型路线")
+        normalized[model_id] = value
+    group = gateway_db.get_group(int(target["group_id"]), include_spend=False)
+    if not group or not group.get("enabled"):
+        raise HTTPException(400, "所属分组不可用")
+    group_rules = group.get("allowed_models") or []
+    key_rules = target.get("allowed_models") or []
+    unknown_members: set[int] = set()
+    available_ids: set[str] = set()
+    for member in group.get("members", []):
+        if not member.get("enabled"):
+            continue
+        aid = member["account_id"]
+        try:
+            catalog = pricing.member_catalog(member)
+        except Exception:
+            catalog = {}
+        for mid in catalog:
+            available_ids.add(model_registry.canonical(mid))
+        if member.get("app") == db.OPENAI_APP:
+            if not pricing.official_catalog_fresh(aid):
+                unknown_members.add(aid)
+        elif not member.get("model_routes") and chat.cached_model_ids(aid) is None:
+            unknown_members.add(aid)
+    for model_id in normalized:
+        if (not gateway_router.model_matches_rules(model_id, group_rules)
+                or not gateway_router.model_matches_rules(model_id, key_rules)):
+            raise HTTPException(400, f"模型 {model_id} 已被分组或 API Key 禁用")
+        if model_id not in available_ids and not unknown_members:
+            raise HTTPException(400, f"模型 {model_id} 不在当前分组可用目录中")
+    updated = gateway_db.update_gateway_key(key_id, {"model_price_prefs": normalized}, user_id=uid)
     platform_db.log_audit(
         user_id=user["id"],
         username=user["username"],
