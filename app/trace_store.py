@@ -106,6 +106,8 @@ def attach(response, key, body, request):
                 size += len(chunk)
                 if size <= _limit:
                     parts.append(chunk)
+                elif parts:
+                    parts.clear()
             if size <= _limit:
                 submit(parts)
         response.body_iterator = forward()
