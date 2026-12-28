@@ -101,6 +101,8 @@ class CrossAppFailover(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(api.router, 'health_tracker', api.router.HealthTracker()))
         self.enterContext(patch.object(api, '_reserve', return_value=512))
         self.enterContext(patch.object(api.gateway_db, 'release_charge'))
+        self.auth_hold = self.enterContext(patch.object(api.db, 'note_chat_auth_error',
+            side_effect=lambda aid, error: error.status_code == 401))
         self.log = self.enterContext(patch.object(api.gateway_db, 'record_usage'))
         self.enterContext(patch.object(api.pricing, 'calculate_request_billing', return_value=dict(
             sale_cost_od=0, upstream_cost_od=0, profit_od=0, pricing_source='optimal', billing_mode='standard')))
@@ -120,6 +122,9 @@ class CrossAppFailover(unittest.IsolatedAsyncioTestCase):
             res = await api._execute_stream(req, key, '')
             wire = ''.join([part async for part in res.body_iterator])
         self.assertEqual(ids, [1, 2])
+        self.auth_hold.assert_called_once()
+        self.assertEqual(self.auth_hold.call_args.args[0], 1)
+        self.assertEqual(self.auth_hold.call_args.args[1].status_code, 401)
         self.assertIn('same-app-ok', wire)
         self.assertEqual(self.log.call_args.kwargs['status_code'], 200)
 
