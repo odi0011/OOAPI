@@ -24,7 +24,7 @@ from . import client_detect, native_stream, trace_store, chat, db, gateway_db, g
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
 
-from . import gateway_rejections
+from . import gateway_rejections, response_history
 from . import activity, reconciliation, qoder_limits
 
 def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
@@ -1299,6 +1299,8 @@ async def _execute_nonstream(
             else:
                 body = proto.format_openai_chat(req_id, req.model, text, usage, tool_calls=tool_calls, finish_reason=finish,
                                                 reasoning_content=reasoning if req.protocol == 'openai' else '')
+            if req.protocol == "openai_responses" and not limited:
+                response_history.remember(key_info, req_id, text, tool_calls)
             key_info["_reply"] = text
             return JSONResponse(body, headers={"X-ODAI-Cost-OD": f"{cost_od:.8f}", "X-ODAI-Protocol": req.protocol})
         except gateway_db.SettlementError as exc:
@@ -1780,6 +1782,8 @@ async def _execute_stream(
                 )
                 pending = False
                 _remember(key_info, aid)
+                if req.protocol == "openai_responses" and not limited:
+                    response_history.remember(key_info, req_id, full_text, list(calls.values()))
                 key_info["_reply"] = full_text
                 if limited and not started:
                     # A budget cutoff may spend reasoning tokens without visible text. Open the
@@ -2085,6 +2089,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             if subpath == "/chat/completions":
                 canonical = proto.parse_openai_chat(body)
             elif subpath == "/responses":
+                body = response_history.prepare(key_info, body)
                 canonical = proto.parse_openai_responses(body)
             elif subpath == "/responses/compact":
                 canonical = proto.parse_openai_responses_compact(body)
@@ -2114,7 +2119,10 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                 )
             if canonical.max_tokens is not None and (type(canonical.max_tokens) is not int or canonical.max_tokens < 1):
                 raise ValueError('输出 Token 上限应为正整数')
-            canonical.messages = proto.repair_tool_messages(canonical.messages)
+            if subpath == "/responses" and key_info.get("smart_adapt") is True:
+                canonical.messages = proto.repair_tool_messages(canonical.messages, preserve_unmatched=True)
+            else:
+                canonical.messages = proto.repair_tool_messages(canonical.messages)
             proto.validate_tools(canonical.messages)
             canonical.extra = registry.reasoning_options(canonical.model, body)
             if "parallel_tool_calls" in body and canonical.tools:

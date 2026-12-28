@@ -258,13 +258,14 @@ def _cleanup_orphan_tool_calls(messages: list[dict[str, Any]]) -> tuple[list[dic
     return (kept_messages, True) if changed else (messages, False)
 
 
-def repair_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def repair_tool_messages(messages: list[dict[str, Any]], *, preserve_unmatched=False) -> list[dict[str, Any]]:
     """出站前修复工具调用历史配对：合并、重排、剔除无法配对的调用/结果。"""
     if not isinstance(messages, list) or not messages:
         return messages
     messages, _ = _merge_adjacent_tool_calls(messages)
     messages, _ = _repack_tool_result_blocks(messages)
-    messages, _ = _cleanup_orphan_tool_calls(messages)
+    if not preserve_unmatched:
+        messages, _ = _cleanup_orphan_tool_calls(messages)
     return messages
 
 
