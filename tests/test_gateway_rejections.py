@@ -1,7 +1,7 @@
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 from test_gateway_regressions import Base
-from app import main, gateway_db, gateway_router, gateway_api
+from app import main, gateway_db, db
 
 
 class Rejections(Base):
@@ -27,9 +27,18 @@ class Rejections(Base):
             self.assertNotIn("max_output_tokens",viewer["error"])
 
     def test_no_double_log(self):
-        with patch.object(gateway_router,"select_candidates", create=True):
-            r = self.client.post('/v1/responses',json={"model":"not-permitted","input":"x"})
+        r = self.client.post('/v1/responses',json={"model":"not-permitted","input":"x"})
         self.assertGreaterEqual(r.status_code,400)
         self.assertEqual(len(gateway_db.list_usage_logs(key_id=self.key["id"])),1)
         self.client.post('/v1/responses',headers={"Authorization":"Bearer invalid"},content=b'{')
         self.assertEqual(len(gateway_db.list_usage_logs()),1)
+
+    def test_image_errors_once(self):
+        with patch.object(db,"official_keys_enabled",return_value=False):
+            for n,prompt in enumerate(["","hello"],1):
+                r=self.client.post("/v1/images/generations",json={"model":"deepseek-flash","prompt":prompt})
+                self.assertEqual(r.status_code,400 if not prompt else 503)
+                rows=gateway_db.list_usage_logs()
+                self.assertEqual(len(rows),n)
+                self.assertEqual(rows[0]["cost_od"],0)
+                self.assertEqual(rows[0]["request_id"],r.headers["x-request-id"])
