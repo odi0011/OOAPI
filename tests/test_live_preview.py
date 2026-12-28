@@ -30,6 +30,9 @@ class FeedTest(unittest.IsolatedAsyncioTestCase):
             await read(stream)
             task = asyncio.create_task(asyncio.to_thread(service._broadcast_test, 9, 'schedule'))
             first = await read(stream)
+            # A separate request-start event can arrive before the first delta.
+            if not first['9']['done'] and first['9']['text'] == '':
+                first = await read(stream)
             self.assertEqual(first['9']['text'], 'part')
             self.assertEqual(first['9']['model'], 'example')
             self.assertFalse(first['9']['done'])
