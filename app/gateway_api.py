@@ -24,6 +24,7 @@ from . import client_detect, native_stream, trace_store, chat, db, gateway_db, g
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
 
+from . import gateway_rejections
 from . import activity, reconciliation, qoder_limits
 
 def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
@@ -912,7 +913,7 @@ async def _candidates(
         key["_route"]["steps"].append(dict(account="—",reason=exc.code))
         key["_log_id"] = await asyncio.to_thread(
             gateway_db.record_usage,
-            captured=key.get("_history"), key_id=key["id"],user_id=key["user_id"],group_id=key["group_id"],account_id=None,
+            request_id=key.get("_trace_id"), captured=key.get("_history"), key_id=key["id"],user_id=key["user_id"],group_id=key["group_id"],account_id=None,
             model=req.model,protocol=req.protocol,endpoint=req.endpoint,is_stream=req.stream,
             reasoning_effort=req.reasoning_effort,client_ip=key.get("_ip",""),
             prompt_tokens=0,completion_tokens=0,status_code=exc.status_code,error=exc.message,
@@ -1070,7 +1071,7 @@ async def _execute_nonstream(
 
     candidates = await _candidates(req, key_info, settings=settings)
     last_err: Exception | None = None
-    req_id = proto.new_req_id()
+    req_id = key_info.get("_trace_id") or proto.new_req_id()
     last_route = {"account_id": None, "latency_ms":0, "prompt_tokens":0, "completion_tokens":0}
     blocked_accounts: set[int] = set()
     blocked_apps: set[str] = set()
@@ -1454,7 +1455,7 @@ async def _execute_stream(
     cb_thresh = int(gw.get("circuit_breaker_threshold") or 3)
     cb_cool = int(gw.get("circuit_breaker_cooldown_sec") or 60)
     candidates = await _candidates(req, key_info, settings=settings)
-    req_id = proto.new_req_id()
+    req_id = key_info.get("_trace_id") or proto.new_req_id()
 
     def _sse_err(err_msg: str, status_code: int, code: str = "gateway_error") -> str:
         status_code, code, err_msg = public_error(status_code, code)
@@ -2019,6 +2020,12 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
     )
     client_ip = router.extract_client_ip(request.headers, request.client.host if request.client else "")
 
+    started = time.monotonic()
+    key_info = None
+    body = {}
+    rid = proto.new_req_id()
+    log_protocol = {"/responses": "openai_responses", "/responses/compact": "openai_responses_compact",
+                    "/images/generations": "openai_images"}.get(subpath, protocol_hint)
     try:
         if method == "GET" and subpath == "/models":
             key_info = await asyncio.to_thread(
@@ -2033,6 +2040,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         key_info = await asyncio.to_thread(
             router.precheck_gateway_request, raw_key, client_ip=client_ip, settings=settings
         )
+        key_info["_trace_id"] = rid
         client_meta = client_detect.extract_client(request)
         key_info["_client"] = client_meta
         if isinstance(key_info.get("_history"), tuple) and len(key_info["_history"]) == 2 and client_meta:
@@ -2054,7 +2062,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                     raise router.GatewayError("请求体过大", status_code=413, code="request_too_large")
         except ClientDisconnect:
             # Client went away before the body was fully read; nothing was dispatched or billed.
-            return Response(status_code=499)
+            raise
         try:
             body = json.loads(raw_body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -2087,7 +2095,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             else:
                 gm = _GEMINI_PATH_RE.match(subpath)
                 if not gm:
-                    return _public_response(protocol_hint, 404, "not_found")
+                    raise router.GatewayError("端点不存在", status_code=404, code="not_found")
                 canonical = proto.parse_gemini_generate(gm.group(1), body, stream=(gm.group(2) == "streamGenerateContent"))
             canonical.native_input = native_stream.safe_fields(canonical.protocol,body)
             if canonical.protocol == "openai_responses" and body.get("include") == ["reasoning.encrypted_content"]:
@@ -2137,6 +2145,20 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             response = await _execute_nonstream(canonical, key_info, client_ip)
         return trace_store.attach(response, key_info, body, request)
     except ClientDisconnect:
-        return Response(status_code=499)
+        failure = router.GatewayError("客户端取消", status_code=499, code="disconnected")
     except router.GatewayError as exc:
-        return _public_response(protocol_hint, exc.status_code, exc.code, _retry_headers(exc))
+        failure = exc
+        key_info = key_info or getattr(exc, "log_key", None)
+    except Exception as exc:
+        if not key_info:
+            raise
+        failure = router.GatewayError("网关处理异常 " + type(exc).__name__, status_code=500, code="internal_error")
+    if not isinstance(body, dict):
+        body = {}
+    await asyncio.to_thread(gateway_rejections.record, key_info, body, norm_path, log_protocol,
+                            client_ip, _effort(body), started, rid, failure)
+    if failure.status_code == 499:
+        return Response(status_code=499)
+    headers = _retry_headers(failure)
+    headers["X-Request-ID"] = rid
+    return _public_response(protocol_hint, failure.status_code, failure.code, headers)

@@ -440,7 +440,7 @@ class GatewayClientDisconnect(Base):
                 yield chunk
             raise ClientDisconnect()
 
-    def test_body_stream_disconnect_returns_499_without_usage(self):
+    def test_body_stream_disconnect_returns_499_without_charge(self):
         aid = self.make_account()
         _, key, raw, _ = self.make_group_key(aid)
         for chunks in ((), (b'{"model":',)):
@@ -452,7 +452,8 @@ class GatewayClientDisconnect(Base):
                 self.assertIsNotNone(response)
                 self.assertEqual(response.status_code, 499)
                 self.assertEqual(response.body, b"")
-                self.assertEqual(gateway_db.list_usage_logs(key_id=key["id"]), [])
+                row = gateway_db.list_usage_logs(key_id=key["id"], is_superadmin=True)[0]
+                self.assertEqual((row["status_code"], row["cost_od"]), (499, 0))
 
 
 class RPMAndScheduler(Base):

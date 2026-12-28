@@ -39,7 +39,7 @@ def validate(body):
 def execute(body, key, path, ip):
     model = body["model"].strip()
     t = time.monotonic()
-    rid = uuid.uuid4().hex
+    rid = key.get("_trace_id") or uuid.uuid4().hex
     log = dict(request_id=rid, key_id=key["id"], user_id=key["user_id"], group_id=key["group_id"],
                protocol="openai_images", model=model, endpoint=path, client_ip=ip, is_stream=False,
                captured=key.get("_history"), client=key.get("_client"), account_id=None,
@@ -128,7 +128,7 @@ def execute(body, key, path, ip):
         error = GatewayError("图片生成失败",status_code=502)
     finally:
         try:
-            gateway_db.record_usage(**log,latency_ms=int((time.monotonic()-t)*1000),price_snapshot=snapshot,
+            key["_log_id"] = gateway_db.record_usage(**log,latency_ms=int((time.monotonic()-t)*1000),price_snapshot=snapshot,
                                     status_code=error.status_code if error else 200,error=str(error or ""))
         except gateway_db.SettlementError as exc:
             raise GatewayError(str(exc),status_code=exc.status_code) from None

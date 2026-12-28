@@ -176,7 +176,12 @@ def _precheck_gateway_request(
     if not raw_key:
         raise GatewayError("缺少 API Key", status_code=401, code="missing_api_key")
     key_info = gateway_db.lookup_gateway_key(raw_key)
-    return _precheck_key_info(key_info, client_ip=client_ip, settings=settings)
+    try:
+        return _precheck_key_info(key_info, client_ip=client_ip, settings=settings)
+    except GatewayError as exc:
+        if key_info:
+            exc.log_key = key_info
+        raise
 
 
 def precheck_gateway_key_id(key_id: int, *, user_id: int, client_ip: str) -> dict[str, Any]:
