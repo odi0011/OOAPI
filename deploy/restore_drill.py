@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Run an isolated restore drill against an odai SQLite backup.
 
-Only the standard library is used.  Backup files are verified and copied to
-an isolated work directory; production data is never modified.  Output contains
-file names, hashes, row counts and timings only, never row contents or secrets.
+Backup files are verified and copied to an isolated work directory; production
+data is never modified.  Only the standard library is used for unencrypted
+backups; encrypted backups lazily import cryptography and decrypt with the key
+in ODAI_BACKUP_ENCRYPTION_KEY_FILE.  Output contains file names, hashes, row
+counts and timings only, never row contents or secrets.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import hashlib
 import json
@@ -31,6 +34,8 @@ TIMESTAMP_RE = re.compile(r"^\d{8}-\d{6}$")
 TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
 DEFAULT_BACKUP_DIR = "/root/odai-backups/auto"
 DEFAULT_DATA_DIR = "/opt/signin-panel/data"
+ENCRYPTION_KEY_ENV = "ODAI_BACKUP_ENCRYPTION_KEY_FILE"
+SUPPORTED_ENCRYPTION = ("fernet",)
 
 
 class DrillError(Exception):
@@ -148,7 +153,7 @@ def _prepare_work_dir(work_dir, backup_dir, data_dir, explicit):
     return Path(work_dir)
 
 
-def _load_manifest(backup_dir):
+def _load_manifest_payload(backup_dir):
     manifest_path = backup_dir / "manifest.json"
     if not manifest_path.is_file():
         raise DrillError("missing manifest.json in backup directory")
@@ -189,7 +194,90 @@ def _load_manifest(backup_dir):
         entries.append(
             {"name": name, "size": size, "sha256": sha256.lower()}
         )
+
+    encryption = manifest.get("encryption")
+    encrypted_flag = manifest.get("encrypted")
+    if encrypted_flag is not None and not isinstance(encrypted_flag, bool):
+        raise DrillError("invalid encrypted flag in manifest.json")
+    encryption_name = None
+    if encryption is not None:
+        if isinstance(encryption, dict):
+            algorithm = encryption.get("algorithm")
+        else:
+            algorithm = encryption
+        if not isinstance(algorithm, str) or not algorithm.strip():
+            raise DrillError("invalid encryption metadata in manifest.json")
+        normalized = algorithm.strip().lower()
+        if normalized == "fernet-v1":
+            normalized = "fernet"
+        if normalized not in SUPPORTED_ENCRYPTION:
+            raise DrillError("unsupported backup encryption: %s" % algorithm)
+        encryption_name = normalized
+    if encrypted_flag is True and encryption_name is None:
+        encryption_name = "fernet"
+    if encrypted_flag is False and encryption_name is not None:
+        raise DrillError("conflicting encryption metadata in manifest.json")
+    return entries, encryption_name
+
+
+def _load_manifest(backup_dir):
+    entries, _encryption = _load_manifest_payload(backup_dir)
     return entries
+
+
+def _load_encryption_cipher():
+    """Load ODAI_BACKUP_ENCRYPTION_KEY_FILE lazily; never prints key material."""
+    raw_path = (os.environ.get(ENCRYPTION_KEY_ENV) or "").strip()
+    if not raw_path:
+        raise DrillError(
+            "backup is encrypted but %s is not set" % ENCRYPTION_KEY_ENV
+        )
+    path = Path(raw_path).expanduser()
+    try:
+        info = path.lstat()
+    except OSError:
+        raise DrillError(
+            "encryption key file is missing or unreadable"
+        ) from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise DrillError("encryption key file must be a regular file")
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o077:
+        print(
+            "warning: encryption key file permissions are too open (%03o); "
+            "expected 600 or 400" % mode,
+            file=sys.stderr,
+            flush=True,
+        )
+    try:
+        if info.st_size > 1024 * 1024:
+            raise DrillError("encryption key file is too large")
+        data = path.read_bytes()
+    except DrillError:
+        raise
+    except OSError as exc:
+        raise DrillError(
+            "cannot read encryption key file: %s" % exc
+        ) from None
+    key = data.strip()
+    if not key:
+        raise DrillError("encryption key file is empty")
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError:
+        raise DrillError(
+            "cryptography is required to decrypt backups"
+        ) from None
+    try:
+        cipher = Fernet(key)
+    except (ValueError, TypeError):
+        try:
+            cipher = Fernet(
+                base64.urlsafe_b64encode(hashlib.sha256(key).digest())
+            )
+        except Exception:
+            raise DrillError("invalid encryption key") from None
+    return cipher
 
 
 def _sha256_and_size(path):
@@ -231,7 +319,7 @@ def _verify_manifest_files(backup_dir, entries):
             )
 
 
-def _copy_to_work_dir(backup_dir, work_dir, entries):
+def _copy_to_work_dir(backup_dir, work_dir, entries, cipher=None):
     copied = []
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
@@ -240,6 +328,38 @@ def _copy_to_work_dir(backup_dir, work_dir, entries):
         name = entry["name"]
         source = backup_dir / name
         target = work_dir / name
+        if cipher is not None:
+            try:
+                token = source.read_bytes()
+            except OSError as exc:
+                raise DrillError(
+                    "cannot read encrypted backup %s: %s" % (name, exc)
+                ) from None
+            try:
+                plaintext = cipher.decrypt(token)
+            except Exception:
+                raise DrillError(
+                    "failed to decrypt %s (wrong key or corrupted backup)"
+                    % name
+                ) from None
+            try:
+                fd = os.open(str(target), flags, 0o600)
+                with os.fdopen(fd, "wb") as dst:
+                    dst.write(plaintext)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                os.chmod(target, 0o600)
+            except OSError as exc:
+                try:
+                    os.unlink(str(target))
+                except OSError:
+                    pass
+                raise DrillError(
+                    "cannot write decrypted %s to work directory: %s"
+                    % (name, exc)
+                ) from None
+            copied.append(name)
+            continue
         try:
             with open(source, "rb") as src:
                 fd = os.open(str(target), flags, 0o600)
@@ -371,17 +491,26 @@ def main(argv=None):
             timings,
         )
 
-        entries = _run_step(
-            "manifest", lambda: _load_manifest(backup_dir), timings
+        entries, encryption_name = _run_step(
+            "manifest",
+            lambda: _load_manifest_payload(backup_dir),
+            timings,
         )
         _run_step(
             "checksum",
             lambda: _verify_manifest_files(backup_dir, entries),
             timings,
         )
+        cipher = None
+        if encryption_name is not None:
+            cipher = _run_step(
+                "encryption-key",
+                _load_encryption_cipher,
+                timings,
+            )
         copied = _run_step(
             "copy",
-            lambda: _copy_to_work_dir(backup_dir, work_dir, entries),
+            lambda: _copy_to_work_dir(backup_dir, work_dir, entries, cipher),
             timings,
         )
 

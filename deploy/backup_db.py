@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Back up odai SQLite databases and prune old backups."""
+"""Back up odai SQLite databases and prune old backups.
+
+Optional Fernet encryption is enabled with ODAI_BACKUP_ENCRYPTION_KEY_FILE;
+optional offsite copy is enabled with ODAI_BACKUP_OFFSITE_DIR.  Key material is
+never written to manifests, logs or markers.
+"""
 
 import argparse
+import base64
 import contextlib
 import datetime
 import hashlib
@@ -12,6 +18,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 DATABASES = ("panel.db", "community.sqlite")
@@ -21,6 +28,11 @@ DEFAULT_DATA_DIR = "/opt/signin-panel/data"
 DEFAULT_DEST = "/root/odai-backups/auto"
 MARKER_NAME = ".last-backup.json"
 MARKER_ENV_NAMES = ("ODAI_BACKUP_MARKER", "ODAI_BACKUP_MARKER_PATH")
+ENCRYPTION_KEY_ENV = "ODAI_BACKUP_ENCRYPTION_KEY_FILE"
+OFFSITE_ENV_NAMES = (
+    "ODAI_BACKUP_OFFSITE_DIR",
+    "ODAI_BACKUP_OFFSITE_TARGET",
+)
 
 
 def _parse_args(argv=None):
@@ -77,6 +89,207 @@ def _backup_database(source, target):
             source_conn.backup(target_conn, pages=256, sleep=0.05)
     os.chmod(target, 0o600)
     _integrity_check(target)
+
+
+def _load_encryption_cipher():
+    """Load ODAI_BACKUP_ENCRYPTION_KEY_FILE; returns None when unconfigured."""
+    raw_path = (os.environ.get(ENCRYPTION_KEY_ENV) or "").strip()
+    if not raw_path:
+        return None
+    path = Path(raw_path).expanduser()
+    try:
+        info = path.lstat()
+    except OSError:
+        raise RuntimeError("encryption key file is missing or unreadable") from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise RuntimeError("encryption key file must be a regular file")
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o077:
+        print(
+            "warning: encryption key file permissions are too open (%03o); "
+            "expected 600 or 400" % mode,
+            file=sys.stderr,
+        )
+    if info.st_size > 1024 * 1024:
+        raise RuntimeError("encryption key file is too large")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise RuntimeError("cannot read encryption key file: %s" % exc) from None
+    key = data.strip()
+    if not key:
+        raise RuntimeError("encryption key file is empty")
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError:
+        raise RuntimeError("cryptography is required for backup encryption") from None
+    try:
+        return Fernet(key)
+    except (ValueError, TypeError):
+        try:
+            return Fernet(
+                base64.urlsafe_b64encode(hashlib.sha256(key).digest())
+            )
+        except Exception:
+            raise RuntimeError("invalid encryption key") from None
+
+
+def _encrypt_file_in_place(path, cipher):
+    try:
+        plaintext = path.read_bytes()
+    except OSError as exc:
+        raise RuntimeError("cannot read backup file for encryption: %s" % exc) from None
+    token = cipher.encrypt(plaintext)
+    temp_path = path.parent / ("." + path.name + ".enc.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(temp_path), flags, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(token)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+    os.chmod(path, 0o600)
+
+
+def _offsite_setting():
+    for name in OFFSITE_ENV_NAMES:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _resolve_path(path):
+    return Path(os.path.realpath(os.path.abspath(os.path.expanduser(str(path)))))
+
+
+def _is_within(path, parent):
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _paths_overlap(left, right):
+    return left == right or _is_within(left, right) or _is_within(right, left)
+
+
+def _validate_offsite_root(offsite_root, dest, data_dir):
+    offsite_real = _resolve_path(offsite_root)
+    dest_real = _resolve_path(dest)
+    data_real = _resolve_path(data_dir)
+    if _paths_overlap(offsite_real, dest_real):
+        raise RuntimeError(
+            "offsite destination overlaps primary backup directory"
+        )
+    if _paths_overlap(offsite_real, data_real):
+        raise RuntimeError("offsite destination overlaps data directory")
+
+
+def _copy_offsite(backup_dir, offsite_root, stamp, manifest_files):
+    offsite = Path(os.path.abspath(os.path.expanduser(str(offsite_root))))
+    try:
+        offsite.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(
+            "cannot create offsite destination: %s"
+            % (getattr(exc, "strerror", None) or type(exc).__name__)
+        ) from None
+    if not offsite.is_dir():
+        raise RuntimeError("offsite destination is not a directory")
+    target_dir = offsite / stamp
+    if target_dir.exists():
+        raise RuntimeError("offsite backup already exists: %s" % stamp)
+    try:
+        temp_dir = Path(
+            tempfile.mkdtemp(prefix=".tmp-%s-" % stamp, dir=str(offsite))
+        )
+    except OSError as exc:
+        raise RuntimeError(
+            "cannot create offsite temporary directory: %s"
+            % (getattr(exc, "strerror", None) or type(exc).__name__)
+        ) from None
+    try:
+        os.chmod(temp_dir, 0o700)
+        for entry in manifest_files:
+            name = entry["name"]
+            source = backup_dir / name
+            target = temp_dir / name
+            try:
+                with open(source, "rb") as src:
+                    with open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst, 1024 * 1024)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                os.chmod(target, 0o600)
+            except OSError as exc:
+                raise RuntimeError(
+                    "offsite copy failed for %s: %s"
+                    % (
+                        name,
+                        getattr(exc, "strerror", None)
+                        or type(exc).__name__,
+                    )
+                ) from None
+            digest, size = _sha256_and_size(target)
+            if size != entry["size"] or digest.lower() != entry["sha256"].lower():
+                raise RuntimeError(
+                    "offsite sha256 verification failed for %s" % name
+                )
+        source_manifest = backup_dir / "manifest.json"
+        target_manifest = temp_dir / "manifest.json"
+        try:
+            shutil.copyfile(source_manifest, target_manifest)
+            os.chmod(target_manifest, 0o600)
+        except OSError as exc:
+            raise RuntimeError(
+                "offsite copy failed for manifest.json: %s"
+                % (getattr(exc, "strerror", None) or type(exc).__name__)
+            ) from None
+        if _sha256_and_size(target_manifest) != _sha256_and_size(source_manifest):
+            raise RuntimeError(
+                "offsite sha256 verification failed for manifest.json"
+            )
+        os.replace(temp_dir, target_dir)
+        return target_dir
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+
+def _previous_offsite_success(data_dir):
+    marker_path = _marker_path(data_dir)
+    try:
+        if marker_path.stat().st_size > 1024 * 1024:
+            return None
+        with open(marker_path, "r", encoding="utf-8") as handle:
+            marker = json.load(handle)
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(marker, dict):
+        return None
+    offsite = marker.get("offsite")
+    if not isinstance(offsite, dict):
+        return None
+    value = offsite.get("last_success_at")
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _sanitize_error(exc):
+    return (str(exc) or type(exc).__name__)[:300]
 
 
 def _sha256_and_size(path):
@@ -150,12 +363,14 @@ def _prune_backups(dest, keep_days, keep_min, now):
     return removed, had_error
 
 
-def _write_manifest(backup_dir, stamp, created_at, files):
+def _write_manifest(backup_dir, stamp, created_at, files, extra=None):
     manifest = {
         "timestamp": stamp,
         "created_at": created_at,
         "files": files,
     }
+    if extra:
+        manifest.update(extra)
     manifest_path = backup_dir / "manifest.json"
     temp_path = backup_dir / ".manifest.json.tmp"
     with open(temp_path, "w", encoding="utf-8") as handle:
@@ -173,13 +388,15 @@ def _marker_path(data_dir):
     return Path(data_dir) / MARKER_NAME
 
 
-def _write_last_backup(data_dir, stamp, created_at, files):
+def _write_last_backup(data_dir, stamp, created_at, files, extra=None):
     """Best-effort freshness marker; no backup paths or secrets are stored."""
     marker = {
         "timestamp": stamp,
         "created_at": created_at,
         "files": files,
     }
+    if extra:
+        marker.update(extra)
     marker_path = _marker_path(data_dir)
     marker_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = marker_path.parent / (marker_path.name + ".tmp")
@@ -234,6 +451,12 @@ def main(argv=None):
             return 1
 
     try:
+        cipher = _load_encryption_cipher()
+    except Exception as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+
+    try:
         dest.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as exc:
         print(
@@ -268,25 +491,80 @@ def main(argv=None):
             source = data_dir / name
             target = backup_dir / name
             _backup_database(source, target)
+            if cipher is not None:
+                _encrypt_file_in_place(target, cipher)
             digest, size = _sha256_and_size(target)
             manifest_files.append(
                 {"name": name, "size": size, "sha256": digest}
             )
             total_size += size
         created_at = now.astimezone().isoformat()
+        manifest_extra = None
+        if cipher is not None:
+            manifest_extra = {"encrypted": True, "encryption": "fernet"}
         _write_manifest(
             backup_dir,
             stamp,
             created_at,
             manifest_files,
+            extra=manifest_extra,
         )
     except Exception as exc:
         shutil.rmtree(backup_dir, ignore_errors=True)
         print("error: backup failed: %s" % exc, file=sys.stderr)
         return 1
 
+    offsite_setting = _offsite_setting()
+    offsite_status = None
+    if offsite_setting:
+        previous_success = _previous_offsite_success(data_dir)
+        attempt_at = datetime.datetime.now().astimezone().isoformat()
+        try:
+            _validate_offsite_root(offsite_setting, dest, data_dir)
+            _copy_offsite(
+                backup_dir, offsite_setting, stamp, manifest_files
+            )
+        except Exception as exc:
+            error = _sanitize_error(exc)
+            for marker_path in (
+                str(Path(offsite_setting).expanduser()),
+                str(_resolve_path(offsite_setting)),
+            ):
+                if marker_path and marker_path != ".":
+                    error = error.replace(marker_path, "<offsite>")
+            print(
+                "warning: offsite copy failed: %s" % error,
+                file=sys.stderr,
+            )
+            offsite_status = {
+                "configured": True,
+                "ok": False,
+                "last_attempt_at": attempt_at,
+                "last_success_at": previous_success,
+                "last_error": error,
+            }
+        else:
+            offsite_status = {
+                "configured": True,
+                "ok": True,
+                "last_attempt_at": attempt_at,
+                "last_success_at": attempt_at,
+                "last_error": None,
+            }
+
+    marker_extra = {}
+    if cipher is not None:
+        marker_extra.update({"encrypted": True, "encryption": "fernet"})
+    if offsite_status is not None:
+        marker_extra["offsite"] = offsite_status
     try:
-        _write_last_backup(data_dir, stamp, created_at, manifest_files)
+        _write_last_backup(
+            data_dir,
+            stamp,
+            created_at,
+            manifest_files,
+            extra=marker_extra or None,
+        )
     except Exception as exc:
         print(
             "warning: failed to write backup freshness marker: %s" % exc,
@@ -296,9 +574,22 @@ def main(argv=None):
     removed, cleanup_error = _prune_backups(
         dest, args.keep_days, args.keep_min, now
     )
+    extras = []
+    if cipher is not None:
+        extras.append("encrypted=fernet")
+    if offsite_status is not None:
+        extras.append(
+            "offsite=%s" % ("ok" if offsite_status["ok"] else "failed")
+        )
     print(
-        "backup ok: %s files=%s bytes=%d removed=%d"
-        % (backup_dir, ",".join(sources), total_size, removed)
+        "backup ok: %s files=%s bytes=%d removed=%d%s"
+        % (
+            backup_dir,
+            ",".join(sources),
+            total_size,
+            removed,
+            (" " + " ".join(extras)) if extras else "",
+        )
     )
     return 1 if cleanup_error else 0
 
