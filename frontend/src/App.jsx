@@ -547,7 +547,6 @@ export default function ODAIApp({ initialAuth } = {}) {
   const [quickGroup, setQuickGroup] = useState(null);
   const [fine, setFine] = useState({});
   const [accountLimit, setAccountLimit] = useState(ACCOUNT_INCREMENT);
-  useEffect(() => { setAccountLimit(ACCOUNT_INCREMENT); }, [activeGroup, selected, query, order, fine]);
 
   const scoped = accounts.filter((account) => {
     if(account.host_stopped || account.pending)return false;
@@ -573,6 +572,7 @@ export default function ODAIApp({ initialAuth } = {}) {
   });
   const defaultOrder = '综合推荐:desc';
   const [order, setOrder] = useState(defaultOrder);
+  useEffect(() => { setAccountLimit(ACCOUNT_INCREMENT); }, [activeGroup, selected, query, order, fine]);
   const fields = ['可用率','缓存命中率','今日调用','今日 Token','今日缓存', '额度剩余', '积分', '余额', '余额（额度）'];
   const sortItems = [{key:defaultOrder,label:'综合推荐'},...fields
     .filter(field => field !== '余额（额度）' || rows.some(r => r.amount[0] === field) || order.startsWith(field))

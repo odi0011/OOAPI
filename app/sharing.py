@@ -1990,46 +1990,84 @@ def overview(
             for a in accounts:
                 info = history.app_info(a["app"])
                 acct_map[a["aid"]] = dict(aid=a["aid"], name=a["name"], app=a["app"], icon=info.get("icon"), short=info.get("short") or a["app"])
-            for r in c.execute("""SELECT l.account_id aid,
-                    coalesce(max(la.name), max(json_extract(l.archive_json,'$.account_name')), '#'||l.account_id) name,
-                    coalesce(max(la.app), max(l.native_app), '') app
+            for r in c.execute("""SELECT l.account_id aid, max(l.id) last_id,
+                    max(la.name) live_name, max(la.app) live_app, max(l.native_app) native_app
                 FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id LEFT JOIN accounts la ON la.id=l.account_id
-                WHERE p.owner=? GROUP BY l.account_id ORDER BY max(l.id) DESC""", (uid,)):
-                if r["aid"] and r["aid"] not in acct_map:
-                    info = history.app_info(r["app"]) if r["app"] else {}
-                    acct_map[r["aid"]] = dict(aid=r["aid"], name=r["name"], app=r["app"], icon=info.get("icon"), short=info.get("short") or r["app"])
-            user_facets = [
-                dict(username=r[0], avatar=r[1] or "")
-                for r in c.execute("""SELECT coalesce(json_extract(l.archive_json,'$.username'),lu.username) uname,
-                        coalesce(max(lu.avatar), max(json_extract(l.archive_json,'$.avatar')), '') avatar
-                    FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id LEFT JOIN users lu ON lu.id=l.user_id
-                    WHERE p.owner=? AND coalesce(json_extract(l.archive_json,'$.username'),lu.username) IS NOT NULL
-                    GROUP BY uname ORDER BY count(*) DESC, uname""", (uid,))
-                if r[0]
-            ]
-            group_facets = []
-            for r in c.execute("""SELECT coalesce(json_extract(l.archive_json,'$.group_name'),lg.name) gname,
-                    max(json_extract(l.archive_json,'$.group_apps')) gapps
-                FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id LEFT JOIN account_groups lg ON lg.id=l.group_id
-                WHERE p.owner=? AND coalesce(json_extract(l.archive_json,'$.group_name'),lg.name) IS NOT NULL
-                GROUP BY gname ORDER BY count(*) DESC, gname""", (uid,)):
-                if r[0]:
-                    apps_list = []
-                    if r[1]:
+                WHERE p.owner=? GROUP BY l.account_id ORDER BY last_id DESC""", (uid,)):
+                aid_val = r["aid"]
+                if aid_val and aid_val not in acct_map:
+                    name_val = r["live_name"]
+                    app_val = r["live_app"] or r["native_app"] or ""
+                    if not name_val and r["last_id"]:
+                        arch_row = c.execute("SELECT archive_json FROM gateway_usage_logs WHERE id=?", (r["last_id"],)).fetchone()
+                        if arch_row and arch_row[0]:
+                            try:
+                                name_val = json.loads(arch_row[0]).get("account_name")
+                            except Exception:
+                                name_val = None
+                    info = history.app_info(app_val) if app_val else {}
+                    acct_map[aid_val] = dict(aid=aid_val, name=name_val or f"#{aid_val}", app=app_val, icon=info.get("icon"), short=info.get("short") or app_val)
+            user_buckets = {}
+            for r in c.execute("""SELECT l.user_id, count(*) cnt, max(l.id) last_id, lu.username, lu.avatar
+                FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id LEFT JOIN users lu ON lu.id=l.user_id
+                WHERE p.owner=? GROUP BY l.user_id ORDER BY cnt DESC""", (uid,)):
+                uname = r["username"]
+                uavatar = r["avatar"] or ""
+                if not uname and r["last_id"]:
+                    arch_row = c.execute("SELECT archive_json FROM gateway_usage_logs WHERE id=?", (r["last_id"],)).fetchone()
+                    if arch_row and arch_row[0]:
                         try:
-                            apps_list = json.loads(r[1]) if isinstance(r[1], str) else r[1]
+                            arch = json.loads(arch_row[0])
+                            uname = arch.get("username")
+                            uavatar = uavatar or arch.get("avatar") or ""
                         except Exception:
-                            apps_list = []
-                    if not apps_list:
-                        apps_list = live_group_apps.get(r[0], [])
-                    group_facets.append(dict(name=r[0], apps=apps_list or []))
+                            pass
+                if uname:
+                    prev = user_buckets.get(uname)
+                    if prev:
+                        prev["cnt"] += r["cnt"]
+                        if not prev["avatar"] and uavatar:
+                            prev["avatar"] = uavatar
+                    else:
+                        user_buckets[uname] = dict(username=uname, avatar=uavatar, cnt=r["cnt"])
+            user_facets = [
+                dict(username=v["username"], avatar=v["avatar"])
+                for v in sorted(user_buckets.values(), key=lambda x: (-x["cnt"], x["username"]))
+            ]
+            group_buckets = {}
+            for r in c.execute("""SELECT l.group_id, count(*) cnt, max(l.id) last_id, lg.name live_name
+                FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id LEFT JOIN account_groups lg ON lg.id=l.group_id
+                WHERE p.owner=? GROUP BY l.group_id ORDER BY cnt DESC""", (uid,)):
+                gname = r["live_name"]
+                gapps = live_group_apps.get(gname, []) if gname else []
+                if not gname and r["last_id"]:
+                    arch_row = c.execute("SELECT archive_json FROM gateway_usage_logs WHERE id=?", (r["last_id"],)).fetchone()
+                    if arch_row and arch_row[0]:
+                        try:
+                            arch = json.loads(arch_row[0])
+                            gname = arch.get("group_name")
+                            gapps = arch.get("group_apps") or (live_group_apps.get(gname, []) if gname else [])
+                        except Exception:
+                            pass
+                if gname:
+                    prev = group_buckets.get(gname)
+                    if prev:
+                        prev["cnt"] += r["cnt"]
+                        if not prev["apps"] and gapps:
+                            prev["apps"] = gapps
+                    else:
+                        group_buckets[gname] = dict(name=gname, apps=gapps or [], cnt=r["cnt"])
+            group_facets = [
+                dict(name=v["name"], apps=v["apps"])
+                for v in sorted(group_buckets.values(), key=lambda x: (-x["cnt"], x["name"]))
+            ]
             model_facets = []
-            for r in c.execute("""SELECT l.model, max(l.native_app) app, max(json_extract(l.archive_json,'$.native_icon')) icon
+            for r in c.execute("""SELECT l.model, max(l.native_app) app, count(*) cnt
                 FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id
                 WHERE p.owner=? AND l.model IS NOT NULL AND l.model!=''
-                GROUP BY l.model ORDER BY count(*) DESC, l.model""", (uid,)):
+                GROUP BY l.model ORDER BY cnt DESC, l.model""", (uid,)):
                 info = history.app_info(r[1]) if r[1] else {}
-                model_facets.append(dict(model=r[0], app=r[1] or "", icon=r[2] or info.get("icon") or "/static/icons/odai-logo.png"))
+                model_facets.append(dict(model=r[0], app=r[1] or "", icon=info.get("icon") or "/static/icons/odai-logo.png"))
             status_facets = [
                 r[0] for r in c.execute("""SELECT DISTINCT l.status_code
                     FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id

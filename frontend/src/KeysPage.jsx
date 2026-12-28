@@ -384,7 +384,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
         <Prices key={railGroup?.id??'all'} groups={railGroup?[railGroup]:groups} cards={groupCards} apps={groupApps} icons={icons}/>
         {initialLoading ? <KeyListSkeleton compact={compact} /> : (
         <div className="key-table-wrap" aria-busy={loading ? 'true' : undefined}>
-        <Table style={{marginInline:16}}
+        <Table style={{marginInline:12}}
           size="small"
           rowKey="id"
           loading={loading}
@@ -402,23 +402,23 @@ export function KeysPage({ icons, isSuperadmin = false }) {
             <div><span>{fmtOD(r.used_od)} / {r.quota_limit_od == null ? '不限' : fmtOD(r.quota_limit_od)} OD币</span>
               <span>{r.last_used_at || '未使用'}</span></div>
           </div> }] : [
-            { title: '名称', dataIndex: 'name', width: 112, ellipsis: true },
-            { title: 'API Key', width: 222, render: (_, r) => <KeyCopy item={r} /> },
+            { title: '名称', dataIndex: 'name', width: 72, ellipsis: true },
+            { title: 'API Key', width: 174, render: (_, r) => <KeyCopy item={r} /> },
             {
               title: '所属分组',
               dataIndex: 'group_id',
-              width: 156,
+              width: 136,
               render: (v,r) => groupMap[v] || r.group_name || `#${v}`,
             },
             {
               title: '支持模型',
               key: 'supported_models',
-              width: 220,
+              width: 180,
               render: (_, r) => renderSupportedModels(r),
             },
             {
               title: '已用 / 限额 (OD币)',
-              width: 168,
+              width: 136,
               render: (_, r) => (
                 <Text>
                   {fmtOD(r.used_od)} / {r.quota_limit_od == null ? '不限' : fmtOD(r.quota_limit_od)}
@@ -427,7 +427,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
             },
             {
               title: '路线偏好',
-              width: 96,
+              width: 78,
               render: (_, r) => {
                 const cnt = Object.keys(r.model_price_prefs || {}).length;
                 return cnt > 0 ? <Tag color="blue">已选 {cnt} 项</Tag> : <Tag>跟随分组</Tag>;
@@ -436,13 +436,13 @@ export function KeysPage({ icons, isSuperadmin = false }) {
             {
               title: '启用',
               dataIndex: 'enabled',
-              width: 60,
+              width: 50,
               render: (v, r) => <Switch aria-label={`启用 ${r.name}`} size="small" checked={Boolean(v)} onChange={(c) => toggleKey(r, c)} />,
             },
-            { title: '最近使用', dataIndex: 'last_used_at', width: 144, render: (v) => v || '未使用' },
+            { title: '最近使用', dataIndex: 'last_used_at', width: 96, render: (v) => v || '未使用' },
             {
               title: '操作',
-              width: 106,
+              width: 86,
               render: (_, r) => (
                 actions(r)
               ),

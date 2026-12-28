@@ -113,6 +113,8 @@ def _image_slot(account, now, settings=None):
     # Continuous intervals across midnight, staggered by account.
     if not rule["enabled"] or (int(now.timestamp() // 60) - aid * 37) % rule["interval"]:
         return
+    if db.reauth_backoff_active(aid):
+        return
     if not db.official_keys_enabled():
         return
     with _image_lock:

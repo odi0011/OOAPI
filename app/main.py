@@ -421,9 +421,25 @@ def _backup_freshness() -> tuple[bool | None, float | None]:
     return age <= BACKUP_MAX_AGE_SEC, round(age, 3)
 
 
+def _healthz_show_details(request: Request | None) -> bool:
+    if request is None:
+        return True
+    if os.environ.get("ODAI_LOCAL_NGINX") == "1":
+        fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if fwd and fwd not in ("127.0.0.1", "::1", "localhost"):
+            try:
+                user = auth.get_current_user_optional(request)
+                if user and user.get("role") == "superadmin":
+                    return True
+            except Exception:
+                pass
+            return False
+    return True
+
+
 @app.get("/healthz")
-def healthz() -> JSONResponse:
-    """Unauthenticated coarse health report; never includes paths or secrets."""
+def healthz(request: Request) -> JSONResponse:
+    """Coarse health report; redacts detailed operational checks for external unauthenticated requests."""
     probe = db.health_probe()
     db_ok = bool(probe.get("ok"))
     schema_version = int(probe.get("version") or 0)
@@ -481,6 +497,9 @@ def healthz() -> JSONResponse:
     else:
         status = "error"
         status_code = 503
+    if not _healthz_show_details(request):
+        return JSONResponse({"status": status}, status_code=status_code,
+                            headers={"Cache-Control": "no-store"})
     payload: dict[str, Any] = {"status": status, "checks": checks}
     version = _release_version()
     if version:
@@ -3434,7 +3453,7 @@ def api_my_usage(
                                                 is_superadmin=user["role"] == "superadmin")}
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def index() -> FileResponse:
     built = STATIC_DIR / "app" / "index.html"
     return FileResponse(
@@ -3460,18 +3479,19 @@ SPA_ROUTES = frozenset({"/start","/hosting","/admin/accounts",
 })
 
 
-@app.api_route("/{full_path:path}", methods=["GET", "POST", "OPTIONS"], include_in_schema=False)
+@app.api_route("/{full_path:path}", methods=["GET", "HEAD", "POST", "OPTIONS"], include_in_schema=False)
 async def dynamic_gateway_catchall(request: Request, full_path: str) -> Response:
-    res = await gateway_api.dispatch_gateway_request(request, full_path)
-    if res is not None:
-        if request.headers.get("origin"):
-            res.headers.setdefault("Access-Control-Allow-Origin", "*")
-            res.headers.setdefault(
-                "Access-Control-Expose-Headers", "X-ODAI-Cost-OD, X-ODAI-Protocol"
-            )
-        return res
+    if request.method != "HEAD":
+        res = await gateway_api.dispatch_gateway_request(request, full_path)
+        if res is not None:
+            if request.headers.get("origin"):
+                res.headers.setdefault("Access-Control-Allow-Origin", "*")
+                res.headers.setdefault(
+                    "Access-Control-Expose-Headers", "X-ODAI-Cost-OD, X-ODAI-Protocol"
+                )
+            return res
     norm = "/" + full_path.strip("/")
-    if request.method == "GET" and norm in SPA_ROUTES:
+    if request.method in ("GET", "HEAD") and norm in SPA_ROUTES:
         return index()
     raise HTTPException(status_code=404, detail=api_errors.STATUS_MESSAGES[404])
 

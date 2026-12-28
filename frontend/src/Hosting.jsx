@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  App, Avatar, Button, DatePicker, Empty, Flex, Input, InputNumber,
+  App, Avatar, Button, DatePicker, Drawer, Empty, Flex, Input, InputNumber,
   Modal, Select, Skeleton, Space, Switch, Table, Tag,
 } from 'antd';
 import { HoverDropdown, HoverTooltip as Tooltip } from './hoverIntent.jsx';
@@ -9,7 +9,7 @@ import {
   CloudUploadOutlined, FolderOutlined, PlusOutlined, ReloadOutlined, SearchOutlined,
 } from '@ant-design/icons';
 import {
-  AlertTriangle, ArrowUpDown, ChevronLeft, ChevronRight, CloudUpload, Globe, Network, ShieldCheck,
+  Activity, AlertTriangle, ArrowUpDown, ChevronLeft, ChevronRight, CloudUpload, Coins, Globe, Network, ShieldCheck,
 } from 'lucide-react';
 import { GroupIcon } from './GroupIcon';
 import { ModelIcon } from './Models';
@@ -930,8 +930,9 @@ function QueueActionButtons({ item, manage, confirm, confirmReject }) {
   );
 }
 
-function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }) {
+function HostingSummaryPanel({ summary, queues, apps = [], manage, confirm, confirmReject, embedded = false }) {
   if (!summary || typeof summary !== 'object') return null;
+  const appById = new Map((apps || []).map((item) => [item.id, item]));
   const states = summary.states && typeof summary.states === 'object' ? summary.states : {};
   const budget = summary.budget && typeof summary.budget === 'object' ? summary.budget : {};
   const tokens = budget.tokens && typeof budget.tokens === 'object' ? budget.tokens : {};
@@ -946,7 +947,6 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
   const reservedOd = summaryNumber(budget.reserved_od);
   const budgetPct = budgetOd > 0 ? Math.min(100, Math.max(0, (usedOd / budgetOd) * 100)) : 0;
   const tokenAccounts = summaryNumber(tokens.accounts);
-  const budgetUnavailable = summaryNumber(budget.unavailable);
 
   const qualityBuckets = QUALITY_BUCKET_META.map(([key, label, tone]) => ({
     key, label, tone, count: summaryNumber(buckets[key]),
@@ -981,20 +981,17 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
   ].filter((group) => group.count > 0 || group.items.length > 0);
 
   return (
-    <div className="oc-panel oc-host-summary">
-      <div className="oc-toolbar-row">
-        <span className="oc-bar-title">
-          托管运营概览
-          <span className="oc-count-badge">{totalAccounts} 个账户</span>
-        </span>
-        <div className="oc-toolbar-right">
-          <Tooltip title="汇总按当前视角全部账户计算，不受分页与列表筛选影响">
-            <span className="oc-host-scope">全量口径</span>
-          </Tooltip>
+    <div className={embedded ? 'oc-host-summary is-embedded' : 'oc-panel oc-host-summary'}>
+      {!embedded && (
+        <div className="oc-toolbar-row">
+          <span className="oc-bar-title">
+            托管运营概览
+            <span className="oc-count-badge">{totalAccounts} 个账户</span>
+          </span>
         </div>
-      </div>
+      )}
 
-      <div className="oc-host-stats">
+      <div className={`oc-host-stats${embedded ? ' is-embedded' : ''}`}>
         <section className="oc-host-stat">
           <div className="oc-host-stat-head">
             <span>账户池</span>
@@ -1007,7 +1004,6 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
               </Tag>
             ))}
           </div>
-          <small>按账户当前状态统计</small>
         </section>
 
         <section className="oc-host-stat">
@@ -1030,7 +1026,6 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
               <span>剩余 <b>{fmtSummaryNumber(tokens.remaining)}</b></span>
             </div>
           )}
-          {budgetUnavailable > 0 && <small>另有 {budgetUnavailable} 个账户无 OD币预算口径</small>}
         </section>
 
         <section className="oc-host-stat">
@@ -1070,7 +1065,6 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
             <span className="is-degraded">探测恢复中 <b>{summaryNumber(summary.degraded)}</b></span>
             <span className="is-review">待复审 <b>{summaryNumber(summary.review)}</b></span>
           </div>
-          <small>下方队列支持确认后一键处理</small>
         </section>
       </div>
 
@@ -1104,59 +1098,126 @@ function HostingSummaryPanel({ summary, queues, manage, confirm, confirmReject }
               <div className="oc-host-queue-title">
                 <span>{group.title}</span>
                 <span className="oc-count-badge">{group.count}</span>
-                {group.items.length < group.count && <small>仅显示前 {group.items.length} 个</small>}
+                {group.items.length < group.count && <small>前 {group.items.length} 个</small>}
               </div>
               <div className="oc-host-queue-list">
                 {group.items.length === 0 ? (
                   <span className="oc-muted">暂无可展示账户</span>
-                ) : group.items.map((item) => (
-                  <div className="oc-host-queue-row" key={`${group.key}-${item.aid}`}>
-                    <div className="oc-host-queue-main">
-                      <span className="oc-queue-aid">#{item.aid}</span>
-                      <span className="oc-host-queue-name">{item.name || `#${item.aid}`}</span>
-                      {item.app && <span className="oc-queue-app">{item.app}</span>}
-                      <Tag bordered={false} color={SUMMARY_STATE_COLORS[item.state] || 'default'}>
-                        {item.state_label || SUMMARY_STATE_LABELS[item.state] || item.state}
-                      </Tag>
-                      {group.key === 'review' && (
-                        <Tooltip title={(Array.isArray(item.review_reasons) ? item.review_reasons : []).join('；') || undefined}>
-                          <span className="oc-host-queue-flag">待复审</span>
-                        </Tooltip>
-                      )}
-                      {group.key === 'degraded' && item.degraded_reason && (
-                        <Tooltip title={String(item.degraded_reason)}>
-                          <span className="oc-host-queue-reason">{String(item.degraded_reason)}</span>
-                        </Tooltip>
-                      )}
-                      {group.key === 'degraded' && item.recovery_guidance?.title && (
-                        <span className="oc-host-queue-guidance">
-                          下一步：{item.recovery_guidance.title}
-                        </span>
-                      )}
-                      {group.key === 'pending' && item.wait_seconds != null && (
-                        <Tooltip title={item.submitted_at ? `提交时间 ${fmtTime(item.submitted_at)}` : undefined}>
-                          <span className={`oc-host-queue-wait${item.overdue ? ' is-overdue' : ''}`}>
-                            等待 {formatWaitDuration(item.wait_seconds)}
-                            {item.overdue ? ' · 已超时' : ''}
+                ) : group.items.map((item) => {
+                  const appInfo = appById.get(item.app);
+                  return (
+                    <div className="oc-host-queue-row" key={`${group.key}-${item.aid}`}>
+                      <div className="oc-host-queue-main">
+                        <LoadingIcon
+                          src={appInfo?.icon}
+                          fallback={appInfo?.short || item.app || '#'}
+                          size={18}
+                        />
+                        <span className="oc-host-queue-name">{item.name || `#${item.aid}`}</span>
+                        <span className="oc-queue-app-meta">{appInfo?.short || item.app} · #{item.aid}</span>
+                        <Tag bordered={false} color={SUMMARY_STATE_COLORS[item.state] || 'default'}>
+                          {item.state_label || SUMMARY_STATE_LABELS[item.state] || item.state}
+                        </Tag>
+                        {group.key === 'review' && (
+                          <Tooltip title={(Array.isArray(item.review_reasons) ? item.review_reasons : []).join('；') || undefined}>
+                            <span className="oc-host-queue-flag">待复审</span>
+                          </Tooltip>
+                        )}
+                        {group.key === 'degraded' && item.degraded_reason && (
+                          <Tooltip title={String(item.degraded_reason)}>
+                            <span className="oc-host-queue-reason">{String(item.degraded_reason)}</span>
+                          </Tooltip>
+                        )}
+                        {group.key === 'degraded' && item.recovery_guidance?.title && (
+                          <span className="oc-host-queue-guidance">
+                            下一步：{item.recovery_guidance.title}
                           </span>
-                        </Tooltip>
-                      )}
+                        )}
+                        {group.key === 'pending' && item.wait_seconds != null && (
+                          <Tooltip title={item.submitted_at ? `提交时间 ${fmtTime(item.submitted_at)}` : undefined}>
+                            <span className={`oc-host-queue-wait${item.overdue ? ' is-overdue' : ''}`}>
+                              等待 {formatWaitDuration(item.wait_seconds)}
+                              {item.overdue ? ' · 已超时' : ''}
+                            </span>
+                          </Tooltip>
+                        )}
+                      </div>
+                      <QueueActionButtons
+                        item={item}
+                        manage={manage}
+                        confirm={confirm}
+                        confirmReject={confirmReject}
+                      />
                     </div>
-                    <QueueActionButtons
-                      item={item}
-                      manage={manage}
-                      confirm={confirm}
-                      confirmReject={confirmReject}
-                    />
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           ))}
         </div>
       ) : (
-        <div className="oc-host-queues-empty">当前没有降权、待审核或待复审队列</div>
+        <div className="oc-host-queues-empty">当前无待处理队列</div>
       )}
+    </div>
+  );
+}
+
+function HostingOpsBar({ summary, manage, onOpenOps, onOpenEarnings }) {
+  if (!summary || typeof summary !== 'object') return null;
+  const states = summary.states && typeof summary.states === 'object' ? summary.states : {};
+  const budget = summary.budget && typeof summary.budget === 'object' ? summary.budget : {};
+  const tokens = budget.tokens && typeof budget.tokens === 'object' ? budget.tokens : {};
+  const totalAccounts = summaryNumber(summary.accounts);
+  const pendingCount = summaryNumber(summary.pending);
+  const degradedCount = summaryNumber(summary.degraded);
+  const reviewCount = summaryNumber(summary.review);
+  const queueTotal = pendingCount + degradedCount + reviewCount;
+  const usedOd = summaryNumber(budget.used_od);
+  const budgetOd = summaryNumber(budget.budget_od);
+  const showBudget = budgetOd > 0 || usedOd > 0 || summaryNumber(tokens.accounts) > 0;
+
+  return (
+    <div className="oc-ops-bar">
+      <div className="oc-ops-metrics">
+        <span className="oc-ops-chip">
+          账户池 <b>{totalAccounts}</b>
+        </span>
+        {Object.entries(states)
+          .filter(([state, count]) => summaryNumber(count) > 0 && state !== 'pending' && state !== 'degraded')
+          .map(([state, count]) => (
+            <Tag key={state} bordered={false} color={SUMMARY_STATE_COLORS[state] || 'default'}>
+              {SUMMARY_STATE_LABELS[state] || state} {summaryNumber(count)}
+            </Tag>
+          ))}
+        {pendingCount > 0 && (
+          <button type="button" className="oc-ops-alert is-pending" onClick={onOpenOps}>
+            待审核 <b>{pendingCount}</b>
+          </button>
+        )}
+        {degradedCount > 0 && (
+          <button type="button" className="oc-ops-alert is-degraded" onClick={onOpenOps}>
+            探测恢复中 <b>{degradedCount}</b>
+          </button>
+        )}
+        {reviewCount > 0 && (
+          <button type="button" className="oc-ops-alert is-review" onClick={onOpenOps}>
+            待复审 <b>{reviewCount}</b>
+          </button>
+        )}
+        {showBudget && (
+          <span className="oc-ops-chip">
+            今日预算 <b>{fmtOD(usedOd)}</b> / {fmtOD(budgetOd)} OD币
+          </span>
+        )}
+      </div>
+      <div className="oc-ops-actions">
+        <Button size="small" className="oc-ops-btn" icon={<Activity size={13} />} onClick={onOpenOps}>
+          运营概览{queueTotal > 0 ? <span className="oc-ops-badge">{queueTotal}</span> : null}
+        </Button>
+        <Button size="small" className="oc-ops-btn" icon={<Coins size={13} />} onClick={onOpenEarnings}>
+          {manage ? '收益汇总' : '收益明细'}
+        </Button>
+      </div>
     </div>
   );
 }
@@ -1165,22 +1226,11 @@ function HostingSkeleton({ manage }) {
   return (
     <div className="oc-page hosting-skeleton" role="status"
       aria-label={manage ? '正在加载账户数据' : '正在加载托管数据'} aria-busy="true">
-      <div className="oc-panel oc-host-summary" aria-hidden="true">
-        <div className="oc-toolbar-row hosting-sk-toolbar">
-          <span className="hosting-sk-line is-title" />
-          <span className="hosting-sk-line is-badge" />
-        </div>
-        <div className="oc-host-stats">
-          {[0, 1, 2, 3].map((item) => (
-            <section key={item} className="oc-host-stat">
-              <div className="oc-host-stat-head">
-                <span className="hosting-sk-line is-label" />
-                <span className="hosting-sk-line is-value" />
-              </div>
-              <span className="hosting-sk-line is-meter" />
-              <span className="hosting-sk-line is-note" />
-            </section>
-          ))}
+      <div className="oc-ops-bar" aria-hidden="true">
+        <span className="hosting-sk-line is-title" />
+        <div className="oc-ops-actions">
+          <span className="hosting-sk-line is-btn" />
+          <span className="hosting-sk-line is-btn" />
         </div>
       </div>
       <div className="oc-panel hosting-sk-panel" aria-hidden="true">
@@ -1245,6 +1295,8 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
   const [queue, setQueue] = useState([]);
   const [runs, setRuns] = useState(null);
   const [focus, setFocus] = useState(null);
+  const [opsOpen, setOpsOpen] = useState(false);
+  const [earningsOpen, setEarningsOpen] = useState(false);
 
   const path = useMemo(() => {
     const params = new URLSearchParams({ manage: String(!!manage), page: String(page) });
@@ -1666,17 +1718,14 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
 
   return (
     <Flex vertical gap={12} className="oc-page">
-      <HostingSummaryPanel
+      <HostingOpsBar
         summary={d.summary}
-        queues={d.queues}
         manage={manage}
-        confirm={confirm}
-        confirmReject={confirmReject}
+        onOpenOps={() => setOpsOpen(true)}
+        onOpenEarnings={() => setEarningsOpen(true)}
       />
       {manage ? (
-        <>
-          <AdminEarnings />
-          <div className="oc-panel oc-admin-panel">
+        <div className="oc-panel oc-admin-panel">
           <div className="oc-toolbar-row">
             <Input
               size="small"
@@ -1818,8 +1867,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
             totalRows={d.totalRows}
             emptyText={hasAdminFilter ? '没有符合筛选条件的账户' : '暂无托管账户'}
           />
-          </div>
-        </>
+        </div>
       ) : (
         <>
           <div className="oc-panel oc-hosting-top">
@@ -1957,9 +2005,6 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               </div>
             )}
           </div>
-
-          <OwnerEarnings />
-          {admin && <AdminEarnings />}
 
           <div className="oc-panel oc-usage-panel">
             <div className="oc-toolbar-row">
@@ -2105,6 +2150,43 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
           onClose={() => { setQueue([]); load(); }}
           onDone={() => { setQueue(prev => prev.slice(1)); load(); refresh(true); }} />
       )}
+
+      <Drawer
+        title="托管运营概览"
+        open={opsOpen}
+        onClose={() => setOpsOpen(false)}
+        width={780}
+        destroyOnHidden
+      >
+        <HostingSummaryPanel
+          summary={d.summary}
+          queues={d.queues}
+          apps={apps}
+          manage={manage}
+          confirm={confirm}
+          confirmReject={confirmReject}
+          embedded
+        />
+      </Drawer>
+
+      <Drawer
+        title={manage ? '平台收益汇总' : '托管收益明细'}
+        open={earningsOpen}
+        onClose={() => setEarningsOpen(false)}
+        width={900}
+        destroyOnHidden
+      >
+        <div className="oc-drawer-stack">
+          {manage ? (
+            <AdminEarnings />
+          ) : (
+            <>
+              <OwnerEarnings />
+              {admin && <AdminEarnings />}
+            </>
+          )}
+        </div>
+      </Drawer>
 
       <Modal title="自检记录" open={!!runs} footer={null} onCancel={() => setRuns(null)}>
         <Table

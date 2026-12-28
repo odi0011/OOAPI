@@ -993,6 +993,142 @@
   color: #64748b;
 }
 
+/* Compact single-row operations bar (keeps main cards/tables above the fold) */
+.oc-ops-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 14px;
+  border-radius: 12px;
+  border: 1px solid #e3e8f0;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
+  font-variant-numeric: tabular-nums;
+}
+
+.oc-ops-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.oc-ops-metrics .ant-tag {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 20px;
+}
+
+.oc-ops-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: #f4f7fb;
+  border: 1px solid #e5ebf4;
+  color: #53647f;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.oc-ops-chip b {
+  color: #16253e;
+  font-weight: 650;
+}
+
+.oc-ops-alert {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font: 500 11.5px/1 var(--font-sans, system-ui);
+  cursor: pointer;
+  transition: opacity 140ms ease;
+}
+
+.oc-ops-alert:hover {
+  opacity: 0.85;
+}
+
+.oc-ops-alert.is-pending {
+  background: #fffaf0;
+  border-color: #f3e1bd;
+  color: #a16207;
+}
+
+.oc-ops-alert.is-degraded {
+  background: #fff4f2;
+  border-color: #f6d5ce;
+  color: #b44a2c;
+}
+
+.oc-ops-alert.is-review {
+  background: #f4f7ff;
+  border-color: #d7e0fb;
+  color: #2952cc;
+}
+
+.oc-ops-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-left: auto;
+}
+
+.oc-ops-btn.ant-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.oc-ops-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #fee2e2;
+  color: #b91c1c;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1;
+}
+
+.oc-host-summary.is-embedded {
+  overflow: visible;
+}
+
+.oc-host-stats.is-embedded {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.oc-queue-app-meta {
+  color: #6b7c97;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.oc-drawer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.oc-drawer-stack .oc-earnings-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 /* Hosting operations summary panel */
 .oc-host-summary {
   overflow: hidden;
