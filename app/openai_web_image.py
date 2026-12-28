@@ -22,6 +22,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import relay_http
+
 WEB_ORIGIN = "https://chatgpt.com"
 WEB_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -337,6 +339,7 @@ def _web_client(proxy: str, timeout: float) -> httpx.Client:
         trust_env=False,
         follow_redirects=False,
         verify=True,
+        event_hooks=relay_http.request_hooks(proxy),
     )
 
 

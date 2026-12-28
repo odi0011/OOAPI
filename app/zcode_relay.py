@@ -36,7 +36,7 @@ from typing import Any, Iterator
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from . import usage as usage_meter
+from . import relay_http, usage as usage_meter
 
 _API_ORIGIN = "https://api.z.ai"
 _RELAY_URL = "https://zcode.z.ai/api/v1/ultra-zai/anthropic/v1/messages"
@@ -155,7 +155,8 @@ def _client_version(jwt_token: str, proxy: str | None) -> str:
             return cached
     version = _DEFAULT_CLIENT_VERSION
     try:
-        kwargs: dict[str, Any] = {"timeout": 10.0, "trust_env": False}
+        kwargs: dict[str, Any] = {"timeout": 10.0, "trust_env": False,
+                                  "event_hooks": relay_http.request_hooks(proxy)}
         if proxy:
             kwargs["proxy"] = proxy
         with httpx.Client(**kwargs) as client:
@@ -304,7 +305,8 @@ def ensure_session(
     if not access_token:
         raise ZcodeError("ZCode 凭据缺少 access_token，请重新一键登录", code="relogin")
 
-    kwargs: dict[str, Any] = {"timeout": 30.0, "trust_env": False}
+    kwargs: dict[str, Any] = {"timeout": 30.0, "trust_env": False,
+                              "event_hooks": relay_http.request_hooks(proxy)}
     if proxy:
         kwargs["proxy"] = proxy
     with httpx.Client(**kwargs) as client:
@@ -537,7 +539,9 @@ def chat_stream(
     session_id = "sess_" + secrets.token_hex(8)
 
     yield {"type": "request"}
-    kwargs: dict[str, Any] = {"timeout": httpx.Timeout(_RELAY_TIMEOUT, connect=15.0), "trust_env": False}
+    kwargs: dict[str, Any] = {"timeout": httpx.Timeout(_RELAY_TIMEOUT, connect=15.0),
+                              "trust_env": False,
+                              "event_hooks": relay_http.request_hooks(proxy)}
     if proxy:
         kwargs["proxy"] = proxy
     usage: dict[str, Any] = {}
@@ -624,7 +628,8 @@ def list_models(
     rows: list[dict[str, Any]] = []
     try:
         session = ensure_session(account_id, credential, profile, proxy, on_credential)
-        kwargs: dict[str, Any] = {"timeout": 20.0, "trust_env": False}
+        kwargs: dict[str, Any] = {"timeout": 20.0, "trust_env": False,
+                              "event_hooks": relay_http.request_hooks(proxy)}
         if proxy:
             kwargs["proxy"] = proxy
         with httpx.Client(**kwargs) as client:

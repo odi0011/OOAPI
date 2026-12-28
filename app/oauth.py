@@ -17,7 +17,7 @@ import httpx
 from fastapi import APIRouter, Body, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 
-from . import auth, db, gateway_router, platform_db
+from . import auth, db, gateway_router, platform_db, relay_http
 
 router = APIRouter()
 logger = logging.getLogger("signin_panel.oauth")
@@ -212,7 +212,10 @@ def _make_unique_username(conn, preferred: str, provider: str, provider_uid: str
 
 
 def _exchange_github(cfg: dict[str, Any], code: str, redirect_uri: str, verifier: str) -> dict[str, Any]:
-    with httpx.Client(timeout=15.0) as client:
+    with httpx.Client(
+        timeout=15.0, trust_env=False, follow_redirects=False,
+        event_hooks=relay_http.request_hooks(None),
+    ) as client:
         tok_resp = client.post(
             "https://github.com/login/oauth/access_token",
             headers={"Accept": "application/json"},
@@ -268,7 +271,10 @@ def _exchange_github(cfg: dict[str, Any], code: str, redirect_uri: str, verifier
 
 
 def _exchange_google(cfg: dict[str, Any], code: str, redirect_uri: str, verifier: str) -> dict[str, Any]:
-    with httpx.Client(timeout=15.0) as client:
+    with httpx.Client(
+        timeout=15.0, trust_env=False, follow_redirects=False,
+        event_hooks=relay_http.request_hooks(None),
+    ) as client:
         tok_resp = client.post(
             "https://oauth2.googleapis.com/token",
             data={
@@ -310,7 +316,10 @@ def _exchange_google(cfg: dict[str, Any], code: str, redirect_uri: str, verifier
 
 def _exchange_gitee(cfg: dict[str, Any], code: str, redirect_uri: str, verifier: str = "") -> dict[str, Any]:
     headers = {"Accept": "application/json", "User-Agent": "ODAI-OAuth/1.0"}
-    with httpx.Client(timeout=15.0) as client:
+    with httpx.Client(
+        timeout=15.0, trust_env=False, follow_redirects=False,
+        event_hooks=relay_http.request_hooks(None),
+    ) as client:
         tok_resp = client.post(
             "https://gitee.com/oauth/token",
             headers=headers,

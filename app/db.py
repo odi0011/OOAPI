@@ -96,20 +96,61 @@ def _vault_key_value() -> str:
     )
 
 
+VAULT_PREVIOUS_ENV_NAMES = (
+    "ODAI_CREDENTIAL_KEY_PREVIOUS",
+    "ODAI_OPENAI_CREDENTIAL_KEY_PREVIOUS",
+)
+
+
+def _split_vault_values(raw: Any) -> list[str]:
+    values: list[str] = []
+    # Old keys may be supplied as a single value or comma/newline separated list.
+    for part in str(raw or "").replace("\n", ",").split(","):
+        value = part.strip()
+        if value and value not in values:
+            values.append(value)
+    return values
+
+
+def _vault_key_candidates() -> list[str]:
+    values: list[str] = []
+    for raw in (
+        _vault_key_value(),
+        os.environ.get("ODAI_CREDENTIAL_KEY", ""),
+        os.environ.get("ODAI_OPENAI_CREDENTIAL_KEY", ""),
+        *(os.environ.get(name, "") for name in VAULT_PREVIOUS_ENV_NAMES),
+    ):
+        for value in _split_vault_values(raw):
+            if value not in values:
+                values.append(value)
+    return values
+
+
+def _credential_vault_pairs():
+    """Return ordered (raw_key, Fernet) pairs: current key first, old keys after."""
+    from cryptography.fernet import Fernet
+    pairs = []
+    for value in _vault_key_candidates():
+        try:
+            pairs.append((value, Fernet(value.encode("ascii"))))
+        except (ValueError, TypeError, UnicodeError):
+            continue
+    return pairs
+
+
 def _credential_vault():
     """Deployment-owned key; never generated implicitly or stored beside the SQLite file."""
-    from cryptography.fernet import Fernet
-    value = _vault_key_value()
-    if not value:
-        return None
-    try:
-        return Fernet(value.encode("ascii"))
-    except (ValueError, TypeError, UnicodeError):
-        return None
+    pairs = _credential_vault_pairs()
+    return pairs[0][1] if pairs else None
 
 
 def _official_vault():
     return _credential_vault()
+
+
+def _official_vaults():
+    """Current vault plus any previous-rotation keys, for reading old ciphertext."""
+    return [vault for _value, vault in _credential_vault_pairs()]
 
 
 def official_keys_enabled() -> bool:
@@ -122,11 +163,22 @@ def credential_encryption_enabled() -> bool:
 
 
 def vault_key_material() -> bytes | None:
-    """Derive a domain-separated HMAC key from the vault key, if available."""
-    if _credential_vault() is None:
+    """Derive a domain-separated HMAC key from the current vault key, if available."""
+    pairs = _credential_vault_pairs()
+    if not pairs:
         return None
-    raw = _vault_key_value().encode("ascii")
+    raw = pairs[0][0].encode("ascii")
     return hashlib.sha256(b"odai-vault-hmac-v1\x00" + raw).digest()
+
+
+def vault_key_materials() -> list[bytes]:
+    """Return HMAC materials for the current key and any configured previous keys."""
+    materials: list[bytes] = []
+    for raw, _vault in _credential_vault_pairs():
+        material = hashlib.sha256(b"odai-vault-hmac-v1\x00" + raw.encode("ascii")).digest()
+        if material not in materials:
+            materials.append(material)
+    return materials
 
 
 def is_encrypted(value: Any) -> bool:
@@ -138,7 +190,7 @@ def is_encrypted(value: Any) -> bool:
 
 
 def encrypt_text(text: str) -> str:
-    """Encrypt UTF-8 text with the shared vault; plaintext fallback without a key."""
+    """Encrypt UTF-8 text with the current vault; plaintext fallback without a key."""
     if not isinstance(text, str):
         text = str(text)
     if not text or is_encrypted(text):
@@ -151,19 +203,35 @@ def encrypt_text(text: str) -> str:
 
 
 def decrypt_text(text: str) -> str:
-    """Decrypt enc:v1 text; plaintext input is returned as-is for dual-read."""
+    """Decrypt enc:v1 text using current or configured previous keys; plaintext dual-read."""
     if isinstance(text, (bytes, bytearray)):
         text = text.decode("utf-8")
     if not isinstance(text, str) or not is_encrypted(text):
         return text
-    vault = _credential_vault()
-    if vault is None:
+    vaults = _official_vaults()
+    if not vaults:
         raise ValueError("credential vault is unavailable")
-    try:
-        raw = vault.decrypt(text[len(CREDENTIAL_ENC_PREFIX):].encode("ascii"))
-        return raw.decode("utf-8")
-    except Exception:
-        raise ValueError("encrypted value is invalid") from None
+    token = text[len(CREDENTIAL_ENC_PREFIX):].encode("ascii")
+    for vault in vaults:
+        try:
+            return vault.decrypt(token).decode("utf-8")
+        except Exception:
+            continue
+    raise ValueError("encrypted value is invalid")
+
+
+def _official_decrypt(token: str) -> bytes:
+    """Decrypt a raw vault token with the current or a previous rotation key."""
+    vaults = _official_vaults()
+    if not vaults:
+        raise ValueError("credential vault is unavailable")
+    raw = str(token).encode("ascii")
+    for vault in vaults:
+        try:
+            return vault.decrypt(raw)
+        except Exception:
+            continue
+    raise ValueError("encrypted value is invalid")
 
 
 def redeem_code_hash(code: str) -> str:
@@ -176,6 +244,16 @@ def redeem_code_hash(code: str) -> str:
     # SHA-256 so legacy/plaintext lookup still works. This is lookup-only and
     # gives no confidentiality against database readers.
     return hashlib.sha256(b"odai-redeem-code-v1\x00" + payload).hexdigest()
+
+
+def redeem_code_hashes(code: str) -> list[str]:
+    """Return lookup hashes for the current key and configured previous keys."""
+    payload = str(code).encode("utf-8")
+    materials = vault_key_materials()
+    if not materials:
+        return [redeem_code_hash(code)]
+    hashes = [hmac.new(material, payload, hashlib.sha256).hexdigest() for material in materials]
+    return list(dict.fromkeys(hashes))
 
 
 _OFFICIAL_OAUTH_KEYS = (
@@ -409,7 +487,7 @@ def _official_runtime_credentials(stored: dict[str, Any]) -> dict[str, Any]:
         runtime["auth_mode"] = "chatgpt_oauth"
         if official_keys_enabled() and vault is not None:
             try:
-                payload = json.loads(vault.decrypt(oauth_token.encode("ascii")).decode("utf-8"))
+                payload = json.loads(_official_decrypt(oauth_token).decode("utf-8"))
                 if isinstance(payload, dict):
                     for key in _OFFICIAL_OAUTH_KEYS:
                         if key in payload and key != "auth_mode":
@@ -420,7 +498,7 @@ def _official_runtime_credentials(stored: dict[str, Any]) -> dict[str, Any]:
     token = stored.get("official_key_v1")
     if official_keys_enabled() and vault is not None and isinstance(token, str):
         try:
-            runtime["api_key"] = vault.decrypt(token.encode("ascii")).decode("ascii")
+            runtime["api_key"] = _official_decrypt(token).decode("ascii")
         except (InvalidToken, UnicodeError):
             pass  # Locked or damaged envelope: never send a fallback credential.
     return runtime
@@ -471,7 +549,7 @@ def update_official_oauth_tokens(account_id: int, expected_credential_id: str | 
         merged = dict(bundle)
         # Preserve vault-stored login material when a token-only bundle is saved.
         try:
-            old_payload = json.loads(vault.decrypt(stored["official_oauth_v1"].encode("ascii")).decode("utf-8"))
+            old_payload = json.loads(_official_decrypt(stored["official_oauth_v1"]).decode("utf-8"))
         except Exception:
             old_payload = {}
         if isinstance(old_payload, dict):
@@ -514,7 +592,7 @@ def update_official_login_fields(account_id: int, expected_credential_id: str | 
         if expected_credential_id and cid != expected_credential_id:
             return False
         try:
-            payload = json.loads(vault.decrypt(stored["official_oauth_v1"].encode("ascii")).decode("utf-8"))
+            payload = json.loads(_official_decrypt(stored["official_oauth_v1"]).decode("utf-8"))
         except Exception:
             return False
         if not isinstance(payload, dict):
@@ -1933,6 +2011,384 @@ def migrate_encrypt_secrets(conn: sqlite3.Connection) -> dict[str, int]:
     return stats
 
 
+def _rotate_enc_field(raw, *, allow_plaintext: bool = True):
+    """Return (value, changed, failed) for an ``enc:v1:`` field."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            return raw, False, True
+    if raw is None or raw == "":
+        return raw, False, False
+    if not isinstance(raw, str):
+        return raw, False, True
+    pairs = _credential_vault_pairs()
+    if not pairs:
+        return raw, False, True
+    if not is_encrypted(raw):
+        if not allow_plaintext:
+            return raw, False, False
+        return encrypt_text(raw), True, False
+    token = raw[len(CREDENTIAL_ENC_PREFIX):].encode("ascii")
+    try:
+        pairs[0][1].decrypt(token)
+        return raw, False, False
+    except Exception:
+        pass
+    for _value, vault in pairs[1:]:
+        try:
+            plain = vault.decrypt(token).decode("utf-8")
+        except Exception:
+            continue
+        new_value = (
+            CREDENTIAL_ENC_PREFIX
+            + pairs[0][1].encrypt(plain.encode("utf-8")).decode("ascii")
+        )
+        return new_value, True, False
+    return raw, False, True
+
+
+def _rotate_raw_vault_token(raw):
+    """Return (value, changed, failed) for a raw Fernet token (official/dot)."""
+    if raw is None or raw == "":
+        return raw, False, False
+    was_bytes = isinstance(raw, (bytes, bytearray))
+    if was_bytes:
+        token = bytes(raw)
+    elif isinstance(raw, str):
+        try:
+            token = raw.encode("ascii")
+        except UnicodeEncodeError:
+            return raw, False, True
+    else:
+        return raw, False, True
+    pairs = _credential_vault_pairs()
+    if not pairs:
+        return raw, False, True
+    try:
+        pairs[0][1].decrypt(token)
+        return raw, False, False
+    except Exception:
+        pass
+    for _value, vault in pairs[1:]:
+        try:
+            plaintext = vault.decrypt(token)
+        except Exception:
+            continue
+        new_token = pairs[0][1].encrypt(plaintext)
+        return (new_token if was_bytes else new_token.decode("ascii")), True, False
+    return raw, False, True
+
+
+def rotate_credential_secrets(conn: sqlite3.Connection) -> dict[str, int]:
+    """Re-encrypt all credential-vault ciphertext under the current primary key.
+
+    Old keys must be configured through ``ODAI_CREDENTIAL_KEY_PREVIOUS`` /
+    ``ODAI_OPENAI_CREDENTIAL_KEY_PREVIOUS`` (or the secondary env key).  Rows
+    already readable with the current key are left untouched, making repeated
+    runs idempotent.  Undecryptable rows are counted in ``failed`` and left as-is
+    so no data is destroyed.  Callers own the transaction so a dry-run can
+    roll back after inspecting the counts.
+    """
+    stats = {
+        "accounts_credential": 0,
+        "accounts_profile": 0,
+        "settings": 0,
+        "redeem_codes": 0,
+        "redeem_logs": 0,
+        "dot_connectors": 0,
+        "dot_tasks": 0,
+        "dot_subscriptions": 0,
+        "failed": 0,
+    }
+    if not credential_encryption_enabled():
+        raise ValueError("credential encryption key is not configured")
+    tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+
+    if "accounts" in tables:
+        cols = _table_columns(conn, "accounts")
+        wanted = [name for name in ("id", "app", "credential", "profile") if name in cols]
+        if "id" in wanted:
+            rows = conn.execute(f"SELECT {', '.join(wanted)} FROM accounts").fetchall()
+            for row in rows:
+                record = dict(zip(wanted, row))
+                aid = record["id"]
+                app = str(record.get("app") or "")
+                raw_cred = record.get("credential")
+                if isinstance(raw_cred, (bytes, bytearray)):
+                    try:
+                        raw_cred = bytes(raw_cred).decode("utf-8")
+                    except UnicodeDecodeError:
+                        raw_cred = None
+                if isinstance(raw_cred, str) and raw_cred:
+                    updated = None
+                    changed = False
+                    failed = False
+                    if is_encrypted(raw_cred):
+                        new_cred, changed, failed = _rotate_enc_field(raw_cred)
+                        if failed:
+                            stats["failed"] += 1
+                        elif changed:
+                            raw_cred = new_cred
+                            updated = raw_cred
+                    if app == OPENAI_APP:
+                        if not is_encrypted(raw_cred):
+                            try:
+                                parsed = json.loads(raw_cred)
+                            except (TypeError, ValueError):
+                                parsed = None
+                            if isinstance(parsed, dict):
+                                inner_changed = False
+                                for field in ("official_key_v1", "official_oauth_v1"):
+                                    token = parsed.get(field)
+                                    if isinstance(token, str) and token:
+                                        new_token, did_change, did_fail = _rotate_raw_vault_token(token)
+                                        if did_fail:
+                                            stats["failed"] += 1
+                                        elif did_change:
+                                            parsed[field] = new_token
+                                            inner_changed = True
+                                if inner_changed:
+                                    updated = json.dumps(parsed, ensure_ascii=False)
+                                    changed = True
+                    elif not is_encrypted(raw_cred):
+                        try:
+                            parsed = json.loads(raw_cred)
+                        except (TypeError, ValueError):
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            new_cred = encrypt_text(raw_cred)
+                            if new_cred != raw_cred:
+                                updated = new_cred
+                                changed = True
+                    if changed and updated is not None:
+                        conn.execute(
+                            "UPDATE accounts SET credential=? WHERE id=?",
+                            (updated, aid),
+                        )
+                        stats["accounts_credential"] += 1
+
+                raw_profile = record.get("profile")
+                if isinstance(raw_profile, (bytes, bytearray)):
+                    try:
+                        raw_profile = bytes(raw_profile).decode("utf-8")
+                    except UnicodeDecodeError:
+                        raw_profile = None
+                if isinstance(raw_profile, str) and raw_profile:
+                    try:
+                        profile = json.loads(raw_profile)
+                    except (TypeError, ValueError):
+                        profile = None
+                    if isinstance(profile, dict):
+                        profile_changed = False
+                        if "proxy_url_enc" in profile:
+                            new_value, did_change, did_fail = _rotate_enc_field(profile["proxy_url_enc"])
+                            if did_fail:
+                                stats["failed"] += 1
+                            elif did_change:
+                                profile["proxy_url_enc"] = new_value
+                                profile_changed = True
+                        elif profile.get("proxy_url") not in (None, ""):
+                            value = profile["proxy_url"]
+                            profile["proxy_url_enc"] = encrypt_text(
+                                value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                            )
+                            profile.pop("proxy_url", None)
+                            profile_changed = True
+                        if profile_changed:
+                            conn.execute(
+                                "UPDATE accounts SET profile=? WHERE id=?",
+                                (json.dumps(profile, ensure_ascii=False), aid),
+                            )
+                            stats["accounts_profile"] += 1
+
+    if "settings" in tables:
+        cols = _table_columns(conn, "settings")
+        if {"key", "value"} <= cols:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key='schedule'"
+            ).fetchone()
+            if row is not None:
+                raw = row[0]
+                if isinstance(raw, (bytes, bytearray)):
+                    try:
+                        raw = bytes(raw).decode("utf-8")
+                    except UnicodeDecodeError:
+                        raw = None
+                if isinstance(raw, str) and raw:
+                    if is_encrypted(raw):
+                        new_value, changed, failed = _rotate_enc_field(raw)
+                        if failed:
+                            stats["failed"] += 1
+                        elif changed:
+                            conn.execute(
+                                "UPDATE settings SET value=? WHERE key='schedule'",
+                                (new_value,),
+                            )
+                            stats["settings"] += 1
+                    else:
+                        try:
+                            parsed = json.loads(raw)
+                        except (TypeError, ValueError):
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            new_value = encrypt_text(raw)
+                            if new_value != raw:
+                                conn.execute(
+                                    "UPDATE settings SET value=? WHERE key='schedule'",
+                                    (new_value,),
+                                )
+                                stats["settings"] += 1
+
+    if "redeem_codes" in tables:
+        cols = _table_columns(conn, "redeem_codes")
+        if {"id", "code", "code_hash"} <= cols:
+            rows = conn.execute(
+                "SELECT id, code, code_hash FROM redeem_codes"
+            ).fetchall()
+            for row in rows:
+                code_id, raw, existing_hash = row[0], row[1], row[2]
+                if isinstance(raw, (bytes, bytearray)):
+                    try:
+                        raw = bytes(raw).decode("utf-8")
+                    except UnicodeDecodeError:
+                        raw = None
+                if not isinstance(raw, str) or not raw:
+                    continue
+                plain = None
+                current = False
+                if is_encrypted(raw):
+                    token = raw[len(CREDENTIAL_ENC_PREFIX):].encode("ascii")
+                    pairs = _credential_vault_pairs()
+                    if not pairs:
+                        stats["failed"] += 1
+                        continue
+                    try:
+                        plain = pairs[0][1].decrypt(token).decode("utf-8")
+                        current = True
+                    except Exception:
+                        for _value, vault in pairs[1:]:
+                            try:
+                                plain = vault.decrypt(token).decode("utf-8")
+                                break
+                            except Exception:
+                                continue
+                    if plain is None:
+                        stats["failed"] += 1
+                        continue
+                else:
+                    plain = raw
+                new_code = raw if current else encrypt_text(plain)
+                target_hash = redeem_code_hash(plain)
+                if new_code != raw or existing_hash != target_hash:
+                    try:
+                        conn.execute(
+                            "UPDATE redeem_codes SET code=?, code_hash=? WHERE id=?",
+                            (new_code, target_hash, code_id),
+                        )
+                        stats["redeem_codes"] += 1
+                    except sqlite3.IntegrityError:
+                        stats["failed"] += 1
+
+    if "redeem_logs" in tables:
+        cols = _table_columns(conn, "redeem_logs")
+        if {"id", "code"} <= cols:
+            for row in conn.execute("SELECT id, code FROM redeem_logs").fetchall():
+                log_id, raw = row[0], row[1]
+                new_value, changed, failed = _rotate_enc_field(raw)
+                if failed:
+                    stats["failed"] += 1
+                elif changed:
+                    conn.execute(
+                        "UPDATE redeem_logs SET code=? WHERE id=?",
+                        (new_value, log_id),
+                    )
+                    stats["redeem_logs"] += 1
+
+    if "dot_connectors" in tables:
+        cols = _table_columns(conn, "dot_connectors")
+        if {"account_id", "token_enc"} <= cols:
+            for row in conn.execute(
+                "SELECT account_id, token_enc FROM dot_connectors"
+            ).fetchall():
+                new_value, changed, failed = _rotate_raw_vault_token(row[1])
+                if failed:
+                    stats["failed"] += 1
+                elif changed:
+                    conn.execute(
+                        "UPDATE dot_connectors SET token_enc=? WHERE account_id=?",
+                        (new_value, row[0]),
+                    )
+                    stats["dot_connectors"] += 1
+
+    if "dot_tasks" in tables:
+        cols = _table_columns(conn, "dot_tasks")
+        if {"id", "payload_enc", "result_enc"} <= cols:
+            for row in conn.execute(
+                "SELECT id, payload_enc, result_enc FROM dot_tasks"
+            ).fetchall():
+                task_id, payload, result = row[0], row[1], row[2]
+                changed = False
+                failed = False
+                new_payload, did_change, did_fail = _rotate_raw_vault_token(payload)
+                if did_fail:
+                    failed = True
+                elif did_change:
+                    payload = new_payload
+                    changed = True
+                if result is not None:
+                    new_result, did_change, did_fail = _rotate_raw_vault_token(result)
+                    if did_fail:
+                        failed = True
+                    elif did_change:
+                        result = new_result
+                        changed = True
+                if failed:
+                    stats["failed"] += 1
+                elif changed:
+                    conn.execute(
+                        "UPDATE dot_tasks SET payload_enc=?, result_enc=? WHERE id=?",
+                        (payload, result, task_id),
+                    )
+                    stats["dot_tasks"] += 1
+
+    if "dot_subscriptions" in tables:
+        cols = _table_columns(conn, "dot_subscriptions")
+        if {"id", "secret_enc", "old_secret_enc"} <= cols:
+            for row in conn.execute(
+                "SELECT id, secret_enc, old_secret_enc FROM dot_subscriptions"
+            ).fetchall():
+                sub_id, secret, old_secret = row[0], row[1], row[2]
+                changed = False
+                failed = False
+                new_secret, did_change, did_fail = _rotate_raw_vault_token(secret)
+                if did_fail:
+                    failed = True
+                elif did_change:
+                    secret = new_secret
+                    changed = True
+                if old_secret:
+                    new_old, did_change, did_fail = _rotate_raw_vault_token(old_secret)
+                    if did_fail:
+                        failed = True
+                    elif did_change:
+                        old_secret = new_old
+                        changed = True
+                if failed:
+                    stats["failed"] += 1
+                elif changed:
+                    conn.execute(
+                        "UPDATE dot_subscriptions SET secret_enc=?, old_secret_enc=? WHERE id=?",
+                        (secret, old_secret, sub_id),
+                    )
+                    stats["dot_subscriptions"] += 1
+
+    return stats
+
+
 def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -2760,8 +3216,15 @@ def insert_run(
                 path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 tmp = path.with_suffix(".part")
                 try:
-                    tmp.write_bytes(image_png)
-                    tmp.replace(path)
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    fd = os.open(str(tmp), flags, 0o600)
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(image_png)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp, path)
                 finally:
                     tmp.unlink(missing_ok=True)
             prune_test_images(account_id)
