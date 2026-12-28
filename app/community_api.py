@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import sqlite3
@@ -39,6 +40,14 @@ _LOCK_RETRY_BUDGET=8.0
 _LOCK_RETRY_ATTEMPT=1.0
 _LOCK_RETRY_BASE=0.05
 _LOCK_RETRY_MAX=0.5
+# Audit retention is bounded by age and row count; only public-safe fields
+# (seats/roles/deltas/timestamps/reason codes) are stored.
+_AUDIT_RETENTION_DAYS=30
+_AUDIT_MAX_ROWS=5000
+_HEAL_MAX_ROWS=2000
+_STALL_GRACE=30.0
+_PROGRESS_TIMEOUT=300.0
+_ADVANCE_STEPS=500
 
 def _is_locked(e):
     msg=str(e).lower()
@@ -60,6 +69,31 @@ def schema(c):
         # Idempotent migration for existing installs; every table read in the
         # lobby/room polling path resolves by key, never a full table scan.
         c.execute("CREATE INDEX IF NOT EXISTS idx_community_kv_key ON kv(k)")
+        c.execute("""CREATE TABLE IF NOT EXISTS settlement_audit(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            room TEXT NOT NULL,
+            round_id INTEGER NOT NULL,
+            settled_at REAL NOT NULL,
+            participants TEXT NOT NULL,
+            delta_sum INTEGER NOT NULL,
+            zero_sum INTEGER NOT NULL,
+            anomalies TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            UNIQUE(room,round_id))""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_community_settlement_audit_time ON settlement_audit(settled_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_community_settlement_audit_round ON settlement_audit(round_id)")
+        c.execute("""CREATE TABLE IF NOT EXISTS room_heal_audit(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            room TEXT NOT NULL,
+            round_id INTEGER NOT NULL DEFAULT 0,
+            detected_at REAL NOT NULL,
+            action TEXT NOT NULL,
+            reasons TEXT NOT NULL,
+            phase_before TEXT,
+            stage_before TEXT,
+            version_before INTEGER,
+            detail TEXT NOT NULL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_community_room_heal_audit_time ON room_heal_audit(detected_at)")
         for key,val in (("salt",secrets.token_hex(32)),("cfg",json.dumps(g.DEFAULT_CFG))):
             c.execute("INSERT OR IGNORE INTO kv VALUES(?,?)",(key,val))
         # Version the table state: preserve existing seats on upgrade without modifying
@@ -143,19 +177,171 @@ def val(c,k):
 def save(c,k,v):
     c.execute("UPDATE kv SET v=? WHERE k=?",(json.dumps(v,ensure_ascii=False),k))
 
+def effective_cfg(c):
+    return g.normalize_cfg(json.loads(val(c,"cfg")))
+
 def alias(salt,uid,day,*,scope):
     code=hmac.new(salt.encode(),f"community:{scope}:{day}:{uid}".encode(),hashlib.sha256).hexdigest()[:8].upper()
     return "牌友·"+code
 
+def _prune_audit(c,now):
+    cutoff=now-_AUDIT_RETENTION_DAYS*86400
+    c.execute("DELETE FROM settlement_audit WHERE settled_at<?",(cutoff,))
+    c.execute("DELETE FROM settlement_audit WHERE id NOT IN "
+              "(SELECT id FROM settlement_audit ORDER BY id DESC LIMIT ?)",(_AUDIT_MAX_ROWS,))
+    c.execute("DELETE FROM room_heal_audit WHERE detected_at<?",(cutoff,))
+    c.execute("DELETE FROM room_heal_audit WHERE id NOT IN "
+              "(SELECT id FROM room_heal_audit ORDER BY id DESC LIMIT ?)",(_HEAL_MAX_ROWS,))
+
+def record_settlement(c,s,now,extra_flags=()):
+    """Persist one idempotent, public-safe settlement audit row."""
+    if c is None or not isinstance(s,dict):return False
+    round_id=s.get("round_id",0)
+    if type(round_id) is not int or round_id<=0:return False
+    settled_at=now
+    if s.get("phase")=="cooldown":
+        deadline=s.get("deadline")
+        if type(deadline) in (int,float) and deadline>0:
+            candidate=deadline-g.COOLDOWN
+            if 0<candidate<=now:settled_at=candidate
+    audit=g.settlement_audit_record(s,settled_at,extra_flags)
+    # Replace internal account ids with settlement-day aliases before storage;
+    # the audit table never keeps raw user ids, emails, tokens or cards.
+    day=datetime.fromtimestamp(audit["settled_at"],db.TZ).strftime("%Y-%m-%d")
+    salt=val(c,"salt")
+    for p in audit["participants"]:
+        if p["bot"]:
+            p["name"]=p.get("name") or "系统"
+        else:
+            uid=p.pop("uid",0)
+            p["name"]=alias(salt,uid,day,scope="audit") if type(uid) is int and uid>0 else "牌友·????????"
+        p.pop("uid",None)
+    existing=c.execute(
+        "SELECT id,fingerprint,anomalies FROM settlement_audit WHERE room='ddz' AND round_id=?",
+        (round_id,)).fetchone()
+    if existing:
+        old_id,old_fp,old_an=existing[0],existing[1],existing[2]
+        old_flags=set(json.loads(old_an) if old_an else [])
+        merged=set(old_flags)|set(audit["anomalies"])
+        if old_fp!=audit["fingerprint"]:
+            merged.add("duplicate_settlement")
+        if merged!=old_flags:
+            c.execute("UPDATE settlement_audit SET anomalies=? WHERE id=?",
+                      (json.dumps(sorted(merged),ensure_ascii=False),old_id))
+        return False
+    c.execute("""INSERT OR IGNORE INTO settlement_audit
+        (room,round_id,settled_at,participants,delta_sum,zero_sum,anomalies,fingerprint)
+        VALUES(?,?,?,?,?,?,?,?)""",
+        ("ddz",round_id,audit["settled_at"],
+         json.dumps(audit["participants"],ensure_ascii=False,separators=(",",":")),
+         audit["delta_sum"],1 if audit["zero_sum"] else 0,
+         json.dumps(audit["anomalies"],ensure_ascii=False),audit["fingerprint"]))
+    _prune_audit(c,now)
+    return True
+
+def record_heal(c,s,now,action,reasons,detail=None):
+    """Audit a self-heal event using only state metadata, never private hands."""
+    if c is None:return False
+    if not isinstance(s,dict):return False
+    round_id=s.get("round_id",0)
+    if type(round_id) is not int:round_id=0
+    version=s.get("version",0)
+    if type(version) is not int:version=0
+    c.execute("""INSERT INTO room_heal_audit
+        (room,round_id,detected_at,action,reasons,phase_before,stage_before,version_before,detail)
+        VALUES(?,?,?,?,?,?,?,?,?)""",
+        ("ddz",round_id,now,action,json.dumps(sorted(set(reasons)),ensure_ascii=False),
+         str(s.get("phase","")),str(s.get("stage","")),version,
+         json.dumps(detail or {},ensure_ascii=False,separators=(",",":"))))
+    _prune_audit(c,now)
+    return True
+
+def _reset_state(s,now):
+    raw_queue=s.get("queue",[])
+    queue=[]
+    for u in (raw_queue if isinstance(raw_queue,list) else []):
+        if type(u) is int and u>0 and u not in queue:queue.append(u)
+    raw_seen=s.get("seen",{})
+    seen={}
+    if isinstance(raw_seen,dict):
+        for k,v in raw_seen.items():
+            if isinstance(k,str) and type(v) in (int,float) and math.isfinite(v):seen[k]=v
+    rnd=s.get("round_id",0)
+    if type(rnd) is not int or rnd<0:rnd=0
+    ver=s.get("version",0)
+    if type(ver) is not int or ver<0:ver=0
+    s.clear();s.update(g.fresh())
+    s.update(seen=seen,queue=queue,version=ver,round_id=rnd,progress_at=now)
+
+def _repair_waiting(s,now):
+    old_seats=s.get("seats") if isinstance(s.get("seats"),list) else []
+    seats=[];overflow=[]
+    for u in old_seats:
+        if type(u) is int and u>0 and u not in seats:
+            if len(seats)<3:seats.append(u)
+            else:overflow.append(u)
+    old_queue=s.get("queue") if isinstance(s.get("queue"),list) else []
+    queue=[]
+    for u in list(overflow)+list(old_queue):
+        if type(u) is int and u>0 and u not in seats and u not in queue:queue.append(u)
+    s["phase"]="waiting";s["stage"]="";s["seats"]=seats;s["queue"]=queue
+    s["deadline"]=0;s["turn"]=-1;s["result"]="";s["winners"]=[]
+    if type(s.get("version")) is not int or s.get("version",0)<0:s["version"]=0
+    s["progress_at"]=now
+
+def _repair_settlement(s):
+    try:
+        expected=g.round_scores(s)
+    except (KeyError,TypeError,ValueError):
+        return False
+    if (not isinstance(expected,list) or len(expected)!=3 or
+            any(type(v) is not int for v in expected) or sum(expected)!=0):
+        return False
+    s["settlement"]=expected
+    return True
+
 def advance(c,s,now,cfg):
-    """Advance server deadlines on access; state + settlement are serialized atomically."""
-    for _ in range(500):
+    """Advance deadlines/self-heal on access; state + audits are serialized atomically."""
+    if isinstance(cfg,dict):cfg=g.normalize_cfg(cfg)
+    catchup_audited=False
+    for _step in range(_ADVANCE_STEPS):
         changed=False
-        if s["phase"]=="cooldown" and s["deadline"]<=now:
-            old=s;seq=old["version"];rnd=old["round_id"]
-            keep={k:old[k] for k in ("seen","queue")}
-            s.clear();s.update(g.fresh());s.update(keep,version=seq,round_id=rnd)
+        problems=g.state_problems(s)
+        if problems:
+            if s.get("phase")=="waiting" and set(problems)<={
+                    "duplicate_seat","invalid_seat","too_many_seats","invalid_queue","invalid_version"}:
+                record_heal(c,s,now,"repair",problems)
+                _repair_waiting(s,now)
+            else:
+                if s.get("phase")=="cooldown" and s.get("settlement"):
+                    record_settlement(c,s,now,extra_flags=problems)
+                record_heal(c,s,now,"reset",problems)
+                _reset_state(s,now)
             changed=True
+        elif s["phase"]=="cooldown":
+            if s.get("stage")=="done" and s.get("settlement"):
+                flags=g.settlement_anomalies(s)
+                if flags:
+                    repairable={"nonzero_sum","delta_mismatch","settlement_shape_invalid",
+                                "delta_unverifiable"}
+                    repaired=set(flags)<=repairable and _repair_settlement(s)
+                    record_heal(c,s,now,"repair" if repaired else "reset",flags,
+                                detail={"repaired":repaired})
+                    if repaired:
+                        record_settlement(c,s,now,extra_flags=flags)
+                        if c is not None:s["audit_round"]=s.get("round_id",0)
+                    else:
+                        record_settlement(c,s,now,extra_flags=flags)
+                        _reset_state(s,now)
+                    changed=True
+                elif c is not None and s.get("audit_round")!=s.get("round_id",0):
+                    record_settlement(c,s,now)
+                    s["audit_round"]=s.get("round_id",0)
+            if not changed and s["phase"]=="cooldown" and s["deadline"]<=now:
+                old=s;seq=old["version"];rnd=old["round_id"]
+                keep={k:old[k] for k in ("seen","queue")}
+                s.clear();s.update(g.fresh());s.update(keep,version=seq,round_id=rnd)
+                changed=True
         if s["phase"]=="waiting":
             seats=s["seats"][:]
             s["seats"]=[u for u in seats if s["seen"].get(str(u),0)>now-75]
@@ -182,20 +368,49 @@ def advance(c,s,now,cfg):
                 while len(s["seats"])<3:
                     s["seats"].append(-len(s["seats"])-1)
                 g.start(s,start_at,cfg,names);changed=True
-        elif s["phase"]=="playing":
+        elif s["phase"]=="playing" and not changed:
+            s.setdefault("progress_at",now)
             when=s["deadline"]
             if s.get("bot_at"):when=min(when,s["bot_at"])
-            if now>=when and g.tick(s,when,cfg):
+            if now>=when:
+                if g.tick(s,when,cfg):
+                    changed=True
+                    if s["phase"]=="cooldown":
+                        if not s.get("settlement"):s["settlement"]=g.round_scores(s)
+                        flags=g.settlement_anomalies(s)
+                        if flags:
+                            record_settlement(c,s,now,extra_flags=flags)
+                            record_heal(c,s,now,"reset",flags,detail={"settlement":True})
+                            _reset_state(s,now)
+                        else:
+                            record_settlement(c,s,now)
+                            if c is not None:s["audit_round"]=s.get("round_id",0)
+                    elif now-when>_STALL_GRACE and not catchup_audited:
+                        record_heal(c,s,now,"advance",["overdue_deadline"],
+                                    detail={"overdue":round(now-when,3)})
+                        catchup_audited=True
+                else:
+                    record_heal(c,s,now,"reset",["no_progress"])
+                    _reset_state(s,now)
+                    changed=True
+            elif now-s.get("progress_at",now)>_PROGRESS_TIMEOUT:
+                record_heal(c,s,now,"reset",["progress_timeout"])
+                _reset_state(s,now)
                 changed=True
-                if s["phase"]=="cooldown":
-                    s["settlement"]=g.round_scores(s)
         retained={str(u) for u in s["queue"]+s["seats"] if u>0}
         s["seen"]={k:v for k,v in s["seen"].items() if k in retained}
-        if changed:s["version"]+=1
+        if changed:
+            s["version"]+=1
+            s["progress_at"]=now
         else:break
+    else:
+        record_heal(c,s,now,"reset",["advance_limit"])
+        _reset_state(s,now)
+        s["version"]+=1
+        s["progress_at"]=now
 
 def roomscope(c,uid,now,watch=False):
-    cfg=json.loads(val(c,"cfg"));s=json.loads(val(c,"room2"))
+    cfg=effective_cfg(c);s=json.loads(val(c,"room2"))
     orig=json.dumps(s)
     advance(c,s,now,cfg)
     if watch and uid in s["queue"]+s["seats"] and now-s["seen"].get(str(uid),0)>=10:
@@ -353,6 +568,58 @@ def rank_snapshot(uid,day):
     meta["my_tokens"]=mine
     return rows,meta
 
+def query_settlements(c,limit=50,round_id=None,flagged=None):
+    limit=max(1,min(int(limit),200))
+    where=[];args=[]
+    if round_id is not None:
+        where.append("round_id=?");args.append(int(round_id))
+    if flagged is True:where.append("anomalies!='[]'")
+    elif flagged is False:where.append("anomalies='[]'")
+    sql=("SELECT id,round_id,settled_at,participants,delta_sum,zero_sum,anomalies,fingerprint "
+         "FROM settlement_audit")
+    if where:sql+=" WHERE "+" AND ".join(where)
+    sql+=" ORDER BY id DESC LIMIT ?";args.append(limit)
+    rows=c.execute(sql,args).fetchall()
+    salt=val(c,"salt")
+    records=[]
+    for row in rows:
+        id_,rnd,ts,players,delta_sum,zero_sum,anomalies,digest=row
+        day=datetime.fromtimestamp(ts,db.TZ).strftime("%Y-%m-%d")
+        out_players=[]
+        for p in json.loads(players):
+            uid=p.get("uid");bot=bool(p.get("bot")) or type(uid) is int and uid<0
+            if bot:name=p.get("name") or "系统"
+            elif type(uid) is int and uid>0:name=alias(salt,uid,day,scope="audit")
+            else:name=p.get("name") or "牌友·????????"
+            out_players.append(dict(seat=p.get("seat"),role=p.get("role",""),
+                                    bot=bot,name=name,delta=p.get("delta",0)))
+        records.append(dict(id=id_,room="ddz",round_id=rnd,settled_at=ts,
+                            settled_at_iso=datetime.fromtimestamp(ts,db.TZ).isoformat(),
+                            settled_date=day,participants=out_players,
+                            delta_sum=delta_sum,zero_sum=bool(zero_sum),
+                            anomalies=json.loads(anomalies),digest=str(digest)[:16]))
+    return records
+
+def query_heals(c,limit=50,round_id=None):
+    limit=max(1,min(int(limit),200))
+    where=[];args=[]
+    if round_id is not None:
+        where.append("round_id=?");args.append(int(round_id))
+    sql=("SELECT id,round_id,detected_at,action,reasons,phase_before,stage_before,"
+         "version_before,detail FROM room_heal_audit")
+    if where:sql+=" WHERE "+" AND ".join(where)
+    sql+=" ORDER BY id DESC LIMIT ?";args.append(limit)
+    rows=c.execute(sql,args).fetchall()
+    records=[]
+    for row in rows:
+        id_,rnd,ts,action,reasons,phase,stage,version,detail=row
+        records.append(dict(id=id_,room="ddz",round_id=rnd,detected_at=ts,
+                            detected_at_iso=datetime.fromtimestamp(ts,db.TZ).isoformat(),
+                            action=action,reasons=json.loads(reasons),
+                            phase_before=phase,stage_before=stage,
+                            version_before=version,detail=json.loads(detail)))
+    return records
+
 def header(resp):
     resp.headers["Cache-Control"]="private, no-store"
 
@@ -452,9 +719,22 @@ def settings(response:Response,_=Depends(admin)):
 def config(response:Response,body:dict=Body(...),_=Depends(admin)):
     header(response)
     # New clients submit the snapshot they edited. Legacy clients keep the original contract.
+    body=dict(body)
     has_expected="expected" in body
     expected=body.pop("expected",None)
-    if set(body)!=set(g.DEFAULT_CFG) or type(body["enabled"])!=bool:raise HTTPException(422,"配置字段无效")
+    if "difficulty" in body:
+        if "bot_level" in body:raise HTTPException(422,"配置字段无效")
+        body["bot_level"]=body.pop("difficulty")
+    allowed=set(g.DEFAULT_CFG)
+    legacy_required=allowed-{"bot_level"}
+    if set(body)-allowed or not legacy_required<=set(body):raise HTTPException(422,"配置字段无效")
+    if "bot_level" in body:
+        level=body["bot_level"]
+        if not isinstance(level,str):raise HTTPException(422,"机器人难度无效")
+        level={"简单":"easy","普通":"normal","困难":"hard"}.get(level.strip(),level.strip().lower())
+        if level not in g.BOT_LEVELS:raise HTTPException(422,"机器人难度无效")
+        body["bot_level"]=level
+    if type(body["enabled"])!=bool:raise HTTPException(422,"配置字段无效")
     for key,lo,hi in (("fill_seconds",5,60),("bot_min_ms",400,5000),("bot_max_ms",400,5000)):
         if type(body[key])!=int or not lo<=body[key]<=hi:raise HTTPException(422,"等待时间或行动延迟超出范围")
     if body["bot_max_ms"]<body["bot_min_ms"]:raise HTTPException(422,"最大延迟不能小于最小延迟")
@@ -469,3 +749,23 @@ def config(response:Response,body:dict=Body(...),_=Depends(admin)):
             raise HTTPException(409,"游戏设置已变更。当前草稿未保存，请重新载入最新设置后再编辑。")
         save(c,"cfg",body)
     return body
+
+@router.get("/audit/settlements")
+def audit_settlements(response:Response,limit:int=50,round_id:int|None=None,
+                      flagged:bool|None=None,_=Depends(admin)):
+    header(response)
+    if not 1<=limit<=200:raise HTTPException(422,"查询条数超出范围")
+    with session() as c:
+        records=query_settlements(c,limit=limit,round_id=round_id,flagged=flagged)
+    return dict(records=records,retention=dict(days=_AUDIT_RETENTION_DAYS,
+                                              max_rows=_AUDIT_MAX_ROWS))
+
+@router.get("/audit/heals")
+def audit_heals(response:Response,limit:int=50,round_id:int|None=None,
+                _=Depends(admin)):
+    header(response)
+    if not 1<=limit<=200:raise HTTPException(422,"查询条数超出范围")
+    with session() as c:
+        records=query_heals(c,limit=limit,round_id=round_id)
+    return dict(records=records,retention=dict(days=_AUDIT_RETENTION_DAYS,
+                                              max_rows=_HEAL_MAX_ROWS))

@@ -641,7 +641,10 @@ class SharedStateAndResponses(Base):
             "input": [compaction, {"role": "user", "content": "continue"}],
         })
         self.assertEqual(parsed.messages[0], {"role": "system", "content": "[Compacted Context]\nsecret summary"})
-        tampered = dict(compaction, encrypted_content=compaction["encrypted_content"][:-1] + "x")
+        content = compaction["encrypted_content"]
+        mid = len(content) // 2
+        replacement = "A" if content[mid] != "A" else "B"
+        tampered = dict(compaction, encrypted_content=content[:mid] + replacement + content[mid + 1:])
         with self.assertRaises(ValueError):
             proto.parse_openai_responses({"model": "m", "input": [tampered, "continue"]})
         import base64
