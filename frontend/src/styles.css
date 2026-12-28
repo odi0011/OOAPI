@@ -2189,3 +2189,5 @@ textarea:focus:not(:focus-visible),
 [tabindex]:focus:not(:focus-visible) {
   outline: none;
 }
+
+.flash-variant-icon img { filter: brightness(0); }

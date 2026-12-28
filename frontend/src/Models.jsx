@@ -96,6 +96,7 @@ export function useModels(accounts, appById, active = true) {
 }
 
 export function ModelIcon({ app, model, icons, size = 16 }) {
+  if (model.id === 'fuck-deepseek') return <LoadingIcon size={size} className="model-icon flash-variant-icon" src="/static/icons/models/deepseek.svg" fallback="D" />;
   return <LoadingIcon size={size} className="model-icon" src={modelIcon(app, model, icons)} fallback={model.name || model.id} />;
 }
 

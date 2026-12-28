@@ -19,7 +19,7 @@ export function availableModels(items, ids, members) {
   return result;
 }
 
-export default function GroupModels({ ids, members, catalogs, apps, icons, value, onChange, id }) {
+export default function GroupModels({ ids, members, catalogs, apps, icons, value, onChange, id, onFlash }) {
   const [items, setItems] = useState([]);
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -43,6 +43,9 @@ export default function GroupModels({ ids, members, catalogs, apps, icons, value
     return { value:id, keywords:[id,model.id,model.name].join(' ').toLowerCase(),
       label:<Space size={6}><ModelIcon app={app} model={model} icons={icons} />{id}{id.startsWith('gpt-image-') && <ImageGlyph size={13} color="#8055d9" aria-label="生图"/>}</Space> };
   });
+  const flash = options.some(o => o.value === 'deepseek-flash') &&
+    (!value?.length || value.some(v => v === 'deepseek-flash' || (v.endsWith('*') && 'deepseek-flash'.startsWith(v.slice(0,-1)))));
+  useEffect(() => { onFlash?.(flash && !loading && !error); }, [flash, loading, error, onFlash]);
   const unavailable = (value || []).filter(v => !v.includes('*') && !options.some(o => o.value === v));
   return <>
     <Select id={id} mode="multiple" showSearch allowClear value={value || []} onChange={onChange}

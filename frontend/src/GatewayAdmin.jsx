@@ -31,6 +31,8 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
   const [editing, setEditing] = useState(null); // null | {} | group
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
+  const [hasFlash, setHasFlash] = useState(false);
+  const flashEnabled = Form.useWatch('flash_variant', form);
   const ids = Form.useWatch('account_ids', form) || [];
   const byApp = new Map(apps.map(app => [app.id, app]));
   const byAccount = new Map(accounts.map(a => [a.id, byApp.get(a.app)]));
@@ -77,6 +79,8 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       allowed_models: group.allowed_models || [],
       account_ids: (group.members || []).map((m) => m.account_id),
       allowed_user_ids: group.allowed_user_ids || [],
+      flash_variant: !!group.flash_variant,
+      flash_style: group.flash_style || '',
       enabled: group.enabled,
     } : {
       name: '',
@@ -87,6 +91,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       weekly_limit_od: null,
       price_factor: 1, rpm_limit: null,
       allowed_models: [],
+      flash_variant: false, flash_style: '',
       account_ids: quick ? [quick.accountId] : [],
       allowed_user_ids: [],
       enabled: true,
@@ -111,6 +116,8 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
           return { account_id: id, weight: member?.weight ?? 100, priority: member?.priority ?? 0, enabled: member?.enabled ?? true };
         }),
         allowed_user_ids: vals.visibility === 'exclusive' ? (vals.allowed_user_ids || []) : [],
+        flash_variant: !!vals.flash_variant,
+        flash_style: vals.flash_style || '',
         enabled: vals.enabled !== false,
       };
       if (editing?.id) {
@@ -262,7 +269,15 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
             <InputNumber min={0} max={1000} precision={6} step={0.1} suffix="×" style={{width:'100%'}}/>
           </Form.Item>
           <Form.Item name="allowed_models" label="允许模型">
-            <GroupModels ids={ids} members={editing?.members || []} {...{apps, catalogs, icons}} />
+            <GroupModels onFlash={setHasFlash} ids={ids} members={editing?.members || []} {...{apps, catalogs, icons}} />
+          </Form.Item>
+          <Form.Item hidden={!hasFlash && !flashEnabled} name="flash_variant" valuePropName="checked"
+            label={<Space size={6}><ModelIcon model={{id:'fuck-deepseek'}} app={{}} />启用 fuck-deepseek</Space>}>
+            <Switch disabled={!hasFlash && !flashEnabled}/>
+          </Form.Item>
+          <Form.Item hidden={!flashEnabled} name="flash_style" label="回复风格">
+            <Input.TextArea autoSize={{minRows:2,maxRows:5}} maxLength={1000}
+              placeholder="默认先给结论，再给必要步骤。编程问题优先提供可运行示例和验证方式。"/>
           </Form.Item>
           <Form.Item name="enabled" label="启用分组" valuePropName="checked">
             <Switch />
