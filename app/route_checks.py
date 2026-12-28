@@ -20,6 +20,10 @@ def init():
 
 
 def restore():
+    # Replaying successful calls into persistent storage duplicates outcomes and clears cooldowns.
+    if router.health_tracker.persistent:
+        router.health_tracker.refresh()
+        return
     now = db.now_cn()
     with db.db() as c:
         recent = (now-timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
