@@ -1,3 +1,4 @@
+import { applyResults, reconcileStatus } from './liveStatus.mjs';
 import { useTestFeed, finishManual } from './TestLine';
 import { appGroup } from './GroupIcon';
 import { accountBalance } from './AccountFacts';
@@ -382,26 +383,39 @@ function useDashboard(enabled, active, scope) {
   const current = useRef(null);
   const wasActive = useRef(active);
 
-  const refresh = useCallback(async (manual = false) => {
+  const applyTests = useCallback(updates => setStatus(prev => applyResults(prev, updates)), []);
+  const refresh = useCallback((manual = false) => {
     if (!enabled) return;
-    current.current?.abort();
-    const controller = new AbortController();
-    current.current = controller;
-    const { signal } = controller;
     if (manual) setRefreshing(true);
-    const timeout = setTimeout(() => controller.abort(), 15000);
-    const [overview, history] = await Promise.allSettled([
-      api('/api/overview'+(scope===null?'':'?subset='+scope), { signal }), scope===null?api('/api/status', { signal }):Promise.resolve({accounts:[]}),
-    ]);
-    clearTimeout(timeout);
-    if (controller !== current.current) return;
-    current.current = null;
-    setRefreshing(false);
-    const reason = overview.reason || history.reason;
-    if (reason?.sessionExpired) return;
-    if (overview.status === 'fulfilled') setData(overview.value);
-    if (history.status === 'fulfilled') setStatus(history.value);
-    setError(reason?.name === 'AbortError' ? '请求超时，请稍后重试' : reason?.message || '');
+    if (current.current) {
+      current.current.again = true;
+      return current.current.promise;
+    }
+    const job = { abort: () => job.controller?.abort() };
+    current.current = job;
+    job.promise = (async () => {
+      do {
+        job.again = false;
+        const controller = new AbortController();
+        job.controller = controller;
+        const {signal} = controller;
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        const [overview, history] = await Promise.allSettled([
+          api('/api/overview'+(scope===null?'':'?subset='+scope), {signal}),
+          scope===null ? api('/api/status', {signal}) : Promise.resolve({accounts:[]}),
+        ]);
+        clearTimeout(timeout);
+        if (job !== current.current) return;
+        const reason = overview.reason || history.reason;
+        if (reason?.sessionExpired) break;
+        if (overview.status === 'fulfilled') setData(overview.value);
+        if (history.status === 'fulfilled') setStatus(prev => reconcileStatus(prev, history.value));
+        setError(reason?.name === 'AbortError' ? '请求超时，请稍后重试' : reason?.message || '');
+      } while (job.again);
+      current.current = null;
+      setRefreshing(false);
+    })();
+    return job.promise;
   }, [enabled,scope]);
 
   useEffect(() => {
@@ -432,7 +446,7 @@ function useDashboard(enabled, active, scope) {
       document.removeEventListener('visibilitychange', update);
     };
   }, [enabled, active, refresh]);
-  return { data, status, error, refresh, refreshing };
+  return { data, status, error, refresh, refreshing, applyTests };
 }
 
 export default function ODAIApp({ initialAuth } = {}) {
@@ -512,14 +526,14 @@ export default function ODAIApp({ initialAuth } = {}) {
   const walletLive = useWalletLive(user?.id, updateBalance, handleUnauthorized);
   const dashboardActive = ['accounts','hosting','admin-accounts', 'admin-settings', 'admin-groups'].includes(activePage);
   const [subset,setSubset]=useState('')
-  const { data, status, error, refresh, refreshing } = useDashboard(Boolean(user && canRead), dashboardActive,activePage==='admin-accounts'?subset:null);
+  const { data, status, error, refresh, refreshing, applyTests } = useDashboard(Boolean(user && canRead), dashboardActive,activePage==='admin-accounts'?subset:null);
   const canCreate = canRead;
   const [group, setGroup] = useState('all');
   const [filter, setFilter] = useState('all');
   const [sortOpen, setSortOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [panel, setPanel] = useState(null);
-  useTestFeed(activePage === 'accounts' && canRead ? user?.id : null, refresh);
+  useTestFeed(activePage === 'accounts' && canRead ? user?.id : null, refresh, applyTests);
   const [streams, setStreams] = useState({});
   const [batch, setBatch] = useState(null);
   const active = useRef(new Set());

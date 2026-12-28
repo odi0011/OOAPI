@@ -43,7 +43,7 @@ export function finishManual(id, run, error, model) {
   notify();
 }
 
-export function useTestFeed(uid, refresh) {
+export function useTestFeed(uid, refresh, applyTests) {
   useEffect(() => {
     if (!uid) return;
     const source = new EventSource('/api/test-feed');
@@ -59,11 +59,12 @@ export function useTestFeed(uid, refresh) {
         if (value.done && !value.runId) value.until = Date.now()+10000;
         snapshots.set(Number(id), value);
       }
-      notify();
       if (Object.values(updates).some(v => v.done)) {
+        applyTests(updates);
         clearTimeout(timer);
         timer = setTimeout(() => refresh(), 350);
       }
+      notify();
     };
     return () => {
       source.close();
@@ -71,7 +72,7 @@ export function useTestFeed(uid, refresh) {
       snapshots.clear();
       notify();
     };
-  }, [uid, refresh]);
+  }, [uid, refresh, applyTests]);
 }
 
 export function TestLine({ account, app, catalog, icons, stream, latestRun }) {

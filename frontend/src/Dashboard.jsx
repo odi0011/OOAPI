@@ -138,7 +138,7 @@ function AccountGroups({ groups, onGroup }) {
 export function AccountCard({ onResume, onReview, onGroup, groups = [], account, app, today, row, stream, catalog, icons, onReload, onOpen, canManageAccount, canExecute }) {
   const latestRun = row?.runs?.findLast(r => r.kind !== 'image');
   const failedPulse = !stream && latestRun?.status === 'failed';
-  const suspectedLocked = row?.dispatch_paused ?? (consecutiveFailureCount(row?.runs || []) >= 4);
+  const suspectedLocked = !row?.auth_paused && (row?.dispatch_paused ?? (consecutiveFailureCount(row?.runs || []) >= 4));
   const totalCalls = Math.max(0, Number(account.total_usage?.calls) || 0);
   const totalTokens = Math.max(0, Number(account.total_usage?.tokens) || 0);
   const windows = account.app === 'openai' ? catalog?.balance?.values?.windows || [] : [];
@@ -179,7 +179,8 @@ export function AccountCard({ onResume, onReview, onGroup, groups = [], account,
           <div className="identity">{identityContent}</div>
         )}
         {account.pending && <Tag bordered={false} color="gold">待审核</Tag>}
-        {!account.pending && account.checkin_supported !== false && <CheckinTag {...{ account, today, stream }} />}
+        {!account.pending && row?.auth_paused && <Tag color="error" bordered={false}>授权失效 · 已暂停</Tag>}
+        {!account.pending && !row?.auth_paused && account.checkin_supported !== false && <CheckinTag {...{ account, today, stream }} />}
 
       </Flex>
       {account.pending ? <Flex className="pending-actions" align="center" justify="center" gap={10}>
