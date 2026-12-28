@@ -31,19 +31,55 @@ case ${1:-stage} in
   stage) echo "$dest" ;;
   init) ln -sT "$dest" "$base/active" ;;
   publish)
-    lock_python="${ODAI_VENV_PYTHON:-/opt/signin-panel/.venv/bin/python}"
-    if [[ -x "$lock_python" ]]; then
-      if ! "$lock_python" "$dest/deploy/check_lock.py" --lock "$dest/requirements.lock" --requirements "$dest/requirements.txt"; then
-        echo "Dependency lock check failed for $dest with $lock_python; publish aborted." >&2
-        echo "Update requirements.lock or restore the matching venv before publishing." >&2
-        exit 1
-      fi
+    if [[ -n "${ODAI_VENV_DIR:-}" ]]; then
+      venv_dir="$ODAI_VENV_DIR"
+    elif [[ -n "${ODAI_VENV_PYTHON:-}" ]]; then
+      venv_dir=$(python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[1]))))' "$ODAI_VENV_PYTHON")
     else
-      echo "Warning: venv python not found at $lock_python; skipping dependency lock check" >&2
+      venv_dir=/opt/signin-panel/.venv
     fi
+    lock_python="${ODAI_VENV_PYTHON:-$venv_dir/bin/python}"
     test -L "$base/active"
     prev_target=$(readlink -f "$base/active" 2>/dev/null || readlink "$base/active")
     prev_rev=$(basename "$prev_target")
+    rollback=0
+    if [[ "$rev" != "$prev_rev" ]] && git merge-base --is-ancestor "$rev" "$prev_rev" 2>/dev/null; then
+      rollback=1
+    fi
+    venv_label=publish
+    if (( rollback )); then venv_label=rollback; fi
+    venv_args=(
+      --venv "$venv_dir"
+      --python "$lock_python"
+      --lock "$dest/requirements.lock"
+      --requirements "$dest/requirements.txt"
+      --checker "$dest/deploy/check_lock.py"
+      --label "$venv_label"
+    )
+    if [[ -z "${ODAI_VENV_PYTHON:-}" && -z "${ODAI_VENV_DIR:-}" && ! -e "$venv_dir" && ! -L "$venv_dir" && ! -e "$(dirname "$venv_dir")" ]]; then
+      venv_args+=(--allow-missing)
+    fi
+    if [[ -n "${ODAI_VENV_PYTHON:-}" && ! -L "$venv_dir" ]]; then
+      venv_args+=(--allow-non-symlink)
+    fi
+    # check_venv.py runs the target release's checker with the venv interpreter, equivalent to:
+    # "$lock_python" "$dest/deploy/check_lock.py" --lock "$dest/requirements.lock" --requirements "$dest/requirements.txt"
+    if ! python3 deploy/check_venv.py "${venv_args[@]}"; then
+      echo "Venv/lock validation failed for $dest ($rev); publish aborted before reload." >&2
+      if (( rollback )); then
+        echo "Rollback blocked: release $rev is older than active $prev_rev and its requirements.lock does not match the current venv." >&2
+        echo "Switch $venv_dir to a versioned venv matching $dest/requirements.lock, restart signin-panel.service so the rolling parent uses it, then retry:" >&2
+        echo "  sudo ln -sfnT $(dirname "$venv_dir")/<matching-venv> $venv_dir" >&2
+        echo "  sudo systemctl restart signin-panel.service" >&2
+        echo "  bash deploy/release.sh publish $rev" >&2
+      else
+        echo "Publish blocked: ensure $venv_dir is a symlink to a versioned venv matching $dest/requirements.lock (or update requirements.lock), restart signin-panel.service if the venv changed, then retry:" >&2
+        echo "  sudo ln -sfnT $(dirname "$venv_dir")/<matching-venv> $venv_dir" >&2
+        echo "  sudo systemctl restart signin-panel.service" >&2
+        echo "  bash deploy/release.sh publish $rev" >&2
+      fi
+      exit 1
+    fi
     if [[ -e "$base/.draining" ]]; then echo "Previous worker draining" >&2; exit 1; fi
     [[ $(readlink "$base/active") != "$dest" ]] || exit 0
     wait_sec="${ODAI_PUBLISH_WAIT_SEC:-180}"
@@ -51,7 +87,7 @@ case ${1:-stage} in
       echo "Invalid ODAI_PUBLISH_WAIT_SEC: $wait_sec" >&2
       exit 2
     fi
-    gate_python="${ODAI_GATE_PYTHON:-${ODAI_VENV_PYTHON:-/opt/signin-panel/.venv/bin/python}}"
+    gate_python="${ODAI_GATE_PYTHON:-${ODAI_VENV_PYTHON:-$venv_dir/bin/python}}"
     if [[ ! -x "$gate_python" ]]; then
       if command -v "$gate_python" >/dev/null 2>&1; then
         gate_python=$(command -v "$gate_python")
@@ -61,9 +97,9 @@ case ${1:-stage} in
       fi
     fi
     gate_packages=/opt/signin-panel/.gate-packages
-    gate_env=(env)
+    gate_env=(env "ODAI_RELEASE_VENV_CHECKED=1")
     if [[ -e "$gate_packages" ]]; then
-      gate_env=(env "PYTHONPATH=${gate_packages}${PYTHONPATH:+:$PYTHONPATH}")
+      gate_env=(env "ODAI_RELEASE_VENV_CHECKED=1" "PYTHONPATH=${gate_packages}${PYTHONPATH:+:$PYTHONPATH}")
     fi
     if ! "${gate_env[@]}" "$gate_python" "$dest/deploy/check_release.py" --root "$dest"; then
       echo "Release gate failed for $dest; publish aborted before reload." >&2
@@ -84,6 +120,7 @@ case ${1:-stage} in
         echo "active $rev"
         echo "healthz check: curl -fsS http://127.0.0.1:${ODAI_HEALTH_PORT:-18081}/healthz"
         echo "rollback: bash deploy/release.sh publish $prev_rev"
+        echo "rollback venv: ensure $venv_dir matches $base/$prev_rev/requirements.lock (switch symlink and restart signin-panel.service if needed)"
         exit 0
       fi
       sleep .1
@@ -92,6 +129,7 @@ case ${1:-stage} in
     echo "healthz check: curl -fsS http://127.0.0.1:${ODAI_HEALTH_PORT:-18081}/healthz" >&2
     echo "Not rolling back automatically; inspect active and healthz first." >&2
     echo "rollback: bash deploy/release.sh publish $prev_rev" >&2
+    echo "rollback venv: ensure $venv_dir matches $base/$prev_rev/requirements.lock (switch symlink and restart signin-panel.service if needed)" >&2
     exit 1 ;;
   *) exit 2 ;;
 esac

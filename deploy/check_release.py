@@ -27,6 +27,10 @@ if str(DEPLOY_DIR) not in sys.path:
     sys.path.insert(0, str(DEPLOY_DIR))
 
 from check_bundle_budget import check_bundle_budget  # noqa: E402
+from check_venv import (  # noqa: E402
+    DEFAULT_VENV_DIR,
+    run_validation as run_venv_validation,
+)
 from frontend_fingerprint import (  # noqa: E402
     FrontendFingerprintError,
     compute_fingerprint,
@@ -63,6 +67,74 @@ def asset_ref_to_path(root, ref):
     if parts[0] != "static":
         raise ValueError("asset reference is outside static/: %s" % ref)
     return Path(root).joinpath(*parts)
+
+
+def _venv_configuration():
+    env_dir = (os.environ.get("ODAI_VENV_DIR") or "").strip()
+    env_python = (os.environ.get("ODAI_VENV_PYTHON") or "").strip()
+    if env_dir:
+        venv_dir = env_dir
+    elif env_python:
+        venv_dir = os.path.dirname(os.path.dirname(os.path.abspath(env_python)))
+    else:
+        venv_dir = DEFAULT_VENV_DIR
+    python_path = env_python or os.path.join(venv_dir, "bin", "python")
+    return venv_dir, python_path, bool(env_python), bool(env_dir)
+
+
+def verify_venv(root, out=None, err=None):
+    """Validate venv symlink/Python/lock consistency before running the gate.
+
+    Local runs without an installed production venv are explicitly skipped
+    rather than failing; an existing broken/mismatched venv fails closed.
+    """
+    out = out or sys.stdout
+    err = err or sys.stderr
+    if os.environ.get("ODAI_RELEASE_VENV_CHECKED") == "1":
+        print("[gate] venv consistency already checked by release.sh", file=out, flush=True)
+        return True
+
+    venv_dir, python_path, overridden_python, overridden_dir = _venv_configuration()
+    allow_missing = (
+        not overridden_python
+        and not overridden_dir
+        and not os.path.lexists(venv_dir)
+        and not os.path.exists(os.path.dirname(venv_dir))
+    )
+    if allow_missing:
+        print(
+            "[gate] venv consistency skipped: %s not present (local/no-venv mode)"
+            % venv_dir,
+            file=out,
+            flush=True,
+        )
+        return True
+
+    root = Path(root)
+    lock_path = root / "requirements.lock"
+    requirements_path = root / "requirements.txt"
+    checker_path = root / "deploy" / "check_lock.py"
+    if not checker_path.is_file():
+        checker_path = DEPLOY_DIR / "check_lock.py"
+    print("[gate] venv consistency", file=out, flush=True)
+    return (
+        run_venv_validation(
+            venv_dir,
+            python_path=python_path,
+            lock_path=lock_path,
+            requirements_path=requirements_path
+            if requirements_path.is_file()
+            else None,
+            checker_path=checker_path,
+            allow_missing=False,
+            allow_non_symlink=overridden_python
+            and not os.path.islink(venv_dir),
+            label="gate",
+            out=out,
+            err=err,
+        )
+        == 0
+    )
 
 
 def verify_frontend(root, out=None, err=None):
@@ -729,6 +801,8 @@ def run_gate(root, skip_tests=False, out=None, err=None):
     root = Path(root).resolve()
     print("[gate] release root: %s" % root, file=out, flush=True)
 
+    if not verify_venv(root, out, err):
+        return 1
     if not verify_frontend(root, out, err):
         return 1
 

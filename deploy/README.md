@@ -16,16 +16,45 @@
 
 ## 依赖锁定与虚拟环境升级
 
-`/opt/signin-panel/.venv` 由 active、candidate 及排空中的旧版本共享。在线执行 `pip install -U` 或覆盖包会立即影响仍在运行的旧进程，并让旧版本回滚时缺少匹配依赖。`requirements.lock` 锁定生产环境全量依赖（含传递依赖）的精确版本，`deploy/check_lock.py` 用当前解释器的 `importlib.metadata` 与 lock 比对，缺失或版本不一致都会失败，额外的开发包不影响结果；传入 `--requirements requirements.txt` 时还会校验其中每个直接依赖的 `>=` 下限被 lock 中锁定版本满足（lock 缺包或版本低于下限会失败并退出 1，解析不了的行报错退出 2）。`release.sh publish` 在切换前使用 `ODAI_VENV_PYTHON`（默认 `/opt/signin-panel/.venv/bin/python`）运行目标 release 目录内的 `deploy/check_lock.py --lock "$dest/requirements.lock" --requirements "$dest/requirements.txt"`，失败会中止发布并提示；解释器路径不存在时只告警跳过，便于本地/测试环境使用，stage 与 init 不执行该校验。`release.sh stage` 在活动版本存在且新版 `requirements.txt` 与活动版不一致时只打印明确警告并继续（不再硬失败），依赖升级由 publish 阶段的 check_lock 校验和发布门禁全量测试兜底。
+`/opt/signin-panel/.venv` 由 active、candidate 及排空中的旧版本共享，应始终是稳定符号链接（例如指向 `/opt/signin-panel/.venv-20261228c` 这类版本化目录）。在线执行 `pip install -U` 或覆盖包会立即影响仍在运行的旧进程，并让旧版本回滚时缺少匹配依赖。`requirements.lock` 锁定生产环境全量依赖（含传递依赖）的精确版本，`deploy/check_lock.py` 用当前解释器的 `importlib.metadata` 与 lock 比对，缺失或版本不一致都会失败，额外的开发包不影响结果；传入 `--requirements requirements.txt` 时还会校验其中每个直接依赖的 `>=` 下限被 lock 中锁定版本满足（lock 缺包或版本低于下限会失败并退出 1，解析不了的行报错退出 2）。
 
-标准升级流程：
+`release.sh publish` 在切换前使用 `deploy/check_venv.py` 明确记录并校验三项内容：venv 稳定路径的符号链接目标（原始目标与解析后路径）、venv Python 版本、目标 release 的 `requirements.lock`/`requirements.txt` 与实际 venv 的比对结果（内部仍调用目标 release 的 `deploy/check_lock.py --lock "$dest/requirements.lock" --requirements "$dest/requirements.txt"`）。以下情况 fail-closed 中止发布且不会 reload：venv 路径存在但不是符号链接、符号链接指向不存在/非目录目标、venv 解释器不可用、lock 缺失/解析失败/与实际 venv 不匹配、requirements 下限不满足。发布脚本不使用 `ODAI_VENV_*` 覆盖且 `/opt/signin-panel` 父目录不存在（本地无 venv 场景）时只打印明确告警并跳过校验，不影响现有本地测试；`stage` 与 `init` 不执行 venv 校验。可选 `ODAI_VENV_DIR`（默认 `/opt/signin-panel/.venv`）与 `ODAI_VENV_PYTHON`（默认 `$ODAI_VENV_DIR/bin/python`）用于本地/测试覆盖，显式解释器覆盖指向普通目录时打印警告并继续校验 lock。`deploy/check_release.py` 发布门禁在 `release.sh` 预检后通过 `ODAI_RELEASE_VENV_CHECKED=1` 避免重复校验；手动运行门禁时同样执行 venv 校验，本地无 venv 时明确跳过，已有 venv 损坏或不匹配则门禁失败。`release.sh stage` 在活动版本存在且新版 `requirements.txt` 与活动版不一致时只打印明确警告并继续（不再硬失败），依赖升级由 publish 阶段的 venv/lock 校验和发布门禁全量测试兜底。
+
+`/healthz` 新增 `checks.venv`，只暴露 `ok`、`package_count`、`mismatch_count`、`python_version` 四个聚合字段，不包含路径、包名或版本明细。lock 按文件 `mtime_ns`/大小缓存解析结果，比对结果有短 TTL 缓存，避免每次健康检查重复读盘与扫描包；lock 缺失、不可读或格式错误时返回 `ok: null` 等未知值，不降级误报。lock 可读但实际包缺失或版本不一致时 `ok: false`、`status: degraded`（HTTP 仍为 200，不影响 critical 503 判断）。
+
+标准切换/升级流程：
 
 1. 修改 `requirements.txt` 中直接依赖的下限与 `requirements.lock` 中对应精确版本并先提交待发布代码，不直接改动共享 venv。
-2. 在服务器新建独立版本化 venv 目录（例如 `/opt/signin-panel/.venv-YYYYMMDD`），使用离线 wheelhouse 按目标版本安装并验证启动、首页和关键接口；记录该 venv 中全部运行时依赖的实际版本（可用其 `pip freeze` 后去掉 pytest 等开发/测试工具及 pip/setuptools/wheel），写入 `requirements.lock`。
+2. 在服务器新建独立版本化 venv 目录（例如 `/opt/signin-panel/.venv-YYYYMMDD` 或 `.venv-YYYYMMDDb`），使用离线 wheelhouse 按目标版本安装并验证启动、首页和关键接口；记录该 venv 中全部运行时依赖的实际版本（可用其 `pip freeze` 后去掉 pytest 等开发/测试工具及 pip/setuptools/wheel），写入 `requirements.lock`。
 3. 用新 venv 执行 `.venv-YYYYMMDD/bin/python deploy/check_lock.py --lock requirements.lock --requirements requirements.txt`，确认退出码为 0 后提交新的 `requirements.lock`。
-4. 发布时通过稳定路径 `/opt/signin-panel/.venv`（指向版本化目录的符号链接，或同步设置 `ODAI_VENV_PYTHON`）指向新 venv，准备新 release；在维护窗口内重启 `signin-panel.service` 让滚动父进程也改用新解释器，再执行 `bash deploy/release.sh publish <提交号>`，由发布脚本的 lock 与下限校验兜底，最后核对首页、接口和日志。
+4. 在维护窗口通过原子符号链接切换稳定路径（保留旧 venv 供回滚）：
+   ```sh
+   sudo ln -sfnT /opt/signin-panel/.venv-YYYYMMDD /opt/signin-panel/.venv
+   sudo systemctl restart signin-panel.service   # 让滚动父进程也改用新解释器
+   bash deploy/release.sh publish <提交号>
+   ```
+   publish 会打印并校验新符号链接目标、Python 版本和 lock 比对结果，随后运行发布门禁，最后核对 `/healthz`（`checks.venv.ok`）、首页、接口和日志。
 
-回滚时保留旧 venv 目录不要删除：把 `/opt/signin-panel/.venv` 切回旧 venv 目录（或设置 `ODAI_VENV_PYTHON`），在维护窗口重启服务，并用 `release.sh publish <旧提交号>` 切回对应 release。不要删除仍可能被活动或排空进程使用的 venv；确认没有进程引用且新版本稳定后再清理旧目录。
+回滚流程：
+
+1. 旧 release 的 `requirements.lock` 与当前 venv 不匹配时，`release.sh publish <旧提交号>` 会在 reload 前明确报 `Rollback blocked` 并给出切换 venv + 重启指引，不会静默失败。
+2. 把 `/opt/signin-panel/.venv` 切回与旧 release lock 匹配的旧版本化 venv 目录，在维护窗口重启服务，再执行 publish：
+   ```sh
+   sudo ln -sfnT /opt/signin-panel/.venv-OLD-YYYYMMDD /opt/signin-panel/.venv
+   sudo systemctl restart signin-panel.service
+   bash deploy/release.sh publish <旧提交号>
+   ```
+3. 若旧 venv 已删除，先按旧 release 的 `requirements.lock` 从离线 wheelhouse 重建版本化 venv 并验证 `deploy/check_lock.py`，再执行上面的切链接 + 重启 + 回滚发布；禁止在线覆盖或原地降级仍被活动/排空进程引用的共享 venv。
+
+旧 venv 常态化清理（`deploy/cleanup_venvs.py`）：
+
+```sh
+python3 deploy/cleanup_venvs.py                 # 默认 dry-run，只列出 kept/would-remove
+python3 deploy/cleanup_venvs.py --keep 2        # 可配置保留的旧 venv 数（默认 2，最少 1）
+python3 deploy/cleanup_venvs.py --apply         # 确认列表后显式删除
+```
+
+清理脚本始终保护当前 `.venv` 符号链接指向的 venv、除当前外最新的 `--keep` 个旧 venv（默认至少保护最近一个旧 venv）以及被运行中进程（`/proc/*/exe`、`cmdline`、`environ`、`cwd`）引用的 venv。默认 dry-run 不删除任何内容；`--apply` 还要求 `.venv` 是有效符号链接，并逐项执行安全护栏：只处理预期 `--base`（默认 `/opt/signin-panel`）直接子目录、名字匹配 `.venv-*` 的真实目录，拒绝符号链接本身、普通文件、目录外路径及当前目标。确认新版本稳定、没有旧 release/排空进程引用且离线 wheelhouse 可重建后再执行 `--apply`。
 
 ### 依赖安全审计与安全升级方案（2026-12-27）
 

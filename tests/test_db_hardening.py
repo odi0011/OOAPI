@@ -25,6 +25,7 @@ from app import (
     route_checks,
     scheduler,
     sqlite_utils,
+    venv_health,
 )
 
 
@@ -370,6 +371,15 @@ class IntegrityHealthzTests(unittest.TestCase):
             )
         )
         self.enterContext(patch.object(main, "_balance_cache", {}))
+        self.addCleanup(venv_health.clear_cache)
+        venv_health.clear_cache()
+        self.enterContext(
+            patch.object(
+                venv_health,
+                "DEFAULT_LOCK_PATH",
+                self.scratch / "missing-requirements.lock",
+            )
+        )
         self.enterContext(
             patch.dict(
                 os.environ,

@@ -1,8 +1,10 @@
 """Health endpoint, schema version, scheduler heartbeat and rolling probe tests."""
 
 import contextlib
+import importlib.metadata
 import json
 import os
+import platform
 import sqlite3
 import sys
 import tempfile
@@ -16,7 +18,7 @@ from unittest.mock import patch
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
-from app import db, gateway_db, main, notices, platform_db, route_checks, scheduler
+from app import db, gateway_db, main, notices, platform_db, route_checks, scheduler, venv_health
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
@@ -62,6 +64,15 @@ class HealthzTestBase(unittest.TestCase):
                 clear=False,
             )
         )
+        self.addCleanup(venv_health.clear_cache)
+        venv_health.clear_cache()
+        self.enterContext(
+            patch.object(
+                venv_health,
+                "DEFAULT_LOCK_PATH",
+                self.directory / "missing-requirements.lock",
+            )
+        )
         db.init_db()
         notices.init()
         route_checks.init()
@@ -91,7 +102,24 @@ class HealthzBasicsTests(HealthzTestBase):
         checks = body["checks"]
         self.assertEqual(
             set(checks),
-            {"db", "schema", "scheduler", "encryption", "backup", "integrity"},
+            {
+                "db",
+                "schema",
+                "scheduler",
+                "encryption",
+                "backup",
+                "integrity",
+                "venv",
+            },
+        )
+        self.assertEqual(
+            checks["venv"],
+            {
+                "ok": None,
+                "package_count": None,
+                "mismatch_count": None,
+                "python_version": platform.python_version(),
+            },
         )
         self.assertEqual(checks["db"], {"ok": True})
         self.assertIsNone(checks["integrity"]["ok"])
@@ -531,6 +559,135 @@ class BackupFreshnessTests(HealthzTestBase):
         body = response.json()
         self.assertEqual(body["status"], "error")
         self.assertFalse(body["checks"]["backup"]["ok"])
+        self.assertFalse(body["checks"]["scheduler"]["ok"])
+
+
+class VenvHealthTests(HealthzTestBase):
+    def write_lock_and_health(self, text):
+        lock = self.directory / "requirements.lock"
+        lock.write_text(text, encoding="utf-8")
+        venv_health.clear_cache()
+        with patch.object(venv_health, "DEFAULT_LOCK_PATH", lock):
+            return self.get_health()
+
+    def test_matching_lock_reports_ok_with_counts_and_python_version(self):
+        version = importlib.metadata.version("fastapi")
+        response = self.write_lock_and_health(
+            "# lock\nfastapi==%s\n" % version
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(
+            body["checks"]["venv"],
+            {
+                "ok": True,
+                "package_count": 1,
+                "mismatch_count": 0,
+                "python_version": platform.python_version(),
+            },
+        )
+
+    def test_mismatched_lock_degrades_without_503_or_detail_leaks(self):
+        version = importlib.metadata.version("fastapi")
+        response = self.write_lock_and_health(
+            "fastapi==0.0.0-wrong\nour-secret-package==1.2.3\nmissing-pkg==%s\n"
+            % version
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["status"], "degraded")
+        self.assertEqual(
+            body["checks"]["venv"],
+            {
+                "ok": False,
+                "package_count": 3,
+                "mismatch_count": 3,
+                "python_version": platform.python_version(),
+            },
+        )
+        self.assertEqual(
+            set(body["checks"]["venv"]),
+            {"ok", "package_count", "mismatch_count", "python_version"},
+        )
+        text = response.text
+        for forbidden in (
+            "fastapi",
+            "our-secret-package",
+            "missing-pkg",
+            str(self.directory),
+            "requirements.lock",
+        ):
+            self.assertNotIn(forbidden, text)
+
+    def test_malformed_or_missing_lock_is_unknown_and_does_not_degrade(self):
+        for text in ("not a valid lock line\n", "# only comments\n"):
+            with self.subTest(text=text):
+                response = self.write_lock_and_health(text)
+                self.assertEqual(response.status_code, 200)
+                body = response.json()
+                self.assertEqual(body["status"], "ok")
+                self.assertEqual(
+                    body["checks"]["venv"],
+                    {
+                        "ok": None,
+                        "package_count": None,
+                        "mismatch_count": None,
+                        "python_version": platform.python_version(),
+                    },
+                )
+                self.assertNotIn(str(self.directory), response.text)
+                self.assertNotIn("requirements.lock", response.text)
+        missing = self.directory / "missing.lock"
+        venv_health.clear_cache()
+        with patch.object(venv_health, "DEFAULT_LOCK_PATH", missing):
+            response = self.get_health()
+        self.assertEqual(response.json()["status"], "ok")
+        self.assertIsNone(response.json()["checks"]["venv"]["ok"])
+
+    def test_lock_parse_and_result_are_cached_between_requests(self):
+        version = importlib.metadata.version("fastapi")
+        lock = self.directory / "requirements.lock"
+        lock.write_text("fastapi==%s\n" % version, encoding="utf-8")
+        venv_health.clear_cache()
+        with patch.object(
+            venv_health,
+            "_read_lock_file",
+            wraps=venv_health._read_lock_file,
+        ) as read_lock:
+            with patch.object(
+                venv_health,
+                "_installed_versions",
+                wraps=venv_health._installed_versions,
+            ) as installed:
+                first = venv_health.health_status(lock_path=lock)
+                second = venv_health.health_status(lock_path=lock)
+                self.assertEqual(first, second)
+                self.assertEqual(read_lock.call_count, 1)
+                self.assertEqual(installed.call_count, 1)
+                lock.write_text(
+                    "fastapi==0.0.0-changed-version\n", encoding="utf-8"
+                )
+                refreshed = venv_health.health_status(lock_path=lock)
+                self.assertFalse(refreshed["ok"])
+                self.assertEqual(refreshed["mismatch_count"], 1)
+                self.assertEqual(read_lock.call_count, 2)
+                self.assertEqual(installed.call_count, 2)
+
+    def test_venv_mismatch_does_not_mask_critical_failure(self):
+        lock = self.directory / "requirements.lock"
+        lock.write_text("missing-pkg==1.0\n", encoding="utf-8")
+        venv_health.clear_cache()
+        with patch.object(venv_health, "DEFAULT_LOCK_PATH", lock):
+            response = self.get_health()
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["status"], "degraded")
+            with patch.object(scheduler, "last_tick_at", time.time() - 120.0):
+                response = self.get_health()
+        self.assertEqual(response.status_code, 503)
+        body = response.json()
+        self.assertEqual(body["status"], "error")
+        self.assertFalse(body["checks"]["venv"]["ok"])
         self.assertFalse(body["checks"]["scheduler"]["ok"])
 
 

@@ -7,11 +7,15 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
 BACKUP_SCRIPT = DEPLOY / "backup_db.py"
 REBUILD_SCRIPT = DEPLOY / "rebuild_drill.py"
+if str(DEPLOY) not in sys.path:
+    sys.path.insert(0, str(DEPLOY))
+import rebuild_drill  # noqa: E402
 
 
 def clean_env(**overrides):
@@ -275,6 +279,130 @@ class RebuildDrillTests(unittest.TestCase):
         self.assertEqual(
             self.prod_sentinel.read_bytes(), b"PRODUCTION_SENTINEL_DO_NOT_TOUCH"
         )
+
+
+class RebuildVerifyServiceTests(unittest.TestCase):
+    BASE_URL = "http://127.0.0.1:12345"
+
+    def make_health(self, status="ok", venv_ok=True, overrides=None):
+        checks = {
+            "db": {"ok": True},
+            "schema": {"ok": True, "version": 1},
+            "scheduler": {"ok": True, "last_tick_age_sec": 0.5},
+            "encryption": {"ok": True},
+            "backup": {"ok": True, "age_sec": 10.0},
+            "integrity": {
+                "ok": True,
+                "last_check_at": None,
+                "failures": [],
+                "wal_size_bytes": 0,
+            },
+            "venv": {
+                "ok": venv_ok,
+                "package_count": 12,
+                "mismatch_count": 0 if venv_ok else 2,
+                "python_version": "3.12.0",
+            },
+        }
+        if overrides:
+            checks.update(overrides)
+        return {"status": status, "checks": checks}
+
+    def run_verify(self, health_body, health_status=200):
+        def fake_request(opener, url, timeout=5.0, method="GET", payload=None):
+            path = url[len(self.BASE_URL):]
+            if path == "/healthz":
+                return (
+                    health_status,
+                    {},
+                    json.dumps(health_body).encode("utf-8"),
+                )
+            if path == "/":
+                return 200, {}, b"<!doctype html><html><body>ok</body></html>"
+            if path == "/api/auth/me":
+                return (
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "authenticated": False,
+                            "has_users": True,
+                            "auth_config": {},
+                        }
+                    ).encode("utf-8"),
+                )
+            if path == "/api/auth/sessions":
+                return 401, {}, b"{}"
+            if path == "/api/auth/login":
+                return 401, {}, b"{}"
+            raise AssertionError("unexpected request path: %s" % path)
+
+        with mock.patch.object(
+            rebuild_drill, "_http_request", side_effect=fake_request
+        ):
+            return rebuild_drill._verify_service(self.BASE_URL)
+
+    def test_venv_only_degraded_healthz_passes_with_warning(self):
+        health = self.make_health(status="degraded", venv_ok=False)
+        checks = self.run_verify(health)
+        self.assertTrue(checks["healthz"]["ok"])
+        self.assertEqual(checks["healthz"]["status"], "degraded")
+        warning = checks["healthz"]["venv_warning"]
+        self.assertEqual(warning["code"], "venv_lock_mismatch")
+        self.assertEqual(warning["mismatch_count"], 2)
+        self.assertEqual(warning["package_count"], 12)
+
+        unknown_ok_health = self.make_health(
+            status="degraded",
+            venv_ok=False,
+            overrides={
+                "backup": {"ok": None, "age_sec": None},
+                "integrity": {
+                    "ok": None,
+                    "last_check_at": None,
+                    "failures": [],
+                    "wal_size_bytes": 0,
+                },
+            },
+        )
+        unknown_checks = self.run_verify(unknown_ok_health)
+        self.assertTrue(unknown_checks["healthz"]["ok"])
+        self.assertEqual(
+            unknown_checks["healthz"]["venv_warning"]["mismatch_count"], 2
+        )
+
+        with self.assertRaises(rebuild_drill.RebuildError):
+            self.run_verify(health, health_status=503)
+
+    def test_venv_degraded_with_other_check_false_fails(self):
+        for check_name in (
+            "db",
+            "schema",
+            "scheduler",
+            "encryption",
+            "backup",
+            "integrity",
+            "unexpected",
+        ):
+            with self.subTest(check=check_name):
+                health = self.make_health(
+                    status="degraded",
+                    venv_ok=False,
+                    overrides={check_name: {"ok": False}},
+                )
+                with self.assertRaises(rebuild_drill.RebuildError):
+                    self.run_verify(health)
+
+    def test_other_check_degraded_alone_fails(self):
+        for check_name in ("encryption", "backup", "integrity", "unexpected"):
+            with self.subTest(check=check_name):
+                health = self.make_health(
+                    status="degraded",
+                    venv_ok=True,
+                    overrides={check_name: {"ok": False}},
+                )
+                with self.assertRaises(rebuild_drill.RebuildError):
+                    self.run_verify(health)
 
 
 if __name__ == "__main__":

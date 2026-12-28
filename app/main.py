@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import api_errors, route_checks, notices, test_feed, auth, chat, db, db_maintenance, dot_bridge, gateway_api, gateway_db, gateway_router, login, model_registry, openai_subscription, platform_api, platform_db, pricing, providers, scheduler, service, wallet_hub
+from . import api_errors, route_checks, notices, test_feed, auth, chat, db, db_maintenance, dot_bridge, gateway_api, gateway_db, gateway_router, login, model_registry, openai_subscription, platform_api, platform_db, pricing, providers, scheduler, service, venv_health, wallet_hub
 
 logging.basicConfig(
     level=logging.INFO,
@@ -447,6 +447,15 @@ def healthz() -> JSONResponse:
             "detail": None,
             "wal_size_bytes": 0,
         }
+    try:
+        venv = venv_health.health_status()
+    except Exception:
+        venv = {
+            "ok": None,
+            "package_count": None,
+            "mismatch_count": None,
+            "python_version": None,
+        }
     checks: dict[str, Any] = {
         "db": {"ok": db_ok},
         "schema": {"ok": bool(schema_ok), "version": schema_version},
@@ -454,6 +463,7 @@ def healthz() -> JSONResponse:
         "encryption": {"ok": bool(encryption_ok)},
         "backup": {"ok": backup_ok, "age_sec": backup_age},
         "integrity": integrity,
+        "venv": venv,
     }
     if not db_ok:
         checks["db"]["detail"] = "db_unavailable"
@@ -461,7 +471,10 @@ def healthz() -> JSONResponse:
     if critical_ok:
         status = (
             "ok"
-            if encryption_ok and backup_ok is not False and integrity.get("ok") is not False
+            if encryption_ok
+            and backup_ok is not False
+            and integrity.get("ok") is not False
+            and venv.get("ok") is not False
             else "degraded"
         )
         status_code = 200

@@ -438,6 +438,11 @@ def _wait_ready(process, port, timeout):
     )
 
 
+def _health_check_ok(checks, name):
+    check = checks.get(name) if isinstance(checks, dict) else None
+    return isinstance(check, dict) and check.get("ok") is True
+
+
 def _verify_service(base_url):
     opener = _direct_opener()
     checks = {}
@@ -447,20 +452,55 @@ def _verify_service(base_url):
         health = json.loads(body.decode("utf-8"))
     except (UnicodeError, ValueError):
         health = None
-    health_ok = (
+    health_status = health.get("status") if isinstance(health, dict) else None
+    health_checks = health.get("checks") if isinstance(health, dict) else None
+    critical_ok = (
         status == 200
-        and isinstance(health, dict)
-        and health.get("status") == "ok"
-        and isinstance(health.get("checks"), dict)
-        and health["checks"].get("db", {}).get("ok") is True
-        and health["checks"].get("schema", {}).get("ok") is True
-        and health["checks"].get("scheduler", {}).get("ok") is True
+        and isinstance(health_checks, dict)
+        and _health_check_ok(health_checks, "db")
+        and _health_check_ok(health_checks, "schema")
+        and _health_check_ok(health_checks, "scheduler")
     )
+
+    venv_warning = None
+    health_ok = False
+    if critical_ok and health_status == "ok":
+        health_ok = all(
+            isinstance(check, dict) and check.get("ok") is not False
+            for check in health_checks.values()
+        )
+    elif critical_ok and health_status == "degraded":
+        # A local drill may run from an interpreter whose installed packages
+        # have drifted from the checked-in lock file.  Accept that single
+        # degraded cause (HTTP 200, venv.ok is False, every other check is
+        # not False) and record an explicit warning; any other degraded
+        # reason still fails the drill.
+        venv_check = health_checks.get("venv")
+        only_venv_failed = (
+            isinstance(venv_check, dict)
+            and venv_check.get("ok") is False
+            and all(
+                isinstance(check, dict) and check.get("ok") is not False
+                for name, check in health_checks.items()
+                if name != "venv"
+            )
+        )
+        if only_venv_failed:
+            health_ok = True
+            venv_warning = {
+                "code": "venv_lock_mismatch",
+                "mismatch_count": venv_check.get("mismatch_count"),
+                "package_count": venv_check.get("package_count"),
+                "message": "healthz degraded only by venv/lock mismatch",
+            }
+
     checks["healthz"] = {
         "ok": bool(health_ok),
         "status_code": status,
-        "status": health.get("status") if isinstance(health, dict) else None,
+        "status": health_status,
     }
+    if venv_warning is not None:
+        checks["healthz"]["venv_warning"] = venv_warning
     if not health_ok:
         raise RebuildError(
             "healthz verification failed (status_code=%s status=%s)"
@@ -715,9 +755,28 @@ def main(argv=None):
             )
         else:
             if exit_code == 0:
+                report_checks = report.get("checks")
+                healthz_check = (
+                    report_checks.get("healthz", {})
+                    if isinstance(report_checks, dict)
+                    else {}
+                )
+                venv_warning = (
+                    healthz_check.get("venv_warning")
+                    if isinstance(healthz_check, dict)
+                    else None
+                )
+                warning_suffix = ""
+                if isinstance(venv_warning, dict):
+                    mismatch_count = venv_warning.get("mismatch_count")
+                    emit(
+                        "warning: healthz degraded only by venv/lock mismatch "
+                        "(mismatch_count=%s)" % mismatch_count
+                    )
+                    warning_suffix = " venv_warning=mismatch_count=%s" % mismatch_count
                 emit(
                     "summary: status=ok backup=%s files=%s restore=%.3fs "
-                    "startup=%.3fs verify=%.3fs total=%.3fs"
+                    "startup=%.3fs verify=%.3fs total=%.3fs%s"
                     % (
                         report["backup_timestamp"],
                         ",".join(report["files"]),
@@ -725,6 +784,7 @@ def main(argv=None):
                         timings.get("startup_sec", 0.0),
                         timings.get("verify_sec", 0.0),
                         timings.get("total_sec", 0.0),
+                        warning_suffix,
                     )
                 )
             else:
