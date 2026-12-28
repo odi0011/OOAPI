@@ -198,7 +198,7 @@ const pages = [
   { key: 'accounts', icon: navIcons.accounts, label: '可用账户' },
   { key: 'hosting', icon: navIcons['admin-groups'], label: '我的托管' },
   { key: 'profile', icon: navIcons.profile, label: '个人中心' },
-  { key: 'keys', icon: navIcons.keys, label: 'API Key 管理' },
+  { key: 'keys', icon: navIcons.keys, label: 'KEY 管理' },
   { key: 'logs', icon: navIcons.logs, label: '日志记录' },
   { key: 'community', icon: navIcons.community, label: '社区中心' },
   { key: 'redeem', icon: navIcons.redeem, label: '兑换' },
