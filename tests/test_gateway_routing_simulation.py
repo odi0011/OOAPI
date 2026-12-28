@@ -574,11 +574,14 @@ class GatewayFailoverSimulationTests(unittest.IsolatedAsyncioTestCase):
         req = proto.CanonicalRequest("openai", "model", [{"role": "user", "content": "hi"}])
         key = {"id": 1, "user_id": 1, "group_id": 1, "_route": {"steps": []}}
         with (
+            patch.object(api.db, "_hold_auth") as hold,
             patch.object(api, "_candidates", AsyncMock(return_value=candidates)),
             patch.object(api, "_reserve", return_value=512),
             patch.object(api, "_stream_ide_bridge", source),
         ):
             res = await api._execute_nonstream(req, key, "127.0.0.1")
+        hold.assert_called_once()
+        self.assertEqual(hold.call_args.args[1], 2)
         self.assertEqual(res.status_code, 503)
         self.assertEqual(self.tracker.get(1).error_count, 0)
         self.assertEqual(self.tracker.get(2).error_count, 1)
