@@ -12,12 +12,14 @@ import { QuotaRing } from './StatusBars';
 import { accountBalance } from './AccountFacts';
 import { fmtOD, runState } from './shared';
 import { formatCompactNumber, formatNumber } from './formatters.mjs';
+import { hasRealQualitySample, guidanceTitleForRole } from './hostingInsights.mjs';
 import { ModelRow, ModelIcon } from './Models';
 import { NativeModel } from './LogDetail';
 import { ProxyTag, regionColor } from './proxyTags';
 import './owner-cards.css';
 
 const compactNum = (n) => formatCompactNumber(n || 0);
+const scoreTone = (s) => (s >= 80 ? 'good' : s >= 60 ? 'warn' : 'bad');
 
 const STATUS_COLORS = {
   已启用: 'success',
@@ -75,6 +77,69 @@ function ProxyCell({ a, row }) {
   if (row.proxy_region) return <Tag bordered={false} color={regionColor(row.proxy_region)}>{route}</Tag>;
   if (route === '独立代理') return <Tag bordered={false} color="geekblue">{route}</Tag>;
   return <Tag bordered={false}>{route}</Tag>;
+}
+
+function InlineHealthBadges({ row, manage, onInspectHealth }) {
+  const showScore = hasRealQualitySample(row);
+  const score = showScore ? Math.max(0, Math.min(100, Number(row.quality.score))) : null;
+  const scoreText = score == null ? '' : (Number.isInteger(score) ? String(score) : score.toFixed(1));
+  const review = !!row?.review_flag;
+  if (!showScore && !review) return null;
+  return (
+    <>
+      {showScore && (
+        <Tooltip title={`质量分 ${scoreText}（近 24h 被选中 ${row.quality?.selected_24h || 0} 次）· 点击查看构成`}>
+          <button
+            type="button"
+            className={`oc-q-pill is-${scoreTone(score)}`}
+            aria-label={`查看 ${row.name} 质量分详情`}
+            onClick={(e) => { e.stopPropagation(); onInspectHealth?.(row); }}
+          >
+            {scoreText}分
+          </button>
+        </Tooltip>
+      )}
+      {review && (
+        <Tooltip title={(Array.isArray(row.review_reasons) && row.review_reasons.join('；')) || '点击查看复审详情'}>
+          <button
+            type="button"
+            className="oc-q-pill is-review"
+            aria-label={`查看 ${row.name} 复审原因`}
+            onClick={(e) => { e.stopPropagation(); onInspectHealth?.(row); }}
+          >
+            待复审
+          </button>
+        </Tooltip>
+      )}
+    </>
+  );
+}
+
+function StatusBadge({ st, row, manage, onInspectHealth }) {
+  const hasDetail = Boolean(
+    st === '探测恢复中'
+    || row?.degraded_reason
+    || row?.recovery_guidance?.applicable !== false && row?.recovery_guidance
+    || row?.precheck,
+  );
+  const hint = row?.degraded_reason
+    || guidanceTitleForRole(row?.recovery_guidance, manage)
+    || '';
+  if (hasDetail && onInspectHealth) {
+    return (
+      <Tooltip title={[hint, '点击查看健康与恢复详情'].filter(Boolean).join(' · ')}>
+        <button
+          type="button"
+          className="oc-status-trigger"
+          aria-label={`查看 ${row.name} 健康状态详情`}
+          onClick={(e) => { e.stopPropagation(); onInspectHealth(row); }}
+        >
+          <Tag bordered={false} color={STATUS_COLORS[st] || 'default'}>{st}</Tag>
+        </button>
+      </Tooltip>
+    );
+  }
+  return <Tag bordered={false} color={STATUS_COLORS[st] || 'default'}>{st}</Tag>;
 }
 
 function wheel(e) {
@@ -140,6 +205,7 @@ export default function OwnerCards({
   who,
   open,
   onReopen,
+  onInspectHealth,
   page: serverPage,
   P,
   totalRows,
@@ -171,6 +237,7 @@ export default function OwnerCards({
       const one = [r.aid];
       const paused = !!r.stopped;
       const moreItems = [
+        ...(onInspectHealth ? [{ key: 'health', label: '健康与质量分', onClick: () => onInspectHealth(r) }] : []),
         ...(r.pending_by
           ? [{ key: 'reject', label: '驳回申请', danger: true, onClick: () => confirm('驳回', 'reject', one) }]
           : [
@@ -197,7 +264,7 @@ export default function OwnerCards({
         rowKey="aid"
         loading={loading}
         dataSource={rows}
-        scroll={{ x: 1800 }}
+        scroll={{ x: 'max-content' }}
         locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyText || '暂无匹配账户'} /> }}
         onRow={(r) => ({
           tabIndex: 0,
@@ -219,7 +286,7 @@ export default function OwnerCards({
             }
           },
         })}
-        rowSelection={{ fixed: true, selectedRowKeys: ids, onChange: I }}
+        rowSelection={{ selectedRowKeys: ids, onChange: I }}
         pagination={{
           current: serverPage,
           pageSize: 25,
@@ -235,15 +302,14 @@ export default function OwnerCards({
           {
             title: '账户',
             key: 'account',
-            width: 214,
-            fixed: 'left',
+            width: 186,
             render: (_, r) => {
               const app = appById.get(r.app);
               return (
                 <div className="oc-acct-cell">
                   <LoadingIcon src={app?.icon} fallback={app?.short || r.app} size={28} />
                   <div className="oc-acct-info">
-                    <Tooltip title={r.name}>
+                    <Tooltip title={r.created_at ? `${r.name} · 创建于 ${r.created_at}` : r.name}>
                       <span>
                         <button
                           type="button"
@@ -255,7 +321,10 @@ export default function OwnerCards({
                         </button>
                       </span>
                     </Tooltip>
-                    <small className="oc-acct-sub">{app?.short || r.app} · #{r.aid}</small>
+                    <div className="oc-acct-sub-row">
+                      <small className="oc-acct-sub">{app?.short || r.app} · #{r.aid}</small>
+                      <InlineHealthBadges row={r} manage onInspectHealth={onInspectHealth} />
+                    </div>
                   </div>
                 </div>
               );
@@ -264,12 +333,12 @@ export default function OwnerCards({
           {
             title: '状态 / 来源',
             key: 'state',
-            width: 112,
+            width: 102,
             render: (_, r) => {
               const st = state(r);
               return (
                 <div className="oc-status-cell">
-                  <Tag bordered={false} color={STATUS_COLORS[st] || 'default'}>{st}</Tag>
+                  <StatusBadge st={st} row={r} manage onInspectHealth={onInspectHealth} />
                   <small className={`oc-origin-sub${r.shared ? ' is-shared' : ''}`}>
                     {r.shared ? `托管 ${r.percent}%` : '自营'}
                   </small>
@@ -280,14 +349,14 @@ export default function OwnerCards({
           {
             title: '所有者',
             key: 'owner',
-            width: 108,
+            width: 88,
             render: (_, r) => who(r),
           },
-          fact('积分 / 余额 / 额度', 146, (a, c, app) => <Balance a={a} c={c} app={app} />),
+          fact('额度 / 余额', 124, (a, c, app) => <Balance a={a} c={c} app={app} />),
           {
             title: '分组',
             key: 'groups',
-            width: 176,
+            width: 144,
             render: (_, r) => {
               if (r.pending_by) {
                 return <Tag bordered={false} color="warning">待审核</Tag>;
@@ -300,8 +369,8 @@ export default function OwnerCards({
               );
             },
           },
-          fact('模型', 248, (a, c, app) => (
-            <div data-models="" style={{ width: 230 }}>
+          fact('模型', 188, (a, c, app) => (
+            <div data-models="" style={{ width: 176 }}>
               <ModelRow
                 account={a}
                 app={app}
@@ -313,94 +382,78 @@ export default function OwnerCards({
               />
             </div>
           )),
-          fact('签到 / 下次', 124, (a) => (
-            a.checkin_supported === false
-              ? <span className="oc-muted">不支持</span>
-              : (
-                <div className="log-pair">
-                  <span><CheckinTag account={a} today={today} /></span>
-                  <small>{a.next_tasks?.checkin?.display || '—'}</small>
-                </div>
-              )
-          )),
-          fact('测试 / 下次', 124, (a, _c, _app, r) => {
+          {
+            title: '代理',
+            key: 'proxy',
+            width: 96,
+            render: (_, r) => <ProxyCell a={lookup.get(r.aid)} row={r} />,
+          },
+          fact('任务状态', 106, (a, _c, _app, r) => {
             const last = [a.latest_test, a.latest_chat, r.test]
               .filter(Boolean)
               .sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)))[0];
             const [color, label] = runState(last);
+            const tipLines = [
+              a.checkin_supported !== false && a.next_tasks?.checkin?.display ? `下次签到：${a.next_tasks.checkin.display}` : '',
+              last?.created_at ? `最近测试：${last.created_at}` : '',
+              a.next_tasks?.test?.display ? `下次测试：${a.next_tasks.test.display}` : '',
+            ].filter(Boolean).join(' · ');
             return (
-              <div className="log-pair">
-                <Tooltip title={last?.created_at}><span><Tag bordered={false} color={color}>{label}</Tag></span></Tooltip>
-                <small>{a.next_tasks?.test?.display || '—'}</small>
-              </div>
+              <Tooltip title={tipLines || undefined}>
+                <div className="oc-tasks-cell">
+                  {a.checkin_supported !== false && (
+                    <span className="oc-task-line">
+                      <small>签</small>
+                      <CheckinTag account={a} today={today} />
+                    </span>
+                  )}
+                  <span className="oc-task-line">
+                    <small>测</small>
+                    <Tag bordered={false} color={color}>{label}</Tag>
+                  </span>
+                </div>
+              </Tooltip>
             );
           }),
           {
-            title: '代理',
-            key: 'proxy',
-            width: 118,
-            render: (_, r) => <ProxyCell a={lookup.get(r.aid)} row={r} />,
-          },
-          {
-            title: '今日调用',
-            key: 'calls',
-            width: 86,
-            render: (_, r) => <span className={r.calls ? 'oc-num' : 'oc-muted'}>{r.calls || 0} 次</span>,
-          },
-          {
             title: '今日用量',
-            key: 'tokens',
-            width: 186,
-            render: (_, r) => (
-              <Tokens
-                row={{
-                  prompt_tokens: r.inputs || 0,
-                  completion_tokens: Math.max(0, (r.tokens || 0) - (r.inputs || 0)),
-                  cache_read_tokens: r.cached || 0,
-                  cache_write_tokens: r.writes || 0,
-                }}
-              />
-            ),
-          },
-          {
-            title: '今日扣费 (OD币)',
-            key: 'revenue',
-            width: 138,
+            key: 'usage',
+            width: 142,
             render: (_, r) => {
+              const calls = Number(r.calls) || 0;
+              const tokens = Number(r.tokens) || 0;
+              const revenue = Number(r.revenue) || 0;
+              const rate = r.inputs ? Math.min(100, (r.cached * 100) / r.inputs) : null;
               const hasProfit = !r.shared && r.profit != null;
               const profitColor = r.profit < 0 ? '#cf3646' : r.profit > 0 ? '#00865f' : undefined;
+              const tip = [
+                `今日调用：${formatNumber(calls)} 次`,
+                `总 Token：${formatNumber(tokens)}（输入 ${formatNumber(r.inputs || 0)} · 缓存 ${formatNumber(r.cached || 0)}${rate != null ? ` / ${rate.toFixed(1)}%` : ''}）`,
+                `今日扣费：${fmtOD(revenue)} OD币`,
+                r.shared ? `今日手续费：${fmtOD(r.commission)} OD币` : (hasProfit ? `今日毛利：${fmtOD(r.profit)} OD币` : ''),
+              ].filter(Boolean).join('\n');
               return (
-                <div className="log-pair log-charge">
-                  <Tooltip title={`${fmtOD(r.revenue)} OD币`}><b className={r.revenue ? '' : 'oc-charge-zero'}>
-                    {fmtOD(r.revenue)}
-                  </b></Tooltip>
-                  {r.shared ? (
-                    <Tooltip title={`今日手续费 ${fmtOD(r.commission)} OD币`}><small>手续费 {fmtOD(r.commission)}</small></Tooltip>
-                  ) : hasProfit ? (
-                    <Tooltip title={`今日毛利 ${fmtOD(r.profit)} OD币`}><small className="log-profit">
-                      毛利：<span style={{ color: profitColor }}>{fmtOD(r.profit)}</span>
-                    </small></Tooltip>
-                  ) : null}
-                </div>
+                <Tooltip title={<div style={{ whiteSpace: 'pre-line', fontSize: 12 }}>{tip}</div>}>
+                  <div className="oc-usage-cell">
+                    <div className="oc-usage-top">
+                      <b className={calls ? '' : 'oc-muted'}>{formatNumber(calls)} 次</b>
+                      {tokens > 0 && <span>{compactNum(tokens)}</span>}
+                    </div>
+                    <div className="oc-usage-sub">
+                      <span className={revenue ? 'oc-usage-od' : 'oc-muted'}>{fmtOD(revenue)} OD</span>
+                      {hasProfit && (
+                        <small style={{ color: profitColor }}>毛利 {fmtOD(r.profit)}</small>
+                      )}
+                    </div>
+                  </div>
+                </Tooltip>
               );
             },
           },
           {
-            title: '创建时间',
-            key: 'created_at',
-            width: 112,
-            render: (_, r) => (
-              <div className="log-pair">
-                <span>{r.created_at?.slice(0, 10) || '—'}</span>
-                <small>{r.created_at?.slice(11, 19) || ''}</small>
-              </div>
-            ),
-          },
-          {
             title: '操作',
             key: 'actions',
-            width: 118,
-            fixed: 'right',
+            width: 102,
             render: renderActions,
           },
         ]}
@@ -447,7 +500,7 @@ export default function OwnerCards({
               }}
             >
               <header className="oc-card-head">
-                <LoadingIcon size={32} src={app?.icon} fallback={app?.short || r.app} />
+                <LoadingIcon size={30} src={app?.icon} fallback={app?.short || r.app} />
                 <div className="oc-card-head-text">
                   <Tooltip title={r.name}><button type="button" className="oc-card-title" onClick={() => open(r)}>
                     {r.name}
@@ -455,10 +508,11 @@ export default function OwnerCards({
                   <div className="oc-card-sub">
                     <span>{app?.short || app?.name || r.app} · #{r.aid}</span>
                     {r.shared && !r.draft ? <span className="oc-card-origin">托管 {r.percent}%</span> : null}
+                    <InlineHealthBadges row={r} manage={false} onInspectHealth={onInspectHealth} />
                   </div>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2, flex: 'none' }}>
-                  <Tag bordered={false} color={STATUS_COLORS[st] || 'default'}>{st}</Tag>
+                  <StatusBadge st={st} row={r} manage={false} onInspectHealth={onInspectHealth} />
                   {canReopen && (
                     <Button
                       size="small"
@@ -477,7 +531,7 @@ export default function OwnerCards({
                 <Tooltip title={`${admin ? '今日扣费' : '累计收益'}：${fmtOD(moneyVal)} OD币`}>
                   <span className={`oc-card-money${!moneyVal ? ' is-zero' : ''}`}>
                     <small>{moneyLabel}</small>
-                    <b>{fmtOD(moneyVal)}</b>
+                    <b>{fmtOD(moneyVal)} OD</b>
                   </span>
                 </Tooltip>
               </div>
@@ -512,12 +566,11 @@ export default function OwnerCards({
   );
 }
 
-export function recordColumns(who, admin, pair) {
-  const column = (title, width, render, fixed) => ({
+export function recordColumns(who, admin, pair, { showDebit = false } = {}) {
+  const column = (title, width, render) => ({
     title,
     width,
     key: title,
-    fixed,
     render: (_, r) => render(r),
   });
 
@@ -553,15 +606,15 @@ export function recordColumns(who, admin, pair) {
   };
 
   return [
-    column('时间', 100, (r) => (
+    column('时间', 96, (r) => (
       <div className="log-pair">
         <b>{r.created_at?.slice(11, 19) || '—'}</b>
         <small>{r.created_at?.slice(0, 10) || ''}</small>
       </div>
-    ), 'left'),
-    column('调用用户', 132, who),
-    column('分组 / 上游', 192, (r) => <LogGroup row={{ ...r, account_id: r.aid }} showSensitive />),
-    column('模型 / 上游 ID', 218, (r) => (
+    )),
+    column('调用用户', 124, who),
+    column('分组 / 上游', 214, (r) => <LogGroup row={{ ...r, account_id: r.aid }} showSensitive />),
+    column('模型 / 上游 ID', 216, (r) => (
       <div className="log-identity">
         <ModelIcon
           app={{ id: r.native_app || 'gateway', icon: r.native_icon || '/static/icons/odai-logo.png' }}
@@ -575,27 +628,29 @@ export function recordColumns(who, admin, pair) {
         </div>
       </div>
     )),
-    column('用量', 184, (r) => (
+    column('用量', 178, (r) => (
       r.protocol === 'openai_images'
         ? <Tag bordered={false} color="purple">生图 · {r.status_code === 200 ? 1 : 0} 张</Tag>
         : <Tokens row={r} />
     )),
-    column('上游扣减', 118, (r) => (
-      r.debit_raw != null
-        ? pair(`${r.debit_raw} ${r.debit_unit || ''}`.trim(), '余额')
-        : r.debit_credits != null
-          ? <Tag bordered={false} color="cyan">积分 {r.debit_credits}</Tag>
-          : <span className="oc-muted">—</span>
-    )),
-    column('耗时', 148, (r) => <Timing row={r} />),
-    column(admin ? '扣费 (OD币)' : '收益 (OD币)', admin ? 136 : 196, chargeCell),
-    column('状态', 78, (r) => (
+    ...(showDebit ? [
+      column('上游扣减', 112, (r) => (
+        r.debit_raw != null
+          ? pair(`${r.debit_raw} ${r.debit_unit || ''}`.trim(), '余额')
+          : r.debit_credits != null
+            ? <Tag bordered={false} color="cyan">积分 {r.debit_credits}</Tag>
+            : <span className="oc-muted">—</span>
+      )),
+    ] : []),
+    column('耗时', 142, (r) => <Timing row={r} />),
+    column(admin ? '扣费 (OD币)' : '收益 (OD币)', admin ? 132 : 184, chargeCell),
+    column('状态', 72, (r) => (
       <Tag
         bordered={false}
         color={r.status_code >= 200 && r.status_code < 300 ? 'success' : r.status_code === 429 ? 'warning' : 'error'}
       >
         {r.status_code || '—'}
       </Tag>
-    ), 'right'),
+    )),
   ];
 }

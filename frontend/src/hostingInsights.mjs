@@ -18,6 +18,41 @@ export function budgetAdviceTone(action) {
   return 'neutral';
 }
 
+export function hasRealQualitySample(row) {
+  const quality = row && typeof row === 'object' ? row.quality : null;
+  if (!quality || typeof quality !== 'object') return false;
+  const rawScore = Number(quality.score);
+  if (!Number.isFinite(rawScore)) return false;
+  const sample = quality.explanation && typeof quality.explanation === 'object'
+    ? quality.explanation.sample_size
+    : null;
+  if (sample && typeof sample === 'object') {
+    const raw24 = Number(sample.raw_24h || 0);
+    const eff = Number(sample.effective || 0);
+    const sel = Number(sample.selected_24h ?? quality.selected_24h ?? 0);
+    if (raw24 > 0 || eff > 0 || sel > 0) return true;
+    return quality.success_rate != null;
+  }
+  const sel24 = Number(quality.selected_24h || 0);
+  return sel24 > 0 || quality.success_rate != null;
+}
+
+export function guidanceTitleForRole(guidance, manage = false) {
+  if (!guidance || typeof guidance !== 'object' || guidance.applicable === false) return '';
+  const title = String(guidance.title || '').trim();
+  if (manage && title === '联系管理员') return '待管理员复核';
+  return title || (manage ? '待管理员复核' : '恢复引导');
+}
+
+export function guidanceSummaryForRole(guidance, manage = false) {
+  if (!guidance || typeof guidance !== 'object' || guidance.applicable === false) return '';
+  const summary = String(guidance.summary || '').trim();
+  if (manage && /联系管理员/.test(summary)) {
+    return '当前降权原因需要管理员人工复核，确认状态正常后可恢复启用。';
+  }
+  return summary;
+}
+
 export function qualityComponentRows(quality) {
   const explanation = quality && typeof quality === 'object' ? quality.explanation : null;
   const components = explanation && explanation.components && typeof explanation.components === 'object'

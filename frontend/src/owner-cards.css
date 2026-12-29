@@ -542,15 +542,15 @@
 .oc-strip.fade-right { --r: 18px; }
 
 .oc-card {
-  flex: 0 0 324px;
+  flex: 0 0 308px;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding: 11px 12px;
-  border-radius: 12px;
-  border: 1px solid #e1e7f1;
-  background: #ffffff;
+  border-radius: 11px;
+  border: 1px solid #e4ebf5;
+  background: #f9fbfe;
   color: #182945;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -559,6 +559,7 @@
 }
 
 .oc-card:hover {
+  background: #ffffff;
   border-color: #9bb4f0;
   box-shadow: 0 2px 8px rgba(49, 95, 222, 0.07);
 }
@@ -1586,6 +1587,172 @@
 /* Hosting earnings panel */
 .oc-earnings-panel {
   overflow: hidden;
+}
+
+.oc-earnings-panel.is-embedded {
+  overflow: visible;
+}
+
+/* Inline compact quality/review chips & clickable status tag */
+.oc-acct-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.oc-q-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  font: 600 10.5px/15px var(--font-sans, system-ui);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex: none;
+  cursor: pointer;
+  transition: opacity 140ms ease, transform 120ms ease;
+}
+.oc-q-pill:hover { opacity: 0.85; }
+.oc-q-pill:active { transform: scale(0.96); }
+.oc-q-pill.is-good { background: #eefbf4; border-color: #b7e7cf; color: #087d59; }
+.oc-q-pill.is-warn { background: #fff8e8; border-color: #f4d58a; color: #a15c00; }
+.oc-q-pill.is-bad { background: #fff1f0; border-color: #f7b4b0; color: #b42318; }
+.oc-q-pill.is-review { background: #fff1f0; border-color: #fda29b; color: #b42318; }
+
+.oc-status-trigger {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  display: inline-flex;
+  border-radius: 6px;
+  transition: opacity 140ms ease, transform 120ms ease;
+}
+.oc-status-trigger:hover { opacity: 0.85; }
+.oc-status-trigger:active { transform: scale(0.96); }
+.oc-status-trigger .ant-tag { text-decoration: underline dotted rgba(180, 35, 24, 0.45); text-underline-offset: 2px; }
+
+/* Consolidated Tasks & Usage cells on /admin/accounts */
+.oc-tasks-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.oc-task-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+}
+.oc-task-line small {
+  color: #7c8ca5;
+  font-size: 11px;
+  flex: none;
+}
+.oc-task-line .ant-tag {
+  font-size: 11px;
+  line-height: 17px;
+  padding-inline: 5px;
+}
+
+.oc-usage-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.oc-usage-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 17px;
+  color: #16253e;
+  white-space: nowrap;
+}
+.oc-usage-top b { font-weight: 600; }
+.oc-usage-top span { color: #5b6d88; font-size: 11.5px; }
+.oc-usage-sub {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.oc-usage-od { color: #07805b; font-weight: 600; }
+.oc-usage-sub small { font-size: 11px; }
+
+/* Health detail modal */
+.oc-health-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.oc-health-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.oc-host-sla.is-idle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 11px;
+  color: #62728a;
+  font-size: 12px;
+}
+
+/* Settings -> Hosting Policy form with app icons */
+.oc-policy-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 560px;
+}
+.oc-policy-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.oc-policy-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.oc-policy-label {
+  color: #334155;
+  font-size: 13px;
+  font-weight: 550;
+}
+.oc-policy-hint {
+  color: #64748b;
+  font-size: 11.5px;
+}
+.oc-policy-tag.ant-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-inline-end: 4px;
+  padding: 2px 7px 2px 5px;
+  border-radius: 6px;
+  background: #f1f5fb;
+  border: 1px solid #dde6f3;
+  color: #1e293b;
+  font-size: 12px;
+  line-height: 18px;
+}
+.oc-policy-tag .loading-icon { border-radius: 3px; flex: none; }
+@media (max-width: 560px) {
+  .oc-policy-grid { grid-template-columns: 1fr; }
 }
 
 .oc-earn-stats {

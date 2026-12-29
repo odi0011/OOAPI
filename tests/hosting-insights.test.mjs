@@ -6,6 +6,9 @@ import {
   budgetAdviceTone,
   formatWaitDuration,
   qualityComponentRows,
+  guidanceSummaryForRole,
+  guidanceTitleForRole,
+  hasRealQualitySample,
   qualityFaultItems,
 } from '../frontend/src/hostingInsights.mjs';
 
@@ -77,4 +80,18 @@ test('Hosting page wires forecast, guidance, quality explanation and SLA UI', ()
   assert.match(source, /oc-health-guidance/);
   assert.match(source, /review_sla/);
   assert.match(source, /formatWaitDuration/);
+});
+
+test('hasRealQualitySample suppresses fallback score on zero-sample accounts', () => {
+  assert.equal(hasRealQualitySample({ quality: { score: 70, selected_24h: 0, explanation: { sample_size: { raw_24h: 0, effective: 0 } } } }), false);
+  assert.equal(hasRealQualitySample({ quality: { score: 86, selected_24h: 12, explanation: { sample_size: { raw_24h: 12, effective: 12 } } } }), true);
+  assert.equal(hasRealQualitySample({ quality: { score: 91, success_rate: 0.98 } }), true);
+  assert.equal(hasRealQualitySample({}), false);
+});
+
+test('guidanceTitleForRole avoids telling superadmins to contact admin', () => {
+  const g = { applicable: true, title: '联系管理员', summary: '当前降权原因需要人工确认，请联系管理员复核。' };
+  assert.equal(guidanceTitleForRole(g, false), '联系管理员');
+  assert.equal(guidanceTitleForRole(g, true), '待管理员复核');
+  assert.doesNotMatch(guidanceSummaryForRole(g, true), /联系管理员/);
 });

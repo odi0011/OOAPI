@@ -1,8 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   App, Avatar, Button, DatePicker, Drawer, Empty, Flex, Input, InputNumber,
-  Modal, Select, Skeleton, Space, Switch, Table, Tag,
+  Modal, Select, Skeleton, Space, Switch, Table, Tabs, Tag,
 } from 'antd';
 import { HoverDropdown, HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import {
@@ -24,6 +23,9 @@ import { formatNumber } from './formatters.mjs';
 import {
   budgetAdviceTone,
   formatWaitDuration,
+  guidanceSummaryForRole,
+  guidanceTitleForRole,
+  hasRealQualitySample,
   qualityComponentRows,
   qualityFaultItems,
 } from './hostingInsights.mjs';
@@ -99,7 +101,7 @@ function formatSuccessRate(value) {
   return `${pct.toFixed(1).replace(/\.0$/, '')}%`;
 }
 
-function AccountHealthInfo({ row }) {
+function AccountHealthInfo({ row, manage = false }) {
   const quality = row?.quality && typeof row.quality === 'object' ? row.quality : null;
   const precheck = row?.precheck && typeof row.precheck === 'object' ? row.precheck : null;
   const reviewFlag = !!row?.review_flag;
@@ -109,24 +111,24 @@ function AccountHealthInfo({ row }) {
     ? quality.explanation
     : null;
 
-  if (!quality && !precheck && !reviewFlag && !degradedReason && !guidance) return null;
+  if (!quality && !precheck && !reviewFlag && !degradedReason && !guidance) {
+    return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无健康评估数据" />;
+  }
 
+  const hasSample = hasRealQualitySample(row);
   const rawScore = quality ? Number(quality.score) : NaN;
-  const hasScore = Number.isFinite(rawScore);
+  const hasScore = hasSample && Number.isFinite(rawScore);
   const score = hasScore ? Math.max(0, Math.min(100, rawScore)) : null;
   const scoreText = score == null ? '' : (Number.isInteger(score) ? String(score) : score.toFixed(1));
   const rate = quality && quality.success_rate != null ? formatSuccessRate(quality.success_rate) : null;
   const rawSelected = quality && quality.selected_24h != null ? Number(quality.selected_24h) : NaN;
   const hasSelected = Number.isFinite(rawSelected);
-  const hasQuality = hasScore || !!rate || hasSelected;
   const checks = precheck?.checks && typeof precheck.checks === 'object' ? precheck.checks : {};
   const checkKeys = [
     ...Object.keys(PRECHECK_LABELS).filter((key) => Object.prototype.hasOwnProperty.call(checks, key)),
     ...Object.keys(checks).filter((key) => !Object.prototype.hasOwnProperty.call(PRECHECK_LABELS, key)),
   ];
-  const reviewTitle = Array.isArray(row?.review_reasons) && row.review_reasons.length
-    ? row.review_reasons.join('；')
-    : undefined;
+  const reviewReasons = Array.isArray(row?.review_reasons) ? row.review_reasons.filter(Boolean) : [];
   const componentRows = qualityComponentRows(quality);
   const faultItems = qualityFaultItems(quality);
   const sampleSize = qualityExplanation?.sample_size && typeof qualityExplanation.sample_size === 'object'
@@ -137,21 +139,38 @@ function AccountHealthInfo({ row }) {
     : null;
   const recoveryCondition = qualityExplanation?.recovery_condition || guidance?.recovery_condition;
   const guidanceSteps = Array.isArray(guidance?.steps) ? guidance.steps.filter(Boolean) : [];
+  const gTitle = guidanceTitleForRole(guidance, manage);
+  const gSummary = guidanceSummaryForRole(guidance, manage);
 
   return (
-    <div className={`oc-health${row?.__manage ? ' oc-health--admin' : ''}`}>
+    <div className="oc-health-modal-body">
       {(reviewFlag || degradedReason) && (
         <div className="oc-health-alerts">
-          {reviewFlag && <Tooltip title={reviewTitle}><span className="oc-health-review">待复审</span></Tooltip>}
+          {reviewFlag && <span className="oc-health-review">待复审{reviewReasons.length ? ` · ${reviewReasons.join('；')}` : ''}</span>}
           {degradedReason && <span className="oc-health-degraded">降权原因：{degradedReason}</span>}
         </div>
       )}
-      {quality && hasQuality && (
+
+      {guidance && guidance.applicable !== false && (
+        <div className="oc-health-guidance">
+          <span className="oc-health-guidance-title">{gTitle}</span>
+          {gSummary && <span className="oc-health-guidance-summary">{gSummary}</span>}
+          {guidanceSteps.length > 0 && (
+            <ol className="oc-health-steps">
+              {guidanceSteps.map((step, index) => <li key={index}>{step}</li>)}
+            </ol>
+          )}
+        </div>
+      )}
+
+      <div className="oc-health-section">
         <div className="oc-health-quality">
-          {hasScore && (
+          {hasScore ? (
             <span className={`oc-health-score is-${qualityTone(score)}`}>
               质量分 <b>{scoreText}</b>
             </span>
+          ) : (
+            <span className="oc-muted">近 24h 暂无调用样本（默认中性分）</span>
           )}
           {hasSelected && (
             <span className="oc-health-metric">
@@ -164,32 +183,9 @@ function AccountHealthInfo({ row }) {
             </span>
           )}
         </div>
-      )}
-      {guidance && guidance.applicable !== false && (
-        <div className="oc-health-guidance">
-          <span className="oc-health-guidance-title">
-            下一步：{guidance.title || '恢复引导'}
-          </span>
-          {guidance.summary && (
-            <span className="oc-health-guidance-summary">{guidance.summary}</span>
-          )}
-          {guidanceSteps.length > 0 && (
-            <details className="oc-health-details">
-              <summary>查看恢复步骤与条件</summary>
-              <ol className="oc-health-steps">
-                {guidanceSteps.map((step, index) => <li key={index}>{step}</li>)}
-              </ol>
-            </details>
-          )}
-        </div>
-      )}
-      {qualityExplanation && (
-        <details className="oc-health-details oc-health-quality-details">
-          <summary>质量分构成说明</summary>
+        {qualityExplanation && (
           <div className="oc-health-explain-body">
-            {qualityExplanation.summary && (
-              <p>{String(qualityExplanation.summary)}</p>
-            )}
+            {qualityExplanation.summary && <p>{String(qualityExplanation.summary)}</p>}
             {componentRows.length > 0 && (
               <ul className="oc-health-components">
                 {componentRows.map((item) => (
@@ -228,8 +224,9 @@ function AccountHealthInfo({ row }) {
               </div>
             )}
           </div>
-        </details>
-      )}
+        )}
+      </div>
+
       {precheck && (
         <div className="oc-health-precheck">
           <div className="oc-health-precheck-head">
@@ -238,9 +235,7 @@ function AccountHealthInfo({ row }) {
             </span>
             {precheck.checked_at && (
               <Tooltip title={String(precheck.checked_at)}>
-                <span className="oc-health-time">
-                  {fmtTime(precheck.checked_at)}
-                </span>
+                <span className="oc-health-time">{fmtTime(precheck.checked_at)}</span>
               </Tooltip>
             )}
           </div>
@@ -253,9 +248,7 @@ function AccountHealthInfo({ row }) {
                 const detail = item && typeof item === 'object' ? item.detail : undefined;
                 return (
                   <Tooltip key={key} title={detail || undefined}>
-                    <span
-                      className={`oc-health-check ${passed ? 'is-pass' : 'is-fail'}`}
-                    >
+                    <span className={`oc-health-check ${passed ? 'is-pass' : 'is-fail'}`}>
                       <span className="oc-health-mark">{passed ? '✓' : '✗'}</span>
                       <span>{label}</span>
                       <em>{passed ? '通过' : '未通过'}</em>
@@ -267,111 +260,6 @@ function AccountHealthInfo({ row }) {
           )}
         </div>
       )}
-    </div>
-  );
-}
-
-function OwnerCardsWithHealth(props) {
-  const { rows, manage } = props;
-  const hostRef = useRef(null);
-  const rowsRef = useRef(rows);
-  rowsRef.current = rows;
-  const syncRef = useRef(null);
-  const prevMountsRef = useRef([]);
-  const [mounts, setMounts] = useState([]);
-
-  useEffect(() => {
-    const host = hostRef.current;
-    if (!host) return undefined;
-    let raf = 0;
-    let alive = true;
-
-    const sync = () => {
-      if (!alive || !host.isConnected) return;
-      const rowByAid = new Map();
-      for (const row of rowsRef.current || []) {
-        if (row && row.aid != null) rowByAid.set(String(row.aid), row);
-      }
-      const next = [];
-      const seen = new Set();
-      const selector = manage ? 'tr.ant-table-row' : 'article.oc-card';
-      for (const item of host.querySelectorAll(selector)) {
-        const sub = item.querySelector(manage ? '.oc-acct-sub' : '.oc-card-sub');
-        const match = sub?.textContent?.match(/#(\d+)/);
-        if (!match) continue;
-        const aid = match[1];
-        const row = rowByAid.get(aid);
-        if (!row) continue;
-        let container = item.querySelector('[data-oc-health="1"]');
-        if (!container) {
-          container = document.createElement('div');
-          container.dataset.ocHealth = '1';
-          container.dataset.aid = aid;
-          container.className = `oc-health-slot${manage ? ' oc-health-slot--admin' : ' oc-health-slot--card'}`;
-          if (manage) {
-            const target = item.querySelector('.oc-acct-info');
-            if (!target) continue;
-            target.appendChild(container);
-          } else {
-            item.appendChild(container);
-          }
-        }
-        container.dataset.aid = aid;
-        seen.add(container);
-        next.push({ aid, row, container, manage: !!manage });
-      }
-      for (const old of prevMountsRef.current) {
-        if (!seen.has(old.container)) old.container.remove();
-      }
-      const prev = prevMountsRef.current;
-      const same = prev.length === next.length && prev.every((item, i) => (
-        item.container === next[i].container
-        && item.row === next[i].row
-        && item.aid === next[i].aid
-        && item.manage === next[i].manage
-      ));
-      if (!same) {
-        prevMountsRef.current = next;
-        setMounts(next);
-      }
-    };
-
-    const schedule = () => {
-      if (raf) return;
-      raf = requestAnimationFrame(() => {
-        raf = 0;
-        sync();
-      });
-    };
-
-    syncRef.current = sync;
-    sync();
-    const observer = new MutationObserver(schedule);
-    observer.observe(host, { childList: true, subtree: true });
-
-    return () => {
-      alive = false;
-      observer.disconnect();
-      if (raf) cancelAnimationFrame(raf);
-      syncRef.current = null;
-      for (const item of prevMountsRef.current) item.container.remove();
-      prevMountsRef.current = [];
-      setMounts([]);
-    };
-  }, [manage]);
-
-  useEffect(() => {
-    syncRef.current?.();
-  }, [rows, manage]);
-
-  return (
-    <div ref={hostRef} className="oc-health-host">
-      <OwnerCards {...props} />
-      {mounts.map(({ aid, row, container, manage: isManage }) => createPortal(
-        <AccountHealthInfo row={{ ...row, __manage: isManage }} />,
-        container,
-        `oc-health-${aid}`,
-      ))}
     </div>
   );
 }
@@ -390,6 +278,7 @@ function usePolicy() {
 
 export function Policy({ apps }) {
   const [c, set, message] = usePolicy();
+  const appById = useMemo(() => new Map((apps || []).map((a) => [a.id, a])), [apps]);
   if (!c) return <div role="status" aria-label="正在加载托管策略" aria-busy="true"><Skeleton active /></div>;
   const savePolicy = () => {
     const problem = numberRangeError(c.fee, '托管手续费百分比', 0, 100)
@@ -400,20 +289,65 @@ export function Policy({ apps }) {
       .catch((e) => message.error(e.message));
   };
   return (
-    <Flex vertical gap={14} style={{ maxWidth: 640 }}>
-      <strong>账户托管</strong>
-      允许上传的应用
-      <Select mode="multiple" aria-label="允许上传的应用" placeholder="暂不开放" value={c.apps} options={apps.map(appOption)} onChange={(apps) => set({ apps })} />
-      <Space wrap>
-        手续费 <InputNumber aria-label="托管手续费百分比" min={0} max={100} suffix="%" value={c.fee} onChange={(fee) => set({ fee })} />
-        每人上限 <InputNumber aria-label="每人托管账户上限" min={0} precision={0} value={c.limit} onChange={(limit) => set({ limit })} /> 0 不限，含待审核
-      </Space>
+    <div className="oc-policy-form">
+      <div className="oc-policy-field">
+        <label className="oc-policy-label">允许托管的应用</label>
+        <Select
+          mode="multiple"
+          aria-label="允许上传的应用"
+          placeholder="暂不开放托管"
+          value={c.apps}
+          options={apps.map(appOption)}
+          onChange={(nextApps) => set({ apps: nextApps })}
+          tagRender={({ value, closable, onClose }) => {
+            const app = appById.get(value);
+            return (
+              <Tag
+                closable={closable}
+                onClose={onClose}
+                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                className="oc-policy-tag"
+              >
+                <LoadingIcon src={app?.icon} size={14} fallback={app?.short || value} />
+                <span>{app?.short || app?.name || value}</span>
+              </Tag>
+            );
+          }}
+        />
+      </div>
+      <div className="oc-policy-grid">
+        <div className="oc-policy-field">
+          <label className="oc-policy-label">平台手续费</label>
+          <InputNumber
+            aria-label="托管手续费百分比"
+            style={{ width: '100%' }}
+            min={0}
+            max={100}
+            suffix="%"
+            value={c.fee}
+            onChange={(fee) => set({ fee })}
+          />
+        </div>
+        <div className="oc-policy-field">
+          <label className="oc-policy-label">每人托管上限</label>
+          <InputNumber
+            aria-label="每人托管账户上限"
+            style={{ width: '100%' }}
+            min={0}
+            precision={0}
+            placeholder="0 表示不限"
+            value={c.limit}
+            onChange={(limit) => set({ limit })}
+          />
+          <small className="oc-policy-hint">填 0 不限数量（计入待审核账户）</small>
+        </div>
+      </div>
       <div>
         <Button type="primary" onClick={savePolicy}>
           保存托管设置
         </Button>
       </div>
-    </Flex>
+    </div>
   );
 }
 
@@ -557,7 +491,7 @@ function EarningsInsights({ forecast, advice }) {
   );
 }
 
-function OwnerEarnings() {
+function OwnerEarnings({ embedded = false, modelIcons = {} }) {
   const { message } = App.useApp();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -603,12 +537,12 @@ function OwnerEarnings() {
     },
   ];
   const entryColumns = [
-    { title: '时间', dataIndex: 'created_at', width: 132, render: shortTime },
-    { title: '账户', dataIndex: 'aid', width: 68, render: (v) => `#${v}` },
+    { title: '时间', dataIndex: 'created_at', width: 128, render: shortTime },
+    { title: '账户', dataIndex: 'aid', width: 64, render: (v) => `#${v}` },
     {
       title: '类型',
       dataIndex: 'kind',
-      width: 72,
+      width: 70,
       render: (v, r) => (
         <Tag bordered={false} color={v === 'refund' ? 'red' : v === 'earn' ? 'blue' : 'default'} title={r.detail?.reason || undefined}>
           {LEDGER_KIND_LABELS[v] || v}
@@ -618,35 +552,45 @@ function OwnerEarnings() {
     {
       title: '状态',
       dataIndex: 'state',
-      width: 78,
+      width: 74,
       render: (v) => <Tag bordered={false} color={LEDGER_STATE_COLORS[v] || 'default'}>{LEDGER_STATE_LABELS[v] || v}</Tag>,
     },
     {
       title: '模型',
       dataIndex: 'model',
-      width: 132,
+      width: 152,
       ellipsis: true,
-      render: (v) => v || <span className="oc-muted">—</span>,
+      render: (v, r) => (v ? (
+        <span className="entity-opt">
+          <ModelIcon
+            app={{ id: r.app || 'gateway', icon: '/static/icons/odai-logo.png' }}
+            model={{ id: v, name: v }}
+            icons={modelIcons}
+            size={15}
+          />
+          <span>{v}</span>
+        </span>
+      ) : <span className="oc-muted">—</span>),
     },
-    { title: '扣费', dataIndex: 'charge_od', width: 92, align: 'right', render: (v) => fmtOD(v) },
-    { title: '手续费', dataIndex: 'fee_od', width: 86, align: 'right', render: (v) => fmtOD(v) },
+    { title: '扣费', dataIndex: 'charge_od', width: 88, align: 'right', render: (v) => fmtOD(v) },
+    { title: '手续费', dataIndex: 'fee_od', width: 82, align: 'right', render: (v) => fmtOD(v) },
     {
       title: '收益',
       dataIndex: 'income_od',
-      width: 96,
+      width: 92,
       align: 'right',
       render: (v) => <span className={Number(v) < 0 ? 'oc-earn-neg' : ''}>{fmtOD(v)}</span>,
     },
     {
       title: '可用时间',
       dataIndex: 'available_at',
-      width: 136,
+      width: 128,
       render: (v, r) => (r.state === 'pending' ? shortTime(v) : r.state === 'available' ? '已入账' : '—'),
     },
   ];
 
   return (
-    <div className="oc-panel oc-earnings-panel">
+    <div className={embedded ? 'oc-earnings-panel is-embedded' : 'oc-panel oc-earnings-panel'}>
       <div className="oc-toolbar-row">
         <span className="oc-bar-title">
           我的收益
@@ -682,7 +626,7 @@ function OwnerEarnings() {
               className="usage-table oc-earnings-table"
               rowKey="date"
               pagination={false}
-              scroll={{ x: 430, y: 246 }}
+              scroll={{ x: 'max-content', y: 246 }}
               dataSource={daily}
               locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="近 30 天暂无收益" /> }}
               columns={dailyColumns}
@@ -698,7 +642,7 @@ function OwnerEarnings() {
               className="usage-table oc-earnings-table"
               rowKey="id"
               pagination={false}
-              scroll={{ x: 900, y: 246 }}
+              scroll={{ x: 'max-content', y: 246 }}
               dataSource={recent}
               locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无账本明细" /> }}
               columns={entryColumns}
@@ -710,7 +654,7 @@ function OwnerEarnings() {
   );
 }
 
-function AdminEarnings() {
+function AdminEarnings({ embedded = false }) {
   const { message } = App.useApp();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -726,62 +670,56 @@ function AdminEarnings() {
   const summary = data?.summary || {};
   const refunds = data?.refunds || data?.refund_records || [];
   const owners = data?.top_owners || [];
+  const ownerCell = (v, r) => (
+    <span className="oc-user-cell">
+      <LoadingIcon className="facet-avatar" size={20} src={r.avatar} fallback={v || `#${r.owner}`} />
+      <span>{v || `#${r.owner}`}</span>
+    </span>
+  );
   const ownerColumns = [
-    {
-      title: '号主',
-      dataIndex: 'username',
-      width: 130,
-      ellipsis: true,
-      render: (v, r) => v || `#${r.owner}`,
-    },
-    { title: '待结算', dataIndex: 'pending_od', width: 96, align: 'right', render: (v) => fmtOD(v) },
-    { title: '已入账', dataIndex: 'available_od', width: 96, align: 'right', render: (v) => fmtOD(v) },
-    { title: '累计收益', dataIndex: 'total_income_od', width: 106, align: 'right', render: (v) => fmtOD(v) },
-    { title: '手续费', dataIndex: 'total_fee_od', width: 92, align: 'right', render: (v) => fmtOD(v) },
-    { title: '笔数', dataIndex: 'entries', width: 66, align: 'right' },
+    { title: '号主', dataIndex: 'username', width: 132, ellipsis: true, render: ownerCell },
+    { title: '待结算', dataIndex: 'pending_od', width: 92, align: 'right', render: (v) => fmtOD(v) },
+    { title: '已入账', dataIndex: 'available_od', width: 92, align: 'right', render: (v) => fmtOD(v) },
+    { title: '累计收益', dataIndex: 'total_income_od', width: 102, align: 'right', render: (v) => fmtOD(v) },
+    { title: '手续费', dataIndex: 'total_fee_od', width: 88, align: 'right', render: (v) => fmtOD(v) },
+    { title: '笔数', dataIndex: 'entries', width: 62, align: 'right' },
   ];
   const refundColumns = [
-    { title: '时间', dataIndex: 'created_at', width: 132, render: shortTime },
-    {
-      title: '号主',
-      dataIndex: 'username',
-      width: 112,
-      ellipsis: true,
-      render: (v, r) => v || `#${r.owner}`,
-    },
-    { title: '账户', dataIndex: 'aid', width: 68, render: (v) => `#${v}` },
+    { title: '时间', dataIndex: 'created_at', width: 128, render: shortTime },
+    { title: '号主', dataIndex: 'username', width: 118, ellipsis: true, render: ownerCell },
+    { title: '账户', dataIndex: 'aid', width: 64, render: (v) => `#${v}` },
     {
       title: '状态',
       dataIndex: 'state',
-      width: 78,
+      width: 74,
       render: (v) => <Tag bordered={false} color={LEDGER_STATE_COLORS[v] || 'default'}>{LEDGER_STATE_LABELS[v] || v}</Tag>,
     },
     {
       title: '冲正金额',
       dataIndex: 'income_od',
-      width: 102,
+      width: 98,
       align: 'right',
       render: (v) => <span className="oc-earn-neg">{fmtOD(v)}</span>,
     },
-    { title: '手续费', dataIndex: 'fee_od', width: 88, align: 'right', render: (v) => fmtOD(v) },
+    { title: '手续费', dataIndex: 'fee_od', width: 84, align: 'right', render: (v) => fmtOD(v) },
     {
       title: '原因',
       dataIndex: 'reason',
-      width: 150,
+      width: 144,
       ellipsis: true,
       render: (v) => v || <span className="oc-muted">—</span>,
     },
     {
       title: '操作人',
       dataIndex: 'actor',
-      width: 96,
+      width: 92,
       ellipsis: true,
       render: (v) => v || <span className="oc-muted">—</span>,
     },
   ];
 
   return (
-    <div className="oc-panel oc-earnings-panel">
+    <div className={embedded ? 'oc-earnings-panel is-embedded' : 'oc-panel oc-earnings-panel'}>
       <div className="oc-toolbar-row">
         <span className="oc-bar-title">
           平台收益汇总
@@ -812,7 +750,7 @@ function AdminEarnings() {
               className="usage-table oc-earnings-table"
               rowKey={(r) => String(r.owner)}
               pagination={false}
-              scroll={{ x: 586, y: 220 }}
+              scroll={{ x: 'max-content', y: 220 }}
               dataSource={owners}
               locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无号主收益" /> }}
               columns={ownerColumns}
@@ -828,7 +766,7 @@ function AdminEarnings() {
               className="usage-table oc-earnings-table"
               rowKey="id"
               pagination={false}
-              scroll={{ x: 826, y: 220 }}
+              scroll={{ x: 'max-content', y: 220 }}
               dataSource={refunds}
               locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无冲正记录" /> }}
               columns={refundColumns}
@@ -930,7 +868,9 @@ function QueueActionButtons({ item, manage, confirm, confirmReject }) {
   );
 }
 
-function HostingSummaryPanel({ summary, queues, apps = [], manage, confirm, confirmReject, embedded = false }) {
+function HostingSummaryPanel({
+  summary, queues, apps = [], manage, confirm, confirmReject, onInspectItem, embedded = false,
+}) {
   if (!summary || typeof summary !== 'object') return null;
   const appById = new Map((apps || []).map((item) => [item.id, item]));
   const states = summary.states && typeof summary.states === 'object' ? summary.states : {};
@@ -945,6 +885,7 @@ function HostingSummaryPanel({ summary, queues, apps = [], manage, confirm, conf
   const budgetOd = summaryNumber(budget.budget_od);
   const remainingOd = summaryNumber(budget.remaining_od);
   const reservedOd = summaryNumber(budget.reserved_od);
+  const budgetConfigured = summaryNumber(budget.accounts) > 0 || budgetOd > 0 || usedOd > 0;
   const budgetPct = budgetOd > 0 ? Math.min(100, Math.max(0, (usedOd / budgetOd) * 100)) : 0;
   const tokenAccounts = summaryNumber(tokens.accounts);
 
@@ -956,6 +897,7 @@ function HostingSummaryPanel({ summary, queues, apps = [], manage, confirm, conf
   const reviewSla = summary.review_sla && typeof summary.review_sla === 'object'
     ? summary.review_sla
     : summary.sla && typeof summary.sla === 'object' ? summary.sla : null;
+  const slaPending = reviewSla ? summaryNumber(reviewSla.pending) : 0;
   const slaOverdue = reviewSla ? summaryNumber(reviewSla.overdue) : 0;
 
   const queueTotal = summaryNumber(summary.pending) + summaryNumber(summary.degraded) + summaryNumber(summary.review);
@@ -1009,16 +951,24 @@ function HostingSummaryPanel({ summary, queues, apps = [], manage, confirm, conf
         <section className="oc-host-stat">
           <div className="oc-host-stat-head">
             <span>今日预算消耗</span>
-            <b>{fmtOD(usedOd)} <small>OD币</small></b>
+            <b>{budgetConfigured ? <>{fmtOD(usedOd)} <small>OD币</small></> : <small>未配置</small>}</b>
           </div>
-          <div className="oc-host-meter" aria-hidden="true">
-            <span style={{ width: `${budgetPct}%` }} />
-          </div>
-          <div className="oc-host-budget-line">
-            <span>预算 <b>{fmtOD(budgetOd)}</b></span>
-            <span>剩余 <b>{fmtOD(remainingOd)}</b></span>
-            {reservedOd > 0 && <span>预留 <b>{fmtOD(reservedOd)}</b></span>}
-          </div>
+          {budgetConfigured ? (
+            <>
+              <div className="oc-host-meter" aria-hidden="true">
+                <span style={{ width: `${budgetPct}%` }} />
+              </div>
+              <div className="oc-host-budget-line">
+                <span>预算 <b>{fmtOD(budgetOd)}</b></span>
+                <span>剩余 <b>{fmtOD(remainingOd)}</b></span>
+                {reservedOd > 0 && <span>预留 <b>{fmtOD(reservedOd)}</b></span>}
+              </div>
+            </>
+          ) : (
+            <div className="oc-host-budget-line">
+              <span className="oc-muted">当前无账户设置日预算上限</span>
+            </div>
+          )}
           {tokenAccounts > 0 && (
             <div className="oc-host-budget-line is-token">
               <span>Token 已用 <b>{fmtSummaryNumber(tokens.used)}</b></span>
@@ -1069,26 +1019,33 @@ function HostingSummaryPanel({ summary, queues, apps = [], manage, confirm, conf
       </div>
 
       {manage && reviewSla && (
-        <div className="oc-host-sla" aria-label="审核队列 SLA 统计">
-          <div className="oc-host-sla-head">
-            <span>审核队列 SLA</span>
+        slaPending > 0 ? (
+          <div className="oc-host-sla" aria-label="审核队列 SLA 统计">
+            <div className="oc-host-sla-head">
+              <span>审核队列 SLA</span>
+              <small>超时阈值 &gt;{formatNumber(summaryNumber(reviewSla.overdue_hours) || 24)}h</small>
+            </div>
+            <div className="oc-host-sla-stats">
+              <span>待审核 <b>{slaPending}</b></span>
+              <span>最长等待 <b>{formatWaitDuration(reviewSla.longest_wait_seconds)}</b></span>
+              <span>平均等待 <b>{formatWaitDuration(reviewSla.average_wait_seconds)}</b></span>
+              <span>中位等待 <b>{formatWaitDuration(reviewSla.median_wait_seconds)}</b></span>
+              <span className={slaOverdue > 0 ? 'is-overdue' : 'is-ok'}>
+                超时数量 <b>{slaOverdue}</b>
+              </span>
+              {reviewSla.oldest?.aid != null && (
+                <span className="oc-host-sla-oldest">
+                  最久等待 <b>#{reviewSla.oldest.aid}</b>
+                </span>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="oc-host-sla is-idle" aria-label="审核队列 SLA 统计">
+            <span>审核队列空闲</span>
             <small>超时阈值 &gt;{formatNumber(summaryNumber(reviewSla.overdue_hours) || 24)}h</small>
           </div>
-          <div className="oc-host-sla-stats">
-            <span>待审核 <b>{summaryNumber(reviewSla.pending)}</b></span>
-            <span>最长等待 <b>{formatWaitDuration(reviewSla.longest_wait_seconds)}</b></span>
-            <span>平均等待 <b>{formatWaitDuration(reviewSla.average_wait_seconds)}</b></span>
-            <span>中位等待 <b>{formatWaitDuration(reviewSla.median_wait_seconds)}</b></span>
-            <span className={slaOverdue > 0 ? 'is-overdue' : 'is-ok'}>
-              超时数量 <b>{slaOverdue}</b>
-            </span>
-            {reviewSla.oldest?.aid != null && (
-              <span className="oc-host-sla-oldest">
-                最久等待 <b>#{reviewSla.oldest.aid}</b>
-              </span>
-            )}
-          </div>
-        </div>
+        )
       )}
 
       {queueGroups.length > 0 ? (
@@ -1105,6 +1062,7 @@ function HostingSummaryPanel({ summary, queues, apps = [], manage, confirm, conf
                   <span className="oc-muted">暂无可展示账户</span>
                 ) : group.items.map((item) => {
                   const appInfo = appById.get(item.app);
+                  const gTitle = guidanceTitleForRole(item.recovery_guidance, manage);
                   return (
                     <div className="oc-host-queue-row" key={`${group.key}-${item.aid}`}>
                       <div className="oc-host-queue-main">
@@ -1128,10 +1086,8 @@ function HostingSummaryPanel({ summary, queues, apps = [], manage, confirm, conf
                             <span className="oc-host-queue-reason">{String(item.degraded_reason)}</span>
                           </Tooltip>
                         )}
-                        {group.key === 'degraded' && item.recovery_guidance?.title && (
-                          <span className="oc-host-queue-guidance">
-                            下一步：{item.recovery_guidance.title}
-                          </span>
+                        {group.key === 'degraded' && !item.degraded_reason && gTitle && (
+                          <span className="oc-host-queue-guidance">{gTitle}</span>
                         )}
                         {group.key === 'pending' && item.wait_seconds != null && (
                           <Tooltip title={item.submitted_at ? `提交时间 ${fmtTime(item.submitted_at)}` : undefined}>
@@ -1142,12 +1098,17 @@ function HostingSummaryPanel({ summary, queues, apps = [], manage, confirm, conf
                           </Tooltip>
                         )}
                       </div>
-                      <QueueActionButtons
-                        item={item}
-                        manage={manage}
-                        confirm={confirm}
-                        confirmReject={confirmReject}
-                      />
+                      <Space size={4}>
+                        {onInspectItem && (
+                          <Button size="small" type="link" onClick={() => onInspectItem(item)}>详情</Button>
+                        )}
+                        <QueueActionButtons
+                          item={item}
+                          manage={manage}
+                          confirm={confirm}
+                          confirmReject={confirmReject}
+                        />
+                      </Space>
                     </div>
                   );
                 })}
@@ -1295,6 +1256,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
   const [queue, setQueue] = useState([]);
   const [runs, setRuns] = useState(null);
   const [focus, setFocus] = useState(null);
+  const [healthRow, setHealthRow] = useState(null);
   const [opsOpen, setOpsOpen] = useState(false);
   const [earningsOpen, setEarningsOpen] = useState(false);
 
@@ -1844,7 +1806,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
             />
           )}
 
-          <OwnerCardsWithHealth
+          <OwnerCards
             load={loadModels}
             today={today}
             openAccount={openAccount}
@@ -1862,6 +1824,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
             act={act}
             confirm={confirm}
             who={who}
+            onInspectHealth={setHealthRow}
             page={page}
             P={setPage}
             totalRows={d.totalRows}
@@ -1961,7 +1924,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               </div>
             </div>
 
-            <OwnerCardsWithHealth
+            <OwnerCards
               load={loadModels}
               today={today}
               openAccount={openAccount}
@@ -1974,6 +1937,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               manage={false}
               state={accountState}
               onReopen={reopen}
+              onInspectHealth={setHealthRow}
               who={who}
               stripRef={stripRef}
               emptyText={hasCardFilter ? '没有符合筛选条件的托管账户' : '暂无托管账户，点击「添加账户」开始托管'}
@@ -2108,7 +2072,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
               className="usage-table record-table"
               rowKey="log_id"
               loading={loading}
-              scroll={{ x: 1300 }}
+              scroll={{ x: 'max-content' }}
               dataSource={d.logs}
               rowClassName={(r) => (r.status_code != null && Number(r.status_code) >= 400 ? 'record-failed-row' : '')}
               locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
@@ -2121,7 +2085,9 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
                 showSizeChanger: false,
                 showTotal: (t) => `共 ${t} 条`,
               }}
-              columns={recordColumns(who, admin, pair)}
+              columns={recordColumns(who, admin, pair, {
+                showDebit: (d.logs || []).some((row) => row.debit_raw != null || row.debit_credits != null),
+              })}
             />
           </div>
         </>
@@ -2151,6 +2117,33 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
           onDone={() => { setQueue(prev => prev.slice(1)); load(); refresh(true); }} />
       )}
 
+      <Modal
+        open={Boolean(healthRow)}
+        title={healthRow ? `健康与质量分 · ${healthRow.name || `#${healthRow.aid}`}` : '健康与质量分'}
+        width={520}
+        onCancel={() => setHealthRow(null)}
+        footer={healthRow ? (
+          <Space>
+            {accounts.some((a) => a.id === healthRow.aid) && (
+              <Button
+                size="small"
+                onClick={() => {
+                  const target = accounts.find((a) => a.id === healthRow.aid);
+                  setHealthRow(null);
+                  if (target) openAccount(target, 'overview');
+                }}
+              >
+                查看账户详情
+              </Button>
+            )}
+            <Button size="small" type="primary" onClick={() => setHealthRow(null)}>关闭</Button>
+          </Space>
+        ) : null}
+        destroyOnHidden
+      >
+        {healthRow && <AccountHealthInfo row={healthRow} manage={manage} />}
+      </Modal>
+
       <Drawer
         title="托管运营概览"
         open={opsOpen}
@@ -2165,6 +2158,10 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
           manage={manage}
           confirm={confirm}
           confirmReject={confirmReject}
+          onInspectItem={(item) => {
+            const full = d.accounts.find((r) => r.aid === item.aid) || item;
+            setHealthRow(full);
+          }}
           embedded
         />
       </Drawer>
@@ -2173,19 +2170,22 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
         title={manage ? '平台收益汇总' : '托管收益明细'}
         open={earningsOpen}
         onClose={() => setEarningsOpen(false)}
-        width={900}
+        width={880}
         destroyOnHidden
       >
-        <div className="oc-drawer-stack">
-          {manage ? (
-            <AdminEarnings />
-          ) : (
-            <>
-              <OwnerEarnings />
-              {admin && <AdminEarnings />}
-            </>
-          )}
-        </div>
+        {manage ? (
+          <AdminEarnings embedded />
+        ) : admin ? (
+          <Tabs
+            size="small"
+            items={[
+              { key: 'owner', label: '我的收益', children: <OwnerEarnings embedded modelIcons={settings?.model_icons} /> },
+              { key: 'admin', label: '平台收益汇总', children: <AdminEarnings embedded /> },
+            ]}
+          />
+        ) : (
+          <OwnerEarnings embedded modelIcons={settings?.model_icons} />
+        )}
       </Drawer>
 
       <Modal title="自检记录" open={!!runs} footer={null} onCancel={() => setRuns(null)}>

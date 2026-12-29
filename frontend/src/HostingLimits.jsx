@@ -80,10 +80,6 @@ export default function HostingLimits({account, app, onClose, onDone}) {
         <Button type="text" aria-label="刷新额度" style={{marginLeft:'auto'}} icon={<ReloadOutlined aria-hidden />}
           loading={loading} disabled={saving} onClick={()=>reload(x=>x+1)}/>
       </Flex>
-      {draft&&<Flex vertical gap={4} style={{padding:'9px 12px',borderRadius:10,background:'#f5f8ff'}}>
-        <Typography.Text strong>三步完成托管设置</Typography.Text>
-        <Typography.Text type="secondary">1 确认额度 · 2 设置每日让出预算 · 3 提交审核</Typography.Text>
-      </Flex>}
       {loading?<div role="status" aria-label="正在加载额度" aria-busy="true"><Skeleton active paragraph={{rows:3}}/></div>:error?
         <Typography.Text type="danger">{error}</Typography.Text>:<>
         {quota.kind==='subscription' && quota.windows.map((w,i)=>
