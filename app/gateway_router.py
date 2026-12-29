@@ -10,6 +10,7 @@ import random
 import threading
 import time
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any
 
@@ -829,47 +830,52 @@ def select_candidates(
     now = time.monotonic()
     pool = []
     denied = []
-    for m in members:
-        aid = m['account_id']
-        native = m.get('upstream_model')
-        suffix = f" · {native}" if native else ""
-        hold = m.get("_holds", {}).get(native or raw_model)
-        if hold:
-            note(m, f"{hold['reason']} · 剩余 {max(1,int(hold['until']-time.time()))} 秒" + suffix)
-            continue
-        if scope:
-            base_h = health_tracker.route(aid, scope)
-            var_h = health_tracker.route(aid, scope, native) if native else None
-            # Do not begin a tool exchange whose result cannot be submitted.
-            base_follow = var_follow = None
-            if len(scope) >= 6 and scope[3] and not scope[5]:
-                fscope = scope[:5] + (True,) + scope[6:]
-                base_follow = health_tracker.route(aid, fscope)
-                var_follow = health_tracker.route(aid, fscope, native) if native else None
-            self_denied = max(base_h.denied_until, var_h.denied_until if var_h else 0)
-            follow_denied = max(base_follow.denied_until if base_follow else 0,
-                                var_follow.denied_until if var_follow else 0)
-            until = max(self_denied, follow_denied)
-            if until > now:
-                note(m, ("11128 工具回传拒绝" if self_denied <= now else "11128 授权拒绝") + suffix)
-                denied.append(until)
+    with ExitStack() as stack:
+        backoff_conn = None
+        for m in members:
+            aid = m['account_id']
+            native = m.get('upstream_model')
+            suffix = f" · {native}" if native else ""
+            hold = m.get("_holds", {}).get(native or raw_model)
+            if hold:
+                note(m, f"{hold['reason']} · 剩余 {max(1,int(hold['until']-time.time()))} 秒" + suffix)
                 continue
-            self_open = max(base_h.open_until, var_h.open_until if var_h else 0)
-            follow_open = max(base_follow.open_until if base_follow else 0,
-                              var_follow.open_until if var_follow else 0)
-            if self_open > now or follow_open > now:
-                note(m, "请求或工具回传冷却" + suffix)
-                continue
-            h = var_h if (var_h is not None and (var_h.success_count + var_h.error_count) > 0) else base_h
-        else:
-            h = health_tracker.get(aid)
-            if h.open_until > now:
-                note(m, "账户冷却" + suffix)
-                continue
-        if m['app'] in ('qoder', 'qoder_global') and db.model_backoff(aid, native or ''):
-            note(m, "目录冷却" + suffix)
-            continue
-        pool.append((m, h))
+            if scope:
+                base_h = health_tracker.route(aid, scope)
+                var_h = health_tracker.route(aid, scope, native) if native else None
+                # Do not begin a tool exchange whose result cannot be submitted.
+                base_follow = var_follow = None
+                if len(scope) >= 6 and scope[3] and not scope[5]:
+                    fscope = scope[:5] + (True,) + scope[6:]
+                    base_follow = health_tracker.route(aid, fscope)
+                    var_follow = health_tracker.route(aid, fscope, native) if native else None
+                self_denied = max(base_h.denied_until, var_h.denied_until if var_h else 0)
+                follow_denied = max(base_follow.denied_until if base_follow else 0,
+                                    var_follow.denied_until if var_follow else 0)
+                until = max(self_denied, follow_denied)
+                if until > now:
+                    note(m, ("11128 工具回传拒绝" if self_denied <= now else "11128 授权拒绝") + suffix)
+                    denied.append(until)
+                    continue
+                self_open = max(base_h.open_until, var_h.open_until if var_h else 0)
+                follow_open = max(base_follow.open_until if base_follow else 0,
+                                  var_follow.open_until if var_follow else 0)
+                if self_open > now or follow_open > now:
+                    note(m, "请求或工具回传冷却" + suffix)
+                    continue
+                h = var_h if (var_h is not None and (var_h.success_count + var_h.error_count) > 0) else base_h
+            else:
+                h = health_tracker.get(aid)
+                if h.open_until > now:
+                    note(m, "账户冷却" + suffix)
+                    continue
+            if m['app'] in ('qoder', 'qoder_global'):
+                if backoff_conn is None:
+                    backoff_conn = stack.enter_context(db.db())
+                if db.model_backoff(aid, native or '', conn=backoff_conn):
+                    note(m, "目录冷却" + suffix)
+                    continue
+            pool.append((m, h))
     if not pool and len(denied) == len(members):
         minutes = max(1, int((min(denied) - now + 59) // 60))
         raise GatewayError(
