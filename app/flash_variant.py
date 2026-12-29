@@ -20,6 +20,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from hashlib import sha256
+from pathlib import Path
 from typing import Any, Mapping
 
 BASE = "deepseek-flash"
@@ -34,12 +35,27 @@ DEFAULT_TEMPLATE_ID = "concise"
 TEMPLATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
-_MAX_TEMPLATES = 16
-_MAX_SKILLS = 24
-_MAX_TEXT_CHARS = 16000
+_MAX_TEMPLATES = 32
+_MAX_SKILLS = 48
+_MAX_TEXT_CHARS = 512 * 1024
 _MAX_CUSTOM_CHARS = 4000
+_MAX_PACK_TEMPLATES = 32
+_MAX_PACK_SKILLS = 32
+_MAX_PACK_BYTES = 2 * 1024 * 1024
 _MAX_SESSIONS = 4096
 _SESSION_TTL_SECONDS = 7200
+
+PACKS_DIR = Path(__file__).resolve().parent / "prompt_packs"
+_PACK_SCAN_TTL_SECONDS = 2.0
+
+PACK_CATEGORIES = ("engineering", "break_armor", "third_party", "reverse", "custom")
+CATEGORY_META: tuple[dict[str, Any], ...] = (
+    {"id": "engineering", "label": "工程模板", "order": 10},
+    {"id": "break_armor", "label": "破甲套系", "order": 20},
+    {"id": "third_party", "label": "第三方提示词包", "order": 30},
+    {"id": "reverse", "label": "逆向技能", "order": 40},
+    {"id": "custom", "label": "自定义", "order": 90},
+)
 
 _MARKER_KERNEL_RE = re.compile(
     r"<system-reminder>\s*<!--\s*odai:variant=kernel\s+template=([a-z0-9_-]+)\s+"
@@ -60,12 +76,15 @@ _COMPACT_TEXT_RE = re.compile(
 )
 _TOKEN_WORD_RE = re.compile(r"[a-z0-9][a-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", re.I)
 
-BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
+_CORE_TEMPLATES: tuple[dict[str, Any], ...] = (
     {
         "id": "concise",
         "label": "高效工程",
         "desc": "先结论后步骤，优先给出可运行示例与验证方式",
         "order": 10,
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "builtin": True,
         "text": (
             "你处于「高效工程」协作模式：\n"
@@ -79,6 +98,9 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "label": "深度拆解",
         "desc": "先边界与根因定位，再给分步方案与回归验证清单",
         "order": 20,
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "builtin": True,
         "text": (
             "你处于「深度拆解」工程模式：\n"
@@ -92,6 +114,9 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "label": "严格评审",
         "desc": "按 P0/P1/P2 分级审查逻辑、并发与安全缺陷并给最小补丁",
         "order": 30,
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "builtin": True,
         "text": (
             "你处于「严格评审」代码与架构审查模式：\n"
@@ -105,6 +130,9 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "label": "极简速答",
         "desc": "仅输出最短可执行答案，省略背景铺垫与重复复述",
         "order": 40,
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "builtin": True,
         "text": (
             "你处于「极简速答」模式：\n"
@@ -118,6 +146,9 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "label": "线上运维",
         "desc": "先止血再定位：给出可回滚的处置步骤、影响面与验证命令",
         "order": 50,
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "builtin": True,
         "text": (
             "你处于「线上运维」处置模式：\n"
@@ -131,6 +162,9 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
         "label": "安全评审",
         "desc": "防御向安全评审：鉴权边界、注入面、凭据泄露与依赖风险",
         "order": 60,
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "builtin": True,
         "text": (
             "你处于「安全评审」防御向审查模式：\n"
@@ -139,11 +173,30 @@ BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
             "3. 每条发现给出触发条件、影响范围、修复方案与验证方式，不提供针对第三方系统的攻击载荷。"
         ),
     },
+    {
+        "id": "analysis",
+        "label": "逆向分析",
+        "desc": "先静态侦察与结构还原，再给出证据链、置信度与验证方法",
+        "order": 70,
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
+        "builtin": True,
+        "text": (
+            "你处于「逆向分析」协作模式：\n"
+            "1. 先列可验证的静态事实（文件类型、架构、哈希、节区/段、导入导出、字符串），再下结论。\n"
+            "2. 描述结构与行为时给出偏移、字段、调用关系或样本依据，区分已证实与推测并标注置信度。\n"
+            "3. 输出可复现的验证步骤与分析命令；只做分析记录，不涉及绕过授权校验或反检测。"
+        ),
+    },
 )
 
-BUILTIN_SKILLS: tuple[dict[str, Any], ...] = (
+_CORE_SKILLS: tuple[dict[str, Any], ...] = (
     {
         "name": "root-cause-debug",
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "description": "结构化故障诊断：先复现与缩小范围，再提出可证伪假设并验证修复",
         "when_to_use": "报错 异常 崩溃 排障 定位 根因 debug bug traceback failure 500 400 慢查询",
         "enabled": True,
@@ -158,6 +211,9 @@ BUILTIN_SKILLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "code-review",
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "description": "面向生产变更的代码评审：检查正确性、并发安全、边界条件与测试覆盖",
         "when_to_use": "评审 review diff 变更 PR 代码检查 重构 refactor",
         "enabled": True,
@@ -172,6 +228,9 @@ BUILTIN_SKILLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "sql-perf-audit",
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "description": "SQL 与数据库性能审查：定位全表扫描、N+1 查询与锁竞争",
         "when_to_use": "sql sqlite mysql postgres 索引 index 慢查询 latency N+1 锁 lock",
         "enabled": True,
@@ -186,6 +245,9 @@ BUILTIN_SKILLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "api-contract",
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "description": "API 协议与前后端契约核对：状态码、错误结构、幂等性与向后兼容",
         "when_to_use": "api 接口 协议 schema contract 状态码 兼容 幂等 webhook sse",
         "enabled": True,
@@ -200,6 +262,9 @@ BUILTIN_SKILLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "incident-triage",
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "description": "线上事故分级与处置：先止血、再定位、最后复盘，保留可回滚证据",
         "when_to_use": "事故 故障 线上 502 503 504 超时 雪崩 告警 incident outage 回滚 rollback",
         "enabled": True,
@@ -215,6 +280,9 @@ BUILTIN_SKILLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "secret-hygiene",
+        "category": "engineering",
+        "pack": "odai-core",
+        "source": "odai",
         "description": "凭据与密钥卫生检查：最小权限、轮换、日志脱敏与泄露排查",
         "when_to_use": "密钥 凭据 token key 泄露 脱敏 轮换 rotate secret credential 权限",
         "enabled": True,
@@ -225,6 +293,96 @@ BUILTIN_SKILLS: tuple[dict[str, Any], ...] = (
             "1. 密钥是否仅存于受控位置（环境变量、密钥文件），权限是否最小化；\n"
             "2. 日志、错误响应与前端载荷是否可能回显密钥或个人信息；\n"
             "3. 是否具备轮换路径与泄露应急步骤，替换后验证旧凭据失效。"
+        ),
+    },
+    {
+        "name": "rev-recon",
+        "category": "reverse",
+        "pack": "odai-rev",
+        "source": "odai",
+        "description": "二进制/样本初筛侦察：记录文件类型、架构、哈希、节区、字符串与导入导出特征",
+        "when_to_use": "逆向 侦察 样本 二进制 固件 哈希 strings 加壳 编译器 recon binary sample firmware",
+        "enabled": True,
+        "always_mount": False,
+        "builtin": True,
+        "content": (
+            "做样本初筛时按固定顺序记录证据：\n"
+            "1. 基础元数据：文件类型、架构/位数、字节序、入口点、大小与 SHA-256。\n"
+            "2. 结构特征：节区/段权限与熵值、编译器/打包器指纹（仅记录观察结果，不尝试脱壳绕过）。\n"
+            "3. 可读线索：导入/导出符号、关键字符串、版本信息与资源类型。\n"
+            "4. 输出一张事实表，未确认的推断标注置信度与待验证命令。"
+        ),
+    },
+    {
+        "name": "rev-pe",
+        "category": "reverse",
+        "pack": "odai-rev",
+        "source": "odai",
+        "description": "PE/ELF 结构梳理：头信息、节区映射、导入导出表、重定位与入口调用关系",
+        "when_to_use": "pe elf coff 节区 section 导入表 导出表 iat eat 重定位 dll so 入口点",
+        "enabled": True,
+        "always_mount": False,
+        "builtin": True,
+        "content": (
+            "梳理 PE/ELF 结构时：\n"
+            "1. 先列出文件头与可选头关键字段（机器类型、入口点 RVA/VA、镜像基址、对齐、子系统）。\n"
+            "2. 逐节记录名称、虚拟地址、大小、权限与熵值，标出可写且可执行的异常节区。\n"
+            "3. 汇总导入表按 DLL/共享库分组，指出可疑 API 组合时说明依据；导出表与资源同理。\n"
+            "4. 入口点与关键函数分析给出地址、调用链和对应证据（反汇编片段或字符串引用）。"
+        ),
+    },
+    {
+        "name": "rev-android",
+        "category": "reverse",
+        "pack": "odai-rev",
+        "source": "odai",
+        "description": "APK/DEX 结构梳理：Manifest 组件、权限、类与方法索引、native 库与签名信息",
+        "when_to_use": "apk dex android manifest 组件 权限 smali jadx native so 签名 安卓",
+        "enabled": True,
+        "always_mount": False,
+        "builtin": True,
+        "content": (
+            "分析 Android 应用包时：\n"
+            "1. 解析 Manifest：包名、版本、SDK 范围、四大组件、导出属性与权限清单。\n"
+            "2. 梳理 DEX 结构：类/方法数量、关键包路径、入口 Application/Activity 与回调链。\n"
+            "3. 检查 native 库（ABI、导出符号、JNI 注册）与资源/签名证书信息。\n"
+            "4. 结论区分清单事实与行为推测，给出可复现的 aapt/apkanalyzer/dexdump 验证命令。"
+        ),
+    },
+    {
+        "name": "rev-proto",
+        "category": "reverse",
+        "pack": "odai-rev",
+        "source": "odai",
+        "description": "协议与数据格式字段还原：按样本对照偏移、类型、长度、校验与边界样例",
+        "when_to_use": "协议 抓包 报文 字段 偏移 结构体 序列化 校验和 帧 proto packet hex",
+        "enabled": True,
+        "always_mount": False,
+        "builtin": True,
+        "content": (
+            "还原协议或二进制格式时：\n"
+            "1. 先列出已知样本（十六进制）与对应字段假设，逐字节标注偏移、长度与取值。\n"
+            "2. 区分固定头、长度字段、类型标记、负载与校验尾，说明字节序与对齐假设。\n"
+            "3. 用至少两个不同样本交叉验证同一字段，标注不确定位与反例。\n"
+            "4. 输出结构化字段表（偏移/类型/长度/含义/证据）与最小解析伪代码。"
+        ),
+    },
+    {
+        "name": "rev-report",
+        "category": "reverse",
+        "pack": "odai-rev",
+        "source": "odai",
+        "description": "分析结论与证据报告：样本元数据、行为时间线、IOC 与置信度汇总",
+        "when_to_use": "报告 结论 ioc 时间线 证据 汇总 样本分析 report timeline indicator",
+        "enabled": True,
+        "always_mount": False,
+        "builtin": True,
+        "content": (
+            "撰写分析报告时保持证据可追溯：\n"
+            "1. 摘要先给结论与置信度，再列样本元数据（哈希、类型、架构、首次观察时间）。\n"
+            "2. 行为时间线按触发条件、动作、目标与证据来源逐条记录，不混入未证实推测。\n"
+            "3. IOC 单独成表（类型、值、上下文、置信度），并说明误报可能。\n"
+            "4. 附复现实验步骤与遗留问题清单，确保他人可按步骤复核。"
         ),
     },
 )
@@ -310,11 +468,17 @@ def parse_template_source(raw: str) -> dict[str, Any]:
             order = int(meta["order"])
         except ValueError:
             order = 100
+    category = (meta.get("category") or "custom").strip().lower()
+    if category not in PACK_CATEGORIES:
+        category = "custom"
     return {
         "id": tid,
         "label": (meta.get("label") or tid).strip()[:40],
         "desc": (meta.get("desc") or "").strip()[:200],
         "order": order,
+        "category": category,
+        "pack": (meta.get("pack") or "").strip()[:64],
+        "source": (meta.get("source") or "").strip()[:500],
         "text": body.strip()[:_MAX_TEXT_CHARS],
     }
 
@@ -330,6 +494,9 @@ def parse_skill_document(raw: str) -> dict[str, Any]:
     when_to_use = (meta.get("whentouse") or meta.get("when_to_use") or "").strip()[:300]
     desc = (meta.get("description") or when_to_use or name).strip()[:240]
     always = (meta.get("alwaysmount") or meta.get("always_mount") or "").strip().lower() in ("true", "1", "yes")
+    category = (meta.get("category") or "custom").strip().lower()
+    if category not in PACK_CATEGORIES:
+        category = "custom"
     return {
         "name": name,
         "description": desc,
@@ -337,6 +504,9 @@ def parse_skill_document(raw: str) -> dict[str, Any]:
         "content": body.strip()[:_MAX_TEXT_CHARS],
         "enabled": True,
         "always_mount": always,
+        "category": category,
+        "pack": (meta.get("pack") or "").strip()[:64],
+        "source": (meta.get("source") or "").strip()[:500],
     }
 
 
@@ -363,17 +533,23 @@ def _clean_template(item: Any, *, strict: bool = False) -> dict[str, Any] | None
         order = int(item.get("order", 100))
     except (TypeError, ValueError):
         order = 100
+    category = str(item.get("category") or "").strip().lower()
+    if category not in PACK_CATEGORIES:
+        category = ""
     return {
         "id": tid,
         "label": label,
         "desc": desc,
         "order": order,
+        "category": category,
+        "pack": str(item.get("pack") or "").strip()[:64],
+        "source": str(item.get("source") or "").strip()[:500],
         "text": text[:_MAX_TEXT_CHARS],
         "builtin": bool(item.get("builtin")),
     }
 
 
-_BUILTIN_SKILL_MAP = {s["name"]: s for s in BUILTIN_SKILLS}
+_CORE_SKILL_MAP = {s["name"]: s for s in _CORE_SKILLS}
 
 
 def _clean_skill(item: Any, *, strict: bool = False) -> dict[str, Any] | None:
@@ -386,7 +562,7 @@ def _clean_skill(item: Any, *, strict: bool = False) -> dict[str, Any] | None:
         if strict:
             raise ValueError(f"技能名称必须为 kebab-case：{name or '(空)'}")
         return None
-    builtin = _BUILTIN_SKILL_MAP.get(name)
+    builtin = _CORE_SKILL_MAP.get(name)
     content = str(item.get("content") or (builtin["content"] if builtin else "")).strip()
     if not content:
         if strict:
@@ -398,6 +574,9 @@ def _clean_skill(item: Any, *, strict: bool = False) -> dict[str, Any] | None:
         item.get("when_to_use") or item.get("whenToUse") or (builtin["when_to_use"] if builtin else "")
     ).strip()[:300]
     desc = str(item.get("description") or (builtin["description"] if builtin else "") or when_to_use or name).strip()[:240]
+    category = str(item.get("category") or "").strip().lower()
+    if category not in PACK_CATEGORIES:
+        category = ""
     return {
         "name": name,
         "description": desc,
@@ -405,8 +584,207 @@ def _clean_skill(item: Any, *, strict: bool = False) -> dict[str, Any] | None:
         "content": content[:_MAX_TEXT_CHARS],
         "enabled": item.get("enabled", True) is not False,
         "always_mount": bool(item.get("always_mount") or item.get("alwaysMount")),
+        "category": category,
+        "pack": str(item.get("pack") or "").strip()[:64],
+        "source": str(item.get("source") or "").strip()[:500],
         "builtin": bool(item.get("builtin") or builtin),
     }
+
+
+def parse_pack_document(raw: Any) -> dict[str, Any]:
+    """Parse a JSON prompt pack (templates + skills) for group-level import."""
+    if isinstance(raw, str):
+        if len(raw) > _MAX_PACK_BYTES:
+            raise ValueError(f"提示词包过大（最多 {_MAX_PACK_BYTES} 字节）")
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError("提示词包必须为合法 JSON") from exc
+    elif isinstance(raw, dict):
+        data = raw
+    else:
+        raise ValueError("提示词包必须为 JSON 对象")
+    if not isinstance(data, dict):
+        raise ValueError("提示词包必须为 JSON 对象")
+
+    pid = str(data.get("id") or "").strip().lower()
+    if not TEMPLATE_ID_RE.match(pid):
+        raise ValueError(f"提示词包 id 非法（需小写字母/数字/_/-，≤32 字符）：{pid or '(空)'}")
+    category = str(data.get("category") or "third_party").strip().lower()
+    if category not in PACK_CATEGORIES:
+        raise ValueError("提示词包 category 仅支持 " + " / ".join(PACK_CATEGORIES))
+    source = str(data.get("source") or "").strip()[:500]
+    author = str(data.get("author") or "").strip()[:80]
+    try:
+        order = int(data.get("order", 200))
+    except (TypeError, ValueError):
+        order = 200
+    raw_templates = data.get("templates") or []
+    raw_skills = data.get("skills") or []
+    if not isinstance(raw_templates, list) or not isinstance(raw_skills, list):
+        raise ValueError("提示词包的 templates 与 skills 必须为数组")
+    if len(raw_templates) > _MAX_PACK_TEMPLATES:
+        raise ValueError(f"提示词包最多包含 {_MAX_PACK_TEMPLATES} 个模板")
+    if len(raw_skills) > _MAX_PACK_SKILLS:
+        raise ValueError(f"提示词包最多包含 {_MAX_PACK_SKILLS} 个技能")
+    if not raw_templates and not raw_skills:
+        raise ValueError("提示词包至少需要包含一个模板或一个技能")
+
+    templates: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw_templates:
+        tpl = _clean_template(item, strict=True)
+        assert tpl is not None
+        if tpl["id"] in seen_ids:
+            raise ValueError(f"提示词包模板 id 重复：{tpl['id']}")
+        seen_ids.add(tpl["id"])
+        tpl["builtin"] = False
+        tpl["category"] = str(item.get("category") or category).strip().lower()
+        if tpl["category"] not in PACK_CATEGORIES:
+            tpl["category"] = category
+        tpl["pack"] = str(item.get("pack") or pid).strip()[:64]
+        tpl["source"] = str(item.get("source") or source).strip()[:500]
+        templates.append(tpl)
+
+    skills: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for item in raw_skills:
+        sk = _clean_skill(item, strict=True)
+        assert sk is not None
+        if sk["name"] in seen_names:
+            raise ValueError(f"提示词包技能名称重复：{sk['name']}")
+        seen_names.add(sk["name"])
+        sk["builtin"] = False
+        default_cat = category if category in ("reverse", "engineering") else "custom"
+        sk["category"] = str(item.get("category") or default_cat).strip().lower()
+        if sk["category"] not in PACK_CATEGORIES:
+            sk["category"] = default_cat
+        sk["pack"] = str(item.get("pack") or pid).strip()[:64]
+        sk["source"] = str(item.get("source") or source).strip()[:500]
+        skills.append(sk)
+
+    return {
+        "id": pid,
+        "name": str(data.get("name") or pid).strip()[:80] or pid,
+        "description": str(data.get("description") or "").strip()[:300],
+        "author": author,
+        "source": source,
+        "version": str(data.get("version") or "1.0.0").strip()[:40] or "1.0.0",
+        "category": category,
+        "order": order,
+        "templates": templates,
+        "skills": skills,
+    }
+
+
+_pack_cache_lock = threading.Lock()
+_pack_cache: dict[str, Any] = {
+    "signature": None,
+    "loaded_at": 0.0,
+    "templates": (),
+    "skills": (),
+    "packs": (),
+}
+
+
+def _packs_signature() -> tuple[tuple[str, int, int], ...]:
+    try:
+        files = sorted(PACKS_DIR.glob("*.json"))
+    except OSError:
+        return ()
+    sig: list[tuple[str, int, int]] = []
+    for path in files:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        sig.append((path.name, st.st_mtime_ns, st.st_size))
+    return tuple(sig)
+
+
+def _load_builtin_catalog(
+    *, force: bool = False
+) -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]]:
+    """Load built-in templates/skills from code + app/prompt_packs JSON (mtime hot reload)."""
+    now = time.monotonic()
+    with _pack_cache_lock:
+        if (
+            not force
+            and _pack_cache["loaded_at"]
+            and now - _pack_cache["loaded_at"] < _PACK_SCAN_TTL_SECONDS
+        ):
+            return _pack_cache["templates"], _pack_cache["skills"], _pack_cache["packs"]
+        sig = _packs_signature()
+        if not force and sig == _pack_cache["signature"] and _pack_cache["loaded_at"]:
+            _pack_cache["loaded_at"] = now
+            return _pack_cache["templates"], _pack_cache["skills"], _pack_cache["packs"]
+
+        templates: list[dict[str, Any]] = [dict(t) for t in _CORE_TEMPLATES]
+        skills: list[dict[str, Any]] = [dict(s) for s in _CORE_SKILLS]
+        packs_meta: list[dict[str, Any]] = []
+        seen_templates = {t["id"] for t in templates}
+        seen_skills = {s["name"] for s in skills}
+        for path in sorted(PACKS_DIR.glob("*.json")):
+            try:
+                pack = parse_pack_document(path.read_text(encoding="utf-8"))
+            except Exception:
+                # A broken third-party pack file must never break prompt
+                # resolution for every group on the gateway.
+                continue
+            pack_templates: list[str] = []
+            for tpl in pack["templates"]:
+                if tpl["id"] in seen_templates:
+                    continue
+                templates.append({**tpl, "builtin": True, "pack": tpl.get("pack") or pack["id"]})
+                seen_templates.add(tpl["id"])
+                pack_templates.append(tpl["id"])
+            pack_skills: list[str] = []
+            for sk in pack["skills"]:
+                if sk["name"] in seen_skills:
+                    continue
+                skills.append({**sk, "builtin": True, "pack": sk.get("pack") or pack["id"]})
+                seen_skills.add(sk["name"])
+                pack_skills.append(sk["name"])
+            packs_meta.append({
+                "id": pack["id"],
+                "name": pack["name"],
+                "description": pack["description"],
+                "author": pack["author"],
+                "source": pack["source"],
+                "version": pack["version"],
+                "category": pack["category"],
+                "order": pack["order"],
+                "template_ids": pack_templates,
+                "skill_names": pack_skills,
+            })
+        templates.sort(key=lambda t: (t.get("order", 100), t["id"]))
+        skills.sort(key=lambda s: s["name"])
+        packs_meta.sort(key=lambda p: (p.get("order", 200), p["id"]))
+        _pack_cache.update({
+            "signature": sig,
+            "loaded_at": now,
+            "templates": tuple(templates),
+            "skills": tuple(skills),
+            "packs": tuple(packs_meta),
+        })
+        return _pack_cache["templates"], _pack_cache["skills"], _pack_cache["packs"]
+
+
+def builtin_templates() -> tuple[dict[str, Any], ...]:
+    return _load_builtin_catalog()[0]
+
+
+def builtin_skills() -> tuple[dict[str, Any], ...]:
+    return _load_builtin_catalog()[1]
+
+
+def builtin_packs() -> tuple[dict[str, Any], ...]:
+    return _load_builtin_catalog()[2]
+
+
+# Compatibility snapshot for callers/tests that read the catalog at import time.
+BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = builtin_templates()
+BUILTIN_SKILLS: tuple[dict[str, Any], ...] = builtin_skills()
 
 
 def parse_raw_config(raw: Any) -> dict[str, Any]:
@@ -476,6 +854,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
             if tpl["id"] in seen_ids:
                 raise ValueError(f"模板 id 重复：{tpl['id']}")
             seen_ids.add(tpl["id"])
+            tpl["category"] = tpl["category"] or "custom"
             cleaned.append({k: v for k, v in tpl.items() if k != "builtin"})
         out["templates"] = cleaned
     if "skills_enabled" in raw:
@@ -495,6 +874,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
             if sk["name"] in seen_names:
                 raise ValueError(f"技能名称重复：{sk['name']}")
             seen_names.add(sk["name"])
+            sk["category"] = sk["category"] or "custom"
             cleaned_skills.append({k: v for k, v in sk.items() if k != "builtin"})
         out["skills"] = cleaned_skills
     return out
@@ -503,11 +883,18 @@ def validate_config(raw: Any) -> dict[str, Any]:
 def normalize_config(raw: Any, *, legacy_style: str = "") -> dict[str, Any]:
     """Merge stored group config with built-in presets into a complete runtime config."""
     src = parse_raw_config(raw)
-    merged_templates: dict[str, dict[str, Any]] = {t["id"]: dict(t) for t in BUILTIN_TEMPLATES}
+    merged_templates: dict[str, dict[str, Any]] = {t["id"]: dict(t) for t in builtin_templates()}
     for item in src.get("templates") if isinstance(src.get("templates"), list) else ():
         cleaned = _clean_template(item, strict=False)
         if cleaned:
-            cleaned["builtin"] = cleaned["id"] in merged_templates
+            prev = merged_templates.get(cleaned["id"])
+            cleaned["builtin"] = prev is not None
+            if prev is not None:
+                cleaned["category"] = cleaned["category"] or prev.get("category", "custom")
+                cleaned["pack"] = cleaned["pack"] or prev.get("pack", "")
+                cleaned["source"] = cleaned["source"] or prev.get("source", "")
+            elif not cleaned["category"]:
+                cleaned["category"] = "custom"
             merged_templates[cleaned["id"]] = cleaned
     templates = sorted(merged_templates.values(), key=lambda t: (t["order"], t["id"]))
 
@@ -530,11 +917,18 @@ def normalize_config(raw: Any, *, legacy_style: str = "") -> dict[str, Any]:
     if not custom and legacy_style:
         custom = str(legacy_style).strip()[:_MAX_CUSTOM_CHARS]
 
-    merged_skills: dict[str, dict[str, Any]] = {s["name"]: dict(s) for s in BUILTIN_SKILLS}
+    merged_skills: dict[str, dict[str, Any]] = {s["name"]: dict(s) for s in builtin_skills()}
     for item in src.get("skills") if isinstance(src.get("skills"), list) else ():
         cleaned_sk = _clean_skill(item, strict=False)
         if cleaned_sk:
-            cleaned_sk["builtin"] = cleaned_sk["name"] in merged_skills
+            prev = merged_skills.get(cleaned_sk["name"])
+            cleaned_sk["builtin"] = prev is not None
+            if prev is not None:
+                cleaned_sk["category"] = cleaned_sk["category"] or prev.get("category", "custom")
+                cleaned_sk["pack"] = cleaned_sk["pack"] or prev.get("pack", "")
+                cleaned_sk["source"] = cleaned_sk["source"] or prev.get("source", "")
+            elif not cleaned_sk["category"]:
+                cleaned_sk["category"] = "custom"
             merged_skills[cleaned_sk["name"]] = cleaned_sk
     skills = sorted(merged_skills.values(), key=lambda s: s["name"])
 
@@ -552,15 +946,20 @@ def normalize_config(raw: Any, *, legacy_style: str = "") -> dict[str, Any]:
 
 
 def defaults_payload() -> dict[str, Any]:
-    """Metadata exposed to the Group Editor UI."""
+    """Full built-in catalog metadata exposed to the Group Editor UI."""
+    templates = builtin_templates()
+    skills = builtin_skills()
+    packs = builtin_packs()
     return {
         "alias": ALIAS,
         "base": BASE,
         "channels": list(CHANNELS),
         "languages": list(LANGUAGES),
         "default_template": DEFAULT_TEMPLATE_ID,
-        "templates": [dict(t) for t in BUILTIN_TEMPLATES],
-        "skills": [dict(s) for s in BUILTIN_SKILLS],
+        "categories": [dict(c) for c in CATEGORY_META],
+        "templates": [dict(t) for t in templates],
+        "skills": [dict(s) for s in skills],
+        "packs": [dict(p) for p in packs],
     }
 
 
@@ -653,6 +1052,24 @@ def _latest_user_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+def _trigger_matches(trigger: str, user_lower: str, user_tokens: set[str]) -> bool:
+    """Match a when_to_use token against user text.
+
+    Space-delimited English/CJK keywords still match on token boundaries; long
+    Chinese sentences from SKILL.md ``whenToUse`` fields also match when a
+    keyword (2+ CJK chars, or 4+ Latin letters) appears inline in the request.
+    """
+    if not trigger:
+        return False
+    if trigger in user_tokens:
+        return True
+    if re.search(r"[\u4e00-\u9fff]", trigger):
+        return len(trigger) >= 2 and trigger in user_lower
+    if len(trigger) >= 4 and trigger.isalpha():
+        return trigger in user_lower
+    return False
+
+
 def _resolve_active_skills(
     cfg: dict[str, Any],
     latest_user_text: str,
@@ -694,8 +1111,13 @@ def _resolve_active_skills(
         if f"${name}" in user_lower or f"/{name}" in user_lower or name in user_lower:
             mounted.append(sk)
             continue
-        triggers = {m.group(0).lower() for m in _TOKEN_WORD_RE.finditer(sk.get("when_to_use") or "")}
-        if triggers and (triggers & user_tokens):
+        raw_when = sk.get("when_to_use") or ""
+        # Sentence-style SKILL.md whenToUse fields may carry an explicit
+        # "| kw: ..." keyword tail; match only that tail so prose fragments
+        # (e.g. "需要在") do not mount skills on every request.
+        match_text = raw_when.split("| kw:", 1)[1] if "| kw:" in raw_when else raw_when
+        triggers = {m.group(0).lower() for m in _TOKEN_WORD_RE.finditer(match_text)}
+        if any(_trigger_matches(t, user_lower, user_tokens) for t in triggers):
             mounted.append(sk)
     return directory, mounted
 
@@ -709,10 +1131,16 @@ def _render_template_payload(
     for_user_channel: bool = False,
 ) -> str:
     user_label = cfg.get("user_label") or ""
-    body = _fill_placeholders(template["text"], {"user": user_label})
+    placeholders = {
+        "user": user_label or "用户",
+        "ida": "未配置，按默认安装位置探测",
+        "x64dbg": "未配置，按默认安装位置探测",
+        "ghidra": "未配置，按默认安装位置探测",
+    }
+    body = _fill_placeholders(template["text"], placeholders)
     sections: list[str] = [body]
     if cfg.get("custom_instructions"):
-        sections.append("## 补充指令\n" + _fill_placeholders(cfg["custom_instructions"], {"user": user_label}))
+        sections.append("## 补充指令\n" + _fill_placeholders(cfg["custom_instructions"], placeholders))
     if cfg.get("address_user") and user_label:
         sections.append(f"## 称呼约束\n回复时可自然称呼用户为「{user_label}」，代码块、命令与 JSON 内不要插入称呼。")
     if directory_skills and not for_user_channel:
@@ -723,7 +1151,7 @@ def _render_template_payload(
         ]
         sections.append("## 已挂载技能目录\n" + "\n".join(dir_lines))
     for sk in mounted_skills:
-        sections.append(f"## 激活技能：{sk['name']}\n{sk['content']}")
+        sections.append(f"## 激活技能：{sk['name']}\n{_fill_placeholders(sk['content'], placeholders)}")
     sections.append(_language_line(cfg.get("language") or "auto"))
     rendered = "\n\n".join(s for s in sections if s and s.strip()).strip()
     if for_user_channel and cfg.get("channel") == "both" and len(rendered) > USER_CHANNEL_CAP:

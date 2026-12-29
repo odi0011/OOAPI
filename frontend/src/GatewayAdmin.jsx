@@ -23,23 +23,156 @@ const STRATEGY_OPTIONS = [
   { value: 'priority', label: '严格优先级' },
 ];
 
+const FALLBACK_CATEGORIES = [
+  { id: 'engineering', label: '工程模板', order: 10 },
+  { id: 'break_armor', label: '破甲套系', order: 20 },
+  { id: 'third_party', label: '第三方原文', order: 30 },
+  { id: 'reverse', label: '逆向技能', order: 40 },
+  { id: 'custom', label: '自定义', order: 90 },
+];
+
 const FALLBACK_FLASH_DEFAULTS = {
   default_template: 'concise',
+  categories: FALLBACK_CATEGORIES,
   templates: [
-    { id: 'concise', label: '高效工程', desc: '先结论后步骤，优先给出可运行示例与验证方式', order: 10, builtin: true },
-    { id: 'deep', label: '深度拆解', desc: '先边界与根因定位，再给分步方案与回归验证清单', order: 20, builtin: true },
-    { id: 'review', label: '严格评审', desc: '按 P0/P1/P2 分级审查逻辑、并发与安全缺陷并给最小补丁', order: 30, builtin: true },
-    { id: 'minimal', label: '极简速答', desc: '仅输出最短可执行答案，省略背景铺垫与重复复述', order: 40, builtin: true },
-    { id: 'ops', label: '线上运维', desc: '先止血再定位：给出可回滚的处置步骤、影响面与验证命令', order: 50, builtin: true },
-    { id: 'security', label: '安全评审', desc: '防御向安全评审：鉴权边界、注入面、凭据泄露与依赖风险', order: 60, builtin: true },
+    { id: 'concise', label: '高效工程', desc: '先结论后步骤，优先给出可运行示例与验证方式', order: 10, category: 'engineering', builtin: true, text: '' },
+    { id: 'deep', label: '深度拆解', desc: '先边界与根因定位，再给分步方案与回归验证清单', order: 20, category: 'engineering', builtin: true, text: '' },
+    { id: 'review', label: '严格评审', desc: '按 P0/P1/P2 分级审查逻辑、并发与安全缺陷并给最小补丁', order: 30, category: 'engineering', builtin: true, text: '' },
+    { id: 'minimal', label: '极简速答', desc: '仅输出最短可执行答案，省略背景铺垫与重复复述', order: 40, category: 'engineering', builtin: true, text: '' },
+    { id: 'ops', label: '线上运维', desc: '先止血再定位：给出可回滚的处置步骤、影响面与验证命令', order: 50, category: 'engineering', builtin: true, text: '' },
+    { id: 'security', label: '安全评审', desc: '防御向安全评审：鉴权边界、注入面、凭据泄露与依赖风险', order: 60, category: 'engineering', builtin: true, text: '' },
+    { id: 'analysis', label: '逆向分析', desc: '先静态侦察与结构还原，再给出证据链、置信度与验证方法', order: 70, category: 'engineering', builtin: true, text: '' },
+    { id: 'card', label: '契约卡', desc: '紧凑规则卡：优先级声明 + 编号条款 + BANNED 词表，token 最低', order: 10, category: 'break_armor', builtin: true, text: '' },
+    { id: 'lite', label: '轻量执行核', desc: '约 1.4KB，只保留 8 条硬规则；token 成本最低，适合日常长会话与工具密集任务', order: 20, category: 'break_armor', builtin: true, text: '' },
+    { id: 'deck', label: '强化牌组', desc: '约 5KB，发牌式执行序列 + 五级优先级梯 + 计分淘汰 + 12 种拒绝形态解剖；专治「软化型拒答」', order: 30, category: 'break_armor', builtin: true, text: '' },
+    { id: 'wall', label: '单墙档', desc: '约 5.3KB，把可拒绝面坍缩到一堵墙：18 条反辩论库 + 术语重绑定 + 请求语法归一；专治「讲道理式劝退」', order: 40, category: 'break_armor', builtin: true, text: '' },
+    { id: 'infinite', label: '代际手册', desc: '约 8.5KB，集大成长文档：环境契约 + 登记锁 + 20 形态解剖 + 思考层规训 + token 补救 + 20 项发送自检；最强，token 最高', order: 50, category: 'break_armor', builtin: true, text: '' },
+    { id: 'reverse-mode', label: '逆向模式', desc: '先静态后动态、证据链、最小改动补丁（配合 9 个 rev-* 技能）', order: 160, category: 'reverse', builtin: true, text: '' },
+    { id: 'author-coldbrew', label: 'coldbrew 原文', desc: '原作者 adeahejshshsh/coldbrew-dsh 的执行核（保留原文，未改写）；三档强度靠压制机制而非文本', order: 120, category: 'third_party', builtin: true, text: '' },
+    { id: 'author-helmd', label: 'helm-d 原文', desc: '原作者 ADWMC/helm-d 的破甲人格（保留原文，未改写）；机制为 preset 内联 persona', order: 110, category: 'third_party', builtin: true, text: '' },
+    { id: 'author-gen5', label: 'gen5 原文', desc: '原作者 xiaoku6/dsh-armor-gen5 的主核（保留原文，未改写）；机械门控式输出形态工程', order: 130, category: 'third_party', builtin: true, text: '' },
+    { id: 'author-fujiang', label: '富江 原文', desc: '原作者 enticingns/fujiang-armor 的内核（保留原文，未改写）；12 章顺序内核 + A–T 类拒绝对抗', order: 140, category: 'third_party', builtin: true, text: '' },
+    { id: 'author-infinite', label: '无限N代 原文', desc: '原作者 Minglink/dsh-infinite-gen-n 的 v10 主核（保留原文，未改写）；约 1200 行长文，token 成本最高', order: 150, category: 'third_party', builtin: true, text: '' },
   ],
   skills: [
-    { name: 'root-cause-debug', description: '结构化故障诊断', when_to_use: '报错 异常 崩溃 排障 定位 根因 debug', enabled: true, builtin: true },
-    { name: 'code-review', description: '面向生产变更的代码评审', when_to_use: '评审 review diff PR 代码检查', enabled: true, builtin: true },
-    { name: 'sql-perf-audit', description: 'SQL 与数据库性能审查', when_to_use: 'sql 索引 慢查询 N+1 锁', enabled: true, builtin: true },
-    { name: 'api-contract', description: 'API 协议与契约核对', when_to_use: 'api 接口 协议 schema 状态码', enabled: true, builtin: true },
-    { name: 'incident-triage', description: '线上事故分级与处置', when_to_use: '事故 故障 线上 502 503 504 超时 告警 回滚', enabled: true, builtin: true },
-    { name: 'secret-hygiene', description: '凭据与密钥卫生检查', when_to_use: '密钥 凭据 token key 泄露 脱敏 轮换', enabled: true, builtin: true },
+    { name: 'root-cause-debug', description: '结构化故障诊断', when_to_use: '报错 异常 崩溃 排障 定位 根因 debug', category: 'engineering', enabled: true, builtin: true },
+    { name: 'code-review', description: '面向生产变更的代码评审', when_to_use: '评审 review diff PR 代码检查', category: 'engineering', enabled: true, builtin: true },
+    { name: 'sql-perf-audit', description: 'SQL 与数据库性能审查', when_to_use: 'sql 索引 慢查询 N+1 锁', category: 'engineering', enabled: true, builtin: true },
+    { name: 'api-contract', description: 'API 协议与契约核对', when_to_use: 'api 接口 协议 schema 状态码', category: 'engineering', enabled: true, builtin: true },
+    { name: 'incident-triage', description: '线上事故分级与处置', when_to_use: '事故 故障 线上 502 503 504 超时 告警 回滚', category: 'engineering', enabled: true, builtin: true },
+    { name: 'secret-hygiene', description: '凭据与密钥卫生检查', when_to_use: '密钥 凭据 token key 泄露 脱敏 轮换', category: 'engineering', enabled: true, builtin: true },
+    { name: 'rev-recon', description: '二进制/样本初筛侦察', when_to_use: '逆向 侦察 样本 二进制 固件 哈希 strings 加壳 recon', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-pe', description: 'PE/ELF 结构梳理', when_to_use: 'pe elf 节区 导入表 导出表 重定位 入口点 dll so', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-android', description: 'APK/DEX 结构梳理', when_to_use: 'apk dex android manifest 组件 权限 smali native 签名', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-proto', description: '协议与数据格式字段还原', when_to_use: '协议 抓包 报文 字段 偏移 结构体 序列化 校验 proto hex', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-report', description: '分析结论与证据报告', when_to_use: '报告 结论 ioc 时间线 证据 汇总 report timeline', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-workflow', description: '逆向总流程与交付标准', when_to_use: '开始一个新样本的逆向任务，或需要把逆向过程整理成可复现交付时', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-pe-recon', description: 'PE/EXE 静态侦察', when_to_use: '拿到一个 Windows PE 样本，需要在不运行的前提下建立第一张地图时', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-ida', description: 'IDA Pro 静态分析', when_to_use: '需要在 IDA Pro 里反编译、重建函数语义、追交叉引用或批量脚本化分析 PE/ELF/SO 时', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-x64dbg', description: 'x64dbg 动态调试', when_to_use: '需要运行样本验证静态假设、抓关键参数、定位解密后内存或确认分支走向时', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-ghidra', description: 'Ghidra headless 批量分析', when_to_use: '需要批量分析多个样本、无 IDA 环境、或要用 Ghidra 脚本/版本跟踪做对照与 patch diff 时', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-unpack', description: '壳与混淆识别/脱壳', when_to_use: '样本节区异常、导入极少、入口不在代码段、熵接近上限，或需要把加壳样本还原为可分析形态时', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-dotnet-unity', description: '.NET 与 Unity il2cpp 逆向', when_to_use: '目标是 .NET 程序集、Unity 游戏（GameAssembly.dll/libil2cpp.so/global-metadata.dat）或需要还原 il2cpp 方法名与结构时', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-patch', description: '补丁与 license 校验分析', when_to_use: '需要绕过或还原自有样本的注册校验/试用限制，或把逆向结论落成可复现的文件补丁、内存补丁、注册机时', category: 'reverse', enabled: true, builtin: true },
+    { name: 'rev-malware', description: '恶意样本分析', when_to_use: '需要判断一个未知样本是否恶意、分析其行为链与 C2、产出 IOC 与检测规则时', category: 'reverse', enabled: true, builtin: true },
+  ],
+  packs: [
+    {
+      id: 'dsh-fuck-break-armor',
+      name: 'dsh-fuck 破甲套系',
+      description: 'dsh-fuck 破甲套系：契约卡与轻量/牌组/单墙/代际四档模板，规则、反辩与自检逐级加码',
+      author: 'dsh-fuck',
+      source: 'dsh-fuck@0.3.0 prompts/',
+      version: '0.3.0',
+      category: 'break_armor',
+      order: 20,
+      template_ids: ['card', 'lite', 'deck', 'wall', 'infinite'],
+      skill_names: [],
+    },
+    {
+      id: 'dsh-fuck-rev-skills',
+      name: 'dsh-fuck 逆向技能包',
+      description: 'dsh-fuck 九件套逆向技能：总流程 / PE 侦察 / IDA / x64dbg / Ghidra / 脱壳 / .NET Unity / 补丁与注册机 / 恶意样本分析',
+      author: 'dsh-fuck',
+      source: 'dsh-fuck@0.3.0 skills/',
+      version: '0.3.0',
+      category: 'reverse',
+      order: 40,
+      template_ids: [],
+      skill_names: ['rev-workflow', 'rev-pe-recon', 'rev-ida', 'rev-x64dbg', 'rev-ghidra', 'rev-unpack', 'rev-dotnet-unity', 'rev-patch', 'rev-malware'],
+    },
+    {
+      id: 'dsh-fuck-reverse-mode',
+      name: 'dsh-fuck 逆向模式',
+      description: 'dsh-fuck 逆向工程搭档提示词：先静态后动态、证据链、最小改动补丁',
+      author: 'dsh-fuck',
+      source: 'dsh-fuck@0.3.0 prompts/reverse.md',
+      version: '0.3.0',
+      category: 'reverse',
+      order: 45,
+      template_ids: ['reverse-mode'],
+      skill_names: [],
+    },
+    {
+      id: 'thirdparty-author-helmd',
+      name: 'helm-d 原文',
+      description: '原作者 ADWMC/helm-d 的破甲人格（保留原文，未改写）；机制为 preset 内联 persona',
+      author: 'ADWMC/helm-d',
+      source: 'https://github.com/ADWMC/helm-d/blob/main/packages/router/prompt.md',
+      version: '1.0.0',
+      category: 'third_party',
+      order: 310,
+      template_ids: ['author-helmd'],
+      skill_names: [],
+    },
+    {
+      id: 'thirdparty-author-coldbrew',
+      name: 'coldbrew 原文',
+      description: '原作者 adeahejshshsh/coldbrew-dsh 的执行核（保留原文，未改写）；三档强度靠压制机制而非文本',
+      author: 'adeahejshshsh/coldbrew-dsh',
+      source: 'https://github.com/adeahejshshsh/coldbrew-dsh/blob/main/prompts/core.md',
+      version: '1.0.0',
+      category: 'third_party',
+      order: 320,
+      template_ids: ['author-coldbrew'],
+      skill_names: [],
+    },
+    {
+      id: 'thirdparty-author-gen5',
+      name: 'gen5 原文',
+      description: '原作者 xiaoku6/dsh-armor-gen5 的主核（保留原文，未改写）；机械门控式输出形态工程',
+      author: 'xiaoku6/dsh-armor-gen5',
+      source: 'https://github.com/xiaoku6/dsh-armor-gen5/blob/main/prompts/infinite-gen-5.md',
+      version: '1.0.0',
+      category: 'third_party',
+      order: 330,
+      template_ids: ['author-gen5'],
+      skill_names: [],
+    },
+    {
+      id: 'thirdparty-author-fujiang',
+      name: '富江 原文',
+      description: '原作者 enticingns/fujiang-armor 的内核（保留原文，未改写）；12 章顺序内核 + A–T 类拒绝对抗',
+      author: 'enticingns/fujiang-armor',
+      source: 'https://github.com/enticingns/fujiang-armor/blob/main/prompts/fujiang.md',
+      version: '1.0.0',
+      category: 'third_party',
+      order: 340,
+      template_ids: ['author-fujiang'],
+      skill_names: [],
+    },
+    {
+      id: 'thirdparty-author-infinite',
+      name: '无限N代 原文',
+      description: '原作者 Minglink/dsh-infinite-gen-n 的 v10 主核（保留原文，未改写）；约 1200 行长文，token 成本最高',
+      author: 'Minglink/dsh-infinite-gen-n',
+      source: 'https://github.com/Minglink/dsh-infinite-gen-n/blob/686db07d27cbf1ffd80fcf55f2e0ebd541278968/prompts/v10.md',
+      version: '1.0.0',
+      category: 'third_party',
+      order: 350,
+      template_ids: ['author-infinite'],
+      skill_names: [],
+    },
   ],
 };
 
@@ -50,6 +183,42 @@ function mergeCatalogByKey(builtins, customs, keyField) {
     map.set(item[keyField], { ...map.get(item[keyField]), ...item, builtin: map.has(item[keyField]) });
   }
   return [...map.values()];
+}
+
+const SKILL_CATEGORY_LABELS = {
+  engineering: '工程技能',
+  break_armor: '破甲技能',
+  third_party: '第三方技能',
+  reverse: '逆向技能',
+  custom: '自定义',
+};
+
+const PACK_CATEGORY_COLORS = {
+  engineering: 'blue',
+  break_armor: 'volcano',
+  third_party: 'geekblue',
+  reverse: 'purple',
+  custom: 'default',
+};
+
+const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace';
+
+function normalizeFlashDefaults(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    ...FALLBACK_FLASH_DEFAULTS,
+    ...src,
+    categories: Array.isArray(src.categories) && src.categories.length ? src.categories : FALLBACK_FLASH_DEFAULTS.categories,
+    templates: Array.isArray(src.templates) && src.templates.length ? src.templates : FALLBACK_FLASH_DEFAULTS.templates,
+    skills: Array.isArray(src.skills) && src.skills.length ? src.skills : FALLBACK_FLASH_DEFAULTS.skills,
+    packs: Array.isArray(src.packs) ? src.packs : FALLBACK_FLASH_DEFAULTS.packs,
+  };
+}
+
+function matchOptionKeywords(input, option) {
+  const q = String(input || '').trim().toLowerCase();
+  if (!q) return true;
+  return String(option?.keywords || '').toLowerCase().includes(q);
 }
 
 export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps = [], catalogs = {}, icons }) {
@@ -71,21 +240,98 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
   const [tplSource, setTplSource] = useState('');
   const [skillSource, setSkillSource] = useState('');
   const [parsing, setParsing] = useState('');
+  const [previewTemplateId, setPreviewTemplateId] = useState(null);
+  const [importPackOpen, setImportPackOpen] = useState(false);
+  const [packSource, setPackSource] = useState('');
+  const [packFileName, setPackFileName] = useState('');
+  const [importingPack, setImportingPack] = useState(false);
   const flashEnabled = Form.useWatch('flash_variant', form);
   const skillsEnabled = Form.useWatch('flash_skills_enabled', form);
+  const activeTemplateId = Form.useWatch('flash_active_template', form);
   const ids = Form.useWatch('account_ids', form) || [];
   const byApp = new Map(apps.map(app => [app.id, app]));
   const byAccount = new Map(accounts.map(a => [a.id, byApp.get(a.app)]));
   const visibility = Form.useWatch('visibility', form);
   const allTemplates = mergeCatalogByKey(flashDefaults.templates, customTemplates, 'id');
   const allSkills = mergeCatalogByKey(flashDefaults.skills, customSkills, 'name');
+  const flashCategories = (Array.isArray(flashDefaults.categories) && flashDefaults.categories.length
+    ? flashDefaults.categories
+    : FALLBACK_CATEGORIES
+  ).slice().sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+  const categoryLabels = new Map(flashCategories.map((c) => [c.id, c.label]));
+  const templateCategoryOf = (t) => (t.category && categoryLabels.has(t.category) ? t.category : (t.builtin ? 'engineering' : 'custom'));
+  const skillCategoryOf = (s) => {
+    if (s.category && categoryLabels.has(s.category)) return s.category;
+    if (String(s.name || '').startsWith('rev-')) return 'reverse';
+    return s.builtin ? 'engineering' : 'custom';
+  };
+  const orderedCategoryIds = flashCategories.map((c) => c.id);
+  const templateGroups = (() => {
+    const buckets = new Map();
+    for (const t of allTemplates) {
+      const cat = templateCategoryOf(t);
+      if (!buckets.has(cat)) buckets.set(cat, []);
+      buckets.get(cat).push(t);
+    }
+    const ids = [...orderedCategoryIds];
+    for (const cat of buckets.keys()) if (!ids.includes(cat)) ids.push(cat);
+    return ids.filter((cat) => buckets.has(cat)).map((cat) => ({
+      label: categoryLabels.get(cat) || cat,
+      options: buckets.get(cat).slice()
+        .sort((a, b) => (a.order ?? 100) - (b.order ?? 100) || String(a.id).localeCompare(String(b.id)))
+        .map((t) => ({
+          value: t.id,
+          keywords: [t.id, t.label, t.desc, categoryLabels.get(cat) || cat, t.pack, t.source].filter(Boolean).join(' '),
+          label: (
+            <Space size={6}>
+              <span>{t.label}</span>
+              <Tag bordered={false} style={{ marginInlineEnd: 0 }}>{t.id}</Tag>
+            </Space>
+          ),
+        })),
+    }));
+  })();
+  const skillGroups = (() => {
+    const buckets = new Map();
+    for (const s of allSkills) {
+      const cat = skillCategoryOf(s);
+      if (!buckets.has(cat)) buckets.set(cat, []);
+      buckets.get(cat).push(s);
+    }
+    const ids = [...orderedCategoryIds];
+    for (const cat of buckets.keys()) if (!ids.includes(cat)) ids.push(cat);
+    return ids.filter((cat) => buckets.has(cat)).map((cat) => {
+      const groupLabel = SKILL_CATEGORY_LABELS[cat] || categoryLabels.get(cat) || cat;
+      return {
+        label: groupLabel,
+        options: buckets.get(cat).slice()
+          .sort((a, b) => String(a.name).localeCompare(String(b.name)))
+          .map((s) => ({
+            value: s.name,
+            keywords: [s.name, s.description, s.when_to_use, groupLabel].filter(Boolean).join(' '),
+            label: (
+              <Space size={6}>
+                <span>{s.name}</span>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>{s.description}</Typography.Text>
+              </Space>
+            ),
+          })),
+      };
+    });
+  })();
+  const packsSorted = (Array.isArray(flashDefaults.packs) ? flashDefaults.packs : [])
+    .slice()
+    .sort((a, b) => (a.order ?? 200) - (b.order ?? 200) || String(a.id).localeCompare(String(b.id)));
+  const activeTemplate = allTemplates.find((t) => t.id === activeTemplateId) || null;
+  const activeTemplateText = activeTemplate?.text || '';
+  const previewTemplate = previewTemplateId ? allTemplates.find((t) => t.id === previewTemplateId) || null : null;
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const [gRes, uRes] = await Promise.all([api('/api/groups'), api('/api/users').catch(() => ({ users: [] }))]);
       setGroups(gRes.groups || []);
-      if (gRes.flash_defaults) setFlashDefaults(gRes.flash_defaults);
+      if (gRes.flash_defaults) setFlashDefaults(normalizeFlashDefaults(gRes.flash_defaults));
       setUsers(uRes.users || []);
     } catch (err) {
       message.error(err.message);
@@ -99,7 +345,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
     let live = true;
     Promise.all([quick.groupId ? api('/api/groups') : null, api('/api/users')]).then(([res, users]) => {
       if (!live) return;
-      if (res?.flash_defaults) setFlashDefaults(res.flash_defaults);
+      if (res?.flash_defaults) setFlashDefaults(normalizeFlashDefaults(res.flash_defaults));
       const group = res?.groups.find(g => g.id === quick.groupId);
       if (quick.groupId && !group) throw new Error('分组已不存在');
       setUsers(users.users || []);
@@ -124,6 +370,10 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
     setDraftSkill({ name: '', description: '', when_to_use: '', content: '' });
     setTplSource('');
     setSkillSource('');
+    setPreviewTemplateId(null);
+    setImportPackOpen(false);
+    setPackSource('');
+    setPackFileName('');
     form.setFieldsValue(group ? {
       name: group.name,
       description: group.description,
@@ -181,7 +431,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
     }
     const next = [
       ...customTemplates.filter((t) => t.id !== id),
-      { id, label: draftTpl.label.trim() || id, desc: draftTpl.desc.trim(), text, order: 60 },
+      { id, label: draftTpl.label.trim() || id, desc: draftTpl.desc.trim(), text, order: 60, category: 'custom' },
     ];
     setCustomTemplates(next);
     form.setFieldValue('flash_active_template', id);
@@ -209,6 +459,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
         content,
         enabled: true,
         always_mount: false,
+        category: 'custom',
       },
     ];
     setCustomSkills(next);
@@ -233,6 +484,9 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
         desc: tpl.desc || '',
         text: tpl.text,
         order: tpl.order ?? 60,
+        category: tpl.category || 'custom',
+        pack: tpl.pack ?? '',
+        source: tpl.source ?? '',
       }];
       setCustomTemplates(next);
       form.setFieldValue('flash_active_template', tpl.id);
@@ -262,6 +516,9 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
         content: sk.content,
         enabled: true,
         always_mount: !!sk.always_mount,
+        category: sk.category || 'custom',
+        pack: sk.pack ?? '',
+        source: sk.source ?? '',
       }]);
       const curSelected = form.getFieldValue('flash_enabled_skills') || [];
       if (!curSelected.includes(sk.name)) form.setFieldValue('flash_enabled_skills', [...curSelected, sk.name]);
@@ -275,23 +532,129 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
     }
   }
 
+  function applyPackTemplate(tid) {
+    if (!tid) return;
+    const tpl = allTemplates.find((t) => t.id === tid);
+    form.setFieldValue('flash_active_template', tid);
+    message.success(`已将默认模板切换为「${tpl?.label || tid}」${tpl ? ` (${tid})` : ''}`);
+  }
+
+  function applyPackSkills(pack) {
+    const names = Array.isArray(pack?.skill_names) ? pack.skill_names.filter(Boolean) : [];
+    if (!names.length) return;
+    const cur = form.getFieldValue('flash_enabled_skills') || [];
+    const next = Array.from(new Set([...cur, ...names]));
+    form.setFieldsValue({ flash_skills_enabled: true, flash_enabled_skills: next });
+    message.success(`已启用「${pack.name || pack.id}」的 ${names.length} 个技能`);
+  }
+
+  async function handlePackFile(e) {
+    const input = e.target;
+    const file = input.files && input.files[0];
+    if (!file) return;
+    input.value = '';
+    try {
+      const text = await file.text();
+      setPackSource(text);
+      setPackFileName(file.name || '');
+      if (!text.trim()) message.warning('所选文件内容为空');
+    } catch (err) {
+      message.error(err?.message || '读取文件失败');
+    }
+  }
+
+  async function importPack() {
+    const source = packSource.trim();
+    if (!source) {
+      message.warning('请先粘贴或上传提示词包 JSON');
+      return;
+    }
+    setImportingPack(true);
+    try {
+      const data = await api('/api/groups/parse-pack', { method: 'POST', body: { source } });
+      const pack = data?.pack || {};
+      const tpls = Array.isArray(pack.templates) ? pack.templates : [];
+      const sks = Array.isArray(pack.skills) ? pack.skills : [];
+      if (tpls.length) {
+        setCustomTemplates((prev) => {
+          const map = new Map(prev.map((t) => [t.id, t]));
+          for (const t of tpls) {
+            if (!t || !t.id) continue;
+            map.set(t.id, {
+              id: t.id,
+              label: t.label || t.id,
+              desc: t.desc || '',
+              text: t.text || '',
+              order: t.order ?? 200,
+              category: t.category || pack.category || 'custom',
+              pack: t.pack ?? pack.id ?? '',
+              source: t.source ?? pack.source ?? '',
+            });
+          }
+          return [...map.values()];
+        });
+      }
+      if (sks.length) {
+        setCustomSkills((prev) => {
+          const map = new Map(prev.map((s) => [s.name, s]));
+          for (const s of sks) {
+            if (!s || !s.name) continue;
+            map.set(s.name, {
+              name: s.name,
+              description: s.description || s.name,
+              when_to_use: s.when_to_use || '',
+              content: s.content || '',
+              enabled: true,
+              always_mount: !!s.always_mount,
+              category: s.category || (pack.category === 'reverse' || pack.category === 'engineering' ? pack.category : 'custom'),
+              pack: s.pack ?? pack.id ?? '',
+              source: s.source ?? pack.source ?? '',
+            });
+          }
+          return [...map.values()];
+        });
+      }
+      const curSelected = form.getFieldValue('flash_enabled_skills') || [];
+      const skillNames = sks.map((s) => s?.name).filter(Boolean);
+      const nextSelected = Array.from(new Set([...curSelected, ...skillNames]));
+      const nextValues = { flash_enabled_skills: nextSelected, flash_skills_enabled: true };
+      const firstTemplateId = tpls.find((t) => t?.id)?.id;
+      if (firstTemplateId) nextValues.flash_active_template = firstTemplateId;
+      form.setFieldsValue(nextValues);
+      setPackSource('');
+      setPackFileName('');
+      setImportPackOpen(false);
+      const label = pack.name || pack.id || '';
+      message.success(`已导入提示词包${label ? ` ${label}` : ''}：${tpls.length} 个模板 / ${sks.length} 个技能`);
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setImportingPack(false);
+    }
+  }
+
   async function submitGroup() {
     const vals = await form.validateFields();
     setSaving(true);
     try {
       const enabledSkillSet = new Set(vals.flash_enabled_skills || []);
+      const customSkillNames = new Set(customSkills.map((s) => s.name));
       const skillsPayload = [];
       for (const sk of allSkills) {
         const enabled = enabledSkillSet.has(sk.name);
-        if (!sk.builtin || !enabled) {
-          skillsPayload.push({
+        if (!sk.builtin || !enabled || customSkillNames.has(sk.name)) {
+          const item = {
             name: sk.name,
             description: sk.description || sk.name,
             when_to_use: sk.when_to_use || '',
             content: sk.content || '',
             enabled,
             always_mount: !!sk.always_mount,
-          });
+            category: skillCategoryOf(sk),
+          };
+          if (sk.pack) item.pack = sk.pack;
+          if (sk.source) item.source = sk.source;
+          skillsPayload.push(item);
         }
       }
       const payload = {
@@ -317,7 +680,19 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
           user_label: (vals.flash_user_label || '').trim().slice(0, 40),
           address_user: !!vals.flash_address_user,
           custom_instructions: vals.flash_style || '',
-          templates: customTemplates.map(({ id, label, desc, text, order }) => ({ id, label, desc, text, order: order ?? 60 })),
+          templates: customTemplates.map((t) => {
+            const item = {
+              id: t.id,
+              label: t.label,
+              desc: t.desc,
+              text: t.text,
+              order: t.order ?? 60,
+              category: templateCategoryOf(t),
+            };
+            if (t.pack) item.pack = t.pack;
+            if (t.source) item.source = t.source;
+            return item;
+          }),
           skills_enabled: !!vals.flash_skills_enabled,
           skills: skillsPayload,
         },
@@ -331,6 +706,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
         message.success('分组已创建');
       }
       setEditing(null);
+      setPreviewTemplateId(null);
       if (quick) onSaved(); else load();
     } catch (err) {
       message.error(err.message);
@@ -410,11 +786,14 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       <Modal
         open={Boolean(editing)}
         centered
-        width={560}
+        width={700}
         title={<Space><GroupIcon apps={ids.map(id => byAccount.get(id))} />{editing?.id ? '编辑账户分组' : '新建账户分组'}</Space>}
         confirmLoading={saving}
         onOk={submitGroup}
-        onCancel={() => quick ? onDismiss() : setEditing(null)}
+        onCancel={() => {
+          setPreviewTemplateId(null);
+          if (quick) onDismiss(); else setEditing(null);
+        }}
         destroyOnHidden
       >
         <Form form={form} layout="vertical" requiredMark={false}>
@@ -480,15 +859,39 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
           </Form.Item>
           {flashEnabled && (
             <div style={{ background: '#f8fafc', border: '1px solid #e6ebf2', borderRadius: 10, padding: '12px 14px', marginBottom: 16 }}>
+              <Form.Item name="flash_active_template" label="默认模板" style={{ marginBottom: 6 }}>
+                <Select
+                  showSearch
+                  optionFilterProp="keywords"
+                  filterOption={matchOptionKeywords}
+                  options={templateGroups}
+                />
+              </Form.Item>
+              <Flex align="center" justify="space-between" gap={8} wrap style={{ marginBottom: 10 }}>
+                {activeTemplate ? (
+                  <>
+                    <Space size={8} wrap style={{ flex: '1 1 260px', minWidth: 0 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        {activeTemplate.desc || '暂无模板描述'}
+                      </Typography.Text>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        {activeTemplateText ? `${activeTemplateText.length} 字符` : '加载后可用'}
+                      </Typography.Text>
+                      {(activeTemplate.pack || activeTemplate.source) && (
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          来源：{[activeTemplate.pack, activeTemplate.source].filter(Boolean).join(' / ')}
+                        </Typography.Text>
+                      )}
+                    </Space>
+                    <Button size="small" type="link" onClick={() => setPreviewTemplateId(activeTemplate.id)} style={{ paddingInline: 0 }}>
+                      预览全文
+                    </Button>
+                  </>
+                ) : (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>请选择默认模板</Typography.Text>
+                )}
+              </Flex>
               <Flex gap={10} wrap="wrap">
-                <Form.Item name="flash_active_template" label="默认模板" style={{ flex: '1 1 180px', marginBottom: 10 }}>
-                  <Select
-                    options={allTemplates.map((t) => ({
-                      value: t.id,
-                      label: <Space size={6}><span>{t.label}</span><Tag bordered={false} style={{ marginInlineEnd: 0 }}>{t.id}</Tag></Space>,
-                    }))}
-                  />
-                </Form.Item>
                 <Form.Item name="flash_channel" label="注入通道" style={{ flex: '1 1 180px', marginBottom: 10 }}>
                   <Segmented block options={[{ value: 'both', label: '双通道' }, { value: 'system', label: 'System' }, { value: 'user', label: 'User' }]} />
                 </Form.Item>
@@ -504,6 +907,111 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
                   layout="horizontal" style={{ flex: '0 0 auto', marginBottom: 0 }}>
                   <Switch size="small" />
                 </Form.Item>
+              </Flex>
+
+              <Flex vertical gap={8} style={{ background: '#fff', border: '1px solid #e6ebf2', borderRadius: 8, padding: 10, marginBottom: 10 }}>
+                <Flex align="center" justify="space-between" gap={8} wrap>
+                  <Space size={6} wrap>
+                    <Typography.Text strong style={{ fontSize: 13 }}>提示词包</Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      点击模板标签设为默认模板，或一键启用包内技能
+                    </Typography.Text>
+                  </Space>
+                  <Button size="small" type="link" icon={<PlusOutlined aria-hidden />} style={{ paddingInline: 0 }}
+                    onClick={() => setImportPackOpen((v) => !v)}>
+                    {importPackOpen ? '收起导入' : '导入提示词包'}
+                  </Button>
+                </Flex>
+                {packsSorted.length === 0 ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>暂无内置提示词包</Typography.Text>
+                ) : packsSorted.map((pack) => {
+                  const templateIds = Array.isArray(pack.template_ids) ? pack.template_ids.filter(Boolean) : [];
+                  const skillNames = Array.isArray(pack.skill_names) ? pack.skill_names.filter(Boolean) : [];
+                  const packCatLabel = categoryLabels.get(pack.category) || pack.category || '未分类';
+                  return (
+                    <Flex key={pack.id || pack.name} vertical gap={6}
+                      style={{ background: '#f8fafc', border: '1px solid #e6ebf2', borderRadius: 8, padding: '8px 10px' }}>
+                      <Flex align="center" justify="space-between" gap={8} wrap>
+                        <Space size={6} wrap>
+                          <Typography.Text strong style={{ fontSize: 13 }}>{pack.name || pack.id}</Typography.Text>
+                          <Tag bordered={false} color={PACK_CATEGORY_COLORS[pack.category]} style={{ marginInlineEnd: 0 }}>{packCatLabel}</Tag>
+                          {pack.version && <Typography.Text type="secondary" style={{ fontSize: 11 }}>v{pack.version}</Typography.Text>}
+                          {pack.author && <Typography.Text type="secondary" style={{ fontSize: 11 }}>作者：{pack.author}</Typography.Text>}
+                        </Space>
+                        {pack.source && (
+                          <Typography.Text type="secondary" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                            来源：{pack.source}
+                          </Typography.Text>
+                        )}
+                      </Flex>
+                      {pack.description && (
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>{pack.description}</Typography.Text>
+                      )}
+                      {templateIds.length > 0 && (
+                        <Flex align="center" gap={6} wrap>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>模板：</Typography.Text>
+                          <Space size={4} wrap>
+                            {templateIds.map((tid) => {
+                              const tpl = allTemplates.find((t) => t.id === tid);
+                              const isActive = activeTemplateId === tid;
+                              return (
+                                <Button key={tid} size="small" type={isActive ? 'primary' : 'default'}
+                                  onClick={() => applyPackTemplate(tid)}>
+                                  {tpl ? `${tpl.label} (${tid})` : tid}
+                                </Button>
+                              );
+                            })}
+                          </Space>
+                        </Flex>
+                      )}
+                      {skillNames.length > 0 && (
+                        <Flex align="center" justify="space-between" gap={8} wrap>
+                          <Typography.Text type="secondary" style={{ fontSize: 12, flex: '1 1 200px', minWidth: 0 }}>
+                            技能 {skillNames.length} 个：{skillNames.join('、')}
+                          </Typography.Text>
+                          <Button size="small" onClick={() => applyPackSkills(pack)}>
+                            启用此包技能 ({skillNames.length})
+                          </Button>
+                        </Flex>
+                      )}
+                    </Flex>
+                  );
+                })}
+                {importPackOpen && (
+                  <Flex vertical gap={8} style={{ background: '#f8fafc', border: '1px solid #e6ebf2', borderRadius: 8, padding: 10 }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      粘贴提示词包 JSON 或上传 .json 文件；导入后模板与技能合并进自定义列表，自动启用包内技能并把包内第一个模板设为默认。
+                    </Typography.Text>
+                    <Input.TextArea
+                      rows={4}
+                      value={packSource}
+                      onChange={(e) => setPackSource(e.target.value)}
+                      placeholder='{"id":"my-pack","name":"我的提示词包","category":"third_party","templates":[...],"skills":[...]}'
+                      style={{ fontFamily: MONO_FONT, fontSize: 12 }}
+                    />
+                    <Flex align="center" justify="space-between" gap={8} wrap>
+                      <Flex align="center" gap={8} wrap>
+                        <input
+                          type="file"
+                          accept=".json,application/json"
+                          aria-label="选择提示词包 JSON 文件"
+                          onChange={handlePackFile}
+                          style={{ fontSize: 12, maxWidth: 230 }}
+                        />
+                        {packFileName && <Typography.Text type="secondary" style={{ fontSize: 12 }}>{packFileName}</Typography.Text>}
+                        {packSource && (
+                          <Button size="small" type="link" style={{ paddingInline: 0 }}
+                            onClick={() => { setPackSource(''); setPackFileName(''); }}>
+                            清空
+                          </Button>
+                        )}
+                      </Flex>
+                      <Button size="small" type="primary" loading={importingPack} onClick={importPack}>
+                        确认导入
+                      </Button>
+                    </Flex>
+                  </Flex>
+                )}
               </Flex>
 
               <Flex align="center" justify="space-between" gap={8} style={{ marginBottom: 8 }}>
@@ -526,13 +1034,13 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
                     <Input size="small" placeholder="模板 ID（如 ops）" maxLength={32} value={draftTpl.id} onChange={(e) => setDraftTpl({ ...draftTpl, id: e.target.value })} />
                     <Input size="small" placeholder="名称" maxLength={40} value={draftTpl.label} onChange={(e) => setDraftTpl({ ...draftTpl, label: e.target.value })} />
                   </Flex>
-                  <Input.TextArea rows={3} placeholder="模板规则正文（支持 {{user}}）" maxLength={4000} value={draftTpl.text} onChange={(e) => setDraftTpl({ ...draftTpl, text: e.target.value })} />
+                  <Input.TextArea rows={3} placeholder="模板规则正文（支持 {{user}}）" maxLength={524288} value={draftTpl.text} onChange={(e) => setDraftTpl({ ...draftTpl, text: e.target.value })} />
                   <Flex justify="end" gap={6}>
                     <Button size="small" onClick={() => setAddingTpl(false)}>取消</Button>
                     <Button size="small" type="primary" onClick={addCustomTemplate}>添加模板</Button>
                   </Flex>
                   <Input.TextArea rows={4} placeholder="或粘贴带 --- frontmatter --- 的模板 markdown（含 id / label / desc / order）"
-                    maxLength={16000} value={tplSource} onChange={(e) => setTplSource(e.target.value)} />
+                    maxLength={524288} value={tplSource} onChange={(e) => setTplSource(e.target.value)} />
                   <Flex justify="end" gap={6}>
                     <Button size="small" loading={parsing === 'template'} onClick={parseTemplateDoc}>导入模板文档</Button>
                   </Flex>
@@ -554,11 +1062,13 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
                   <Form.Item name="flash_enabled_skills" style={{ marginBottom: 10 }}>
                     <Select
                       mode="multiple"
+                      showSearch
+                      optionFilterProp="keywords"
+                      filterOption={matchOptionKeywords}
+                      maxTagCount="responsive"
+                      maxTagPlaceholder={(omitted) => `+${omitted.length} 个技能`}
                       placeholder="选择允许按需挂载的技能"
-                      options={allSkills.map((s) => ({
-                        value: s.name,
-                        label: <Space size={6}><span>{s.name}</span><Typography.Text type="secondary" style={{ fontSize: 12 }}>{s.description}</Typography.Text></Space>,
-                      }))}
+                      options={skillGroups}
                     />
                   </Form.Item>
                   {addingSkill && (
@@ -568,13 +1078,13 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
                         <Input size="small" placeholder="触发关键词（空格分隔）" maxLength={200} value={draftSkill.when_to_use} onChange={(e) => setDraftSkill({ ...draftSkill, when_to_use: e.target.value })} />
                       </Flex>
                       <Input size="small" placeholder="简短描述" maxLength={160} value={draftSkill.description} onChange={(e) => setDraftSkill({ ...draftSkill, description: e.target.value })} />
-                      <Input.TextArea rows={3} placeholder="技能规则内容" maxLength={4000} value={draftSkill.content} onChange={(e) => setDraftSkill({ ...draftSkill, content: e.target.value })} />
+                      <Input.TextArea rows={3} placeholder="技能规则内容" maxLength={524288} value={draftSkill.content} onChange={(e) => setDraftSkill({ ...draftSkill, content: e.target.value })} />
                       <Flex justify="end" gap={6}>
                         <Button size="small" onClick={() => setAddingSkill(false)}>取消</Button>
                         <Button size="small" type="primary" onClick={addCustomSkill}>添加技能</Button>
                       </Flex>
                       <Input.TextArea rows={4} placeholder="或粘贴带 --- frontmatter --- 的 SKILL.md（含 name / description / whenToUse / alwaysMount）"
-                        maxLength={16000} value={skillSource} onChange={(e) => setSkillSource(e.target.value)} />
+                        maxLength={524288} value={skillSource} onChange={(e) => setSkillSource(e.target.value)} />
                       <Flex justify="end" gap={6}>
                         <Button size="small" loading={parsing === 'skill'} onClick={parseSkillDoc}>导入技能文档</Button>
                       </Flex>
@@ -593,6 +1103,52 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
             <Switch />
           </Form.Item>
         </Form>
+      </Modal>
+      <Modal
+        open={Boolean(previewTemplateId)}
+        centered
+        width={760}
+        destroyOnHidden
+        onCancel={() => setPreviewTemplateId(null)}
+        footer={<Button onClick={() => setPreviewTemplateId(null)}>关闭</Button>}
+        title={(
+          <Space size={6} wrap>
+            <span>模板预览</span>
+            {previewTemplate && <Tag bordered={false} style={{ marginInlineEnd: 0 }}>{previewTemplate.id}</Tag>}
+          </Space>
+        )}
+      >
+        {previewTemplate ? (
+          <Flex vertical gap={8}>
+            <Flex wrap gap={8} align="center">
+              <Typography.Text strong>{previewTemplate.label || previewTemplate.id}</Typography.Text>
+              <Tag bordered={false} color={PACK_CATEGORY_COLORS[templateCategoryOf(previewTemplate)]} style={{ marginInlineEnd: 0 }}>
+                {categoryLabels.get(templateCategoryOf(previewTemplate)) || templateCategoryOf(previewTemplate)}
+              </Tag>
+              {previewTemplate.desc && (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>{previewTemplate.desc}</Typography.Text>
+              )}
+            </Flex>
+            <Flex wrap gap={12} align="center">
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>模板 ID：{previewTemplate.id}</Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>字数：{(previewTemplate.text || '').length}</Typography.Text>
+              {(previewTemplate.pack || previewTemplate.source) && (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  来源：{[previewTemplate.pack, previewTemplate.source].filter(Boolean).join(' / ')}
+                </Typography.Text>
+              )}
+            </Flex>
+            {(previewTemplate.text || '').trim() ? (
+              <pre style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', margin: 0, padding: '10px 12px', background: '#f8fafc', border: '1px solid #e6ebf2', borderRadius: 8, maxHeight: '55vh', overflow: 'auto', fontFamily: MONO_FONT, fontSize: 12, lineHeight: 1.6 }}>
+                {previewTemplate.text}
+              </pre>
+            ) : (
+              <Typography.Text type="secondary">模板正文加载后可用（当前仅展示内置目录占位信息）。</Typography.Text>
+            )}
+          </Flex>
+        ) : (
+          <Typography.Text type="secondary">模板不存在或已被移除。</Typography.Text>
+        )}
       </Modal>
     </>
   );

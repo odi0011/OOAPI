@@ -3058,6 +3058,24 @@ def api_parse_skill(
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
+@app.post("/api/groups/parse-pack")
+def api_parse_pack(
+    body: dict[str, Any] = Body(...),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    raw = body.get("source")
+    if raw is None and isinstance(body.get("pack"), (dict, str)):
+        raw = body["pack"]
+    if isinstance(raw, str) and not raw.strip():
+        raw = None
+    if raw is None:
+        raise HTTPException(status_code=400, detail="提示词包内容不能为空")
+    try:
+        return {"pack": fv.parse_pack_document(raw)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
 @app.get("/api/pricing")
 def api_list_pricing(
     search: str = Query(default=""),

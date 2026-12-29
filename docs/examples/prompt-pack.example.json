@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "id": "example-third-party-pack",
+  "name": "示例第三方提示词包",
+  "category": "third_party",
+  "author": "example-author",
+  "source": "https://github.com/example-author/prompt-pack",
+  "version": "1.0.0",
+  "description": "演示分组级提示词包格式：一个模板 + 一个技能",
+  "order": 260,
+  "templates": [
+    {
+      "id": "example-template",
+      "label": "示例模板",
+      "desc": "先结论后步骤的示例模板",
+      "order": 260,
+      "category": "third_party",
+      "text": "你是 {{user}} 的技术执行搭档。\n1. 第一行给结论。\n2. 给出可复制命令与预期输出。"
+    }
+  ],
+  "skills": [
+    {
+      "name": "example-skill",
+      "description": "示例技能：日志排查",
+      "when_to_use": "日志 排查 trace | kw: 日志 排查 log trace journalctl",
+      "content": "排查日志时先确认时间窗、服务名与错误级别，再给出可复制的 journalctl/grep 命令。"
+    }
+  ]
+}
