@@ -8,6 +8,7 @@ import { fmtOD, fmtFactor, factorClass, fmtDuration } from './shared';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
 import { Billing, Client, Conversation } from './TracePanels';
+import { findLatestUserMessage } from './traceConversation.mjs';
 
 export function NativeModel({row, showRate = true}) {
   if (!row.native_model) return null;
@@ -32,7 +33,7 @@ export default function LogDetail({row:r, clientIcons = {}, onClose}) {
   },[r.id]);
   const body = trace?.request || {};
   const messages = body.messages || body.input || body.contents || body.prompt || body.message;
-  const latest = Array.isArray(messages) ? [...messages].reverse().find(m=>m?.role==='user' || typeof m==='string') : messages;
+  const latest = findLatestUserMessage(messages);
   const storedClient = r.client && typeof r.client === 'object' ? r.client : null;
   const client = { ip: r.client_ip, ...(storedClient || {}), ...(trace?.client || {}) };
   const clientReady = Boolean(storedClient && Object.keys(storedClient).length) || trace !== undefined || Boolean(error);

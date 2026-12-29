@@ -1,7 +1,14 @@
-import React, {useState} from 'react';
+import React, {useMemo, useState} from 'react';
 import LoadingIcon from './LoadingIcon';
 import { clientIcon, clients as clientCatalogMap } from './clientIcons';
 import { formatNumber } from './formatters.mjs';
+import {
+  buildConversationTimeline,
+  formatCharCount,
+  parseInlineTokens,
+  parseMarkdownBlocks,
+  summarizeToolGroup,
+} from './traceConversation.mjs';
 import './trace-panels.css';
 
 const list = x => Array.isArray(x) ? x : x == null ? [] : [x];
@@ -110,60 +117,308 @@ export function Client({r,client:c,icons={}}) {
   </>;
 }
 
-function content(x,depth=0) {
-  if(depth>12 || !x) return '';
-  if(Array.isArray(x)) return x.map(v=>content(v,depth+1)).filter(Boolean).join('\n');
-  if(typeof x!=='object') return str(x);
-  if(x.type==='thinking' || x.type==='reasoning' || x.thought===true) return '';
-  if(x.image_url || x.inlineData || /image|audio|file/.test(x.type)) return '〔附件〕';
-  if(x.functionCall || ['function_call','tool_use'].includes(x.type)) return '调用工具 · '+str(x.name || x.functionCall?.name);
-  return content(x.text ?? x.content ?? x.parts ?? x.output ?? x.message ?? x.functionResponse?.response,depth+1);
+function FoldIcon({ name, className = 'od-ico' }) {
+  const props = {
+    className,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: '1.6',
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': 'true',
+  };
+  if (name === 'chevron') return <svg {...props}><path d="M6 3.75 10.25 8 6 12.25" /></svg>;
+  if (name === 'terminal') return <svg {...props}><path d="m3.5 5 3 3-3 3M8 11h4.5" /></svg>;
+  if (name === 'file') return <svg {...props}><path d="M4.5 2.5h5l3 3v8h-8z" /><path d="M9.5 2.5v3h3" /></svg>;
+  if (name === 'edit') return <svg {...props}><path d="m10.5 2.75 2.75 2.75-7 7H3.5v-2.75z" /></svg>;
+  if (name === 'search') return <svg {...props}><circle cx="7" cy="7" r="4.25" /><path d="m10.2 10.2 3.3 3.3" /></svg>;
+  if (name === 'globe') return <svg {...props}><circle cx="8" cy="8" r="5.5" /><path d="M2.7 8h10.6M8 2.5c1.6 1.5 2.4 3.4 2.4 5.5S9.6 12 8 13.5C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.5Z" /></svg>;
+  if (name === 'bot') return <svg {...props}><rect x="2.75" y="4.5" width="10.5" height="8" rx="2" /><path d="M8 2.25v2.25M6 8.5h.01M10 8.5h.01" /></svg>;
+  if (name === 'system') return <svg {...props}><path d="M3 4.5h10M3 8h7M3 11.5h10" /></svg>;
+  if (name === 'thought') return <svg {...props}><path d="M8 2.5a4.25 4.25 0 0 0-2.25 7.85c.4.25.65.68.65 1.15v.25h3.2v-.25c0-.47.25-.9.65-1.15A4.25 4.25 0 0 0 8 2.5ZM6.5 13.75h3" /></svg>;
+  return <svg {...props}><path d="M9.8 3.2a3.3 3.3 0 0 0-4.3 4.3L2.8 10.2a1.2 1.2 0 1 0 1.7 1.7l2.7-2.7a3.3 3.3 0 0 0 4.3-4.3L9.9 6.5 8.5 5.1Z" /></svg>;
 }
-function responseParts(t) {
-  let text='', final='';
-  const calls=new Map();
-  for(const e of list(t.response)){
-    if(!e || typeof e!=='object') continue;
-    const choice=e.choices?.[0], d=choice?.delta || choice?.message;
-    text+=content(d || e.delta?.text || e.candidates?.[0]?.content || e.content || e.error);
-    if(e.type==='response.output_text.delta') text+=str(e.delta);
-    if(e.response?.output || e.output) final=content(e.response?.output || e.output);
-    for(const a of list(d?.tool_calls)){
-      const id=a?.index ?? a?.id ?? 0, tool=calls.get(id)||{name:'',arguments:''};
-      tool.name+=str(a?.function?.name);
-      tool.arguments+=str(a?.function?.arguments);
-      calls.set(id,tool);
+
+function InlineText({ text }) {
+  const tokens = useMemo(() => parseInlineTokens(text), [text]);
+  return tokens.map((tok, idx) => {
+    if (tok.type === 'code') return <code key={idx} className="od-md-code">{tok.value}</code>;
+    if (tok.type === 'strong') return <strong key={idx}>{tok.value}</strong>;
+    if (tok.type === 'em') return <em key={idx}>{tok.value}</em>;
+    if (tok.type === 'del') return <del key={idx}>{tok.value}</del>;
+    if (tok.type === 'link') {
+      return <a key={idx} href={tok.href} target="_blank" rel="noopener noreferrer">{tok.label}</a>;
     }
-    if(e.content_block?.type==='tool_use') calls.set(e.index,{name:e.content_block.name,arguments:''});
-    if(e.delta?.partial_json && calls.has(e.index)) calls.get(e.index).arguments+=str(e.delta.partial_json);
-    for(const item of [...list(e.item),...list(e.output),...list(e.response?.output),...list(e.content)]){
-      if(['function_call','tool_use'].includes(item?.type)) calls.set(item.call_id || item.id || item.name,item);
-    }
+    return <React.Fragment key={idx}>{tok.value}</React.Fragment>;
+  });
+}
+
+function MarkdownView({ text }) {
+  const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
+  return (
+    <div className="od-md">
+      {blocks.map((block, idx) => {
+        if (block.type === 'heading') {
+          const Tag = block.level === 1 ? 'h2' : block.level === 2 ? 'h3' : 'h4';
+          return <Tag key={idx}><InlineText text={block.text} /></Tag>;
+        }
+        if (block.type === 'code') {
+          return (
+            <div key={idx} className="od-md-pre-wrap">
+              {block.lang && <div className="od-md-pre-lang">{block.lang}</div>}
+              <pre className="od-md-pre"><code>{block.code}</code></pre>
+            </div>
+          );
+        }
+        if (block.type === 'ul') {
+          return (
+            <ul key={idx}>
+              {block.items.map((item, j) => <li key={j}><InlineText text={item} /></li>)}
+            </ul>
+          );
+        }
+        if (block.type === 'ol') {
+          return (
+            <ol key={idx}>
+              {block.items.map((item, j) => <li key={j}><InlineText text={item} /></li>)}
+            </ol>
+          );
+        }
+        if (block.type === 'blockquote') {
+          return (
+            <blockquote key={idx}>
+              {block.lines.map((line, j) => <p key={j}><InlineText text={line} /></p>)}
+            </blockquote>
+          );
+        }
+        if (block.type === 'table') {
+          return (
+            <div key={idx} className="od-md-table-wrap">
+              <table>
+                <thead>
+                  <tr>{block.headers.map((h, j) => <th key={j}><InlineText text={h} /></th>)}</tr>
+                </thead>
+                <tbody>
+                  {block.rows.map((row, rIdx) => (
+                    <tr key={rIdx}>{row.map((cell, cIdx) => <td key={cIdx}><InlineText text={cell} /></td>)}</tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
+        if (block.type === 'hr') return <hr key={idx} />;
+        const lines = String(block.text || '').split('\n');
+        return (
+          <p key={idx}>
+            {lines.map((line, j) => (
+              <React.Fragment key={j}>
+                {j > 0 && <br />}
+                <InlineText text={line} />
+              </React.Fragment>
+            ))}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+function SystemGroupFold({ entry }) {
+  const [open, setOpen] = useState(false);
+  const [openIdx, setOpenIdx] = useState({});
+  const title = entry.items.length === 1
+    ? entry.items[0].label
+    : `系统提示词与上下文 · ${entry.items.length} 项`;
+  return (
+    <div className="od-fold od-sys-group">
+      <button type="button" className="od-fold-btn" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <FoldIcon name="chevron" className={`od-chev${open ? ' is-open' : ''}`} />
+        <FoldIcon name="system" />
+        <span className="od-fold-title">{title}</span>
+        <span className="od-fold-meta">{formatCharCount(entry.totalChars)}</span>
+      </button>
+      {open && (
+        <div className="od-fold-body">
+          {entry.items.length === 1 ? (
+            <pre className="od-code-pane">{entry.items[0].text}</pre>
+          ) : (
+            <div className="od-step-list">
+              {entry.items.map((item, idx) => {
+                const expanded = Boolean(openIdx[idx]);
+                const preview = item.text.replace(/\s+/g, ' ').slice(0, 72);
+                return (
+                  <div key={idx} className="od-step-item">
+                    <button
+                      type="button"
+                      className="od-step-btn"
+                      aria-expanded={expanded}
+                      onClick={() => setOpenIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))}
+                    >
+                      <FoldIcon name="chevron" className={`od-chev${expanded ? ' is-open' : ''}`} />
+                      <span className="od-step-verb">{item.label}</span>
+                      <span className="od-step-target">{preview}</span>
+                      <span className="od-step-meta">{formatCharCount(item.chars)}</span>
+                    </button>
+                    {expanded && <pre className="od-code-pane">{item.text}</pre>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ThinkingFold({ entry }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="od-fold od-thinking">
+      <button type="button" className="od-fold-btn" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <FoldIcon name="chevron" className={`od-chev${open ? ' is-open' : ''}`} />
+        <FoldIcon name="thought" />
+        <span className="od-fold-title">思考过程</span>
+        <span className="od-fold-meta">{formatCharCount(entry.chars)}</span>
+      </button>
+      {open && (
+        <div className="od-thinking-body">{entry.text}</div>
+      )}
+    </div>
+  );
+}
+
+function ToolStepRow({ step }) {
+  const [open, setOpen] = useState(false);
+  const metaText = step.outputLines > 1
+    ? `${step.outputLines} 行`
+    : step.outputChars > 0
+      ? formatCharCount(step.outputChars)
+      : '';
+  return (
+    <div className="od-step-item">
+      <button type="button" className="od-step-btn" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <FoldIcon name="chevron" className={`od-chev${open ? ' is-open' : ''}`} />
+        <FoldIcon name={step.icon} />
+        <span className="od-step-verb">{step.verb}</span>
+        {step.target && <span className="od-step-target">{step.target}</span>}
+        {step.isError && <span className="od-step-err">错误</span>}
+        {metaText && <span className="od-step-meta">{metaText}</span>}
+      </button>
+      {open && (
+        <div className="od-tool-detail">
+          {step.argsText && (
+            <div className="od-tool-block">
+              <div className="od-tool-label">参数 · {step.name}</div>
+              <pre className="od-code-pane is-args">{step.argsText}</pre>
+            </div>
+          )}
+          {step.outputText && (
+            <div className="od-tool-block">
+              <div className="od-tool-label">
+                输出{step.outputLines > 1 ? ` · ${step.outputLines} 行` : ''}
+                {step.isError && <span className="od-step-err">错误</span>}
+              </div>
+              <pre className="od-code-pane">{step.outputText}</pre>
+            </div>
+          )}
+          {!step.argsText && !step.outputText && <div className="od-tool-empty">无参数与输出</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolGroupFold({ steps }) {
+  const [open, setOpen] = useState(false);
+  if (steps.length === 1) {
+    return (
+      <div className="od-fold od-tool-single">
+        <ToolStepRow step={steps[0]} />
+      </div>
+    );
   }
-  return {role:'assistant',content:str(t.reply)||text||final,tool_calls:[...calls.values()]};
+  const summary = summarizeToolGroup(steps);
+  return (
+    <div className="od-fold od-tool-group">
+      <button type="button" className="od-fold-btn" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <FoldIcon name="chevron" className={`od-chev${open ? ' is-open' : ''}`} />
+        <FoldIcon name="terminal" />
+        <span className="od-fold-title">已执行 {summary.count} 项操作</span>
+        {summary.breakdown && <span className="od-fold-sub">{summary.breakdown}</span>}
+        {summary.errors > 0 && <span className="od-step-err">{summary.errors} 错误</span>}
+      </button>
+      {open && (
+        <div className="od-fold-body">
+          <div className="od-step-list">
+            {steps.map((step, idx) => <ToolStepRow key={step.id || idx} step={step} />)}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UserBubble({ entry }) {
+  const [expanded, setExpanded] = useState(false);
+  const longText = entry.lines > 8 || entry.chars > 480;
+  const shown = !longText || expanded
+    ? entry.text
+    : `${entry.text.split('\n').slice(0, 6).join('\n').slice(0, 420)}…`;
+  return (
+    <div className="od-turn od-turn-user">
+      <div className="od-msg-user">
+        {shown && <div className="od-user-text">{shown}</div>}
+        {!!entry.attachments?.length && (
+          <div className="od-attach-row">
+            {entry.attachments.map((label, idx) => <span key={idx} className="od-attach-pill">{label}</span>)}
+          </div>
+        )}
+        {longText && (
+          <button type="button" className="od-expand-inline" onClick={() => setExpanded((v) => !v)}>
+            {expanded ? '收起' : `展开全部（${entry.lines} 行）`}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AssistantMessage({ entry }) {
+  return (
+    <div className="od-turn od-turn-assistant">
+      {entry.text && <MarkdownView text={entry.text} />}
+      {!!entry.attachments?.length && (
+        <div className="od-attach-row">
+          {entry.attachments.map((label, idx) => <span key={idx} className="od-attach-pill">{label}</span>)}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function Conversation({r,body,messages,trace,mode}) {
-  const system=body?.system || body?.instructions || body?.systemInstruction;
-  const items=trace?[responseParts(trace)]:[...(system?[{role:'system',content:system}]:[]),...list(messages)];
+  const { entries, toolsCount } = useMemo(
+    () => buildConversationTimeline({ body, messages, trace, mode }),
+    [body, messages, trace, mode],
+  );
   return <>
     <div className="od-thread">
-      {items.map((x,i)=>{
-        const role=str(x?.role) || (x?.type?.startsWith?.('function_call')?'tool':'user');
-        const ai=['assistant','model'].includes(role), user=role==='user';
-        const title=ai?[r.native_label || r.native_app,r.native_model || r.model].filter(Boolean).join(' · '):user?r.username:role==='tool'?'工具':'系统';
-        const tools=[...list(x?.tool_calls),...list(x?.content).filter(a=>a?.type==='tool_use')];
-        const value=content(x);
-        return <article key={i}>
-          <div className="od-person"><LoadingIcon size={24} src={ai?r.native_icon:user?r.avatar:undefined} fallback={title}/>{title}</div>
-          {value && <div className="od-text">{value}</div>}
-          {tools.map((a,j)=><Raw key={j} data={a} label={'工具 · '+(str(a?.function?.name || a?.name)||'调用')}/>)}
-          {!value && !tools.length && <small>无文本内容</small>}
-        </article>;
+      {entries.map((entry, idx) => {
+        if (entry.kind === 'system_group') return <SystemGroupFold key={idx} entry={entry} />;
+        if (entry.kind === 'thinking') return <ThinkingFold key={idx} entry={entry} />;
+        if (entry.kind === 'tool_group') return <ToolGroupFold key={idx} steps={entry.steps} />;
+        if (entry.kind === 'user') return <UserBubble key={idx} entry={entry} />;
+        if (entry.kind === 'assistant') return <AssistantMessage key={idx} entry={entry} />;
+        return null;
       })}
-      {!items.length && '无内容'}
-      {!!body?.tools?.length && <Raw data={body.tools} label={'可用工具 · '+body.tools.length}/>}
+      {!entries.length && <div className="od-thread-empty">无对话内容</div>}
     </div>
-    <Raw data={trace?.response ?? body ?? messages} label={mode==='reply'?'响应原始 JSON':body?'请求原始 JSON':'原始 JSON'}/>
+    <div className="od-thread-foot">
+      {toolsCount > 0 && <Raw data={body.tools} label={`可用工具 · ${toolsCount}`} />}
+      <Raw data={trace?.response ?? body ?? messages} label={mode==='reply'?'响应原始 JSON':body?'请求原始 JSON':'原始 JSON'} />
+    </div>
   </>;
 }
