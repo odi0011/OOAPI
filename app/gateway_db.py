@@ -256,6 +256,8 @@ def init_gateway_tables(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE account_groups ADD COLUMN flash_variant INTEGER NOT NULL DEFAULT 0")
     if "flash_style" not in group_columns:
         conn.execute("ALTER TABLE account_groups ADD COLUMN flash_style TEXT NOT NULL DEFAULT ''")
+    if "flash_config" not in group_columns:
+        conn.execute("ALTER TABLE account_groups ADD COLUMN flash_config TEXT NOT NULL DEFAULT '{}'")
     if "price_factor" not in {r["name"] for r in conn.execute("PRAGMA table_info(account_groups)")}:
         conn.execute("ALTER TABLE account_groups ADD COLUMN price_factor REAL NOT NULL DEFAULT 1")
     key_cols = {r["name"] for r in conn.execute("PRAGMA table_info(gateway_keys)")}
@@ -783,9 +785,11 @@ def _serialize_group(
             (gid,),
         ).fetchall()
     ]
+    from . import flash_variant as fv
     result = {
         "flash_variant": bool(row["flash_variant"]),
         "flash_style": row["flash_style"],
+        "flash_config": fv.export_config(row["flash_config"] if "flash_config" in row.keys() else "{}", legacy_style=row["flash_style"]),
         "price_factor": sanitize_price_factor(row["price_factor"], context="分组倍率"),
         "id": gid,
         "name": row["name"],
@@ -973,6 +977,10 @@ def _set_factor(conn, gid, payload):
         if not isinstance(style, str) or len(style) > 1000:
             raise ValueError("回复风格最多 1000 字")
         conn.execute("UPDATE account_groups SET flash_style=? WHERE id=?", (style.strip(), gid))
+    if "flash_config" in payload:
+        from . import flash_variant as fv
+        cfg = fv.validate_config(payload["flash_config"])
+        conn.execute("UPDATE account_groups SET flash_config=? WHERE id=?", (json.dumps(cfg, ensure_ascii=False), gid))
     if "price_factor" in payload:
         factor = payload["price_factor"]
         if (type(factor) not in (float, int) or not math.isfinite(factor)
@@ -1323,7 +1331,7 @@ _KEY_LOOKUP_SQL = """
            g.daily_limit_od AS group_daily_limit_od,
            g.weekly_limit_od AS group_weekly_limit_od,
            g.rpm_limit AS group_rpm_limit,
-           g.allowed_models AS group_allowed_models, g.flash_variant, g.flash_style,
+           g.allowed_models AS group_allowed_models, g.flash_variant, g.flash_style, g.flash_config,
            g.strategy AS group_strategy,
            u.username AS username, u.enabled AS user_enabled,
            u.content_audit AS audit_state, u.role AS user_role, u.balance_od AS user_balance_od
@@ -1334,6 +1342,7 @@ _KEY_LOOKUP_SQL = """
 
 
 def _serialize_key_lookup(conn, row) -> dict[str, Any]:
+    from . import flash_variant as fv
     key_spend = get_key_spend(conn, row["id"])
     group_spend = get_group_spend(conn, row["group_id"], include_total=False)
     keys = row.keys()
@@ -1355,6 +1364,7 @@ def _serialize_key_lookup(conn, row) -> dict[str, Any]:
         "group_allowed_models": normalize_model_list(_parse_json_list(row["group_allowed_models"])),
         "flash_variant": bool(row["flash_variant"]),
         "flash_style": row["flash_style"],
+        "flash_config": fv.parse_raw_config(row["flash_config"] if "flash_config" in keys else "{}"),
         "group_strategy": row["group_strategy"],
         "name": row["name"],
         "allowed_ips": _parse_json_list(row["allowed_ips"]),

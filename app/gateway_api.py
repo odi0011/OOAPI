@@ -2024,7 +2024,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
     if method == "OPTIONS":
         requested = request.headers.get("access-control-request-headers") or (
             "Authorization, Content-Type, x-api-key, x-goog-api-key, api-key, anthropic-version, "
-            "anthropic-beta, session_id, x-session-id, session-id"
+            "anthropic-beta, session_id, x-session-id, session-id, "
+            "x-odai-template, x-odai-channel, x-odai-skills, x-odai-session-reset, "
+            "x-deepseek-harness-session-id, x-deepseek-harness-compact"
         )
         return Response(status_code=204, headers={
             "Access-Control-Allow-Origin": "*",
@@ -2152,7 +2154,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                 body.get("tools") or body.get("functions") or body.get("tool_choice") is not None
             )
             canonical.model = registry.canonical(canonical.model)
-            fv.resolve(canonical, key_info)
+            fv.resolve(canonical, key_info, headers=request.headers, raw_body=body)
             if canonical.model == dot_bridge.MODEL and (
                 body.get("tools") or body.get("functions") or body.get("tool_choice") is not None
             ):
@@ -2193,6 +2195,8 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             response = await _execute_stream(canonical, key_info, client_ip)
         else:
             response = await _execute_nonstream(canonical, key_info, client_ip)
+        for hk, hv in fv.response_headers(key_info).items():
+            response.headers[hk] = hv
         return trace_store.attach(response, key_info, body, request)
     except ClientDisconnect:
         failure = router.GatewayError("客户端取消", status_code=499, code="disconnected")

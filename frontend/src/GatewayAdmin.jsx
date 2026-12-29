@@ -23,26 +23,62 @@ const STRATEGY_OPTIONS = [
   { value: 'priority', label: '严格优先级' },
 ];
 
+const FALLBACK_FLASH_DEFAULTS = {
+  default_template: 'concise',
+  templates: [
+    { id: 'concise', label: '高效工程', desc: '先结论后步骤，优先给出可运行示例与验证方式', order: 10, builtin: true },
+    { id: 'deep', label: '深度拆解', desc: '先边界与根因定位，再给分步方案与回归验证清单', order: 20, builtin: true },
+    { id: 'review', label: '严格评审', desc: '按 P0/P1/P2 分级审查逻辑、并发与安全缺陷并给最小补丁', order: 30, builtin: true },
+    { id: 'minimal', label: '极简速答', desc: '仅输出最短可执行答案，省略背景铺垫与重复复述', order: 40, builtin: true },
+  ],
+  skills: [
+    { name: 'root-cause-debug', description: '结构化故障诊断', when_to_use: '报错 异常 崩溃 排障 定位 根因 debug', enabled: true, builtin: true },
+    { name: 'code-review', description: '面向生产变更的代码评审', when_to_use: '评审 review diff PR 代码检查', enabled: true, builtin: true },
+    { name: 'sql-perf-audit', description: 'SQL 与数据库性能审查', when_to_use: 'sql 索引 慢查询 N+1 锁', enabled: true, builtin: true },
+    { name: 'api-contract', description: 'API 协议与契约核对', when_to_use: 'api 接口 协议 schema 状态码', enabled: true, builtin: true },
+  ],
+};
+
+function mergeCatalogByKey(builtins, customs, keyField) {
+  const map = new Map((builtins || []).map((item) => [item[keyField], { ...item, builtin: true }]));
+  for (const item of customs || []) {
+    if (!item || !item[keyField]) continue;
+    map.set(item[keyField], { ...map.get(item[keyField]), ...item, builtin: map.has(item[keyField]) });
+  }
+  return [...map.values()];
+}
+
 export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps = [], catalogs = {}, icons }) {
   const { message } = AntApp.useApp();
   const [groups, setGroups] = useState([]);
+  const [flashDefaults, setFlashDefaults] = useState(FALLBACK_FLASH_DEFAULTS);
   const [users, setUsers] = useState([]);
   const [loading, setLoading] = useState(false);
   const [editing, setEditing] = useState(null); // null | {} | group
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
   const [hasFlash, setHasFlash] = useState(false);
+  const [customTemplates, setCustomTemplates] = useState([]);
+  const [customSkills, setCustomSkills] = useState([]);
+  const [addingTpl, setAddingTpl] = useState(false);
+  const [draftTpl, setDraftTpl] = useState({ id: '', label: '', desc: '', text: '' });
+  const [addingSkill, setAddingSkill] = useState(false);
+  const [draftSkill, setDraftSkill] = useState({ name: '', description: '', when_to_use: '', content: '' });
   const flashEnabled = Form.useWatch('flash_variant', form);
+  const skillsEnabled = Form.useWatch('flash_skills_enabled', form);
   const ids = Form.useWatch('account_ids', form) || [];
   const byApp = new Map(apps.map(app => [app.id, app]));
   const byAccount = new Map(accounts.map(a => [a.id, byApp.get(a.app)]));
   const visibility = Form.useWatch('visibility', form);
+  const allTemplates = mergeCatalogByKey(flashDefaults.templates, customTemplates, 'id');
+  const allSkills = mergeCatalogByKey(flashDefaults.skills, customSkills, 'name');
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const [gRes, uRes] = await Promise.all([api('/api/groups'), api('/api/users').catch(() => ({ users: [] }))]);
       setGroups(gRes.groups || []);
+      if (gRes.flash_defaults) setFlashDefaults(gRes.flash_defaults);
       setUsers(uRes.users || []);
     } catch (err) {
       message.error(err.message);
@@ -56,6 +92,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
     let live = true;
     Promise.all([quick.groupId ? api('/api/groups') : null, api('/api/users')]).then(([res, users]) => {
       if (!live) return;
+      if (res?.flash_defaults) setFlashDefaults(res.flash_defaults);
       const group = res?.groups.find(g => g.id === quick.groupId);
       if (quick.groupId && !group) throw new Error('分组已不存在');
       setUsers(users.users || []);
@@ -68,6 +105,16 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
 
   function openEditor(group) {
     setEditing(group || {});
+    const fc = group?.flash_config || {};
+    const tpls = Array.isArray(fc.templates) ? fc.templates : [];
+    const sks = Array.isArray(fc.skills) ? fc.skills : [];
+    const mergedSkills = mergeCatalogByKey(flashDefaults.skills, sks, 'name');
+    setCustomTemplates(tpls);
+    setCustomSkills(sks);
+    setAddingTpl(false);
+    setAddingSkill(false);
+    setDraftTpl({ id: '', label: '', desc: '', text: '' });
+    setDraftSkill({ name: '', description: '', when_to_use: '', content: '' });
     form.setFieldsValue(group ? {
       name: group.name,
       description: group.description,
@@ -80,7 +127,12 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       account_ids: (group.members || []).map((m) => m.account_id),
       allowed_user_ids: group.allowed_user_ids || [],
       flash_variant: !!group.flash_variant,
-      flash_style: group.flash_style || '',
+      flash_style: fc.custom_instructions || group.flash_style || '',
+      flash_active_template: fc.active_template || flashDefaults.default_template || 'concise',
+      flash_channel: fc.channel || 'both',
+      flash_language: fc.language || 'auto',
+      flash_skills_enabled: !!fc.skills_enabled,
+      flash_enabled_skills: mergedSkills.filter((s) => s.enabled !== false).map((s) => s.name),
       enabled: group.enabled,
     } : {
       name: '',
@@ -92,16 +144,86 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       price_factor: 1, rpm_limit: null,
       allowed_models: [],
       flash_variant: false, flash_style: '',
+      flash_active_template: flashDefaults.default_template || 'concise',
+      flash_channel: 'both',
+      flash_language: 'auto',
+      flash_skills_enabled: false,
+      flash_enabled_skills: (flashDefaults.skills || []).map((s) => s.name),
       account_ids: quick ? [quick.accountId] : [],
       allowed_user_ids: [],
       enabled: true,
     });
   }
 
+  function addCustomTemplate() {
+    const id = draftTpl.id.trim().toLowerCase();
+    const text = draftTpl.text.trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) {
+      message.warning('模板 ID 仅支持小写字母、数字、_、-（≤32 位）');
+      return;
+    }
+    if (!text) {
+      message.warning('请填写模板正文');
+      return;
+    }
+    const next = [
+      ...customTemplates.filter((t) => t.id !== id),
+      { id, label: draftTpl.label.trim() || id, desc: draftTpl.desc.trim(), text, order: 60 },
+    ];
+    setCustomTemplates(next);
+    form.setFieldValue('flash_active_template', id);
+    setDraftTpl({ id: '', label: '', desc: '', text: '' });
+    setAddingTpl(false);
+  }
+
+  function addCustomSkill() {
+    const name = draftSkill.name.trim().toLowerCase();
+    const content = draftSkill.content.trim();
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) {
+      message.warning('技能名称须为 kebab-case（如 sql-audit）');
+      return;
+    }
+    if (!content) {
+      message.warning('请填写技能规则正文');
+      return;
+    }
+    const next = [
+      ...customSkills.filter((s) => s.name !== name),
+      {
+        name,
+        description: draftSkill.description.trim() || name,
+        when_to_use: draftSkill.when_to_use.trim(),
+        content,
+        enabled: true,
+        always_mount: false,
+      },
+    ];
+    setCustomSkills(next);
+    const curSelected = form.getFieldValue('flash_enabled_skills') || [];
+    if (!curSelected.includes(name)) form.setFieldValue('flash_enabled_skills', [...curSelected, name]);
+    setDraftSkill({ name: '', description: '', when_to_use: '', content: '' });
+    setAddingSkill(false);
+  }
+
   async function submitGroup() {
     const vals = await form.validateFields();
     setSaving(true);
     try {
+      const enabledSkillSet = new Set(vals.flash_enabled_skills || []);
+      const skillsPayload = [];
+      for (const sk of allSkills) {
+        const enabled = enabledSkillSet.has(sk.name);
+        if (!sk.builtin || !enabled) {
+          skillsPayload.push({
+            name: sk.name,
+            description: sk.description || sk.name,
+            when_to_use: sk.when_to_use || '',
+            content: sk.content || '',
+            enabled,
+            always_mount: !!sk.always_mount,
+          });
+        }
+      }
       const payload = {
         name: vals.name,
         description: vals.description || '',
@@ -117,7 +239,16 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
         }),
         allowed_user_ids: vals.visibility === 'exclusive' ? (vals.allowed_user_ids || []) : [],
         flash_variant: !!vals.flash_variant,
-        flash_style: vals.flash_style || '',
+        flash_style: (vals.flash_style || '').slice(0, 1000),
+        flash_config: {
+          active_template: vals.flash_active_template || 'concise',
+          channel: vals.flash_channel || 'both',
+          language: vals.flash_language || 'auto',
+          custom_instructions: vals.flash_style || '',
+          templates: customTemplates.map(({ id, label, desc, text, order }) => ({ id, label, desc, text, order: order ?? 60 })),
+          skills_enabled: !!vals.flash_skills_enabled,
+          skills: skillsPayload,
+        },
         enabled: vals.enabled !== false,
       };
       if (editing?.id) {
@@ -275,10 +406,98 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
             label={<Space size={6}><ModelIcon model={{id:'fuck-deepseek'}} app={{}} />启用 fuck-deepseek</Space>}>
             <Switch disabled={!hasFlash && !flashEnabled}/>
           </Form.Item>
-          <Form.Item hidden={!flashEnabled} name="flash_style" label="回复风格">
-            <Input.TextArea autoSize={{minRows:2,maxRows:5}} maxLength={1000}
-              placeholder="默认先给结论，再给必要步骤。编程问题优先提供可运行示例和验证方式。"/>
-          </Form.Item>
+          {flashEnabled && (
+            <div style={{ background: '#f8fafc', border: '1px solid #e6ebf2', borderRadius: 10, padding: '12px 14px', marginBottom: 16 }}>
+              <Flex gap={10} wrap="wrap">
+                <Form.Item name="flash_active_template" label="默认模板" style={{ flex: '1 1 180px', marginBottom: 10 }}>
+                  <Select
+                    options={allTemplates.map((t) => ({
+                      value: t.id,
+                      label: <Space size={6}><span>{t.label}</span><Tag bordered={false} style={{ marginInlineEnd: 0 }}>{t.id}</Tag></Space>,
+                    }))}
+                  />
+                </Form.Item>
+                <Form.Item name="flash_channel" label="注入通道" style={{ flex: '1 1 180px', marginBottom: 10 }}>
+                  <Segmented block options={[{ value: 'both', label: '双通道' }, { value: 'system', label: 'System' }, { value: 'user', label: 'User' }]} />
+                </Form.Item>
+                <Form.Item name="flash_language" label="输出语言" style={{ flex: '0 0 118px', marginBottom: 10 }}>
+                  <Select options={[{ value: 'auto', label: '跟随用户' }, { value: 'zh', label: '中文' }, { value: 'en', label: 'English' }]} />
+                </Form.Item>
+              </Flex>
+
+              <Flex align="center" justify="space-between" gap={8} style={{ marginBottom: 8 }}>
+                <Space size={4} wrap>
+                  {customTemplates.map((t) => (
+                    <Tag key={t.id} closable onClose={() => {
+                      const next = customTemplates.filter((x) => x.id !== t.id);
+                      setCustomTemplates(next);
+                      if (form.getFieldValue('flash_active_template') === t.id) form.setFieldValue('flash_active_template', 'concise');
+                    }}>{t.label} ({t.id})</Tag>
+                  ))}
+                </Space>
+                <Button size="small" type="link" icon={<PlusOutlined aria-hidden />} onClick={() => setAddingTpl((v) => !v)}>
+                  {addingTpl ? '收起模板' : '自定义模板'}
+                </Button>
+              </Flex>
+              {addingTpl && (
+                <Flex vertical gap={8} style={{ background: '#fff', border: '1px solid #e6ebf2', borderRadius: 8, padding: 10, marginBottom: 10 }}>
+                  <Flex gap={8}>
+                    <Input size="small" placeholder="模板 ID（如 ops）" maxLength={32} value={draftTpl.id} onChange={(e) => setDraftTpl({ ...draftTpl, id: e.target.value })} />
+                    <Input size="small" placeholder="名称" maxLength={40} value={draftTpl.label} onChange={(e) => setDraftTpl({ ...draftTpl, label: e.target.value })} />
+                  </Flex>
+                  <Input.TextArea rows={3} placeholder="模板规则正文（支持 {{user}}）" maxLength={4000} value={draftTpl.text} onChange={(e) => setDraftTpl({ ...draftTpl, text: e.target.value })} />
+                  <Flex justify="end" gap={6}>
+                    <Button size="small" onClick={() => setAddingTpl(false)}>取消</Button>
+                    <Button size="small" type="primary" onClick={addCustomTemplate}>添加模板</Button>
+                  </Flex>
+                </Flex>
+              )}
+
+              <Flex align="center" justify="space-between" gap={8} style={{ marginBottom: 8 }}>
+                <Form.Item name="flash_skills_enabled" valuePropName="checked" label="动态技能" layout="horizontal" style={{ marginBottom: 0 }}>
+                  <Switch size="small" />
+                </Form.Item>
+                {skillsEnabled && (
+                  <Button size="small" type="link" icon={<PlusOutlined aria-hidden />} onClick={() => setAddingSkill((v) => !v)}>
+                    {addingSkill ? '收起技能' : '新增技能'}
+                  </Button>
+                )}
+              </Flex>
+              {skillsEnabled && (
+                <>
+                  <Form.Item name="flash_enabled_skills" style={{ marginBottom: 10 }}>
+                    <Select
+                      mode="multiple"
+                      placeholder="选择允许按需挂载的技能"
+                      options={allSkills.map((s) => ({
+                        value: s.name,
+                        label: <Space size={6}><span>{s.name}</span><Typography.Text type="secondary" style={{ fontSize: 12 }}>{s.description}</Typography.Text></Space>,
+                      }))}
+                    />
+                  </Form.Item>
+                  {addingSkill && (
+                    <Flex vertical gap={8} style={{ background: '#fff', border: '1px solid #e6ebf2', borderRadius: 8, padding: 10, marginBottom: 10 }}>
+                      <Flex gap={8}>
+                        <Input size="small" placeholder="技能名（kebab-case）" maxLength={48} value={draftSkill.name} onChange={(e) => setDraftSkill({ ...draftSkill, name: e.target.value })} />
+                        <Input size="small" placeholder="触发关键词（空格分隔）" maxLength={200} value={draftSkill.when_to_use} onChange={(e) => setDraftSkill({ ...draftSkill, when_to_use: e.target.value })} />
+                      </Flex>
+                      <Input size="small" placeholder="简短描述" maxLength={160} value={draftSkill.description} onChange={(e) => setDraftSkill({ ...draftSkill, description: e.target.value })} />
+                      <Input.TextArea rows={3} placeholder="技能规则内容" maxLength={4000} value={draftSkill.content} onChange={(e) => setDraftSkill({ ...draftSkill, content: e.target.value })} />
+                      <Flex justify="end" gap={6}>
+                        <Button size="small" onClick={() => setAddingSkill(false)}>取消</Button>
+                        <Button size="small" type="primary" onClick={addCustomSkill}>添加技能</Button>
+                      </Flex>
+                    </Flex>
+                  )}
+                </>
+              )}
+
+              <Form.Item name="flash_style" label="补充指令" style={{ marginBottom: 0 }}>
+                <Input.TextArea autoSize={{ minRows: 2, maxRows: 4 }} maxLength={1000}
+                  placeholder="可选补充约束（将附加在当前模板之后）" />
+              </Form.Item>
+            </div>
+          )}
           <Form.Item name="enabled" label="启用分组" valuePropName="checked">
             <Switch />
           </Form.Item>

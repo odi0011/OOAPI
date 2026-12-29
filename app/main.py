@@ -2991,7 +2991,7 @@ if STATIC_DIR.is_dir():
 def api_list_groups(
     _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
 ) -> dict[str, Any]:
-    return {"groups": gateway_db.list_groups(is_superadmin=True)}
+    return {"groups": gateway_db.list_groups(is_superadmin=True), "flash_defaults": fv.defaults_payload()}
 
 
 @app.post("/api/groups")
@@ -3514,7 +3514,8 @@ async def dynamic_gateway_catchall(request: Request, full_path: str) -> Response
             if request.headers.get("origin"):
                 res.headers.setdefault("Access-Control-Allow-Origin", "*")
                 res.headers.setdefault(
-                    "Access-Control-Expose-Headers", "X-ODAI-Cost-OD, X-ODAI-Protocol"
+                    "Access-Control-Expose-Headers",
+                    "X-ODAI-Cost-OD, X-ODAI-Protocol, X-ODAI-Variant-Template, X-ODAI-Variant-Action, X-ODAI-Variant-Version, X-ODAI-Variant-Skills",
                 )
             return res
     norm = "/" + full_path.strip("/")
