@@ -289,12 +289,19 @@
   font-size: 9.5px;
 }
 
-.oc-health-faults,
+.oc-health-faults {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: #53647f;
+  font-size: 11px;
+}
+
 .oc-health-samples,
 .oc-health-demotion,
 .oc-health-recovery {
   color: #53647f;
-  font-size: 10px;
+  font-size: 11px;
   overflow-wrap: anywhere;
 }
 
@@ -956,7 +963,17 @@
 }
 
 .oc-table-groups .oc-group {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 100%;
+}
+
+.oc-admin-table .ant-table-cell {
+  padding-inline: 8px !important;
+}
+
+.oc-admin-table .oc-row-actions .ant-btn-link {
+  padding: 0 3px;
 }
 
 .oc-muted {
@@ -1692,8 +1709,42 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding-top: 6px;
+  padding: 6px 0 4px;
   font-variant-numeric: tabular-nums;
+}
+.oc-health-modal-body .oc-health-guidance {
+  padding: 10px 12px;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 19px;
+  border-radius: 10px;
+}
+.oc-health-modal-body .oc-health-steps {
+  margin-top: 6px;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 19px;
+}
+.oc-health-modal-body .oc-health-explain-body {
+  gap: 8px;
+  margin-top: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+.oc-health-modal-body .oc-health-components {
+  gap: 6px;
+}
+.oc-health-modal-body .oc-health-components small {
+  font-size: 11.5px;
+}
+.oc-health-modal-body .oc-health-faults,
+.oc-health-modal-body .oc-health-samples,
+.oc-health-modal-body .oc-health-demotion,
+.oc-health-modal-body .oc-health-recovery {
+  font-size: 12px;
+  line-height: 18px;
 }
 .oc-health-section {
   display: flex;
@@ -1971,6 +2022,11 @@
 }
 
 .oc-insight-details li { margin: 2px 0; }
+
+.oc-earnings-panel.is-embedded .oc-earnings-grid,
+.oc-earnings-panel.is-embedded .oc-insights-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
 
 .oc-earnings-grid {
   display: grid;

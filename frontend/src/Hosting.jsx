@@ -23,6 +23,7 @@ import { formatNumber } from './formatters.mjs';
 import {
   budgetAdviceTone,
   formatWaitDuration,
+  guidanceStepsForRole,
   guidanceSummaryForRole,
   guidanceTitleForRole,
   hasRealQualitySample,
@@ -138,7 +139,7 @@ function AccountHealthInfo({ row, manage = false }) {
     ? qualityExplanation.demotion
     : null;
   const recoveryCondition = qualityExplanation?.recovery_condition || guidance?.recovery_condition;
-  const guidanceSteps = Array.isArray(guidance?.steps) ? guidance.steps.filter(Boolean) : [];
+  const guidanceSteps = guidanceStepsForRole(guidance, manage);
   const gTitle = guidanceTitleForRole(guidance, manage);
   const gSummary = guidanceSummaryForRole(guidance, manage);
 
@@ -593,7 +594,7 @@ function OwnerEarnings({ embedded = false, modelIcons = {} }) {
     <div className={embedded ? 'oc-earnings-panel is-embedded' : 'oc-panel oc-earnings-panel'}>
       <div className="oc-toolbar-row">
         <span className="oc-bar-title">
-          我的收益
+          {!embedded && '我的收益'}
           <span className="oc-count-badge">{summary.entries || 0} 笔</span>
         </span>
         <div className="oc-toolbar-right">
@@ -722,7 +723,7 @@ function AdminEarnings({ embedded = false }) {
     <div className={embedded ? 'oc-earnings-panel is-embedded' : 'oc-panel oc-earnings-panel'}>
       <div className="oc-toolbar-row">
         <span className="oc-bar-title">
-          平台收益汇总
+          {!embedded && '平台收益汇总'}
           <span className="oc-count-badge">{summary.entries || 0} 笔</span>
         </span>
         <div className="oc-toolbar-right">

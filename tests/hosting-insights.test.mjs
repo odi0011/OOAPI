@@ -5,10 +5,11 @@ import { fileURLToPath } from 'node:url';
 import {
   budgetAdviceTone,
   formatWaitDuration,
-  qualityComponentRows,
+  guidanceStepsForRole,
   guidanceSummaryForRole,
   guidanceTitleForRole,
   hasRealQualitySample,
+  qualityComponentRows,
   qualityFaultItems,
 } from '../frontend/src/hostingInsights.mjs';
 
@@ -90,8 +91,19 @@ test('hasRealQualitySample suppresses fallback score on zero-sample accounts', (
 });
 
 test('guidanceTitleForRole avoids telling superadmins to contact admin', () => {
-  const g = { applicable: true, title: '联系管理员', summary: '当前降权原因需要人工确认，请联系管理员复核。' };
+  const g = {
+    applicable: true,
+    title: '联系管理员',
+    summary: '当前降权原因需要人工确认，请联系管理员复核。',
+    steps: [
+      '查看站内通知与账户状态说明，确认降权发生时间。',
+      '联系管理员提供账户编号以便复核。',
+      '复核完成前无需重复操作，系统会保持只读诊断信息。',
+    ],
+  };
   assert.equal(guidanceTitleForRole(g, false), '联系管理员');
   assert.equal(guidanceTitleForRole(g, true), '待管理员复核');
   assert.doesNotMatch(guidanceSummaryForRole(g, true), /联系管理员/);
+  assert.equal(guidanceStepsForRole(g, false)[1], '联系管理员提供账户编号以便复核。');
+  assert.doesNotMatch(guidanceStepsForRole(g, true).join('\n'), /联系管理员/);
 });

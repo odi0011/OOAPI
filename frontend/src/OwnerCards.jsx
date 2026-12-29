@@ -264,7 +264,7 @@ export default function OwnerCards({
         rowKey="aid"
         loading={loading}
         dataSource={rows}
-        scroll={{ x: 'max-content' }}
+        scroll={{ x: 1188 }}
         locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyText || '暂无匹配账户'} /> }}
         onRow={(r) => ({
           tabIndex: 0,
@@ -286,7 +286,7 @@ export default function OwnerCards({
             }
           },
         })}
-        rowSelection={{ selectedRowKeys: ids, onChange: I }}
+        rowSelection={{ selectedRowKeys: ids, onChange: I, columnWidth: 36 }}
         pagination={{
           current: serverPage,
           pageSize: 25,
@@ -302,7 +302,7 @@ export default function OwnerCards({
           {
             title: '账户',
             key: 'account',
-            width: 186,
+            width: 184,
             render: (_, r) => {
               const app = appById.get(r.app);
               return (
@@ -333,7 +333,7 @@ export default function OwnerCards({
           {
             title: '状态 / 来源',
             key: 'state',
-            width: 102,
+            width: 90,
             render: (_, r) => {
               const st = state(r);
               return (
@@ -349,14 +349,14 @@ export default function OwnerCards({
           {
             title: '所有者',
             key: 'owner',
-            width: 88,
+            width: 82,
             render: (_, r) => who(r),
           },
-          fact('额度 / 余额', 124, (a, c, app) => <Balance a={a} c={c} app={app} />),
+          fact('额度 / 余额', 106, (a, c, app) => <Balance a={a} c={c} app={app} />),
           {
             title: '分组',
             key: 'groups',
-            width: 144,
+            width: 154,
             render: (_, r) => {
               if (r.pending_by) {
                 return <Tag bordered={false} color="warning">待审核</Tag>;
@@ -369,8 +369,8 @@ export default function OwnerCards({
               );
             },
           },
-          fact('模型', 188, (a, c, app) => (
-            <div data-models="" style={{ width: 176 }}>
+          fact('模型', 148, (a, c, app) => (
+            <div data-models="" style={{ width: 136 }}>
               <ModelRow
                 account={a}
                 app={app}
@@ -385,10 +385,10 @@ export default function OwnerCards({
           {
             title: '代理',
             key: 'proxy',
-            width: 96,
+            width: 86,
             render: (_, r) => <ProxyCell a={lookup.get(r.aid)} row={r} />,
           },
-          fact('任务状态', 106, (a, _c, _app, r) => {
+          fact('任务状态', 86, (a, _c, _app, r) => {
             const last = [a.latest_test, a.latest_chat, r.test]
               .filter(Boolean)
               .sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)))[0];
@@ -418,7 +418,7 @@ export default function OwnerCards({
           {
             title: '今日用量',
             key: 'usage',
-            width: 142,
+            width: 118,
             render: (_, r) => {
               const calls = Number(r.calls) || 0;
               const tokens = Number(r.tokens) || 0;
@@ -453,7 +453,8 @@ export default function OwnerCards({
           {
             title: '操作',
             key: 'actions',
-            width: 102,
+            width: 98,
+            fixed: 'right',
             render: renderActions,
           },
         ]}

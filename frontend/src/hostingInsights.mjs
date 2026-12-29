@@ -53,6 +53,21 @@ export function guidanceSummaryForRole(guidance, manage = false) {
   return summary;
 }
 
+export function guidanceStepsForRole(guidance, manage = false) {
+  if (!guidance || typeof guidance !== 'object' || guidance.applicable === false) return [];
+  const raw = Array.isArray(guidance.steps) ? guidance.steps.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  if (!manage) return raw;
+  return raw.map((step) => {
+    if (/联系管理员/.test(step)) {
+      return '确认账户凭据与上游状态正常后，可通过「管理停用 / 恢复启用」或复核操作调整状态。';
+    }
+    if (/复核完成前无需重复操作/.test(step)) {
+      return '完成复核前系统会保留只读诊断记录，并在满足条件时自动探测恢复。';
+    }
+    return step;
+  });
+}
+
 export function qualityComponentRows(quality) {
   const explanation = quality && typeof quality === 'object' ? quality.explanation : null;
   const components = explanation && explanation.components && typeof explanation.components === 'object'
