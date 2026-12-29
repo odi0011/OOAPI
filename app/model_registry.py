@@ -216,7 +216,10 @@ def capability(mid: str, app: str = '') -> dict[str, Any]:
     return {}
 
 
-def reasoning_options(mid: str, body: dict[str, Any]) -> dict[str, Any]:
+_KNOWN_EFFORTS = frozenset(('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'adaptive', 'auto'))
+
+
+def reasoning_options(mid: str, body: dict[str, Any], *, smart_adapt: bool = False) -> dict[str, Any]:
     options = {}
     thinking = body.get('thinking')
     effort = body.get('reasoning_effort')
@@ -242,12 +245,17 @@ def reasoning_options(mid: str, body: dict[str, Any]) -> dict[str, Any]:
                 level = None
             elif level in aliases:
                 level = aliases[level]
+        elif smart_adapt and level == 'none':
+            options.pop('reasoning_effort', None)
+            options['thinking'] = {'type': 'disabled'}
+            level = None
         if level is not None:
             if caps.get('levels') and level not in caps['levels']:
-                raise ValueError(f"{model} 的思考档位支持 {' / '.join(caps['levels'])}")
+                if not smart_adapt or level not in _KNOWN_EFFORTS:
+                    raise ValueError(f"{model} 的思考档位支持 {' / '.join(caps['levels'])}")
             options['reasoning_effort'] = level
     if options.get('thinking', {}).get('type') == 'disabled':
-        if caps.get('switch') is False:
+        if caps.get('switch') is False and not smart_adapt:
             raise ValueError(f'{model} 不支持关闭思考')
         options.pop('reasoning_effort', None)
     return options

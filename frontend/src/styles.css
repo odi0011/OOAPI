@@ -1125,6 +1125,19 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .logs-panel .log-user .loading-icon { border-radius:50%; }
 .logs-panel .log-pair { grid-template-columns:minmax(0,1fr); }
 .logs-panel .log-identity,.logs-panel .log-pair { min-width:0; max-width:100%; }
+.log-key-head {
+  display:flex; align-items:center; gap:5px; min-width:0; max-width:100%; flex-wrap:nowrap;
+}
+.log-key-name {
+  min-width:0; flex:0 1 auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.log-adapt-tag {
+  display:inline-flex; align-items:center; gap:2.5px; flex:none;
+  height:17px; padding:0 5px; border-radius:4px;
+  background:#eef4ff; border:1px solid #d4e2ff; color:#2952cc;
+  font:600 10px/15px var(--font-sans,system-ui); white-space:nowrap;
+}
+.log-adapt-tag svg { flex:none; color:#355ce6; }
 .log-account-id { font-variant-numeric:tabular-nums; }
 .log-endpoint-cell { gap:3px; }
 .log-client-tag {

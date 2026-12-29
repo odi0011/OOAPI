@@ -460,7 +460,7 @@ def _wb_limits(item):
     return result
 
 
-def wb_options(options, meta, requested=""):
+def wb_options(options, meta, requested="", *, smart_adapt=False):
     """Convert an explicit thinking toggle to one supported control, never invent an effort."""
     opts = dict(options or {})
     cap = meta.get("wb_reasoning") or {}
@@ -469,17 +469,35 @@ def wb_options(options, meta, requested=""):
     effort = opts.get("reasoning_effort")
     if thinking == "disabled":
         if cap.get("switch") is False:
-            raise ValueError("该上游模型不允许关闭思考")
+            if not smart_adapt:
+                raise ValueError("该上游模型不允许关闭思考")
+            opts.pop("thinking", None)
+            opts.pop("reasoning_effort", None)
+            default_effort = cap.get("default")
+            if default_effort and (not levels or default_effort in levels):
+                opts["reasoning_effort"] = default_effort
+            return opts
         opts.pop("reasoning_effort", None)
     elif effort or thinking == "enabled":
         if meta.get("supports_reasoning") is False:
-            raise ValueError("该上游模型未开放推理")
+            if not smart_adapt:
+                raise ValueError("该上游模型未开放推理")
+            opts.pop("thinking", None)
+            opts.pop("reasoning_effort", None)
+            return opts
         if effort and requested and requested in levels:
             effort = requested
         if not effort and thinking == "enabled" and cap.get("default") in levels:
             effort = cap["default"]
         if levels and effort and effort not in levels:
-            raise ValueError("该上游模型支持的推理强度为 " + " / ".join(levels))
+            if not smart_adapt:
+                raise ValueError("该上游模型支持的推理强度为 " + " / ".join(levels))
+            default_effort = cap.get("default")
+            effort = default_effort if default_effort in levels else None
+            if not effort:
+                opts.pop("reasoning_effort", None)
+                if thinking == "enabled":
+                    opts.pop("thinking", None)
         if effort:
             opts["reasoning_effort"] = effort
             if thinking == "enabled" and effort in levels:

@@ -16,6 +16,7 @@ import {
 } from 'antd';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
+import { Sparkles } from 'lucide-react';
 import { api } from './api';
 import { fmtOD } from './shared';
 
@@ -36,7 +37,7 @@ const protocols = {openai_images:'图片生成',openai:'Chat Completions',openai
 
 const legacyPaths = {openai:'/chat/completions',openai_responses:'/responses',
   openai_responses_compact:'/responses/compact',claude:'/messages',plain:'/chat'};
-const effortNames = {none:'关闭',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',
+const effortNames = {none:'关闭',disabled:'关闭',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',
   default:'默认',max:'最高',ultra:'超高',adaptive:'自适应',auto:'自动'};
 const typeColors = {生图:'purple', WS:'purple', Live:'magenta', 流式:'blue', 同步:'default' };
 function requestType(r) {
@@ -255,7 +256,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     }
     return display;
   };
-  const visibleLogs = usageLogs.filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.status_label,r.key_name,r.key_prefix,r.group_name,r.account_name,r.account_id != null ? `#${r.account_id}` : '',r.client_name,r.client_id,r.client_ua,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
+  const visibleLogs = usageLogs.filter(r => !q.trim() || [r.model,r.native_model,r.native_label,r.status_label,r.key_name,r.key_prefix,r.key_smart_adapt ? '智能适配' : '',r.group_name,r.account_name,r.account_id != null ? `#${r.account_id}` : '',r.client_name,r.client_id,r.client_ua,r.protocol,r.username,r.client_ip,pathFor(r),r.reasoning_effort,effortNames[r.reasoning_effort],requestType(r),compact(r) ? '压缩' : ''].some(v=>v?.toLowerCase().includes(q.trim().toLowerCase())));
   const mobile = width < 790;
   const user = r => <div className="log-identity log-user">
     <LoadingIcon src={r.avatar} fallback={r.username || '—'} size={28} />
@@ -271,8 +272,23 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
         {r.native_model ? !sameOpenAIModel && <NativeModel row={r} showRate={showSensitive}/> : <Tooltip title={[protocols[r.protocol] || r.protocol, pathFor(r), !r.endpoint && legacyPaths[r.protocol] && "推断"].filter(Boolean).join(" · ")}><small>{pathFor(r)}</small></Tooltip>}</div></div>;
   };
   const group=r=><LogGroup row={r} showSensitive={showSensitive}/>
-  const key = r => <div className="log-pair"><Tooltip title={r.backfilled ? '旧记录，按迁移时可查信息补录' : r.key_name}><b>{r.key_name || '历史未留存'}</b></Tooltip>
-    <Tooltip title={r.key_prefix}><small className="log-prefix">{r.key_prefix || '—'}</small></Tooltip></div>;
+  const key = r => {
+    const name = r.key_name || '历史未留存';
+    const nameTip = r.backfilled ? '旧记录，按迁移时可查信息补录' : r.key_name;
+    return (
+      <div className="log-pair">
+        <div className="log-key-head">
+          <Tooltip title={nameTip}><b className="log-key-name">{name}</b></Tooltip>
+          {r.key_smart_adapt && (
+            <Tooltip title="已开启智能适配（自动兼容思考开关、推理档位与输出上限）">
+              <span className="log-adapt-tag"><Sparkles size={10} aria-hidden="true" /><span>适配</span></span>
+            </Tooltip>
+          )}
+        </div>
+        <Tooltip title={r.key_prefix}><small className="log-prefix">{r.key_prefix || '—'}</small></Tooltip>
+      </div>
+    );
+  };
   const fee = r => {
     const imageWithoutCost = r.protocol === 'openai_images' && !(r.price_snapshot?.version === 2 && r.price_snapshot?.meter?.known);
     const failedZero = r.status_code >= 400 && !r.cost_od && !r.upstream_cost_od && !r.profit_od;
@@ -302,7 +318,7 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     ...(isAdminView ? [col('用户 / IP',user,163)] : []),
     col('模型 / 上游 ID',model,224),
     col('账户所有者',r=>r.owner?.username?<span><LoadingIcon size={22} src={r.owner.avatar} fallback={r.owner.username}/> {r.owner.username}</span>:'—',130),
-    col('API Key',key,168),
+    col('API Key',key,180),
     col(showSensitive?'分组 / 上游':'分组',group,145),
     col('用量',r=>r.protocol==='openai_images'?<span>{r.status_code===200?1:0} 张</span>:<Tokens row={r}/>,188),
     col('扣费 (OD币)', fee, showSensitive ? 132 : 115),

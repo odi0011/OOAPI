@@ -484,7 +484,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
             允许新分组的全部模型
           </Checkbox></Form.Item>}
           <Form.Item label="智能适配" name="smart_adapt" valuePropName="checked"
-            tooltip="优先原样调用。必要时下调最大输出，或将上游不支持的推理档位改为模型默认档。输入超限仍需客户端处理。">
+            tooltip="优先原样调用。必要时下调最大输出，或将上游不支持的思考开关、推理档位改为模型默认档。输入超限仍需客户端处理。">
             <Switch aria-label="智能适配" />
           </Form.Item>
           <Form.Item label="OD币额度上限（0 表示不限，受个人账户余额约束）" name="quota_limit_od"

@@ -2471,7 +2471,9 @@ def list_usage_logs(
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
             f"""
-            SELECT l.* FROM gateway_usage_logs l
+            SELECT l.*, k.smart_adapt AS _live_key_smart_adapt
+            FROM gateway_usage_logs l
+            LEFT JOIN gateway_keys k ON k.id = l.key_id
             {where}
             ORDER BY l.id DESC LIMIT ?
             """,
@@ -2480,6 +2482,7 @@ def list_usage_logs(
     out: list[dict[str, Any]] = []
     for r in rows:
         item = dict(r)
+        live_smart_adapt = item.pop("_live_key_smart_adapt", None)
         snapshot = item.pop("price_snapshot",None)
         parsed = json.loads(snapshot) if snapshot else {}
         if isinstance(parsed, dict):
@@ -2502,6 +2505,12 @@ def list_usage_logs(
         if isinstance(archived, dict):
             archived = redact_strings(archived)
         item.update(archived)
+        if "key_smart_adapt" in item and item["key_smart_adapt"] is not None:
+            item["key_smart_adapt"] = bool(item["key_smart_adapt"])
+        elif live_smart_adapt is not None:
+            item["key_smart_adapt"] = bool(live_smart_adapt)
+        else:
+            item["key_smart_adapt"] = None
         if parsed.get("version") == 2 and parsed.get("factor") is not None:
             item["group_factor"] = parsed["factor"]
         raw_client = client_detect.enrich_client_view(item.pop("client", None))

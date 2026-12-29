@@ -522,6 +522,62 @@ def _hosting_quality_factor(member: dict[str, Any]) -> float:
     return factor
 
 
+def _adapt_reasoning_options(
+    options: dict[str, Any] | None,
+    cap: dict[str, Any] | None,
+    *,
+    requested_effort: str = "",
+    smart_adapt: bool = False,
+    supports_reasoning: bool | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, str] | None]:
+    if not isinstance(options, dict):
+        return options, None
+    cap = cap if isinstance(cap, dict) else {}
+    levels = cap.get("levels") or []
+    thinking_type = (options.get("thinking") or {}).get("type")
+    requested = options.get("reasoning_effort")
+    default_effort = cap.get("default")
+    if default_effort and levels and default_effort not in levels:
+        default_effort = None
+
+    if thinking_type == "disabled":
+        if cap.get("switch") is False and smart_adapt:
+            effective = dict(options)
+            effective.pop("thinking", None)
+            effective.pop("reasoning_effort", None)
+            if default_effort:
+                effective["reasoning_effort"] = default_effort
+            return effective, {"requested": "disabled", "effective": default_effort or "default"}
+        return options, None
+
+    if (requested or thinking_type == "enabled") and supports_reasoning is False:
+        if smart_adapt:
+            effective = dict(options)
+            effective.pop("thinking", None)
+            effective.pop("reasoning_effort", None)
+            return effective, {
+                "requested": requested_effort or requested or "enabled",
+                "effective": "disabled",
+            }
+        return options, None
+
+    if requested and levels:
+        selected = requested_effort if requested_effort in levels else requested
+        plan = None
+        if selected not in levels and smart_adapt:
+            selected = default_effort
+            plan = {"requested": requested_effort or requested, "effective": selected or "default"}
+        if selected != requested:
+            effective = dict(options)
+            effective.pop("reasoning_effort", None)
+            if selected:
+                effective["reasoning_effort"] = selected
+            return effective, plan
+        return options, plan
+
+    return options, None
+
+
 def select_candidates(
     group_id: int,
     *,
@@ -614,6 +670,15 @@ def select_candidates(
                     trace.append(dict(account=aid, reason="目录未就绪，未确认上游模型 ID"))
                 continue
             m["_directory_unknown"] = True
+            if smart_adapt and options is not None:
+                reg_cap = registry.capability(raw_model, m["app"])
+                eff_opts, plan = _adapt_reasoning_options(
+                    options, reg_cap, requested_effort=requested_effort, smart_adapt=True,
+                )
+                if eff_opts is not options:
+                    m["_effort_options"] = eff_opts
+                if plan:
+                    m["_effort_plan"] = plan
             unknown.append(m)
             continue
         else:
@@ -649,32 +714,35 @@ def select_candidates(
                 cand["_official_market"] = market
                 cand["_official_revision"] = revision
                 cand["_dot_model"] = is_dot_variant
-            cap = variant.get("reasoning_cap") or variant.get("wb_reasoning") or {}
-            levels = cap.get("levels") or []
-            requested = (options or {}).get("reasoning_effort")
-            effective_options = options
-            if requested and levels:
-                selected = requested_effort if requested_effort in levels else requested
-                if selected not in levels and smart_adapt:
-                    selected = cap.get("default")
-                    if selected not in levels:
-                        selected = None
-                    cand["_effort_plan"] = {"requested": requested_effort or requested,
-                                             "effective": selected or "default"}
-                if selected != requested:
-                    effective_options = dict(options)
-                    effective_options.pop("reasoning_effort", None)
-                    if selected:
-                        effective_options["reasoning_effort"] = selected
-                    cand["_effort_options"] = effective_options
+            current = chat.wb_cached_meta(aid, native_id) if m["app"] in chat.WB_APPS else {}
+            cap = (
+                (current.get("wb_reasoning") if isinstance(current, dict) else None)
+                or variant.get("reasoning_cap")
+                or variant.get("wb_reasoning")
+                or registry.capability(raw_model, m["app"])
+                or {}
+            )
+            supports_reasoning = current.get("supports_reasoning") if isinstance(current, dict) else None
+            effective_options, effort_plan = _adapt_reasoning_options(
+                options,
+                cap,
+                requested_effort=requested_effort,
+                smart_adapt=smart_adapt,
+                supports_reasoning=supports_reasoning,
+            )
+            if effort_plan:
+                cand["_effort_plan"] = effort_plan
+            if effective_options is not options:
+                cand["_effort_options"] = effective_options
             if m["app"] in chat.WB_APPS and options is not None:
-                current = chat.wb_cached_meta(aid, native_id)
                 try:
                     if scope and scope[3] and current.get("supports_tools") is False:
                         raise ValueError("该上游模型不支持工具调用")
                     if scope and len(scope)>6 and scope[6] and current.get("supports_images") is False:
                         raise ValueError("该上游模型不支持图片")
-                    cand["_wb_options"] = chat.wb_options(effective_options, current, requested_effort)
+                    cand["_wb_options"] = chat.wb_options(
+                        effective_options, current, requested_effort, smart_adapt=smart_adapt,
+                    )
                 except ValueError as exc:
                     incompatible.append(str(exc))
                     if trace is not None:

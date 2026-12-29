@@ -547,6 +547,13 @@ def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> pr
             body.pop("reasoning_effort", None)
             if level:
                 body["reasoning_effort"] = level
+        elif upstream.protocol == "claude":
+            if "thinking" not in opts:
+                body.pop("thinking", None)
+            if level:
+                oc = dict(body.get("output_config") or {})
+                oc["effort"] = level
+                body["output_config"] = oc
         upstream = replace(upstream, extra=opts, native_input=body, reasoning_effort=level or "")
     if "_wb_options" in member:
         upstream = replace(upstream, extra=member["_wb_options"])
@@ -2168,7 +2175,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             else:
                 canonical.messages = proto.repair_tool_messages(canonical.messages)
             proto.validate_tools(canonical.messages)
-            canonical.extra = registry.reasoning_options(canonical.model, body)
+            canonical.extra = registry.reasoning_options(
+                canonical.model, body, smart_adapt=key_info.get("smart_adapt") is True,
+            )
             if "parallel_tool_calls" in body and canonical.tools:
                 if type(body["parallel_tool_calls"]) is not bool:
                     raise ValueError("parallel_tool_calls 必须是布尔值")

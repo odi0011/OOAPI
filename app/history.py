@@ -30,9 +30,9 @@ def account(c, aid):
 
 def context(c, kid, uid, gid):
     data = actor(c,uid)
-    key = c.execute("SELECT name,key_prefix FROM gateway_keys WHERE id=? AND user_id=?",(kid,uid)).fetchone()
+    key = c.execute("SELECT name,key_prefix,smart_adapt FROM gateway_keys WHERE id=? AND user_id=?",(kid,uid)).fetchone()
     if key:
-        data.update(key_name=key[0],key_prefix=key[1])
+        data.update(key_name=key[0],key_prefix=key[1],key_smart_adapt=bool(key[2]))
     group = c.execute("SELECT name,visibility FROM account_groups WHERE id=?", (gid,)).fetchone()
     members = {}
     if group:
