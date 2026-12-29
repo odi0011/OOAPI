@@ -629,7 +629,7 @@ export function RouteTimeline({ r }) {
               {parsed.candidates.map((c, idx) => (
                 <div key={`${c.rank}-${c.account}-${c.model}-${idx}`} className={`od-rt-cand is-${c.status}`}>
                   <span className="od-rt-rank">#{c.rank}</span>
-                  <RouteAppChip app={c.app} account={c.account} accountName={matchAccName(c.account)} />
+                  <RouteAppChip app={c.app} account={c.account} />
                   <RouteModelChip model={c.model} app={c.app} icons={r.model_icons} />
                   {c.status === 'selected' && <span className="od-rt-pill is-ok">已选用</span>}
                   {c.status === 'failed' && <span className="od-rt-pill is-err">{c.failLabel || '失败'}</span>}

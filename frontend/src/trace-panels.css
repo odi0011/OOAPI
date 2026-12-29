@@ -274,11 +274,13 @@
   font:600 11px/17px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 }
 
-.od-rt-cands{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:7px}
+.od-rt-cands{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:7px}
 .od-rt-cand{
-  display:flex;align-items:center;gap:7px;min-width:0;
-  padding:7px 10px;border-radius:9px;background:#f8fafd;border:1px solid #e6ecf5;
+  display:flex;align-items:center;gap:6px;min-width:0;
+  padding:7px 9px;border-radius:9px;background:#f8fafd;border:1px solid #e6ecf5;
 }
+.od-rt-cand .od-rt-app{flex:none}
+.od-rt-cand .od-rt-model{flex:0 1 auto;min-width:0}
 .od-rt-cand.is-selected{background:#f3fbf7;border-color:#bfe3d0}
 .od-rt-cand.is-failed{background:#fff8f9;border-color:#f4ccd3}
 .od-rt-cand .od-rt-pill{margin-left:auto}
