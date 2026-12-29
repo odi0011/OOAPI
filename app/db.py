@@ -760,6 +760,23 @@ def today_str() -> str:
     return now_cn().strftime("%Y-%m-%d")
 
 
+def ts_to_cn_str(ts: int | float | None) -> str:
+    if ts is None or ts == "":
+        return ""
+    try:
+        val = float(ts)
+    except (TypeError, ValueError):
+        return ""
+    if val <= 0:
+        return ""
+    if val >= 1e12:
+        val /= 1000.0
+    try:
+        return datetime.fromtimestamp(val, TZ).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
 def normalize_times(values: list[str]) -> list[str]:
     """校验并规范化 HH:MM 列表：去重、排序。"""
     out: set[str] = set()
@@ -2389,6 +2406,60 @@ def rotate_credential_secrets(conn: sqlite3.Connection) -> dict[str, int]:
     return stats
 
 
+def _backfill_user_last_active(conn: sqlite3.Connection) -> None:
+    """One-time best-effort backfill of users.last_active_at from existing history."""
+    missing = [
+        int(r[0])
+        for r in conn.execute(
+            "SELECT id FROM users WHERE last_active_at IS NULL OR last_active_at = ''"
+        ).fetchall()
+    ]
+    if not missing:
+        return
+    tables = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    best: dict[int, str] = {}
+
+    def _merge(uid: int, stamp: str) -> None:
+        text = str(stamp or "").strip()
+        if text and text > best.get(uid, ""):
+            best[uid] = text
+
+    if "sessions" in tables:
+        sess_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        seen_expr = "MAX(last_seen_at) AS max_seen" if "last_seen_at" in sess_cols else "NULL AS max_seen"
+        for r in conn.execute(
+            f"SELECT user_id, {seen_expr}, MAX(created_at) AS max_created FROM sessions GROUP BY user_id"
+        ).fetchall():
+            uid = int(r["user_id"])
+            _merge(uid, ts_to_cn_str(r["max_seen"]))
+            _merge(uid, str(r["max_created"] or ""))
+    if "gateway_usage_logs" in tables:
+        for r in conn.execute(
+            "SELECT user_id, MAX(created_at) AS max_at FROM gateway_usage_logs WHERE user_id IS NOT NULL GROUP BY user_id"
+        ).fetchall():
+            _merge(int(r["user_id"]), str(r["max_at"] or ""))
+    if "gateway_keys" in tables:
+        for r in conn.execute(
+            "SELECT user_id, MAX(last_used_at) AS max_at FROM gateway_keys WHERE last_used_at IS NOT NULL GROUP BY user_id"
+        ).fetchall():
+            _merge(int(r["user_id"]), str(r["max_at"] or ""))
+    if "audit_logs" in tables:
+        for r in conn.execute(
+            "SELECT user_id, MAX(created_at) AS max_at FROM audit_logs WHERE user_id IS NOT NULL GROUP BY user_id"
+        ).fetchall():
+            _merge(int(r["user_id"]), str(r["max_at"] or ""))
+
+    updates = [(best[uid], uid) for uid in missing if best.get(uid)]
+    if updates:
+        conn.executemany(
+            "UPDATE users SET last_active_at = ? WHERE id = ? AND (last_active_at IS NULL OR last_active_at = '')",
+            updates,
+        )
+
+
 def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -2575,6 +2646,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
         if "balance_od" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN balance_od REAL NOT NULL DEFAULT 0")
+        if "last_active_at" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN last_active_at TEXT NOT NULL DEFAULT ''")
         session_cols = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
         if "last_seen_at" not in session_cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER")
@@ -2582,6 +2655,7 @@ def init_db() -> None:
             conn.execute("ALTER TABLE sessions ADD COLUMN device_label TEXT NOT NULL DEFAULT ''")
         if "ip_masked" not in session_cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN ip_masked TEXT NOT NULL DEFAULT ''")
+        _backfill_user_last_active(conn)
         if conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('prompt_v2', 'true')").rowcount:
             row = conn.execute("SELECT value FROM settings WHERE key='schedule'").fetchone()
             settings = parse_settings_value(row["value"]) if row else {}

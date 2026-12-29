@@ -136,6 +136,7 @@ def _row_to_user(row: sqlite3.Row) -> dict[str, Any]:
         "enabled": bool(row["enabled"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "last_active_at": (row["last_active_at"] if "last_active_at" in keys else "") or "",
     }
 
 
@@ -611,6 +612,30 @@ def _session_columns(conn: sqlite3.Connection) -> set[str]:
         return set()
 
 
+def touch_user_active(
+    conn: sqlite3.Connection,
+    user_id: int | None,
+    at: str | None = None,
+) -> None:
+    """Monotonically record a user's latest activity timestamp (Asia/Shanghai)."""
+    if not user_id:
+        return
+    stamp = (at or db.now_str()).strip()
+    if not stamp:
+        return
+    try:
+        conn.execute(
+            """
+            UPDATE users
+            SET last_active_at = ?
+            WHERE id = ? AND (last_active_at IS NULL OR last_active_at = '' OR last_active_at < ?)
+            """,
+            (stamp, int(user_id), stamp),
+        )
+    except sqlite3.Error:
+        return
+
+
 def create_session(
     user_id: int,
     user_agent: str | None = None,
@@ -641,6 +666,7 @@ def create_session(
             f"INSERT INTO sessions ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})",
             tuple(record[name] for name in names),
         )
+        touch_user_active(conn, user_id, now)
     return token
 
 
@@ -732,7 +758,12 @@ def revoke_all_sessions() -> int:
         return int(deleted.rowcount or 0)
 
 
-def _touch_session_last_seen(token_hash: str, previous: Any, now_ts: int) -> None:
+def _touch_session_last_seen(
+    token_hash: str,
+    previous: Any,
+    now_ts: int,
+    user_id: int | None = None,
+) -> None:
     try:
         last = int(previous) if previous not in (None, "") else None
     except (TypeError, ValueError):
@@ -749,6 +780,7 @@ def _touch_session_last_seen(token_hash: str, previous: Any, now_ts: int) -> Non
                 """,
                 (now_ts, token_hash, cutoff),
             )
+            touch_user_active(conn, user_id, db.ts_to_cn_str(now_ts))
     except Exception:
         # Activity tracking is best-effort; never fail or slow down authentication.
         return
@@ -782,14 +814,122 @@ def get_user_by_token(token: str | None) -> dict[str, Any] | None:
         user = _row_to_user(row)
         previous_last_seen = row["last_seen_at"]
     if has_last_seen:
-        _touch_session_last_seen(token_hash, previous_last_seen, now_ts)
+        _touch_session_last_seen(token_hash, previous_last_seen, now_ts, user_id=user["id"])
     return user
 
 
-def list_users() -> list[dict[str, Any]]:
+def _max_timestamp(*values: str | None) -> str:
+    best = ""
+    for raw in values:
+        text = str(raw or "").strip()
+        if text and text > best:
+            best = text
+    return best
+
+
+def list_users(*, include_stats: bool = False) -> list[dict[str, Any]]:
     with db.db() as conn:
         rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
-        return [_row_to_user(row) for row in rows]
+        users = [_row_to_user(row) for row in rows]
+        if not include_stats or not users:
+            return users
+
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        today_start = f"{db.today_str()} 00:00:00"
+        usage_map: dict[int, dict[str, Any]] = {}
+        if "gateway_usage_logs" in tables:
+            for r in conn.execute(
+                """
+                SELECT
+                    user_id,
+                    COUNT(*) AS total_requests,
+                    COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0) AS total_cache_read_tokens,
+                    COALESCE(SUM(cost_od), 0) AS total_cost_od,
+                    SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today_requests,
+                    COALESCE(SUM(CASE WHEN created_at >= ? THEN prompt_tokens + completion_tokens ELSE 0 END), 0) AS today_tokens,
+                    COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_od ELSE 0 END), 0) AS today_cost_od,
+                    MAX(created_at) AS last_api_at
+                FROM gateway_usage_logs
+                WHERE user_id IS NOT NULL
+                GROUP BY user_id
+                """,
+                (today_start, today_start, today_start),
+            ).fetchall():
+                usage_map[int(r["user_id"])] = {
+                    "total_requests": int(r["total_requests"] or 0),
+                    "total_tokens": int(r["total_tokens"] or 0),
+                    "total_prompt_tokens": int(r["total_prompt_tokens"] or 0),
+                    "total_completion_tokens": int(r["total_completion_tokens"] or 0),
+                    "total_cache_read_tokens": int(r["total_cache_read_tokens"] or 0),
+                    "total_cost_od": round(float(r["total_cost_od"] or 0.0), 8),
+                    "today_requests": int(r["today_requests"] or 0),
+                    "today_tokens": int(r["today_tokens"] or 0),
+                    "today_cost_od": round(float(r["today_cost_od"] or 0.0), 8),
+                    "last_api_at": str(r["last_api_at"] or ""),
+                }
+
+        session_map: dict[int, str] = {}
+        if "sessions" in tables:
+            sess_cols = _session_columns(conn)
+            seen_expr = "MAX(last_seen_at) AS max_seen" if "last_seen_at" in sess_cols else "NULL AS max_seen"
+            for r in conn.execute(
+                f"SELECT user_id, {seen_expr}, MAX(created_at) AS max_created FROM sessions GROUP BY user_id"
+            ).fetchall():
+                uid = int(r["user_id"])
+                session_map[uid] = _max_timestamp(
+                    db.ts_to_cn_str(r["max_seen"]),
+                    str(r["max_created"] or ""),
+                )
+
+        key_map: dict[int, tuple[int, str]] = {}
+        if "gateway_keys" in tables:
+            for r in conn.execute(
+                "SELECT user_id, COUNT(*) AS cnt, MAX(last_used_at) AS last_used FROM gateway_keys GROUP BY user_id"
+            ).fetchall():
+                key_map[int(r["user_id"])] = (int(r["cnt"] or 0), str(r["last_used"] or ""))
+
+        audit_map: dict[int, str] = {}
+        if "audit_logs" in tables:
+            for r in conn.execute(
+                "SELECT user_id, MAX(created_at) AS last_at FROM audit_logs WHERE user_id IS NOT NULL GROUP BY user_id"
+            ).fetchall():
+                audit_map[int(r["user_id"])] = str(r["last_at"] or "")
+
+        for user in users:
+            uid = user["id"]
+            u = usage_map.get(uid) or {}
+            last_login_at = session_map.get(uid, "")
+            key_count, last_key_at = key_map.get(uid, (0, ""))
+            last_api_at = u.get("last_api_at", "")
+            last_active_at = _max_timestamp(
+                user.get("last_active_at"),
+                last_login_at,
+                last_api_at,
+                last_key_at,
+                audit_map.get(uid, ""),
+            )
+            user.update({
+                "last_active_at": last_active_at,
+                "last_api_at": last_api_at,
+                "last_login_at": last_login_at,
+                "today_requests": u.get("today_requests", 0),
+                "today_tokens": u.get("today_tokens", 0),
+                "today_cost_od": u.get("today_cost_od", 0.0),
+                "total_requests": u.get("total_requests", 0),
+                "total_tokens": u.get("total_tokens", 0),
+                "total_prompt_tokens": u.get("total_prompt_tokens", 0),
+                "total_completion_tokens": u.get("total_completion_tokens", 0),
+                "total_cache_read_tokens": u.get("total_cache_read_tokens", 0),
+                "total_cost_od": u.get("total_cost_od", 0.0),
+                "key_count": key_count,
+            })
+        return users
 
 
 def get_user(user_id: int) -> dict[str, Any] | None:

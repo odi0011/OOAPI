@@ -1920,6 +1920,9 @@ def record_usage(
                 "UPDATE users SET balance_od = MAX(0, ROUND(balance_od - ?, 8)) WHERE id = ?",
                 (cost_val, user_id),
             )
+        if user_id is not None:
+            from . import auth as _auth
+            _auth.touch_user_active(conn, user_id, now)
         from . import reconciliation
         sharing.finish(conn,rid,usage_id,now,split,cost_val,archive)
         if not split:

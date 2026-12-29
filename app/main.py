@@ -961,7 +961,12 @@ def acknowledge_audit(notice_id: int, user: dict = Depends(auth.get_current_user
 
 @app.get("/api/users")
 def api_list_users(_user: dict[str, Any] = Depends(auth.require_permission("users:manage"))) -> dict[str, Any]:
-    return {"users": auth.list_users(), "permissions_meta": auth.PERMISSION_META}
+    return {
+        "users": auth.list_users(include_stats=True),
+        "permissions_meta": auth.PERMISSION_META,
+        "default_viewer_permissions": list(auth.ROLE_DEFAULT_PERMISSIONS["viewer"]),
+        "today": db.today_str(),
+    }
 
 
 def _user_change_fields(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
