@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import re
@@ -255,6 +257,149 @@ async def _stream_dot(account_id, req, timeout):
         raise router.GatewayError(str(exc), status_code=exc.status_code, code=exc.code) from None
 
 
+# Catalogue discovery performs synchronous DB and HTTP work. Isolate it from
+# both the event loop and the executor shared by authentication and billing.
+_RELAY_LOOKUP_WORKERS = 8
+_relay_lookup_pool = ThreadPoolExecutor(max_workers=_RELAY_LOOKUP_WORKERS, thread_name_prefix="relay-catalog")
+_relay_lookup_states_lock = threading.Lock()
+_relay_lookup_states = {}
+
+
+class _RelayLookupState:
+    def __init__(self):
+        self.slots = asyncio.Semaphore(_RELAY_LOOKUP_WORKERS)
+        self.accounts = {}
+
+
+class _RelayAccountGate:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.users = 0
+
+
+def _relay_lookup_state(loop):
+    with _relay_lookup_states_lock:
+        for old in tuple(_relay_lookup_states):
+            if old.is_closed():
+                _relay_lookup_states.pop(old, None)
+        state = _relay_lookup_states.get(loop)
+        if state is None:
+            state = _relay_lookup_states[loop] = _RelayLookupState()
+        return state
+
+
+async def _relay_route_candidates_async(aid, model, deadline):
+    async def resolve():
+        loop = asyncio.get_running_loop()
+        state = _relay_lookup_state(loop)
+        gate = state.accounts.get(aid)
+        if gate is None:
+            gate = state.accounts[aid] = _RelayAccountGate()
+        gate.users += 1
+        locked = submitted = handed_off = False
+
+        def release():
+            if submitted:
+                state.slots.release()
+            if locked:
+                gate.lock.release()
+            gate.users -= 1
+            if not gate.users:
+                state.accounts.pop(aid, None)
+
+        def finished(work, waiter):
+            # Called on the owning event loop only after the concurrent
+            # Future has finished. A cancelled client cannot release a
+            # permit for a blocking HTTP call still running.
+            try:
+                if not waiter.done():
+                    if work.cancelled():
+                        waiter.cancel()
+                    elif (error := work.exception()) is not None:
+                        waiter.set_exception(error)
+                    else:
+                        waiter.set_result(work.result())
+            finally:
+                release()
+
+        try:
+            # Queue at most one worker per account; an account's waiters
+            # must not occupy all of the shared catalogue workers.
+            await gate.lock.acquire()
+            locked = True
+            await state.slots.acquire()
+            submitted = True
+            context = contextvars.copy_context()
+            abandoned = threading.Event()
+
+            def lookup():
+                if abandoned.is_set() or time.monotonic() >= deadline:
+                    raise _relay_deadline_error()
+                return context.run(chat.relay_route_candidates, aid, model)
+
+            # Retain the concurrent Future separately from the caller waiter.
+            # On cancellation we can remove a job still waiting for a thread
+            # (including a pool shared with a closing event loop).
+            waiter = loop.create_future()
+            work = _relay_lookup_pool.submit(lookup)
+
+            def notify(job):
+                try:
+                    loop.call_soon_threadsafe(finished, job, waiter)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
+                    # A replaced loop's state is discarded, never released
+                    # from this worker thread or transferred to a new loop.
+
+            work.add_done_callback(notify)
+            handed_off = True
+            try:
+                return await waiter
+            except asyncio.CancelledError:
+                abandoned.set()
+                work.cancel()
+                raise
+        finally:
+            if not handed_off:
+                release()
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _relay_deadline_error()
+    # Use the native timeout context on the caller task (including any
+    # gate/slot wait), so a queue timeout is distinguishable from another
+    # cancellation. Arm it only after checking the real absolute deadline,
+    # because coarse asyncio clocks may invoke a timer a tick early.
+    loop = asyncio.get_running_loop()
+    limit = asyncio.timeout(None)
+    tick = time.get_clock_info("monotonic").resolution
+    handle = None
+
+    def check_deadline():
+        nonlocal handle
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            limit.reschedule(loop.time())
+        else:
+            handle = loop.call_later(max(remaining, 2 * tick), check_deadline)
+
+    try:
+        async with limit:
+            check_deadline()
+            result = await resolve()
+            if time.monotonic() >= deadline:
+                raise _relay_deadline_error()
+            return result
+    except TimeoutError:
+        if limit.expired():
+            raise _relay_deadline_error() from None
+        raise
+    finally:
+        if handle is not None:
+            handle.cancel()
+
+
 async def _call_relay_nonstream(
     secret: dict[str, Any],
     req: proto.CanonicalRequest,
@@ -265,7 +410,7 @@ async def _call_relay_nonstream(
 ) -> tuple[str, list[dict[str, Any]] | None, str, dict[str, int], str]:
     if deadline is None:
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    candidates = chat.relay_route_candidates(secret["id"], req.model)
+    candidates = await _relay_route_candidates_async(secret["id"], req.model, deadline)
     if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
     client = router.get_async_client(_account_proxy(secret, settings), timeout_sec, candidates[0]["base_url"])
@@ -339,7 +484,7 @@ async def _stream_relay(
 ) -> AsyncIterator[dict[str, Any]]:
     if deadline is None:
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    candidates = chat.relay_route_candidates(secret["id"], req.model)
+    candidates = await _relay_route_candidates_async(secret["id"], req.model, deadline)
     if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
     client = router.get_async_client(_account_proxy(secret, settings), timeout_sec, candidates[0]["base_url"])

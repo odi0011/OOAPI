@@ -1604,8 +1604,11 @@ def _relay_fingerprint(candidates: list[dict[str, Any]]) -> tuple[tuple[str, Any
     return tuple((str(item.get("id")), item.get("multiplier")) for item in candidates)
 
 
-def _cached_relay_routes(account_id: int, candidates: list[dict[str, Any]]) -> dict[str, list[str]] | None:
+def _cached_relay_routes(account_id: int, candidates: list[dict[str, Any]], *,
+                         generation: int | None = None) -> dict[str, list[str]] | None:
     with _models_lock:
+        if generation is not None and generation != _models_generation.get(account_id, 0):
+            return None
         cached = _relay_routes_cache.get(account_id)
     if not cached or time.time() - cached[0] >= MODELS_TTL or cached[2] != _relay_fingerprint(candidates):
         return None
@@ -1638,7 +1641,12 @@ def _relay_models_for_account(
     profile: dict[str, Any],
     settings: dict[str, Any],
     account_id: int | None,
+    *,
+    generation: int | None = None,
 ) -> list[dict[str, Any]]:
+    if generation is None and account_id is not None:
+        with _models_lock:
+            generation = _models_generation.get(account_id, 0)
     candidates = _relay_candidates(app, credential, account_id)
     base = str(credential.get("base_url") or "").rstrip("/")
     if not base:
@@ -1663,8 +1671,9 @@ def _relay_models_for_account(
             model["_tokenrouter"] = True
     if account_id is not None:
         with _models_lock:
-            _models_cache[account_id] = (time.time(), models)
-            _relay_routes_cache[account_id] = (time.time(), routes, _relay_fingerprint(candidates))
+            if generation == _models_generation.get(account_id, 0):
+                _models_cache[account_id] = (time.time(), models)
+                _relay_routes_cache[account_id] = (time.time(), routes, _relay_fingerprint(candidates))
     return models
 
 
@@ -1675,16 +1684,30 @@ def _relay_model_candidates(
     settings: dict[str, Any],
     model: str,
     account_id: int | None,
+    *,
+    generation: int | None = None,
 ) -> list[dict[str, Any]]:
+    # Callers with an account capture this epoch before reading its secret.
+    # An invalidated in-flight snapshot may finish, but must not populate
+    # or consult a different generation's catalogue.
+    if generation is None and account_id is not None:
+        with _models_lock:
+            generation = _models_generation.get(account_id, 0)
     candidates = _relay_candidates(app, credential, account_id)
-    routes = _cached_relay_routes(account_id, candidates) if account_id is not None else None
+    routes = _cached_relay_routes(account_id, candidates, generation=generation) if account_id is not None else None
     if account_id is not None and routes is None:
-        try:
-            _relay_models_for_account(app, credential, profile, settings, account_id)
-        except ChatError:
-            routes = None
-        else:
-            routes = _cached_relay_routes(account_id, candidates)
+        # Share the account's existing model-fetch lock with prefetch and
+        # panel calls. Recheck after acquiring it: a sibling may have filled
+        # this exact catalogue while we waited. Never lock model generation.
+        with _account_models_lock(account_id):
+            routes = _cached_relay_routes(account_id, candidates, generation=generation)
+            if routes is None:
+                try:
+                    _relay_models_for_account(app, credential, profile, settings, account_id, generation=generation)
+                except ChatError:
+                    routes = None
+                else:
+                    routes = _cached_relay_routes(account_id, candidates, generation=generation)
     key = (model or "").strip().lower()
     if routes and key in routes:
         allowed = set(routes[key])
@@ -1696,32 +1719,38 @@ def _relay_model_candidates(
 
 def relay_route_candidates(account_id: int, model: str) -> list[dict[str, Any]]:
     """Internal route list for gateway calls; never serialize the included key values."""
-    secret = db.get_account_secret(account_id)
-    if not secret or secret["app"] not in db.RELAY_APPS:
-        return []
-    app = secret["app"]
-    credential = secret["credential"]
-    profile = secret.get("profile") or {}
-    settings = db.load_settings()
-    try:
-        candidates = _relay_model_candidates(app, credential, profile, settings, model, account_id)
-    except ChatError:
-        return []
-    base = str(credential.get("base_url") or "").rstrip("/")
-    if not base:
-        return []
-    common_headers = _relay_headers(credential)
-    return [
-        {
-            "id": candidate["id"],
-            "key": candidate["key"],
-            "multiplier": candidate.get("multiplier"),
-            "group": candidate.get("group") or "",
-            "base_url": base,
-            "headers": common_headers,
-        }
-        for candidate in candidates
-    ]
+    with _account_models_lock(account_id):
+        # Read only after acquiring the catalogue lock, and capture the
+        # epoch before the database snapshot. Do not hold _models_lock
+        # while loading settings or performing remote discovery.
+        with _models_lock:
+            generation = _models_generation.get(account_id, 0)
+        secret = db.get_account_secret(account_id)
+        if not secret or secret["app"] not in db.RELAY_APPS:
+            return []
+        app = secret["app"]
+        credential = secret["credential"]
+        profile = secret.get("profile") or {}
+        settings = db.load_settings()
+        try:
+            candidates = _relay_model_candidates(app, credential, profile, settings, model, account_id, generation=generation)
+        except ChatError:
+            return []
+        base = str(credential.get("base_url") or "").rstrip("/")
+        if not base:
+            return []
+        common_headers = _relay_headers(credential)
+        return [
+            {
+                "id": candidate["id"],
+                "key": candidate["key"],
+                "multiplier": candidate.get("multiplier"),
+                "group": candidate.get("group") or "",
+                "base_url": base,
+                "headers": common_headers,
+            }
+            for candidate in candidates
+        ]
 
 
 def compact_endpoint(app: str, protocol: str | None = None) -> str:
@@ -1746,6 +1775,8 @@ def _compact_events(resp: httpx.Response) -> Iterator[dict[str, Any]]:
 
 def compact_probe(account_id: int, model: str, prompt: str, protocol: str | None = None) -> Iterator[dict[str, Any]]:
     """Verify an actual compaction output across selected keys, never exposing encrypted content."""
+    with _models_lock:
+        generation = _models_generation.get(account_id, 0)
     account = db.get_account_secret(account_id)
     if not account or account["app"] not in db.RELAY_APPS:
         raise ChatError("该应用未提供 Responses 压缩接口")
@@ -1759,7 +1790,7 @@ def compact_probe(account_id: int, model: str, prompt: str, protocol: str | None
     if native:
         payload.update(stream=True, store=False, instructions="You are a helpful coding assistant.")
         payload["input"].append({"type": "compaction_trigger"})
-    candidates = _relay_model_candidates(app, credential, profile, settings, model, account_id)
+    candidates = _relay_model_candidates(app, credential, profile, settings, model, account_id, generation=generation)
     proxy = _proxy_for(app, profile)
     last_error: ChatError | None = None
     for candidate in candidates:
@@ -1821,9 +1852,11 @@ def _relay_chat_stream(
     model: str,
     messages: list[dict[str, Any]],
     options: dict[str, Any] | None = None,
+    *,
+    generation: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     account_id = profile.get("_account_id")
-    candidates = _relay_model_candidates(app, credential, profile, settings, model, account_id)
+    candidates = _relay_model_candidates(app, credential, profile, settings, model, account_id, generation=generation)
     payload = {
         "model": model,
         "messages": messages,
@@ -2322,13 +2355,14 @@ def fetch_models_for_account(account_id: int, *, force: bool = False) -> list[di
         elif app in _EXTRA_CHAT_APPS:
             models = _extra_models(app, credential, profile)
         elif app in db.RELAY_APPS:
-            models = _relay_models_for_account(app, credential, profile, settings, account_id)
+            models = _relay_models_for_account(app, credential, profile, settings, account_id, generation=generation)
         else:
             raise ChatError("该应用暂不支持模型对话")
         if not models:
             raise ChatError("模型清单为空")
         with _models_lock:
-            _models_cache[account_id] = (time.time(), models)
+            if generation == _models_generation.get(account_id, 0):
+                _models_cache[account_id] = (time.time(), models)
         return models
 
 
@@ -2370,6 +2404,8 @@ def _guarded_qoder(secret: dict[str, Any], profile: dict[str, Any], settings: di
 def chat_stream_for_account_messages(
     account_id: int, model: str, messages: list[dict[str, Any]], *, options: dict[str, Any] | None = None
 ) -> Iterator[dict[str, Any]]:
+    with _models_lock:
+        generation = _models_generation.get(account_id, 0)
     secret = db.get_account_secret(account_id)
     if secret is None:
         raise ChatError("账户不存在")
@@ -2428,7 +2464,8 @@ def chat_stream_for_account_messages(
                     'status_code': exc.status_code, 'code': exc.code, 'upstream_code': exc.upstream_code,
                 }) from None
     elif app in db.RELAY_APPS:
-        yield from _relay_chat_stream(app, credential, profile, settings, model, messages, options)
+        yield from _relay_chat_stream(app, credential, profile, settings, model, messages, options,
+                                      generation=generation)
     else:
         raise ChatError("该应用暂不支持模型对话")
 
