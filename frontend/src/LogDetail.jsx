@@ -7,7 +7,7 @@ import { ModelIcon } from './Models';
 import { fmtOD, fmtFactor, factorClass, fmtDuration } from './shared';
 import { HoverTooltip as Tooltip } from './hoverIntent.jsx';
 
-import { Billing, Client, Conversation } from './TracePanels';
+import { Billing, Client, Conversation, RouteTimeline } from './TracePanels';
 import { findLatestUserMessage } from './traceConversation.mjs';
 
 export function NativeModel({row, showRate = true}) {
@@ -52,8 +52,7 @@ export default function LogDetail({row:r, clientIcons = {}, onClose}) {
       ...(r.protocol==='openai_images' ? [['出图数量',r.status_code===200?'1 张':'0 张']] : [['输入 / 输出',r.prompt_tokens+' / '+r.completion_tokens],['缓存读 / 写',(r.legacy_cache_unverified?'未知（旧记录为 0）':r.cache_read_tokens)+' / '+r.cache_write_tokens]]),
       ['总耗时',fmtDuration(r.latency_ms)],['扣费',fmtOD(r.cost_od)+' OD币'],['IP',r.client_ip]
     ].map(([k,v])=><div key={k}><small>{k}</small><div>{v || '—'}</div></div>)}</div>],
-    ...(r.price_snapshot?.route?.steps ? [['route','调度过程',<ol>{r.price_snapshot.route.steps.map((step,i)=>
-      <li key={i} style={{paddingBlock:6}}>账户 #{step.account} · {step.reason} {step.app || step.model || ''}</li>)}</ol>]] : []),
+    ...(r.price_snapshot?.route?.steps ? [['route','调度过程',<RouteTimeline r={r}/>]] : []),
     ['price','计费快照',<Billing r={r}/>],
     ['client','客户端',!clientReady ? <div role="status" aria-label="正在加载客户端信息" aria-busy="true"><Skeleton active avatar title={{width:120}} paragraph={{rows:3,width:['85%','58%','70%']}}/></div> : <Client r={r} client={client} icons={clientIcons}/>],
     ...(trace ? [

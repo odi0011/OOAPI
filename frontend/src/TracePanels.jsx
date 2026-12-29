@@ -1,5 +1,6 @@
 import React, {useMemo, useState} from 'react';
 import LoadingIcon from './LoadingIcon';
+import { ModelIcon } from './Models';
 import { clientIcon, clients as clientCatalogMap } from './clientIcons';
 import { formatNumber } from './formatters.mjs';
 import {
@@ -9,6 +10,11 @@ import {
   parseMarkdownBlocks,
   summarizeToolGroup,
 } from './traceConversation.mjs';
+import {
+  formatCompactTokens,
+  formatExactTokens,
+  parseRouteSnapshot,
+} from './traceRoute.mjs';
 import './trace-panels.css';
 
 const list = x => Array.isArray(x) ? x : x == null ? [] : [x];
@@ -425,4 +431,292 @@ export function Conversation({r,body,messages,trace,mode}) {
       <Raw data={trace?.response ?? body ?? messages} label={mode==='reply'?'响应原始 JSON':body?'请求原始 JSON':'原始 JSON'} />
     </div>
   </>;
+}
+
+function RouteAppChip({ app, account, accountName }) {
+  const showAccount = account != null && account !== '' && account !== '—';
+  const label = app?.label || (showAccount ? `账户 #${account}` : '路由');
+  return (
+    <span className="od-rt-app">
+      {app?.icon ? (
+        <LoadingIcon size={16} src={app.icon} fallback={label} />
+      ) : (
+        <span className="od-rt-app-dot" aria-hidden="true" />
+      )}
+      <span className="od-rt-app-name">{label}</span>
+      {showAccount && <span className="od-rt-aid">#{account}</span>}
+      {accountName && <span className="od-rt-aname">{accountName}</span>}
+    </span>
+  );
+}
+
+function RouteModelChip({ model, app, icons }) {
+  if (!model) return null;
+  return (
+    <span className="od-rt-model">
+      <ModelIcon app={{ id: app?.id, icon: app?.icon }} model={{ id: model }} icons={icons} />
+      <span>{model}</span>
+    </span>
+  );
+}
+
+export function RouteTimeline({ r }) {
+  const route = r?.price_snapshot?.route;
+  const parsed = useMemo(() => parseRouteSnapshot(route, r), [route, r]);
+  if (!route || !parsed.totalSteps) return null;
+
+  const win = parsed.winningAttempt;
+  const matchAccName = (aid) => (
+    r.account_name && r.account_id != null && String(aid) === String(r.account_id) ? r.account_name : ''
+  );
+
+  return (
+    <div className="od-rt">
+      <div className="od-rt-summary">
+        <div className="od-rt-flow">
+          {r.model && (
+            <RouteModelChip model={r.model} app={{ id: r.native_app, icon: r.native_icon }} icons={r.model_icons} />
+          )}
+          <span className="od-rt-arrow" aria-hidden="true">→</span>
+          {win ? (
+            <>
+              <RouteAppChip app={win.app} account={win.account} accountName={matchAccName(win.account)} />
+              {win.model && win.model !== r.model && (
+                <RouteModelChip model={win.model} app={win.app} icons={r.model_icons} />
+              )}
+            </>
+          ) : (
+            <span className="od-rt-pill is-err">未命中可用路由</span>
+          )}
+        </div>
+        <div className="od-rt-badges">
+          {parsed.strategy && <span className="od-rt-pill is-brand">{parsed.strategy}</span>}
+          {parsed.policies.map((pol, idx) => <span key={idx} className="od-rt-pill is-brand">{pol}</span>)}
+          {parsed.candidates.length > 0 && <span className="od-rt-pill">候选 {parsed.candidates.length}</span>}
+          {parsed.skips.length > 0 && <span className="od-rt-pill is-warn">跳过 {parsed.skips.length}</span>}
+          {parsed.failedAttempts > 0 && <span className="od-rt-pill is-err">失败重试 {parsed.failedAttempts}</span>}
+        </div>
+      </div>
+
+      {(parsed.attempts.length > 0 || parsed.errors.length > 0) && (
+        <div className="od-rt-section">
+          <div className="od-rt-sec-title">调度执行</div>
+          <div className="od-rt-timeline">
+            {parsed.attempts.map((a) => {
+              const ok = a.status === 'ok';
+              const plan = a.outputPlan;
+              const estIn = plan && Number(plan.estimated_input) > 0 ? Number(plan.estimated_input) : 0;
+              const inLimit = plan && Number(plan.input_limit) > 0 ? Number(plan.input_limit) : 0;
+              const inPct = estIn && inLimit ? Math.min(100, (estIn / inLimit) * 100) : 0;
+              const barTone = inPct >= 90 ? 'is-err' : inPct >= 75 ? 'is-warn' : '';
+              const clamped = plan && plan.effective != null && plan.requested != null && plan.effective < plan.requested;
+
+              const kvItems = [];
+              if (a.effort) kvItems.push(['推理强度', a.effort]);
+              if (a.thinking) kvItems.push(['思考配置', a.thinking]);
+              if (plan && plan.requested != null) {
+                kvItems.push([
+                  '输出预算',
+                  clamped
+                    ? `${formatExactTokens(plan.requested)} → ${formatExactTokens(plan.effective)}`
+                    : formatExactTokens(plan.effective ?? plan.requested),
+                  clamped ? (plan.reason || '已裁剪') : (plan.reason === '原样' ? '原样' : plan.reason || ''),
+                  clamped ? 'is-warn' : '',
+                ]);
+              } else if (a.maxTokens) {
+                kvItems.push(['输出上限', a.maxTokens]);
+              }
+              if (plan?.maximum) {
+                kvItems.push(['目录上限', formatExactTokens(plan.maximum)]);
+              } else if (a.catalogMax && a.catalogMax !== '未知') {
+                kvItems.push(['目录上限', a.catalogMax]);
+              }
+              if (a.toolsCount > 0 || a.toolResultsCount > 0) {
+                const toolText = [
+                  a.toolsCount > 0 ? `${a.toolsCount} 工具` : '',
+                  a.toolResultsCount > 0 ? `${a.toolResultsCount} 回传` : '',
+                  a.toolChoice || '',
+                ].filter(Boolean).join(' · ');
+                kvItems.push(['工具声明', toolText]);
+              }
+              if (a.parallelTools) kvItems.push(['并行调用', a.parallelTools]);
+              if (plan?.shared) {
+                kvItems.push(['共享窗口', `${formatCompactTokens(plan.shared)}（剩余 ${formatCompactTokens(plan.remaining)}）`]);
+              }
+
+              return (
+                <div key={a.index} className={`od-rt-node ${ok ? 'is-ok' : 'is-err'}`}>
+                  <span className="od-rt-dot" aria-hidden="true" />
+                  <div className={`od-rt-card ${ok ? 'is-ok' : 'is-err'}`}>
+                    <div className="od-rt-card-head">
+                      <span className="od-rt-step-idx">
+                        {a.index === 1 ? '第 1 次调度' : `故障切换 · 第 ${a.index} 次`}
+                      </span>
+                      <RouteAppChip app={a.app} account={a.account} accountName={matchAccName(a.account)} />
+                      <RouteModelChip model={a.model} app={a.app} icons={r.model_icons} />
+                      <span className={`od-rt-status ${ok ? 'is-ok' : 'is-err'}`}>
+                        {ok ? `命中 · ${r.status_code || 200}` : (a.errorLabel || '调用失败')}
+                      </span>
+                    </div>
+
+                    {kvItems.length > 0 && (
+                      <div className="od-rt-kv">
+                        {kvItems.map(([k, v, tag, tone]) => (
+                          <div key={k} className="od-rt-kv-item">
+                            <small>{k}</small>
+                            <div>
+                              <span>{v}</span>
+                              {tag && <em className={tone || ''}>{tag}</em>}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {estIn > 0 && inLimit > 0 && (
+                      <div className="od-rt-meter">
+                        <div className="od-rt-meter-head">
+                          <span>估算上下文占用</span>
+                          <b>
+                            {formatCompactTokens(estIn)} / {formatCompactTokens(inLimit)}
+                            <small> ({inPct.toFixed(1)}%)</small>
+                          </b>
+                        </div>
+                        <div className="od-rt-meter-track">
+                          <div className={`od-rt-meter-fill ${barTone}`} style={{ width: `${Math.max(2, inPct)}%` }} />
+                        </div>
+                      </div>
+                    )}
+
+                    {!ok && (a.errorDetail || a.upstreamReqId || a.errorCode) && (
+                      <div className="od-rt-err-note">
+                        {a.errorCode && <code>{a.errorCode}</code>}
+                        {a.errorDetail && <span>{a.errorDetail}</span>}
+                        {a.upstreamReqId && <span>上游请求号 {a.upstreamReqId}</span>}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {parsed.errors.map((err, idx) => (
+              <div key={`err-${idx}`} className="od-rt-node is-err">
+                <span className="od-rt-dot" aria-hidden="true" />
+                <div className="od-rt-card is-err">
+                  <div className="od-rt-card-head">
+                    <RouteAppChip app={err.app} account={err.account} accountName={matchAccName(err.account)} />
+                    <RouteModelChip model={err.model} app={err.app} icons={r.model_icons} />
+                    <span className="od-rt-status is-err">{err.label}</span>
+                  </div>
+                  {err.detail && <div className="od-rt-err-note">{err.detail}</div>}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {(parsed.candidates.length > 0 || parsed.skips.length > 0) && (
+        <div className="od-rt-section">
+          <div className="od-rt-sec-title">
+            候选队列与筛选
+            <span>{parsed.candidates.length} 候选{parsed.skips.length > 0 ? ` · ${parsed.skips.length} 跳过` : ''}</span>
+          </div>
+
+          {parsed.candidates.length > 0 && (
+            <div className="od-rt-cands">
+              {parsed.candidates.map((c, idx) => (
+                <div key={`${c.rank}-${c.account}-${c.model}-${idx}`} className={`od-rt-cand is-${c.status}`}>
+                  <span className="od-rt-rank">#{c.rank}</span>
+                  <RouteAppChip app={c.app} account={c.account} accountName={matchAccName(c.account)} />
+                  <RouteModelChip model={c.model} app={c.app} icons={r.model_icons} />
+                  {c.status === 'selected' && <span className="od-rt-pill is-ok">已选用</span>}
+                  {c.status === 'failed' && <span className="od-rt-pill is-err">{c.failLabel || '失败'}</span>}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {parsed.skips.length > 0 && (
+            <div className="od-rt-skips">
+              {parsed.skips.map((sk, idx) => (
+                <div key={idx} className="od-rt-skip">
+                  <span className={`od-rt-pill is-${sk.tone}`}>{sk.tag}</span>
+                  <RouteAppChip app={sk.app} account={sk.account} accountName={matchAccName(sk.account)} />
+                  <RouteModelChip model={sk.model} app={sk.app} icons={r.model_icons} />
+                  <span className="od-rt-skip-msg">{sk.headline}</span>
+                  {sk.remainingText && <span className="od-rt-skip-rem">{sk.remainingText}</span>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {parsed.variant && (
+        <div className="od-rt-section">
+          <div className="od-rt-sec-title">变体策略</div>
+          <div className="od-rt-variant">
+            <div className="od-rt-kv">
+              <div className="od-rt-kv-item">
+                <small>模型映射</small>
+                <div><span>{parsed.variant.alias} → {parsed.variant.base}</span></div>
+              </div>
+              {parsed.variant.template && (
+                <div className="od-rt-kv-item">
+                  <small>模板 / 通道</small>
+                  <div><span>{parsed.variant.template}{parsed.variant.channel ? ` · ${parsed.variant.channel}` : ''}</span></div>
+                </div>
+              )}
+              {parsed.variant.actionLabel && (
+                <div className="od-rt-kv-item">
+                  <small>会话动作</small>
+                  <div>
+                    <span>{parsed.variant.actionLabel}</span>
+                    {parsed.variant.turn > 0 && <em>第 {parsed.variant.turn} 轮</em>}
+                  </div>
+                </div>
+              )}
+              {(parsed.variant.templateSwitches > 0 || parsed.variant.dedupRemoved > 0 || parsed.variant.compactionRecoveries > 0) && (
+                <div className="od-rt-kv-item">
+                  <small>周期状态</small>
+                  <div>
+                    <span>
+                      {[
+                        parsed.variant.templateSwitches > 0 ? `切换 ${parsed.variant.templateSwitches} 次` : '',
+                        parsed.variant.dedupRemoved > 0 ? `去重 ${parsed.variant.dedupRemoved} 条` : '',
+                        parsed.variant.compactionRecoveries > 0 ? `压缩恢复 ${parsed.variant.compactionRecoveries} 次` : '',
+                      ].filter(Boolean).join(' · ')}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+            {parsed.variant.skills.length > 0 && (
+              <div className="od-rt-skills">
+                <small>激活技能</small>
+                <div className="od-rt-skill-tags">
+                  {parsed.variant.skills.map((sk) => <span key={sk} className="od-rt-pill is-brand">{sk}</span>)}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {parsed.notes.length > 0 && (
+        <div className="od-rt-notes">
+          {parsed.notes.map((n, idx) => (
+            <div key={idx} className="od-rt-note-row">
+              <RouteAppChip app={n.app} account={n.account} accountName={matchAccName(n.account)} />
+              <span>{n.text}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <Raw data={route} label="调度原始 JSON" />
+    </div>
+  );
 }
