@@ -2277,6 +2277,42 @@ def _percentile_point(
     return int(row[0]) if row else None
 
 
+def _percentile_pair(
+    conn: sqlite3.Connection,
+    column: str,
+    start: str,
+    end: str,
+    samples: int,
+) -> tuple[int | None, int | None]:
+    """Return exact nearest-rank P50/P95 from one ordered slice."""
+    if samples <= 0:
+        return None, None
+    if column not in ("latency_ms", "ttft_ms"):
+        raise ValueError("unsupported percentile column")
+    offsets = [
+        max(0, min(samples - 1, (samples * p + 99) // 100 - 1))
+        for p in (50, 95)
+    ]
+    span = offsets[1] - offsets[0] + 1
+    row = conn.execute(
+        f"""
+        SELECT COUNT(*), MIN(value), MAX(value)
+        FROM (
+            SELECT {column} AS value FROM gateway_usage_logs
+            WHERE created_at >= ? AND created_at <= ? AND {column} > 0
+            ORDER BY {column} ASC LIMIT ? OFFSET ?
+        )
+        """,
+        (start, end, span, offsets[0]),
+    ).fetchone()
+    # The counts were queried earlier; concurrent deletion may leave the
+    # requested P95 offset beyond the available rows. Do not report the
+    # largest remaining value as P95 unless its requested rank is present.
+    if not row or not row[0]:
+        return None, None
+    return int(row[1]), int(row[2]) if row[0] == span else None
+
+
 def _top_error_values(
     conn: sqlite3.Connection,
     column: str,
@@ -2347,19 +2383,21 @@ def _window_health_summary(
         errors[key] = int(row[key] or 0)
     latency_samples = int(row["latency_samples"] or 0)
     ttft_samples = int(row["ttft_samples"] or 0)
+    ttft_p50, ttft_p95 = _percentile_pair(conn, "ttft_ms", start, end, ttft_samples)
+    latency_p50, latency_p95 = _percentile_pair(conn, "latency_ms", start, end, latency_samples)
     return {
         "total": total,
         "success": success,
         "failed": failed,
         "success_rate": round(success / total, 4) if total else None,
         "ttft_ms": {
-            "p50": _percentile_point(conn, "ttft_ms", start, end, ttft_samples, 50),
-            "p95": _percentile_point(conn, "ttft_ms", start, end, ttft_samples, 95),
+            "p50": ttft_p50,
+            "p95": ttft_p95,
             "samples": ttft_samples,
         },
         "latency_ms": {
-            "p50": _percentile_point(conn, "latency_ms", start, end, latency_samples, 50),
-            "p95": _percentile_point(conn, "latency_ms", start, end, latency_samples, 95),
+            "p50": latency_p50,
+            "p95": latency_p95,
             "samples": latency_samples,
         },
         "errors": errors,
