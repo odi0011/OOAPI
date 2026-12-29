@@ -1171,7 +1171,12 @@ button.card-group:focus-visible,button.card-groups.group-empty:focus-visible { o
 .trace-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(215px,100%),1fr)); gap:16px; overflow-wrap:anywhere; }
 .trace-summary { padding:16px; margin:14px 0 6px; background:#f6f8fc; border-radius:12px; }
 .trace-grid small,.trace-note { color:#65748d; font-size:12px; }
-.trace-grid > div > div { display:flex; align-items:center; gap:7px; margin-top:4px; }
+.trace-grid > div { min-width:0; }
+.trace-grid > div > div { display:flex; align-items:center; gap:7px; margin-top:4px; min-width:0; }
+.trace-model-stack { display:flex; flex-direction:column; align-items:flex-start; gap:4px; min-width:0; width:100%; }
+.trace-model-main { display:flex; align-items:center; gap:7px; min-width:0; max-width:100%; }
+.trace-model-main > .model-icon { flex:none; }
+.trace-model-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 
 .trace-user { border-radius:50%; }
 .trace-body { white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.7 Consolas,monospace; color:#19273e; margin:0; }

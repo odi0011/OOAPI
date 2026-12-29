@@ -40,7 +40,7 @@ export default function LogDetail({row:r, clientIcons = {}, onClose}) {
     ['用户',<><LoadingIcon className="trace-user" size={22} src={r.avatar} fallback={r.username}/>{r.username}</>],
     ['分组',<>{!!r.group_apps?.length && <GroupIcon apps={r.group_apps} size={23}/>}{r.group_name || '—'}</>],
     ['上游账户',<><LoadingIcon size={20} src={r.native_icon} fallback={r.native_label || r.native_app}/>{r.account_name || r.native_label || '—'}</>],['API Key',[r.key_name,r.key_prefix].filter(Boolean).join(' · ') || '历史未留存'],
-    ['模型',<><ModelIcon app={{id:r.native_app,icon:r.native_icon}} model={{id:r.model || ''}} icons={r.model_icons}/>{r.model}{r.native_model&&r.native_model!==r.model&&<div><NativeModel row={r}/></div>}</>],
+    ['模型',<div className="trace-model-stack"><span className="trace-model-main"><ModelIcon app={{id:r.native_app,icon:r.native_icon}} model={{id:r.model || ''}} icons={r.model_icons}/><Tooltip title={r.model || undefined}><span className="trace-model-name">{r.model || '—'}</span></Tooltip></span>{r.native_model&&r.native_model!==r.model&&<NativeModel row={r}/>}</div>],
     ...(r.error ? [['失败原因',r.status_hint || r.error]] : []),
     ['账户所有者',r.owner?.username?<><LoadingIcon size={22} src={r.owner.avatar} fallback={r.owner.username}/>{r.owner.username}</>:'—'],
   ];
