@@ -2993,7 +2993,6 @@ def api_list_groups(
 ) -> dict[str, Any]:
     return {"groups": gateway_db.list_groups(is_superadmin=True), "flash_defaults": fv.defaults_payload()}
 
-
 @app.post("/api/groups")
 def api_create_group(
     body: dict[str, Any] = Body(...),
@@ -3029,6 +3028,34 @@ def api_delete_group(
     if not gateway_db.delete_group(group_id):
         raise HTTPException(status_code=404, detail="分组不存在")
     return {"ok": True}
+
+
+@app.post("/api/groups/parse-template")
+def api_parse_template(
+    body: dict[str, Any] = Body(...),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    source = body.get("source")
+    if not isinstance(source, str) or not source.strip():
+        raise HTTPException(status_code=400, detail="模板内容不能为空")
+    try:
+        return {"template": fv.parse_template_source(source)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@app.post("/api/groups/parse-skill")
+def api_parse_skill(
+    body: dict[str, Any] = Body(...),
+    _user: dict[str, Any] = Depends(auth.require_permission("settings:manage")),
+) -> dict[str, Any]:
+    source = body.get("source")
+    if not isinstance(source, str) or not source.strip():
+        raise HTTPException(status_code=400, detail="技能文档不能为空")
+    try:
+        return {"skill": fv.parse_skill_document(source)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 @app.get("/api/pricing")

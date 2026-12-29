@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app import flash_variant as fv, gateway_api, gateway_db, gateway_protocols as proto, gateway_router as router, main, native_stream
+from app import auth, db, flash_variant as fv, gateway_api, gateway_db, gateway_protocols as proto, gateway_router as router, main, native_stream
 try:
     from tests.test_gateway_regressions import Base
 except ImportError:
@@ -70,11 +70,15 @@ class VariantTest(TestCase):
             "active_template": "review",
             "channel": "both",
             "language": "zh",
+            "user_label": "小王",
+            "address_user": True,
             "templates": [tpl],
             "skills_enabled": True,
             "skills": [sk],
         })
         self.assertEqual(valid["active_template"], "review")
+        self.assertEqual(valid["user_label"], "小王")
+        self.assertTrue(valid["address_user"])
         self.assertEqual(len(valid["templates"]), 1)
         self.assertEqual(len(valid["skills"]), 1)
 
@@ -343,5 +347,50 @@ class VariantGatewayE2ETest(Base):
         grp = gateway_db.get_group(self.gid)
         self.assertEqual(grp["flash_config"]["active_template"], "concise")
         self.assertTrue(grp["flash_config"]["skills_enabled"])
-        self.assertGreaterEqual(len(fv.defaults_payload()["templates"]), 4)
-        self.assertGreaterEqual(len(fv.defaults_payload()["skills"]), 4)
+        self.assertGreaterEqual(len(fv.defaults_payload()["templates"]), 6)
+        self.assertGreaterEqual(len(fv.defaults_payload()["skills"]), 6)
+
+
+class VariantDocImportTest(Base):
+    """Admin endpoints that parse pasted template/skill markdown (dsh-fuck parity)."""
+
+    def setUp(self):
+        super().setUp()
+        with db.db() as conn:
+            admin_id = conn.execute("SELECT id FROM users WHERE role='superadmin' LIMIT 1").fetchone()["id"]
+        self.client = TestClient(
+            main.app, headers={"authorization": "Bearer " + auth.create_session(admin_id)}
+        )
+
+    def test_parse_endpoints_require_admin_and_validate_source(self):
+        self.assertEqual(self.client.post("/api/groups/parse-template", json={}).status_code, 400)
+        self.assertEqual(self.client.post("/api/groups/parse-skill", json={"source": "  "}).status_code, 400)
+        self.assertEqual(
+            self.client.post("/api/groups/parse-template", json={"source": "没有 frontmatter"}).status_code,
+            400,
+        )
+        viewer = auth.register_user("variant-doc-viewer", "fixture-password-123")
+        denied = TestClient(
+            main.app, headers={"authorization": "Bearer " + auth.create_session(viewer["id"])}
+        )
+        self.assertEqual(
+            denied.post("/api/groups/parse-template", json={"source": "---\nid: x\n---\nbody"}).status_code,
+            403,
+        )
+
+    def test_parse_endpoints_return_catalog_ready_payload(self):
+        tpl = self.client.post(
+            "/api/groups/parse-template",
+            json={"source": "---\nid: ops-runbook\nlabel: 运维手册\ndesc: 值班处置\norder: 12\n---\n先止血，再定位。"},
+        )
+        self.assertEqual(tpl.status_code, 200, tpl.text)
+        self.assertEqual(tpl.json()["template"]["id"], "ops-runbook")
+        self.assertEqual(tpl.json()["template"]["order"], 12)
+
+        sk = self.client.post(
+            "/api/groups/parse-skill",
+            json={"source": "---\nname: net-trace\ndescription: 网络抓包\nwhenToUse: tcp dns\n---\n先用 ss 验证。"},
+        )
+        self.assertEqual(sk.status_code, 200, sk.text)
+        self.assertEqual(sk.json()["skill"]["name"], "net-trace")
+        self.assertEqual(sk.json()["skill"]["when_to_use"], "tcp dns")

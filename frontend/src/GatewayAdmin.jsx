@@ -30,12 +30,16 @@ const FALLBACK_FLASH_DEFAULTS = {
     { id: 'deep', label: '深度拆解', desc: '先边界与根因定位，再给分步方案与回归验证清单', order: 20, builtin: true },
     { id: 'review', label: '严格评审', desc: '按 P0/P1/P2 分级审查逻辑、并发与安全缺陷并给最小补丁', order: 30, builtin: true },
     { id: 'minimal', label: '极简速答', desc: '仅输出最短可执行答案，省略背景铺垫与重复复述', order: 40, builtin: true },
+    { id: 'ops', label: '线上运维', desc: '先止血再定位：给出可回滚的处置步骤、影响面与验证命令', order: 50, builtin: true },
+    { id: 'security', label: '安全评审', desc: '防御向安全评审：鉴权边界、注入面、凭据泄露与依赖风险', order: 60, builtin: true },
   ],
   skills: [
     { name: 'root-cause-debug', description: '结构化故障诊断', when_to_use: '报错 异常 崩溃 排障 定位 根因 debug', enabled: true, builtin: true },
     { name: 'code-review', description: '面向生产变更的代码评审', when_to_use: '评审 review diff PR 代码检查', enabled: true, builtin: true },
     { name: 'sql-perf-audit', description: 'SQL 与数据库性能审查', when_to_use: 'sql 索引 慢查询 N+1 锁', enabled: true, builtin: true },
     { name: 'api-contract', description: 'API 协议与契约核对', when_to_use: 'api 接口 协议 schema 状态码', enabled: true, builtin: true },
+    { name: 'incident-triage', description: '线上事故分级与处置', when_to_use: '事故 故障 线上 502 503 504 超时 告警 回滚', enabled: true, builtin: true },
+    { name: 'secret-hygiene', description: '凭据与密钥卫生检查', when_to_use: '密钥 凭据 token key 泄露 脱敏 轮换', enabled: true, builtin: true },
   ],
 };
 
@@ -64,6 +68,9 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
   const [draftTpl, setDraftTpl] = useState({ id: '', label: '', desc: '', text: '' });
   const [addingSkill, setAddingSkill] = useState(false);
   const [draftSkill, setDraftSkill] = useState({ name: '', description: '', when_to_use: '', content: '' });
+  const [tplSource, setTplSource] = useState('');
+  const [skillSource, setSkillSource] = useState('');
+  const [parsing, setParsing] = useState('');
   const flashEnabled = Form.useWatch('flash_variant', form);
   const skillsEnabled = Form.useWatch('flash_skills_enabled', form);
   const ids = Form.useWatch('account_ids', form) || [];
@@ -115,6 +122,8 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
     setAddingSkill(false);
     setDraftTpl({ id: '', label: '', desc: '', text: '' });
     setDraftSkill({ name: '', description: '', when_to_use: '', content: '' });
+    setTplSource('');
+    setSkillSource('');
     form.setFieldsValue(group ? {
       name: group.name,
       description: group.description,
@@ -131,6 +140,8 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       flash_active_template: fc.active_template || flashDefaults.default_template || 'concise',
       flash_channel: fc.channel || 'both',
       flash_language: fc.language || 'auto',
+      flash_user_label: fc.user_label || '',
+      flash_address_user: !!fc.address_user,
       flash_skills_enabled: !!fc.skills_enabled,
       flash_enabled_skills: mergedSkills.filter((s) => s.enabled !== false).map((s) => s.name),
       enabled: group.enabled,
@@ -147,6 +158,8 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       flash_active_template: flashDefaults.default_template || 'concise',
       flash_channel: 'both',
       flash_language: 'auto',
+      flash_user_label: '',
+      flash_address_user: false,
       flash_skills_enabled: false,
       flash_enabled_skills: (flashDefaults.skills || []).map((s) => s.name),
       account_ids: quick ? [quick.accountId] : [],
@@ -205,6 +218,63 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
     setAddingSkill(false);
   }
 
+  async function parseTemplateDoc() {
+    if (!tplSource.trim()) {
+      message.warning('请先粘贴模板文档');
+      return;
+    }
+    setParsing('template');
+    try {
+      const data = await api('/api/groups/parse-template', { method: 'POST', body: { source: tplSource } });
+      const tpl = data.template || {};
+      const next = [...customTemplates.filter((t) => t.id !== tpl.id), {
+        id: tpl.id,
+        label: tpl.label || tpl.id,
+        desc: tpl.desc || '',
+        text: tpl.text,
+        order: tpl.order ?? 60,
+      }];
+      setCustomTemplates(next);
+      form.setFieldValue('flash_active_template', tpl.id);
+      setTplSource('');
+      setAddingTpl(false);
+      message.success(`已导入模板 ${tpl.id}`);
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setParsing('');
+    }
+  }
+
+  async function parseSkillDoc() {
+    if (!skillSource.trim()) {
+      message.warning('请先粘贴 SKILL.md 文档');
+      return;
+    }
+    setParsing('skill');
+    try {
+      const data = await api('/api/groups/parse-skill', { method: 'POST', body: { source: skillSource } });
+      const sk = data.skill || {};
+      setCustomSkills([...customSkills.filter((s) => s.name !== sk.name), {
+        name: sk.name,
+        description: sk.description || sk.name,
+        when_to_use: sk.when_to_use || '',
+        content: sk.content,
+        enabled: true,
+        always_mount: !!sk.always_mount,
+      }]);
+      const curSelected = form.getFieldValue('flash_enabled_skills') || [];
+      if (!curSelected.includes(sk.name)) form.setFieldValue('flash_enabled_skills', [...curSelected, sk.name]);
+      setSkillSource('');
+      setAddingSkill(false);
+      message.success(`已导入技能 ${sk.name}`);
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setParsing('');
+    }
+  }
+
   async function submitGroup() {
     const vals = await form.validateFields();
     setSaving(true);
@@ -244,6 +314,8 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
           active_template: vals.flash_active_template || 'concise',
           channel: vals.flash_channel || 'both',
           language: vals.flash_language || 'auto',
+          user_label: (vals.flash_user_label || '').trim().slice(0, 40),
+          address_user: !!vals.flash_address_user,
           custom_instructions: vals.flash_style || '',
           templates: customTemplates.map(({ id, label, desc, text, order }) => ({ id, label, desc, text, order: order ?? 60 })),
           skills_enabled: !!vals.flash_skills_enabled,
@@ -424,6 +496,15 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
                   <Select options={[{ value: 'auto', label: '跟随用户' }, { value: 'zh', label: '中文' }, { value: 'en', label: 'English' }]} />
                 </Form.Item>
               </Flex>
+              <Flex gap={10} wrap="wrap" style={{ marginBottom: 10 }}>
+                <Form.Item name="flash_user_label" label="称呼" style={{ flex: '1 1 160px', marginBottom: 0 }}>
+                  <Input maxLength={40} placeholder="替换模板中的 {{user}}，留空则不替换" />
+                </Form.Item>
+                <Form.Item name="flash_address_user" valuePropName="checked" label="每句开头加称呼"
+                  layout="horizontal" style={{ flex: '0 0 auto', marginBottom: 0 }}>
+                  <Switch size="small" />
+                </Form.Item>
+              </Flex>
 
               <Flex align="center" justify="space-between" gap={8} style={{ marginBottom: 8 }}>
                 <Space size={4} wrap>
@@ -449,6 +530,11 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
                   <Flex justify="end" gap={6}>
                     <Button size="small" onClick={() => setAddingTpl(false)}>取消</Button>
                     <Button size="small" type="primary" onClick={addCustomTemplate}>添加模板</Button>
+                  </Flex>
+                  <Input.TextArea rows={4} placeholder="或粘贴带 --- frontmatter --- 的模板 markdown（含 id / label / desc / order）"
+                    maxLength={16000} value={tplSource} onChange={(e) => setTplSource(e.target.value)} />
+                  <Flex justify="end" gap={6}>
+                    <Button size="small" loading={parsing === 'template'} onClick={parseTemplateDoc}>导入模板文档</Button>
                   </Flex>
                 </Flex>
               )}
@@ -486,6 +572,11 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
                       <Flex justify="end" gap={6}>
                         <Button size="small" onClick={() => setAddingSkill(false)}>取消</Button>
                         <Button size="small" type="primary" onClick={addCustomSkill}>添加技能</Button>
+                      </Flex>
+                      <Input.TextArea rows={4} placeholder="或粘贴带 --- frontmatter --- 的 SKILL.md（含 name / description / whenToUse / alwaysMount）"
+                        maxLength={16000} value={skillSource} onChange={(e) => setSkillSource(e.target.value)} />
+                      <Flex justify="end" gap={6}>
+                        <Button size="small" loading={parsing === 'skill'} onClick={parseSkillDoc}>导入技能文档</Button>
                       </Flex>
                     </Flex>
                   )}
