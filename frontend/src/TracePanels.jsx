@@ -333,21 +333,25 @@ function ToolStepRow({ step }) {
 
 function ToolGroupFold({ steps }) {
   const [open, setOpen] = useState(false);
-  if (steps.length === 1) {
+  const summary = summarizeToolGroup(steps);
+  if (steps.length === 1 && summary.count === 1) {
     return (
       <div className="od-fold od-tool-single">
         <ToolStepRow step={steps[0]} />
       </div>
     );
   }
-  const summary = summarizeToolGroup(steps);
+  const subParts = [
+    summary.breakdown,
+    summary.reminderCount > 0 ? `含 ${summary.reminderCount} 条上下文注入` : '',
+  ].filter(Boolean).join(' · ');
   return (
     <div className="od-fold od-tool-group">
       <button type="button" className="od-fold-btn" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <FoldIcon name="chevron" className={`od-chev${open ? ' is-open' : ''}`} />
         <FoldIcon name="terminal" />
         <span className="od-fold-title">已执行 {summary.count} 项操作</span>
-        {summary.breakdown && <span className="od-fold-sub">{summary.breakdown}</span>}
+        {subParts && <span className="od-fold-sub">{subParts}</span>}
         {summary.errors > 0 && <span className="od-step-err">{summary.errors} 错误</span>}
       </button>
       {open && (

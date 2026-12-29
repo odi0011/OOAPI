@@ -103,6 +103,25 @@ test('extractReplyTimeline preserves reasoning summary, tool calls, and assistan
   assert.equal(entries[2].text, '已完成修改。');
 });
 
+test('mid-turn system-reminder injections stay folded inside the same turn tool_group', () => {
+  const messages = [
+    { role: 'system', content: 'System prompt' },
+    { role: 'user', content: '帮我配置一下' },
+    { type: 'function_call', call_id: 'a1', name: 'Bash', arguments: '{"command":"ls"}' },
+    { type: 'function_call_output', call_id: 'a1', output: 'ok' },
+    { role: 'user', content: '<system-reminder>periodic check</system-reminder>' },
+    { type: 'function_call', call_id: 'a2', name: 'Read', arguments: '{"file_path":"a.toml"}' },
+    { type: 'function_call_output', call_id: 'a2', output: 'k=v' },
+    { role: 'assistant', content: '已完成配置。' },
+  ];
+  const { entries } = buildConversationTimeline({ messages });
+  assert.deepEqual(entries.map((e) => e.kind), ['system_group', 'user', 'tool_group', 'assistant']);
+  const sum = summarizeToolGroup(entries[2].steps);
+  assert.equal(sum.count, 2);
+  assert.equal(sum.reminderCount, 1);
+  assert.equal(sum.breakdown, 'Bash、Read');
+});
+
 test('Markdown parser handles headings, lists, code blocks, links, and blocks javascript URLs', () => {
   const md = [
     '不用进入后台，有两种方法。',

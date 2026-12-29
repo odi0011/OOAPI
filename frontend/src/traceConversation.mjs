@@ -284,8 +284,15 @@ function attachOutputToStep(step, outputText, isError = false) {
 
 export function summarizeToolGroup(steps) {
   const counts = new Map();
+  let toolCount = 0;
+  let reminderCount = 0;
   let errors = 0;
   for (const s of steps) {
+    if (s.kind === 'reminder') {
+      reminderCount += 1;
+      continue;
+    }
+    toolCount += 1;
     counts.set(s.name, (counts.get(s.name) || 0) + 1);
     if (s.isError) errors += 1;
   }
@@ -294,7 +301,7 @@ export function summarizeToolGroup(steps) {
     .slice(0, 3)
     .map(([k, v]) => (v > 1 ? `${k} ×${v}` : k))
     .join('、');
-  return { count: steps.length, breakdown: top, errors };
+  return { count: toolCount, reminderCount, breakdown: top, errors };
 }
 
 export function findLatestUserMessage(messages) {
@@ -611,14 +618,50 @@ export function buildConversationTimeline({ body, messages, trace, mode }) {
     }
   }
 
-  // Merge consecutive system items into system_group, consecutive tool steps into tool_group
+  // Merge consecutive system items into system_group, consecutive tool steps into tool_group.
+  // Mid-turn system-reminder injections sandwiched between tool calls stay inside the same
+  // turn's activity group so one agent turn collapses to a single Codex-style line.
   const grouped = [];
-  for (const entry of rawEntries) {
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const entry = rawEntries[i];
     const last = grouped[grouped.length - 1];
     if (entry.kind === 'system_item') {
-      if (last && last.kind === 'system_group') {
+      const next = rawEntries[i + 1];
+      const insideToolTurn = last && last.kind === 'tool_group';
+      if (insideToolTurn) {
+        last.steps.push({
+          kind: 'reminder',
+          id: `rem:${i}`,
+          name: entry.label,
+          verb: entry.label,
+          icon: 'system',
+          target: firstLine(entry.text, 72),
+          argsText: '',
+          outputText: entry.text,
+          outputLines: countLines(entry.text),
+          outputChars: entry.chars,
+          isError: false,
+        });
+      } else if (last && last.kind === 'system_group') {
         last.items.push(entry);
         last.totalChars += entry.chars;
+      } else if (next && next.kind === 'tool_step' && grouped.some((g) => g.kind === 'user')) {
+        grouped.push({
+          kind: 'tool_group',
+          steps: [{
+            kind: 'reminder',
+            id: `rem:${i}`,
+            name: entry.label,
+            verb: entry.label,
+            icon: 'system',
+            target: firstLine(entry.text, 72),
+            argsText: '',
+            outputText: entry.text,
+            outputLines: countLines(entry.text),
+            outputChars: entry.chars,
+            isError: false,
+          }],
+        });
       } else {
         grouped.push({ kind: 'system_group', items: [entry], totalChars: entry.chars });
       }
