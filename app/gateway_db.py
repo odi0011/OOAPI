@@ -416,7 +416,7 @@ def apply_health_outcome(
     now = time.time()
     with db.db() as conn:
         _ensure_gateway_tables(conn)
-        conn.execute("BEGIN IMMEDIATE")
+        db.pg.lock_scope(conn, ("health", int(account_id)))
         route_state = _health_update(
             conn, account_id, scope_key, native_model, now=now, ok=ok,
             latency_ms=latency_ms, ttft_ms=ttft_ms, threshold=threshold, cooldown_sec=cooldown_sec,
@@ -432,7 +432,7 @@ def deny_health_channel(account_id: int, scope_key: str, native_model: str) -> d
     now = time.time()
     with db.db() as conn:
         _ensure_gateway_tables(conn)
-        conn.execute("BEGIN IMMEDIATE")
+        db.pg.lock_scope(conn, ("health", int(account_id)))
         return _health_update(
             conn, account_id, scope_key, native_model, now=now, deny=True
         )
@@ -458,7 +458,7 @@ def consume_rpm(bucket: str, limit: int | None, now: float | None = None) -> boo
     cutoff = now - 60.0
     with db.db() as conn:
         _ensure_gateway_tables(conn)
-        conn.execute("BEGIN IMMEDIATE")
+        db.pg.lock_scope(conn, ("rpm", bucket))
         conn.execute("DELETE FROM gateway_rpm_events WHERE bucket=? AND ts<=?", (bucket, cutoff))
         if random.random() < 0.02:
             conn.execute("DELETE FROM gateway_rpm_events WHERE ts<=?", (cutoff,))
@@ -1742,6 +1742,8 @@ def _check_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group_id:
     """, (key_id, user_id, group_id)).fetchone()
     if not row:
         raise SettlementError(403, "API Key 或分组已变更，请重试")
+    if getattr(conn, "postgres", False) and (row["group_daily"] is not None or row["group_weekly"] is not None):
+        db.pg.lock_scope(conn, ("group", int(group_id)))
     holds = _hold_sums(conn, key_id, user_id, group_id)
     if row["role"] != "superadmin" and round(cost + holds["user_od"], 8) > round(row["balance_od"], 8):
         raise SettlementError(402, "账户 OD币余额不足，本次请求未扣费")
@@ -1761,6 +1763,39 @@ def _check_charge(conn: sqlite3.Connection, key_id: int, user_id: int, group_id:
             raise SettlementError(429, f"本次请求超出{name}周限额，未扣费")
 
 
+def _billing_lock_scopes(
+    conn,
+    *,
+    user_id: int | None,
+    group_id: int | None,
+    account_id: int | None,
+) -> list[tuple[str, int]]:
+    if not getattr(conn, "postgres", False):
+        return []
+    scopes: list[tuple[str, int]] = []
+    if user_id is not None:
+        scopes.append(("user", int(user_id)))
+    if group_id is not None:
+        grow = conn.execute(
+            "SELECT daily_limit_od, weekly_limit_od FROM account_groups WHERE id=?",
+            (group_id,),
+        ).fetchone()
+        if grow and (grow[0] is not None or grow[1] is not None):
+            scopes.append(("group", int(group_id)))
+    if account_id is not None:
+        hrow = conn.execute(
+            "SELECT shared, owner FROM hosting WHERE aid=?",
+            (account_id,),
+        ).fetchone()
+        if hrow and hrow[0]:
+            scopes.append(("host", int(account_id)))
+            if hrow[1] is not None:
+                scopes.append(("user", int(hrow[1])))
+    if not scopes:
+        scopes.append(("user", 0))
+    return scopes
+
+
 def reserve_charge(request_id: str, key: dict[str, Any], amount: float, aid=None, image=False) -> None:
     """Reserve estimated usage across workers. Expire abandoned holds after a crash."""
     if isinstance(amount, bool):
@@ -1775,7 +1810,12 @@ def reserve_charge(request_id: str, key: dict[str, Any], amount: float, aid=None
     checked=sharing.probe(aid,request_id) if aid else None
     now = int(time.time())
     with db.db() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        db.pg.lock_scope(
+            conn,
+            *_billing_lock_scopes(
+                conn, user_id=key.get("user_id"), group_id=key.get("group_id"), account_id=aid
+            ),
+        )
         if aid:
             sharing.hold(conn,request_id,aid,key["user_id"],now,checked,image,est_od=amount)
         conn.execute("DELETE FROM gateway_charge_holds WHERE expires_at <= ?", (now,))
@@ -1843,8 +1883,16 @@ def record_usage(
     if isinstance(rid, str) and not rid.strip():
         rid = None
     rejected = None
+    error = redact_text(error)[:300]
+    if isinstance(price_snapshot, dict):
+        price_snapshot = redact_strings(price_snapshot)
     with db.db() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        db.pg.lock_scope(
+            conn,
+            *_billing_lock_scopes(
+                conn, user_id=user_id, group_id=group_id, account_id=account_id
+            ),
+        )
         now = db.now_str()
         if rid:
             done = conn.execute("SELECT id FROM gateway_usage_logs WHERE request_id=?", (rid,)).fetchone()
@@ -1885,12 +1933,33 @@ def record_usage(
                     rejected = exc
                     cost_val, profit_val = 0.0, -up_cost_val
                     status_code, error = exc.status_code, str(exc)
-        error = redact_text(error)[:300]
-        if isinstance(price_snapshot, dict):
-            price_snapshot = redact_strings(price_snapshot)
+        if rejected or allow_partial:
+            error = redact_text(error)[:300]
+            if isinstance(price_snapshot, dict):
+                price_snapshot = redact_strings(price_snapshot)
         archive = redact_strings(
             history.usage(conn, key_id, user_id, group_id, account_id, native_app, model, captured, client=client)
         )
+        from . import sharing
+        price_snapshot = dict(price_snapshot or {})
+        split = sharing.settle(
+            conn, rid, account_id, user_id, cost_val, price_snapshot, archive, now,
+            tokens=prompt_tokens + completion_tokens,
+            images=1 if protocol == "openai_images" else 0,
+        )
+        if split:
+            profit_val = round(split[2] - up_cost_val, 8)
+            billing_mode = "shared"
+        if group_id and (price_snapshot or {}).get("factor") is None:
+            row = conn.execute("SELECT price_factor FROM account_groups WHERE id=?", (group_id,)).fetchone()
+            if row:
+                archive["group_factor"] = sanitize_price_factor(
+                    row[0], context="分组倍率"
+                )
+        if type(native_multiplier) in (int, float) and 0 <= native_multiplier < float("inf"):
+            archive["native_multiplier"] = native_multiplier
+        snapshot_json = json.dumps(_snapshot_safe(price_snapshot)) if price_snapshot else None
+        archive_json = history.encode(archive)
         try:
             cur = conn.execute(
                 """
@@ -1923,8 +1992,9 @@ def record_usage(
                     int(status_code),
                     error or "",
                     str(client_ip or "")[:64],
-                    now, endpoint[:256], is_stream, reasoning_effort[:20], native_model[:256], native_app[:64], None,
-                    history.encode(archive),
+                    now, endpoint[:256], is_stream, reasoning_effort[:20], native_model[:256], native_app[:64],
+                    snapshot_json,
+                    archive_json,
                 ),
             )
         except sqlite3.IntegrityError:
@@ -1936,34 +2006,6 @@ def record_usage(
                     return int(existing[0])
             raise
         usage_id = int(cur.lastrowid)
-        from . import sharing
-        price_snapshot=dict(price_snapshot or {})
-        split=sharing.settle(
-            conn,rid,account_id,user_id,cost_val,price_snapshot,archive,now,
-            tokens=prompt_tokens+completion_tokens,
-            images=1 if protocol=="openai_images" else 0,
-        )
-        if split:
-            profit_val = round(split[2] - up_cost_val, 8)
-            billing_mode = "shared"
-        if group_id and (price_snapshot or {}).get("factor") is None:
-            row = conn.execute("SELECT price_factor FROM account_groups WHERE id=?", (group_id,)).fetchone()
-            if row:
-                archive["group_factor"] = sanitize_price_factor(
-                    row[0], context="分组倍率"
-                )
-        if type(native_multiplier) in (int,float) and 0 <= native_multiplier < float("inf"):
-            archive["native_multiplier"] = native_multiplier
-        conn.execute(
-            "UPDATE gateway_usage_logs SET profit_od=?, billing_mode=?, price_snapshot=?, archive_json=? WHERE id=?",
-            (
-                profit_val,
-                str(billing_mode or "standard")[:32],
-                json.dumps(_snapshot_safe(price_snapshot)) if price_snapshot else None,
-                history.encode(archive),
-                usage_id,
-            ),
-        )
         if key_id is not None:
             conn.execute(
                 "UPDATE gateway_keys SET used_od = ROUND(used_od + ?, 8), last_used_at = ? WHERE id = ?",

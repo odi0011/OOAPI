@@ -339,7 +339,7 @@ def adjust_user_balance(
         raise ValueError("变动金额绝对值应在 0.00000001–1000000000 之间")
     now = db.now_str()
     with db.db() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        db.pg.lock_scope(conn, ("user", int(user_id)))
         row = conn.execute("SELECT id, username, balance_od FROM users WHERE id = ?", (user_id,)).fetchone()
         if not row:
             raise ValueError("用户不存在")
@@ -721,11 +721,11 @@ def redeem_code_for_user(
     code_clean = str(code_str or "").strip().upper()
     if not code_clean:
         raise ValueError("请输入兑换码")
+    code_hash = _redeem_code_hash(code_clean)
     with db.db() as conn:
         init_platform_tables(conn)
-        conn.execute("BEGIN IMMEDIATE")
+        db.pg.lock_scope(conn, ("user", int(user_id)), ("redeem", code_hash))
         now = db.now_str()
-        code_hash = _redeem_code_hash(code_clean)
         code_hashes = db.redeem_code_hashes(code_clean)
         marks = ",".join("?" for _ in code_hashes)
         row = conn.execute(

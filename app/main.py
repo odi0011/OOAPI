@@ -51,8 +51,22 @@ async def lifespan(_app: FastAPI):
     route_checks.restore()
     platform_db.ensure_tables()
     auth.ensure_env_superadmin()
-    test_feed.bind(asyncio.get_running_loop())
-    wallet_hub.bind_loop(asyncio.get_running_loop())
+    loop = asyncio.get_running_loop()
+    from concurrent.futures import ThreadPoolExecutor
+    import anyio
+    io_pool = ThreadPoolExecutor(
+        max_workers=max(16, int(os.getenv("ODAI_IO_WORKERS", "32"))),
+        thread_name_prefix="odai-io",
+    )
+    loop.set_default_executor(io_pool)
+    try:
+        anyio.to_thread.current_default_thread_limiter().total_tokens = max(
+            40, int(os.getenv("ODAI_ANYIO_THREADS", "64"))
+        )
+    except Exception:
+        pass
+    test_feed.bind(loop)
+    wallet_hub.bind_loop(loop)
     from . import trace_store
     trace_store.start()
     from . import reconciliation
@@ -89,6 +103,7 @@ async def lifespan(_app: FastAPI):
         scheduler.stop_scheduler()
         await asyncio.gather(leader, dot_task, return_exceptions=True)
         await asyncio.to_thread(trace_store._jobs.join)
+        io_pool.shutdown(wait=False)
 
 
 def _canonical_origin(value: str | None) -> str | None:
@@ -1379,8 +1394,10 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
 
 
 @app.get("/api/overview")
-def api_overview(request: Request, user: dict[str, Any] = Depends(auth.require_permission("accounts:read"))) -> dict[str, Any]:
-    return _overview(user, request)
+def api_overview(request: Request, user: dict[str, Any] = Depends(auth.require_permission("accounts:read"))) -> Response:
+    payload = _overview(user, request)
+    raw = json_lib.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return Response(content=raw, media_type="application/json")
 
 
 @app.post("/api/accounts/{account_id}/resume-model")
@@ -1429,6 +1446,7 @@ def api_account_detail(
 
 
 _balance_cache: dict[int, tuple[float, dict[str, Any]]] = {}
+_balance_inflight: dict[int, tuple[threading.Event, list[Any]]] = {}
 _balance_lock = threading.Lock()
 
 
@@ -1441,56 +1459,91 @@ def api_balance(
     account = db.get_account_secret(account_id)
     if not account:
         raise HTTPException(status_code=404, detail="账户不存在")
+    flight_event: threading.Event | None = None
+    flight_slot: list[Any] | None = None
+    leader = False
     with _balance_lock:
         cached = _balance_cache.get(account_id)
         if not refresh and cached and time.monotonic() - cached[0] < 300:
             return cached[1]
-    proxies = db.resolve_proxies(db.load_settings(), account["app"], account["profile"])
-    if not proxies and db.proxy_required(account["app"], account["profile"]):
-        raise HTTPException(503, "代理节点不可用，请重新选择")
-    values: dict[str, Any] = {}
-    warning = ""
-    if account["app"] in db.RELAY_APPS and account["credential"].get("api_key"):
-        try:
-            values = chat.probe_account_key(account_id).get("values") or {}
-        except Exception as exc:
-            logging.getLogger("signin_panel.balance").warning(
-                "relay balance probe failed account=%s type=%s", account_id, type(exc).__name__
-            )
-            warning = "余额暂时无法获取，请稍后重试"
-    if not values:
-        try:
-            if account["app"] == db.OPENAI_APP and account["credential"].get("auth_mode") == "chatgpt_oauth":
-                from . import openai_provider
-                # Dashboard polling must never start an interactive OAuth flow.
-                if account["profile"].get("official_reauth_required"):
-                    return {"values": {}, "warning": "等待重新授权", "updated_at": db.now_str()}
-                proxy = chat._official_proxy(account)
-                try:
-                    values = openai_provider.subscription_usage(account["credential"], proxy)
-                except openai_provider.OpenAIError as exc:
-                    if exc.status_code != 401:
-                        raise
-                    warning = "授权待验证"
+        if not refresh:
+            inflight = _balance_inflight.get(account_id)
+            if inflight is not None:
+                flight_event, flight_slot = inflight
             else:
-                values = providers.read_balance(account, proxies[0] if proxies else None)
-        except providers.ProviderError as exc:
-            warning = ("登录已失效，请重新授权" if exc.result in ("AUTH_EXPIRED", "AUTH_REJECTED")
-                       else "余额暂时无法获取，请稍后重试")
-        except Exception as exc:
-            logging.getLogger("signin_panel.balance").warning(
-                "balance probe failed account=%s type=%s", account_id, type(exc).__name__
-            )
-            warning = "余额暂时无法获取，请稍后重试"
-    result = {"values": values, "updated_at": db.now_str()}
-    if warning and not any(v is not None for v in values.values()):
-        result["warning"] = warning
-    if account["app"] in db.RELAY_APPS:
-        result["key_multiplier"] = (db.get_account(account_id) or {}).get("key_multiplier")
-    if any(v is not None for v in values.values()):
-        with _balance_lock:
-            _balance_cache[account_id] = (time.monotonic(), result)
-    return result
+                flight_event = threading.Event()
+                flight_slot = []
+                _balance_inflight[account_id] = (flight_event, flight_slot)
+                leader = True
+    if not refresh and not leader and flight_event is not None and flight_slot is not None:
+        flight_event.wait(timeout=30.0)
+        if flight_slot:
+            outcome = flight_slot[0]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+    try:
+        proxies = db.resolve_proxies(db.load_settings(), account["app"], account["profile"])
+        if not proxies and db.proxy_required(account["app"], account["profile"]):
+            raise HTTPException(503, "代理节点不可用，请重新选择")
+        values: dict[str, Any] = {}
+        warning = ""
+        if account["app"] in db.RELAY_APPS and account["credential"].get("api_key"):
+            try:
+                values = chat.probe_account_key(account_id).get("values") or {}
+            except Exception as exc:
+                logging.getLogger("signin_panel.balance").warning(
+                    "relay balance probe failed account=%s type=%s", account_id, type(exc).__name__
+                )
+                warning = "余额暂时无法获取，请稍后重试"
+        if not values:
+            try:
+                if account["app"] == db.OPENAI_APP and account["credential"].get("auth_mode") == "chatgpt_oauth":
+                    from . import openai_provider
+                    # Dashboard polling must never start an interactive OAuth flow.
+                    if account["profile"].get("official_reauth_required"):
+                        result = {"values": {}, "warning": "等待重新授权", "updated_at": db.now_str()}
+                        if leader and flight_slot is not None:
+                            flight_slot.append(result)
+                        return result
+                    proxy = chat._official_proxy(account)
+                    try:
+                        values = openai_provider.subscription_usage(account["credential"], proxy)
+                    except openai_provider.OpenAIError as exc:
+                        if exc.status_code != 401:
+                            raise
+                        warning = "授权待验证"
+                else:
+                    values = providers.read_balance(account, proxies[0] if proxies else None)
+            except providers.ProviderError as exc:
+                warning = ("登录已失效，请重新授权" if exc.result in ("AUTH_EXPIRED", "AUTH_REJECTED")
+                           else "余额暂时无法获取，请稍后重试")
+            except Exception as exc:
+                logging.getLogger("signin_panel.balance").warning(
+                    "balance probe failed account=%s type=%s", account_id, type(exc).__name__
+                )
+                warning = "余额暂时无法获取，请稍后重试"
+        result = {"values": values, "updated_at": db.now_str()}
+        if warning and not any(v is not None for v in values.values()):
+            result["warning"] = warning
+        if account["app"] in db.RELAY_APPS:
+            result["key_multiplier"] = (db.get_account(account_id) or {}).get("key_multiplier")
+        if any(v is not None for v in values.values()):
+            with _balance_lock:
+                _balance_cache[account_id] = (time.monotonic(), result)
+        if leader and flight_slot is not None:
+            flight_slot.append(result)
+        return result
+    except BaseException as exc:
+        if leader and flight_slot is not None and not flight_slot:
+            flight_slot.append(exc)
+        raise
+    finally:
+        if leader and flight_event is not None:
+            with _balance_lock:
+                if _balance_inflight.get(account_id) == (flight_event, flight_slot):
+                    _balance_inflight.pop(account_id, None)
+            flight_event.set()
 
 
 @app.get("/api/accounts/{account_id}/models", dependencies=[Depends(_account_access)])
@@ -2950,7 +3003,7 @@ async def api_test_feed(_user: dict = Depends(auth.require_permission("accounts:
 def api_status(
     days: int | None = Query(default=None, ge=1, le=120),
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
-) -> dict[str, Any]:
+) -> Response:
     visible = _status_visible_account_ids(_user)
     if days is not None:
         data = _status_daily(days, visible)
@@ -2959,7 +3012,8 @@ def api_status(
         if _user["role"] != "superadmin":
             _redact_chat_content(data)
             _history_view(data, _user)
-        return data
+        raw = json_lib.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return Response(content=raw, media_type="application/json")
     account_ids = db.all_account_ids()
     if visible is not None:
         account_ids = [aid for aid in account_ids if aid in visible]
@@ -2972,7 +3026,8 @@ def api_status(
     ]}
     if _user["role"] != "superadmin":
         _redact_chat_content(data)
-    return data
+    raw = json_lib.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return Response(content=raw, media_type="application/json")
 
 
 @app.get("/favicon.ico")

@@ -160,11 +160,22 @@ def _run_slots(settings: dict[str, Any], now: datetime) -> None:
 
 
 def _mature_pending(now: datetime | None = None) -> int:
-    """Mature due hosting ledger rows in an independent immediate transaction."""
+    """Mature due hosting ledger rows; skip locking when nothing is due."""
+    target_now = now or db.now_cn()
     try:
         with db.db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            matured = hosting_ledger.mature_pending(conn, now=now or db.now_cn())
+            cutoff = hosting_ledger._timestamp(target_now, "now")
+            due_rows = conn.execute(
+                "SELECT DISTINCT owner FROM hosting_ledger "
+                "WHERE state='pending' AND available_at IS NOT NULL AND available_at<>'' AND available_at<=?",
+                (cutoff,),
+            ).fetchall()
+            if not due_rows:
+                return 0
+            scopes = [("user", int(row[0])) for row in due_rows if row[0] is not None]
+            scopes.append(("hosting_mature", 0))
+            db.pg.lock_scope(conn, *scopes)
+            matured = hosting_ledger.mature_pending(conn, now=target_now)
     except Exception as exc:
         log.warning("托管收益到期入账失败: %s", type(exc).__name__)
         return 0

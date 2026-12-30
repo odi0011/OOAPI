@@ -7,6 +7,7 @@ import contextvars
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os
 import re
 import time
 import threading
@@ -261,6 +262,12 @@ async def _stream_dot(account_id, req, timeout):
 # both the event loop and the executor shared by authentication and billing.
 _RELAY_LOOKUP_WORKERS = 8
 _relay_lookup_pool = ThreadPoolExecutor(max_workers=_RELAY_LOOKUP_WORKERS, thread_name_prefix="relay-catalog")
+# Synchronous IDE/bridge upstream streams (workbuddy_ai, codebuddy_ai, qoder, etc.)
+# hold one thread for the entire stream duration. Isolate them from the default
+# asyncio.to_thread executor so concurrent streaming outputs cannot starve auth,
+# routing, settings loads, or billing settlement.
+_IDE_STREAM_WORKERS = max(16, int(os.getenv("ODAI_IDE_STREAM_WORKERS", "64")))
+_ide_stream_pool = ThreadPoolExecutor(max_workers=_IDE_STREAM_WORKERS, thread_name_prefix="ide-stream")
 _relay_lookup_states_lock = threading.Lock()
 _relay_lookup_states = {}
 
@@ -620,7 +627,7 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    fut = loop.run_in_executor(None, _worker)
+    fut = loop.run_in_executor(_ide_stream_pool, _worker)
     try:
         while True:
             try:
@@ -1057,16 +1064,20 @@ async def _candidates(
     if key.get("_variant"):
         key["_route"]["variant"] = key["_variant"]
     try:
-        return await asyncio.to_thread(router.select_candidates, key['group_id'], caller=key.get('user_id'), trace=key["_route"]["steps"],
-                                   affinity=preferred if expires > time.monotonic() else None, model=req.model,
-                                   strategy=key['group_strategy'], key_prefs=key.get('model_price_prefs'),
-                                   input_estimate=_input_estimate(req),
-                                   output_limit=req.max_tokens or 0, smart_adapt=key.get("smart_adapt") is True,
-                                   allowed_apps=allowed, scope=_scope(req),
-                                   options=req.extra, requested_effort=req.reasoning_effort,
-                                   prefetched_group=group, prefetched_members=enabled_members,
-                                   **({"require_catalog": True} if key.get("_variant") else {}),
-                                   settings=settings)
+        def _select_with_estimate():
+            return router.select_candidates(
+                key['group_id'], caller=key.get('user_id'), trace=key["_route"]["steps"],
+                affinity=preferred if expires > time.monotonic() else None, model=req.model,
+                strategy=key['group_strategy'], key_prefs=key.get('model_price_prefs'),
+                input_estimate=_input_estimate(req),
+                output_limit=req.max_tokens or 0, smart_adapt=key.get("smart_adapt") is True,
+                allowed_apps=allowed, scope=_scope(req),
+                options=req.extra, requested_effort=req.reasoning_effort,
+                prefetched_group=group, prefetched_members=enabled_members,
+                **({"require_catalog": True} if key.get("_variant") else {}),
+                settings=settings,
+            )
+        return await asyncio.to_thread(_select_with_estimate)
     except router.GatewayError as exc:
         key["_route"]["steps"].append(dict(account="—",reason=exc.code))
         key["_log_id"] = await asyncio.to_thread(
@@ -2264,7 +2275,10 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             # Client went away before the body was fully read; nothing was dispatched or billed.
             raise
         try:
-            body = json.loads(raw_body.decode("utf-8"))
+            if len(raw_body) > 16384:
+                body = await asyncio.to_thread(lambda b=bytes(raw_body): json.loads(b.decode("utf-8")))
+            else:
+                body = json.loads(raw_body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             raise router.GatewayError("请求体必须是有效的 JSON", status_code=400, code="invalid_json") from None
         if not isinstance(body, dict):
@@ -2281,48 +2295,56 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             payload = await asyncio.to_thread(image_gateway.execute, body, key_info, norm_path, client_ip)
             return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
-        try:
+        def _parse_and_prepare():
+            local_body = body
             if subpath == "/responses":
-                body = response_history.prepare(key_info, body)
-            body = gateway_files.hydrate_body(key_info, body, subpath)
+                local_body = response_history.prepare(key_info, local_body)
+            local_body = gateway_files.hydrate_body(key_info, local_body, subpath)
             if subpath == "/chat/completions":
-                canonical = proto.parse_openai_chat(body)
+                parsed = proto.parse_openai_chat(local_body)
             elif subpath == "/responses":
-                canonical = proto.parse_openai_responses(body)
+                parsed = proto.parse_openai_responses(local_body)
             elif subpath == "/responses/compact":
-                canonical = proto.parse_openai_responses_compact(body)
+                parsed = proto.parse_openai_responses_compact(local_body)
             elif subpath == "/messages":
-                canonical = proto.parse_claude_messages(body)
+                parsed = proto.parse_claude_messages(local_body)
             elif subpath == "/chat":
-                canonical = proto.parse_plain_chat(body)
+                parsed = proto.parse_plain_chat(local_body)
             else:
                 gm = _GEMINI_PATH_RE.match(subpath)
                 if not gm:
                     raise router.GatewayError("端点不存在", status_code=404, code="not_found")
-                canonical = proto.parse_gemini_generate(gm.group(1), body, stream=(gm.group(2) == "streamGenerateContent"))
-            canonical.native_input = native_stream.safe_fields(canonical.protocol,body)
-            if canonical.protocol == "openai_responses" and body.get("include") == ["reasoning.encrypted_content"]:
-                canonical.native_input["include"] = ["reasoning.encrypted_content"]
-            canonical.endpoint = norm_path
-            canonical.reasoning_effort = _effort(body)
-            canonical.raw_tools = bool(
-                body.get("tools") or body.get("functions") or body.get("tool_choice") is not None
+                parsed = proto.parse_gemini_generate(gm.group(1), local_body, stream=(gm.group(2) == "streamGenerateContent"))
+            parsed.native_input = native_stream.safe_fields(parsed.protocol, local_body)
+            if parsed.protocol == "openai_responses" and local_body.get("include") == ["reasoning.encrypted_content"]:
+                parsed.native_input["include"] = ["reasoning.encrypted_content"]
+            parsed.endpoint = norm_path
+            parsed.reasoning_effort = _effort(local_body)
+            parsed.raw_tools = bool(
+                local_body.get("tools") or local_body.get("functions") or local_body.get("tool_choice") is not None
             )
-            canonical.model = registry.canonical(canonical.model)
-            fv.resolve(canonical, key_info, headers=request.headers, raw_body=body)
-            if canonical.model == dot_bridge.MODEL and (
-                body.get("tools") or body.get("functions") or body.get("tool_choice") is not None
+            parsed.model = registry.canonical(parsed.model)
+            fv.resolve(parsed, key_info, headers=request.headers, raw_body=local_body)
+            if parsed.model == dot_bridge.MODEL and (
+                local_body.get("tools") or local_body.get("functions") or local_body.get("tool_choice") is not None
             ):
                 raise router.GatewayError(
                     "Dot 模型仅支持纯文本对话，不支持工具调用", status_code=400, code="unsupported_request"
                 )
-            if canonical.max_tokens is not None and (type(canonical.max_tokens) is not int or canonical.max_tokens < 1):
+            if parsed.max_tokens is not None and (type(parsed.max_tokens) is not int or parsed.max_tokens < 1):
                 raise ValueError('输出 Token 上限应为正整数')
             if subpath == "/responses" and key_info.get("smart_adapt") is True:
-                canonical.messages = proto.repair_tool_messages(canonical.messages, preserve_unmatched=True)
+                parsed.messages = proto.repair_tool_messages(parsed.messages, preserve_unmatched=True)
             else:
-                canonical.messages = proto.repair_tool_messages(canonical.messages)
-            proto.validate_tools(canonical.messages)
+                parsed.messages = proto.repair_tool_messages(parsed.messages)
+            proto.validate_tools(parsed.messages)
+            return local_body, parsed
+
+        try:
+            if len(raw_body) > 16384 or subpath == "/responses":
+                body, canonical = await asyncio.to_thread(_parse_and_prepare)
+            else:
+                body, canonical = _parse_and_prepare()
             canonical.extra = registry.reasoning_options(
                 canonical.model, body, smart_adapt=key_info.get("smart_adapt") is True,
             )

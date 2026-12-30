@@ -73,16 +73,27 @@ export function useModels(accounts, appById, active = true) {
   useEffect(() => {
     if (!active || !ids) return undefined;
     let fetched = 0;
+    let cancelled = false;
     const fetchAll = () => {
       if (document.hidden) return;
       if (Date.now() - fetched < 300000) return;
       fetched = Date.now();
-      ids.split(',').forEach((id) => load(Number(id)));
+      const queue = ids.split(',').map((id) => Number(id));
+      const workers = Math.min(4, queue.length);
+      let cursor = 0;
+      const pump = async () => {
+        while (!cancelled && cursor < queue.length) {
+          const nextId = queue[cursor++];
+          await load(nextId);
+        }
+      };
+      for (let i = 0; i < workers; i += 1) pump();
     };
     fetchAll();
     const timer = setInterval(fetchAll, 300000);
     document.addEventListener('visibilitychange', fetchAll);
     return () => {
+      cancelled = true;
       clearInterval(timer);
       document.removeEventListener('visibilitychange', fetchAll);
       requests.current.forEach((r) => r.abort());

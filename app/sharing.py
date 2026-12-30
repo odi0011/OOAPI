@@ -2518,7 +2518,12 @@ def refund_ledger(ledger_id:int,body:dict,user=Depends(read)):
     from .hosting import ledger as hosting_ledger
     try:
         with db.db() as c:
-            c.execute("BEGIN IMMEDIATE")
+            scopes = [("hosting_mature", 0)]
+            if getattr(c, "postgres", False):
+                owner_row = c.execute("SELECT owner FROM hosting_ledger WHERE id=?", (ledger_id,)).fetchone()
+                if owner_row and owner_row[0] is not None:
+                    scopes.append(("user", int(owner_row[0])))
+            db.pg.lock_scope(c, *scopes)
             result=hosting_ledger.refund_earn(
                 c,ledger_id=ledger_id,actor=user,reason=reason
             )

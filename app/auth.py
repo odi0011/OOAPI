@@ -13,6 +13,7 @@ import secrets
 import smtplib
 import sqlite3
 import ssl
+import threading
 import time
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -90,7 +91,7 @@ def limit_attempts(request: Request, action: str, subject: str = "") -> None:
         buckets.append((f"{action}:subject:{subject.strip().casefold()}", subject_limit))
     now = int(time.time())
     with db.db() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        db.pg.lock_scope(conn, *[("ratelimit", b) for b, _ in buckets])
         conn.execute("DELETE FROM request_limits WHERE until_ts <= ?", (now,))
         for name, limit in buckets:
             key = _token_hash(name)
@@ -606,7 +607,17 @@ def request_client_ip(request: Request) -> str:
         return ""
 
 
+_PG_SESSION_COLUMNS = frozenset({
+    "token_hash", "user_id", "created_at", "expires_at",
+    "last_seen_at", "device_label", "ip_masked",
+})
+_session_touch_lock = threading.Lock()
+_session_touch_cache: dict[tuple[str, str], tuple[int | None, int]] = {}
+
+
 def _session_columns(conn: sqlite3.Connection) -> set[str]:
+    if getattr(conn, "postgres", False):
+        return set(_PG_SESSION_COLUMNS)
     try:
         return {str(row[1]) for row in conn.execute("PRAGMA table_info(sessions)")}
     except sqlite3.Error:
@@ -771,6 +782,14 @@ def _touch_session_last_seen(
         last = None
     if last is not None and last > now_ts - SESSION_LAST_SEEN_INTERVAL_SEC:
         return
+    cache_key = (str(db.pg.config_dir()), token_hash)
+    with _session_touch_lock:
+        claimed = _session_touch_cache.get(cache_key)
+        if claimed is not None and claimed[0] == last and abs(now_ts - claimed[1]) < 30:
+            return
+        if len(_session_touch_cache) >= 4096:
+            _session_touch_cache.clear()
+        _session_touch_cache[cache_key] = (last, now_ts)
     cutoff = now_ts - SESSION_LAST_SEEN_INTERVAL_SEC + 1
     try:
         with db.db() as conn:
@@ -783,6 +802,9 @@ def _touch_session_last_seen(
             )
             touch_user_active(conn, user_id, db.ts_to_cn_str(now_ts))
     except Exception:
+        with _session_touch_lock:
+            if _session_touch_cache.get(cache_key) == (last, now_ts):
+                _session_touch_cache.pop(cache_key, None)
         # Activity tracking is best-effort; never fail or slow down authentication.
         return
 

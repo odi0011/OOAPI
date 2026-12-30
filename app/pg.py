@@ -8,6 +8,7 @@ import re
 import sqlite3
 import threading
 import time
+import zlib
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -20,6 +21,41 @@ _lock = threading.Lock()
 # Explicitly preserve the existing lock ordering for multi-step money, auth
 # and scheduler transactions. Ordinary queries don't acquire this lock.
 WRITE_LOCK = 752036210
+# Canonical namespace order for scoped PostgreSQL advisory xact locks.
+# Callers always acquire keys in strictly ascending (ns_id, key_i32) order
+# so concurrent transactions across users/keys/accounts run in parallel
+# without risk of deadlocks.
+LOCK_NAMESPACES = {
+    "rpm": 752036220,
+    "health": 752036221,
+    "ratelimit": 752036222,
+    "user": 752036230,
+    "host": 752036232,
+    "group": 752036233,
+    "redeem": 752036234,
+    "hosting_mature": 752036235,
+}
+
+
+def _scope_key_i32(key) -> int:
+    if isinstance(key, int) and not isinstance(key, bool):
+        val = key & 0xFFFFFFFF
+    else:
+        val = zlib.crc32(str(key).encode("utf-8")) & 0xFFFFFFFF
+    return val - 0x100000000 if val >= 0x80000000 else val
+
+
+def lock_scope(conn, *scopes: tuple[str, int | str]) -> None:
+    """Acquire fine-grained xact advisory locks on PostgreSQL, or BEGIN IMMEDIATE on SQLite."""
+    if not getattr(conn, "postgres", False):
+        conn.execute("BEGIN IMMEDIATE")
+        return
+    pairs = sorted({(LOCK_NAMESPACES[ns], _scope_key_i32(key)) for ns, key in scopes})
+    if not pairs:
+        conn.execute("BEGIN IMMEDIATE")
+        return
+    for ns_id, key_id in pairs:
+        conn.execute("SELECT pg_advisory_xact_lock(?, ?)", (ns_id, key_id))
 _IDS = frozenset("users settings_history accounts runs chats account_groups gateway_keys gateway_usage_logs hosting_ledger audit_logs redeem_codes email_codes notices redeem_logs user_oauth_identities hosting_transitions".split())
 
 
@@ -51,7 +87,7 @@ def _pool():
                 raise RuntimeError("Empty PostgreSQL configuration")
             from psycopg_pool import ConnectionPool
             _pools[key] = ConnectionPool(
-                dsn, min_size=1, max_size=int(os.getenv("ODAI_PG_POOL_SIZE", "16")),
+                dsn, min_size=1, max_size=int(os.getenv("ODAI_PG_POOL_SIZE", "28")),
                 max_waiting=128, timeout=10, open=True,
                 kwargs={"autocommit": False, "prepare_threshold": 5,
                         "row_factory": _row_factory},
