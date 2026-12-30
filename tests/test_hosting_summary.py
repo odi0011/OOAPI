@@ -272,8 +272,11 @@ class HostingSummaryTests(unittest.TestCase):
         for index in range(28):
             self._account(f"pool-{index}", self.owner, value=10)
         client = self._client(self.admin)
-        first = client.get("/api/hosting?manage=true&page=1").json()
-        second = client.get("/api/hosting?manage=true&page=2").json()
+        # The SLA summary contains a wall-clock generated_at. Both pages
+        # must represent the same instant even across a second boundary.
+        with patch.object(db, "now_cn", return_value=db.now_cn()):
+            first = client.get("/api/hosting?manage=true&page=1").json()
+            second = client.get("/api/hosting?manage=true&page=2").json()
         self.assertEqual(len(first["accounts"]), 25)
         self.assertEqual(len(second["accounts"]), 3)
         self.assertEqual(first["summary"], second["summary"])
