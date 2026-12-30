@@ -894,9 +894,12 @@ def auth_failure(result="", message="", details=None):
 def _init_auth_holds(conn):
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_auth_holds'").fetchone():
         return
-    conn.execute("""CREATE TABLE IF NOT EXISTS chat_auth_holds(
-        account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-        since REAL NOT NULL)""")
+    # PostgreSQL REAL would round epoch seconds to minutes on a rebuilt table.
+    timestamp_type = "DOUBLE PRECISION" if getattr(conn, "postgres", False) else "REAL"
+    account_type = "BIGINT" if getattr(conn, "postgres", False) else "INTEGER"
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS chat_auth_holds(
+        account_id {account_type} PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        since {timestamp_type} NOT NULL)""")
     # Adopt recent unrecovered failures when upgrading an existing installation.
     for aid, in conn.execute("SELECT id FROM accounts"):
         for status, result, message in conn.execute(
