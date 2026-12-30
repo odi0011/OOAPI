@@ -158,11 +158,12 @@ def compile_sql(statement):
         query = re.sub(r"^INSERT\s+OR\s+IGNORE", "INSERT", query, flags=re.I) + " ON CONFLICT DO NOTHING"
     # Two SQLite scalar maxima, as distinct from the aggregate MAX.
     query = re.sub(r"\bmax\((?=0\s*,|model_variant_backoff\.until_ts,)", "greatest(", query, flags=re.I)
-    if "odai_log_index" in query and "AS archive_json" in query:
+    if "odai_log_index" in query and ("AS archive_json" in query or "idx.log_id=l.id" in query):
         # The indexed facets are jsonb. Use constant paths so each field
         # doesn't need another SQL function call / string_to_array per log.
+        source = "idx.fields" if "idx.log_id=l.id" in query else "l.archive_json"
         query = re.sub(r"json_extract\(l\.archive_json,\s*'\$\.([\w.]+)'\)",
-                       lambda m: "(l.archive_json #>> '{" + m[1].replace(".", ",") + "}')", query)
+                       lambda m: "(" + source + " #>> '{" + m[1].replace(".", ",") + "}')", query)
     if "json_extract" in query:
         query = re.sub(r"json_extract\(([\w.]+),\s*'\$\.meter\.known'\)", r"meter_known(\1)", query)
         query = re.sub(r"json_extract\(([\w.]+),\s*'\$\.(factor|meter\.credits)'\)", r"json_number(\1,'$.\2')", query)

@@ -60,6 +60,41 @@ class GatewayBillingEndpointsTest(unittest.TestCase):
         self.client = TestClient(main.app)
         self.headers = {"Authorization": f"Bearer {self.raw_key}"}
 
+    def test_limits_only_preserves_active_caps_and_billing(self):
+        from app import gateway_router as router
+        with (patch.object(gateway_db, "get_key_spend", wraps=gateway_db.get_key_spend) as key_spend,
+              patch.object(gateway_db, "get_group_spend", wraps=gateway_db.get_group_spend) as group_spend):
+            info = router._precheck_gateway_request(self.raw_key, client_ip="", settings={})
+            self.assertEqual(info["used_od"], 1.5)
+            key_spend.assert_not_called()
+            group_spend.assert_not_called()
+            bill = router.authenticate_gateway_key(self.raw_key, client_ip="", settings={})
+            self.assertEqual((bill["daily_used_od"], bill["group_weekly_used_od"]), (1.5, 1.5))
+        for table, row, field, expected in (
+            ("account_groups", self.group, "weekly_limit_od", "group_weekly_limit_exceeded"),
+            ("gateway_keys", self.key, "daily_limit_od", "daily_limit_exceeded"),
+        ):
+            with db.db() as conn:
+                conn.execute(f"UPDATE {table} SET {field}=1 WHERE id=?", (row["id"],))
+            with self.assertRaises(router.GatewayError) as err:
+                router._precheck_gateway_request(self.raw_key, client_ip="", settings={})
+            self.assertEqual(err.exception.code, expected)
+
+    def test_activity_projection_scoped_and_redacted(self):
+        from app import platform_api
+        from fastapi import HTTPException
+        rows = platform_api.log_activity(False, self.user)["usage_logs"]
+        full = gateway_db.list_usage_logs(user_id=self.user["id"], is_superadmin=False)[0]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0], {k: full[k] for k in rows[0]})
+        self.assertTrue({"model", "group_name", "key_name", "cost_od"} <= rows[0].keys())
+        self.assertFalse({"price_snapshot", "client", "avatar", "account_name", "icon_app"} & rows[0].keys())
+        self.assertEqual(platform_api.log_activity(False, self.admin)["usage_logs"], [])
+        self.assertEqual(len(platform_api.log_activity(True, self.admin)["usage_logs"]), 1)
+        with self.assertRaises(HTTPException) as err:
+            platform_api.log_activity(True, self.user)
+        self.assertEqual(err.exception.status_code, 403)
+
     def test_deepseek_user_balance_root_and_prefixed(self):
         for path in ("/user/balance", "/v1/user/balance"):
             with self.subTest(path=path):

@@ -39,16 +39,16 @@ def redact_text(value) -> str:
     return text
 
 
-def redact_strings(value):
+def redact_strings(value, *, scrub=redact_text):
     """Recursively scrub string values in metadata snapshots without dropping keys."""
     if isinstance(value, dict):
-        return {key: redact_strings(child) for key, child in value.items()}
+        return {key: redact_strings(child, scrub=scrub) for key, child in value.items()}
     if isinstance(value, list):
-        return [redact_strings(child) for child in value]
+        return [redact_strings(child, scrub=scrub) for child in value]
     if isinstance(value, tuple):
-        return tuple(redact_strings(child) for child in value)
+        return tuple(redact_strings(child, scrub=scrub) for child in value)
     if isinstance(value, str):
-        return redact_text(value)
+        return scrub(value)
     return value
 
 

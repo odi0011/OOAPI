@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 import threading
+from functools import lru_cache
 from cryptography.fernet import Fernet, InvalidToken
 import base64
 import hashlib
@@ -2200,6 +2201,8 @@ def usage_facets(uid):
                 if value:
                     out[k].add(str(value))
         # Collect icon lookup metadata for facet dropdowns (most recent row wins per value).
+        # Collect icon lookup metadata for facet dropdowns (most recent row wins per value).
+        seen_clients = set()
         for row in conn.execute(
             f"""
             SELECT l.model, l.native_model, l.native_app,
@@ -2231,7 +2234,8 @@ def usage_facets(uid):
                 meta["model"][str(model_id)] = {"app": native_app or "", "icon": icon_url}
             if native_model and native_model not in meta["native"] and (native_app or icon_url):
                 meta["native"][str(native_model)] = {"app": native_app or "", "icon": icon_url}
-            if client_raw:
+            if client_raw and client_raw not in seen_clients:
+                seen_clients.add(client_raw)
                 try:
                     cobj = client_detect.enrich_client_view(json.loads(client_raw))
                     cname = cobj.get("name") or cobj.get("id") or ""
@@ -2243,6 +2247,30 @@ def usage_facets(uid):
                 meta["user"][str(username)] = avatar or ""
     result: dict[str, Any] = {k: sorted(v) for k, v in out.items()}
     result["meta"] = meta
+    return result
+
+
+def usage_activity(uid: int | None, *, is_superadmin: bool) -> list[dict[str, Any]]:
+    """Only the fields used by the activity grid and calendar, from the original snapshots."""
+    scope = "WHERE user_id=?" if uid is not None else ""
+    with db.db() as conn:
+        rows = conn.execute(
+            f"""SELECT created_at, group_id, model, native_model, native_app,
+                       prompt_tokens, completion_tokens, cost_od, archive_json
+                FROM gateway_usage_logs {scope} ORDER BY id DESC LIMIT 300""",
+            (uid,) if uid is not None else (),
+        ).fetchall()
+    fields = ("group_name", "group_apps", "key_name", "key_prefix", "native_icon", "native_label")
+    if is_superadmin:
+        fields += ("icon_app",)
+    scrub = lru_cache(maxsize=1024)(redact_text)
+    result = []
+    for row in rows:
+        item = dict(row)
+        archive = json.loads(item.pop("archive_json") or "{}")
+        if isinstance(archive, dict):
+            item.update({k: archive[k] for k in fields if k in archive})
+        result.append(redact_strings(item, scrub=scrub))
     return result
 
 
@@ -2635,16 +2663,23 @@ def list_usage_logs(
                 clauses.append(USAGE_FIELDS[field]+"=?")
                 params.append(value)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        index_join = ""
+        if getattr(conn, "postgres", False) and "json_extract(l.archive_json" in where:
+            # Same transactionally maintained snapshot projection as usage_facets.
+            index_join = "JOIN odai_log_index idx ON idx.log_id=l.id"
         rows = conn.execute(
             f"""
             SELECT l.*, k.smart_adapt AS _live_key_smart_adapt
             FROM gateway_usage_logs l
             LEFT JOIN gateway_keys k ON k.id = l.key_id
+            {index_join}
             {where}
             ORDER BY l.id DESC LIMIT ?
             """,
             [*params, max(1, min(500, limit))],
         ).fetchall()
+    # Repeated labels and route steps dominate scanning. Never retain values between requests.
+    scrub = lru_cache(maxsize=2048)(redact_text)
     out: list[dict[str, Any]] = []
     for r in rows:
         item = dict(r)
@@ -2652,7 +2687,7 @@ def list_usage_logs(
         snapshot = item.pop("price_snapshot",None)
         parsed = json.loads(snapshot) if snapshot else {}
         if isinstance(parsed, dict):
-            parsed = redact_strings(parsed)
+            parsed = redact_strings(parsed, scrub=scrub)
         if item.get("error"):
             item["error"] = redact_text(item["error"])
         for step in reversed((parsed.get("route") or {}).get("steps") or []):
@@ -2669,7 +2704,7 @@ def list_usage_logs(
             item["status_label"], item["status_hint"] = _status_summary(item, parsed)
         archived = json.loads(item.pop("archive_json") or "{}")
         if isinstance(archived, dict):
-            archived = redact_strings(archived)
+            archived = redact_strings(archived, scrub=scrub)
         item.update(archived)
         if "key_smart_adapt" in item and item["key_smart_adapt"] is not None:
             item["key_smart_adapt"] = bool(item["key_smart_adapt"])

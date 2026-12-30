@@ -36,6 +36,11 @@ class PostgresAdapter(unittest.TestCase):
             "(SELECT fields AS archive_json FROM odai_log_index) l"
         )
         self.assertIn("#>> '{client,id}'", sql)
+        sql, _ = pg.compile_sql(
+            "SELECT l.* FROM gateway_usage_logs l JOIN odai_log_index idx ON idx.log_id=l.id "
+            "WHERE json_extract(l.archive_json,'$.client.id')=?"
+        )
+        self.assertIn("idx.fields #>> '{client,id}'", sql)
 
     def test_db_path_redirect_does_not_leak_to_default_postgres_dir(self):
         with tempfile.TemporaryDirectory() as prod_root, tempfile.TemporaryDirectory() as test_root:
