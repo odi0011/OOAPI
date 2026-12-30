@@ -352,6 +352,17 @@ class DotProtocol(DotBase):
             active = conn.execute("SELECT active FROM dot_subscriptions WHERE id=?", (sub_id,)).fetchone()[0]
         self.assertEqual(active, 0)
 
+    def test_idle_worker_uses_no_write_transactions(self):
+        self.assertEqual(dot_bridge._pending_work(time.time()), (False, False))
+
+        async def once():
+            with (patch.object(dot_bridge, "_tx") as tx,
+                  patch.object(asyncio, "sleep", side_effect=asyncio.CancelledError)):
+                with self.assertRaises(asyncio.CancelledError):
+                    await dot_bridge.worker()
+                tx.assert_not_called()
+        asyncio.run(once())
+
     def test_event_delivery_signature_and_retry(self):
         account = self.create_account(dots=True)
         aid = account["id"]
@@ -360,6 +371,8 @@ class DotProtocol(DotBase):
         self.assertEqual(self.subscribe(None, token, recorder).status_code, 200)
         recorder.calls.clear()
         task_id = dot_bridge.submit_task(aid, [{"role": "user", "content": "secret prompt value"}])
+        self.assertTrue(dot_bridge._pending_work(time.time())[1])
+        self.assertTrue(dot_bridge._pending_work(time.time() + 86400)[0])
         with db.db() as conn:
             rows = conn.execute("SELECT * FROM dot_outbox WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
             stored_payload = conn.execute("SELECT payload_enc FROM dot_tasks WHERE id=?", (task_id,)).fetchone()[0]

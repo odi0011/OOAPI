@@ -1659,14 +1659,32 @@ def deliver_one() -> bool:
     return True
 
 
+def _pending_work(now: float) -> tuple[bool, bool]:
+    # Read-only hint. maintenance and deliver_one still recheck and claim under _tx.
+    with db.db() as conn:
+        due, delivery = conn.execute("""
+            SELECT EXISTS(SELECT 1 FROM dot_tasks
+                          WHERE status IN ('queued','running')
+                            AND (expires<=? OR (status='running' AND lease_until<=?))),
+                   EXISTS(SELECT 1 FROM dot_outbox
+                          WHERE (status='pending' AND due<=?) OR (status='sending' AND locked_until<=?))
+            """, (now, now, now, now)).fetchone()
+    return bool(due), bool(delivery)
+
+
 async def worker() -> None:
-    """Background loop shared by workers; transactions prevent duplicate delivery."""
+    """Keep half-second delivery latency without taking global write locks when idle."""
+    next_cleanup = time.monotonic() + 60
     while True:
         try:
-            await asyncio.to_thread(maintenance)
-            for _ in range(10):
-                if not await asyncio.to_thread(deliver_one):
-                    break
+            due, delivery = await asyncio.to_thread(_pending_work, time.time())
+            if due or time.monotonic() >= next_cleanup:
+                await asyncio.to_thread(maintenance)
+                next_cleanup = time.monotonic() + 60
+            if due or delivery:
+                for _ in range(10):
+                    if not await asyncio.to_thread(deliver_one):
+                        break
         except asyncio.CancelledError:
             raise
         except Exception as exc:
