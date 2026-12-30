@@ -1220,7 +1220,7 @@ function HostingSkeleton({ manage }) {
   );
 }
 
-export default function Hosting({ load: loadModels, today, setSubset, manage, settings, catalogs, apps, accounts, add, openAccount, refresh, run }) {
+export default function Hosting({ load: loadModels, today, setSubset, listRevision, manage, settings, catalogs, apps, accounts, add, openAccount, refresh, run }) {
   const [c, , message] = usePolicy();
   const { modal } = App.useApp();
   const stripRef = useRef(null);
@@ -1292,7 +1292,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
 
   const accept = (res) => {
     setD(res);
-    if (manage) setSubset(res.accounts.map((r) => r.aid).join(','));
+    setSubset(res.accounts.map((r) => r.aid).join(','));
   };
 
   const load = async () => {
@@ -1308,7 +1308,7 @@ export default function Hosting({ load: loadModels, today, setSubset, manage, se
     }
   };
 
-  const revision = accounts.map((a) => `${a.id}:${a.name}:${a.pending}`).join(',');
+  const revision = manage ? listRevision : accounts.map((a) => `${a.id}:${a.name}:${a.pending}`).join(',');
   useEffect(() => {
     const debounceMs = (manage ? q : logQ).trim() ? 220 : 0;
     const timer = setTimeout(() => { load(); }, debounceMs);

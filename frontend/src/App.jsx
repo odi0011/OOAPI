@@ -375,18 +375,21 @@ function hasPermission(user, perm) {
   return Array.isArray(user.permissions) && user.permissions.includes(perm);
 }
 
-function useDashboard(enabled, active, scope) {
+function useDashboard(enabled, active, scope, withHistory, userId) {
   const [data, setData] = useState(null);
   const [status, setStatus] = useState(null);
   const [error, setError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const current = useRef(null);
-  const wasActive = useRef(active);
+  const historyVersion = useRef({ token: '', at: 0 });
 
   const applyTests = useCallback(updates => setStatus(prev => applyResults(prev, updates)), []);
   const refresh = useCallback((manual = false) => {
     if (!enabled) return;
-    if (manual) setRefreshing(true);
+    if (manual) {
+      setRefreshing(true);
+      historyVersion.current.token = '';
+    }
     if (current.current) {
       current.current.again = true;
       return current.current.promise;
@@ -400,25 +403,32 @@ function useDashboard(enabled, active, scope) {
         job.controller = controller;
         const {signal} = controller;
         const timeout = setTimeout(() => controller.abort(), 15000);
+        // Revalidate previews periodically, as files can land after their rows commit.
+        const version = historyVersion.current;
+        const token = !manual && Date.now() - version.at < 120000 ? version.token : '';
         const [overview, history] = await Promise.allSettled([
           api('/api/overview'+(scope===null?'':'?subset='+scope), {signal}),
-          scope===null ? api('/api/status', {signal}) : Promise.resolve({accounts:[]}),
+          withHistory ? api('/api/status?revision=' + encodeURIComponent(token), {signal}) : null,
         ]);
         clearTimeout(timeout);
         if (job !== current.current) return;
         const reason = overview.reason || history.reason;
         if (reason?.sessionExpired) break;
         if (overview.status === 'fulfilled') setData(overview.value);
-        if (history.status === 'fulfilled') setStatus(prev => reconcileStatus(prev, history.value));
+        if (history.value && !history.value.unchanged) {
+          historyVersion.current = { token: history.value.revision || '', at: Date.now() };
+          setStatus(prev => reconcileStatus(prev, history.value));
+        }
         setError(reason?.name === 'AbortError' ? '请求超时，请稍后重试' : reason?.message || '');
       } while (job.again);
       current.current = null;
       setRefreshing(false);
     })();
     return job.promise;
-  }, [enabled,scope]);
+  }, [enabled, scope, withHistory]);
 
   useEffect(() => {
+    historyVersion.current = { token: '', at: 0 };
     if (!enabled) {
       setData(null);
       setStatus(null);
@@ -432,11 +442,9 @@ function useDashboard(enabled, active, scope) {
       current.current?.abort();
       current.current = null;
     };
-  }, [enabled, refresh]);
+  }, [enabled, refresh, userId]);
 
   useEffect(() => {
-    if (enabled && active && !wasActive.current) refresh();
-    wasActive.current = active;
     if (!enabled || !active) return undefined;
     const update = () => { if (!document.hidden && !current.current) refresh(); };
     const timer = setInterval(update, 10000);
@@ -485,7 +493,7 @@ export default function ODAIApp({ initialAuth } = {}) {
       if (revision === authRevision.current) setAuth(prev => ({ ...prev, loading:false }));
     }
   }, []);
-  useEffect(() => { loadAuth(); }, [loadAuth]);
+  useEffect(() => { if (!initialAuth?.user) loadAuth(); }, [loadAuth, initialAuth?.user]);
   // A delayed 401 can belong to a previous session. Check the current cookie first.
   const handleUnauthorized = loadAuth;
   useEffect(() => {
@@ -523,10 +531,16 @@ export default function ODAIApp({ initialAuth } = {}) {
 
   const updateBalance = useCallback((bal) => setAuth((prev) => prev.user && prev.user.balance_od !== bal
     ? { ...prev, user: { ...prev.user, balance_od: bal } } : prev), []);
-  const walletLive = useWalletLive(user?.id, updateBalance, handleUnauthorized);
+  useWalletLive(user?.id, updateBalance, handleUnauthorized);
   const dashboardActive = ['accounts','hosting','admin-accounts', 'admin-settings', 'admin-groups'].includes(activePage);
-  const [subset,setSubset]=useState('')
-  const { data, status, error, refresh, refreshing, applyTests } = useDashboard(Boolean(user && canRead), dashboardActive,activePage==='admin-accounts'?subset:null);
+  const [pageAccounts, setPageAccounts] = useState(null);
+  const subset = pageAccounts?.page === activePage && pageAccounts.user === user?.id ? pageAccounts.ids : '';
+  const setSubset = useCallback(ids => setPageAccounts({ page: activePage, user: user?.id, ids }), [activePage, user?.id]);
+  const [listRevision, setListRevision] = useState(0);
+  const { data, status, error, refresh, refreshing, applyTests } = useDashboard(
+    Boolean(user && canRead && (dashboardActive || activePage === 'keys')), dashboardActive,
+    activePage === 'admin-accounts' ? subset : null, activePage === 'accounts', user?.id,
+  );
   const canCreate = canRead;
   const [group, setGroup] = useState('all');
   const [filter, setFilter] = useState('all');
@@ -541,8 +555,12 @@ export default function ODAIApp({ initialAuth } = {}) {
   const apps = data?.apps || [];
   const appById = useMemo(() => new Map(apps.map((app) => [app.id, app])), [apps]);
   const runsById = useMemo(() => new Map(status?.accounts.map((a) => [a.id, a])), [status]);
-  const loadable = useMemo(()=>accounts.filter(a=>isSuperadmin || !a.pending),[accounts,isSuperadmin]);
-  const { catalogs, load, loadBalance, remember } = useModels(loadable, appById, dashboardActive);
+  const loadable = useMemo(() => {
+    const visible = ['hosting', 'admin-accounts'].includes(activePage) ? new Set(subset.split(',').map(Number)) : null;
+    return accounts.filter(a => (isSuperadmin || !a.pending) && (!visible || visible.has(a.id)));
+  }, [accounts, isSuperadmin, activePage, subset]);
+  const withBalances = ['accounts', 'hosting', 'admin-accounts'].includes(activePage);
+  const { catalogs, load, loadBalance, remember, refreshCatalogs } = useModels(loadable, appById, dashboardActive, withBalances, user?.id);
   const detail = accounts.find((a) => a.id === panel?.id);
   const selected = accounts.some((a) => a.app === filter) ? filter : 'all';
   const activeGroup = accounts.some(a => appGroup(a.app) === group) ? group : 'all';
@@ -753,6 +771,7 @@ export default function ODAIApp({ initialAuth } = {}) {
     }
     if (!panel.id) clearFilters();
     message.success(account?.pending ? (updated ? '申请已更新' : '已提交账户申请') : updated ? '账户已更新' : '账户已添加');
+    setListRevision(v => v + 1);
     if (updated && account?.id) load(account.id, true, true);
     await refresh();
     if (!updated && canExecute && !panel.id && data.settings.auto_test_after_add) {
@@ -953,6 +972,13 @@ export default function ODAIApp({ initialAuth } = {}) {
         </ErrorBoundary>
       );
     }
+    if (!data && ['hosting', 'admin-accounts', 'admin-settings'].includes(activePage)) {
+      if (!canRead) return <Result status="403" title="暂无查看权限" />;
+      return error ? (
+        <Result status="warning" title="加载失败" subTitle={error}
+          extra={<Button loading={refreshing} onClick={() => refresh(true)}>重试</Button>} />
+      ) : pageLoadingFallback;
+    }
     if (activePage === 'accounts') {
       return (
         <ErrorBoundary key="accounts" onReset={() => { setPanel(null); clearFilters(); refresh(true); }}>
@@ -972,7 +998,7 @@ export default function ODAIApp({ initialAuth } = {}) {
               onLogout={logout}
             />
           )}
-          {data&&canRead&&(activePage==='hosting'||activePage==='admin-accounts'&&isSuperadmin)&&<Hosting load={load} today={data.today} setSubset={setSubset} settings={data.settings} catalogs={catalogs} key={activePage} manage={activePage==='admin-accounts'} {...{apps,accounts,add,openAccount,refresh,run}}/>}
+          {data&&canRead&&(activePage==='hosting'||activePage==='admin-accounts'&&isSuperadmin)&&<Hosting load={load} today={data.today} setSubset={setSubset} listRevision={listRevision} settings={data.settings} catalogs={catalogs} key={activePage} manage={activePage==='admin-accounts'} {...{apps,accounts,add,openAccount,refresh,run}}/>}
           {activePage === 'keys' && canManageKeys && <KeysPage icons={data?.settings?.model_icons} isSuperadmin={isSuperadmin} />}
           {activePage === 'logs' && <LogsPage isAdminView={false} isSuperadmin={isSuperadmin} />}
           {activePage === 'redeem' && <RedeemPage onBalanceChanged={updateBalance} />}
@@ -986,7 +1012,7 @@ export default function ODAIApp({ initialAuth } = {}) {
               onClose={() => navigate('accounts')}
               tools={<Tools data={data} selected={selected} onFilter={id => { setFine({}); setGroup('all'); setFilter(id); }} query={query} onQuery={setQuery}
                 batch={batch} onBatch={runAll} refreshing={refreshing} onClose={() => navigate('accounts')}
-                onRefresh={() => { refresh(true); accounts.forEach((a) => load(a.id, true)); }} />}
+                onRefresh={() => { refresh(true); refreshCatalogs(); }} />}
               onSaved={() => { refresh(); loadAuth(); }}
             />
           )}
@@ -1149,7 +1175,7 @@ export default function ODAIApp({ initialAuth } = {}) {
             app={appById.get(detail.app)} initialTab={panel.tab} stream={streams[detail.id]} settings={data.settings}
             catalog={catalogs[detail.id]} onReload={(changed) => load(detail.id, true, changed)}
             canUpdate={canUpdate} canDelete={canDelete} canExecute={canExecute} canBill={isSuperadmin&&!detail.shared}
-            onClose={close} onEdit={() => setPanel({ type: 'editor', id: detail.id, fromDetail: true })} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={refresh} />}
+            onClose={close} onEdit={() => setPanel({ type: 'editor', id: detail.id, fromDetail: true })} onTest={(model) => openAccount(detail, 'test', model)} onRun={run} onRefresh={() => { setListRevision(v => v + 1); return refresh(); }} />}
           {panel?.type === 'test' && detail && appById.get(detail.app) && data?.settings && canExecute && <ConnectionTest chatPool={detail.rules?.test?.prompt ? null : data.settings.chat_prompts} imagePool={detail.rules?.image ? null : data.settings.image_prompts} imageRule={detail.rules?.image || data.settings.image_rule} onImageDone={() => refresh()} key={detail.id} account={detail} app={appById.get(detail.app)}
             prompt={detail.rules?.test?.prompt || testPrompt} stream={streams[detail.id]} outcome={panel.outcome} onClose={close}
             icons={data.settings.model_icons} initialModel={panel.model || detail.rules?.test?.model}

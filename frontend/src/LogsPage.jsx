@@ -163,8 +163,12 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   const showSensitive = isAdminView && isSuperadmin;
 
   const auditQuery = activeTab === 'usage' ? '' : q.trim();
+  const pendingLogs = useRef(null);
   const load = useCallback(async () => {
     const seq=++revision.current;
+    pendingLogs.current?.abort();
+    const controller = new AbortController();
+    pendingLogs.current = controller;
     setLoading(true);
     try {
       const endpoint = isAdminView ? '/api/admin/logs' : '/api/logs/my';
@@ -172,14 +176,14 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
       for (const [k,v] of Object.entries(filters)) if(v) params.set('f_'+k,v);
       if(dates){params.set('f_from',dates[0].format('YYYY-MM-DD'));params.set('f_to',dates[1].format('YYYY-MM-DD'));}
       if (auditQuery) params.set('q', auditQuery);
-      const data = await api(`${endpoint}?${params.toString()}`);
+      const data = await api(`${endpoint}?${params.toString()}`, {signal:controller.signal});
       if(seq!==revision.current) return;
       setAuditLogs(data.audit_logs || []);
       setUsageLogs(data.usage_logs || []);
       if (data.model_icons) setModelIcons(data.model_icons);
       if (data.client_icons) setClientIcons(data.client_icons);
     } catch (err) {
-      message.error(err.message);
+      if(seq === revision.current && !controller.signal.aborted) message.error(err.message);
     } finally {
       if(seq===revision.current) setLoading(false);
     }
@@ -187,9 +191,8 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
   const loadOverview = useCallback(async () => {
     setOverviewLoading(true);
     try {
-      const endpoint = isAdminView ? '/api/admin/logs' : '/api/logs/my';
       const [ov, today, ms] = await Promise.all([
-        api(`${endpoint}?category=usage&limit=300`).catch(() => ({ usage_logs: [] })),
+        api(`/api/logs/activity?global_view=${isAdminView}`).catch(() => ({ usage_logs: [] })),
         api(`/api/logs/today?global_view=${isAdminView}`).catch(() => null),
         isAdminView ? Promise.resolve(null) : api('/api/logs/milestone').catch(() => null),
       ]);
@@ -201,7 +204,14 @@ export function LogsPage({ isAdminView = false, isSuperadmin = false }) {
     }
   }, [isAdminView]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const timer = setTimeout(load, auditQuery ? 250 : 0);
+    return () => {
+      clearTimeout(timer);
+      revision.current++;
+      pendingLogs.current?.abort();
+    };
+  }, [load, auditQuery]);
   useEffect(() => { loadOverview(); }, [loadOverview]);
 
   const modelActivity = useMemo(() => buildModelActivity(overviewLogs), [overviewLogs]);

@@ -42,17 +42,13 @@ function socketUrl() {
 }
 
 export function useWalletLive(userId, onBalance, onExpired) {
-  const [state, setState] = useState({ connected: false, totals: null });
   const balanceRef = useRef(onBalance);
   const expiredRef = useRef(onExpired);
   balanceRef.current = onBalance;
   expiredRef.current = onExpired;
 
   useEffect(() => {
-    if (!userId) {
-      setState({ connected: false, totals: null });
-      return undefined;
-    }
+    if (!userId) return undefined;
     let socket;
     let retry;
     let attempt = 0;
@@ -72,20 +68,17 @@ export function useWalletLive(userId, onBalance, onExpired) {
       socket.onopen = () => {
         if (watching) syncGroups();
         attempt = 0;
-        setState((prev) => ({ ...prev, connected: true }));
       };
       socket.onmessage = (event) => {
         let message;
         try { message = JSON.parse(event.data); } catch { return; }
         if (message.type === 'activity') return updateActivity(message.rows, message.summary);
         if (message.type !== 'wallet') return;
-        setState({ connected: true, totals: message });
         balanceRef.current?.(message.balance_od);
       };
       socket.onerror = () => { try { socket.close(); } catch { /* ignore */ } };
       socket.onclose = (event) => {
         updateActivity({}, null);
-        setState((prev) => ({ ...prev, connected: false }));
         if (event.code === 4401) {
           if (!disposed) expiredRef.current?.();
         }
@@ -126,6 +119,4 @@ export function useWalletLive(userId, onBalance, onExpired) {
       }
     };
   }, [userId]);
-
-  return state;
 }

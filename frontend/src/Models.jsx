@@ -9,7 +9,7 @@ import { formatDateTime } from './formatters.mjs';
 import { factorClass, fmtFactor } from './shared';
 import { modelIcon } from './modelIcons';
 
-export function useModels(accounts, appById, active = true) {
+export function useModels(accounts, appById, active = true, withBalances = true, userId) {
   const [catalogs, setCatalogs] = useState({});
   const requests = useRef(new Map());
   const balances = useRef(new Map());
@@ -39,16 +39,16 @@ export function useModels(accounts, appById, active = true) {
     }
     finally { if (balances.current.get(id) === controller) balances.current.delete(id); }
   }, []);
-  const load = useCallback(async (id, force = false, keyChanged = false) => {
+  const load = useCallback(async (id, force = false, keyChanged = false, includeBalance = true) => {
     const acc = accountsRef.current?.find((a) => a.id === id);
     const appMeta = acc && appByIdRef.current?.get(acc.app);
-    loadBalance(id, force);
+    const balanceJob = includeBalance ? loadBalance(id, force) : undefined;
     if (appMeta?.chat_supported === false) {
       setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], loading: false, models: [], error: '' } }));
-      return;
+      return balanceJob;
     }
     if (requests.current.has(id)) {
-      if (!force) return;
+      if (!force) return balanceJob;
       requests.current.get(id).abort();
     }
     const controller = new AbortController();
@@ -68,32 +68,45 @@ export function useModels(accounts, appById, active = true) {
     } finally {
       if (requests.current.get(id) === controller) requests.current.delete(id);
     }
+    return balanceJob;
   }, [loadBalance]);
   const ids = accounts.map(({ id }) => id).join(',');
+  const batch = useRef(null);
+  useEffect(() => { setCatalogs({}); }, [userId]);
+  const refreshCatalogs = useCallback((force = true) => {
+    if (!active || !ids || (!force && batch.current)) return;
+    const job = {};
+    batch.current = job;
+    const queue = ids.split(',').map(Number);
+    // A slow balance provider must not block catalog discovery for the next account.
+    const pool = (fetchOne) => {
+      let cursor = 0;
+      const pump = async () => {
+        while (batch.current === job && cursor < queue.length) {
+          await fetchOne(queue[cursor++]);
+        }
+      };
+      return Array.from({ length: Math.min(4, queue.length) }, pump);
+    };
+    const workers = pool(id => load(id, force, false, false));
+    if (force || withBalances) workers.push(...pool(id => loadBalance(id, force)));
+    return Promise.all(workers).finally(() => {
+      if (batch.current === job) batch.current = null;
+    });
+  }, [active, ids, load, loadBalance, withBalances, userId]);
   useEffect(() => {
     if (!active || !ids) return undefined;
     let fetched = 0;
-    let cancelled = false;
     const fetchAll = () => {
-      if (document.hidden) return;
-      if (Date.now() - fetched < 300000) return;
+      if (document.hidden || Date.now() - fetched < 300000) return;
       fetched = Date.now();
-      const queue = ids.split(',').map((id) => Number(id));
-      const workers = Math.min(4, queue.length);
-      let cursor = 0;
-      const pump = async () => {
-        while (!cancelled && cursor < queue.length) {
-          const nextId = queue[cursor++];
-          await load(nextId);
-        }
-      };
-      for (let i = 0; i < workers; i += 1) pump();
+      refreshCatalogs(false);
     };
     fetchAll();
     const timer = setInterval(fetchAll, 300000);
     document.addEventListener('visibilitychange', fetchAll);
     return () => {
-      cancelled = true;
+      batch.current = null;
       clearInterval(timer);
       document.removeEventListener('visibilitychange', fetchAll);
       requests.current.forEach((r) => r.abort());
@@ -101,9 +114,9 @@ export function useModels(accounts, appById, active = true) {
       balances.current.forEach((r) => r.abort());
       balances.current.clear();
     };
-  }, [ids, load, active]);
+  }, [ids, refreshCatalogs, active]);
   const remember = (id, selected) => setCatalogs((prev) => ({ ...prev, [id]: { ...prev[id], selected } }));
-  return { catalogs, load, loadBalance, remember };
+  return { catalogs, load, loadBalance, remember, refreshCatalogs };
 }
 
 export function ModelIcon({ app, model, icons, size = 16 }) {
