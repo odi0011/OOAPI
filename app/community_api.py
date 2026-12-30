@@ -498,7 +498,8 @@ def own_tokens(uid,day,*,through=None):
              AND status_code BETWEEN 200 AND 299 AND error=''"""
             args=(uid,day,end)
             if through is not None:
-                query+=" AND id<=?";args+=(through,)
+                query+=(" AND id<=?" if getattr(c, "postgres", False) else " AND rowid<=?")
+                args+=(through,)
             total=c.execute(query,args).fetchone()[0]
         with _own_lock:
             _own_cache[key]=(time.monotonic(),total)
@@ -551,9 +552,11 @@ def day_leaders(day):
         with closing(db.read_only()) as c:
             # Log IDs only advance; successful token counts are set at insert.
             # Pin the row watermark and grouped board to one read transaction.
-            if not getattr(c, "postgres", False):
+            if getattr(c, "postgres", False):
+                through=c.execute("SELECT coalesce(max(id),0) FROM gateway_usage_logs").fetchone()[0]
+            else:
                 c.execute("BEGIN")
-            through=c.execute("SELECT coalesce(max(id),0) FROM gateway_usage_logs").fetchone()[0]
+                through=c.execute("SELECT coalesce(max(rowid),0) FROM gateway_usage_logs").fetchone()[0]
             rows=c.execute("""SELECT user_id,sum(prompt_tokens+completion_tokens) AS n FROM gateway_usage_logs
             WHERE created_at>=? AND created_at<? AND user_id IS NOT NULL AND user_id>0
             AND status_code BETWEEN 200 AND 299 AND error='' GROUP BY user_id HAVING sum(prompt_tokens+completion_tokens)>0
