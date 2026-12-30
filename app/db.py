@@ -2490,6 +2490,8 @@ def init_db() -> None:
         if not probe["ok"] or probe["missing_tables"] or probe["version"] != SCHEMA_VERSION:
             raise RuntimeError("PostgreSQL schema unavailable or incompatible")
         with db() as conn:
+            from . import wallet_journal
+            wallet_journal.ensure(conn)
             _init_auth_holds(conn)
         return
     DATA_DIR.mkdir(parents=True, exist_ok=True)

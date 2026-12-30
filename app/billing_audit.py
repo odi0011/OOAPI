@@ -1682,6 +1682,14 @@ def _audit_wallet(conn: sqlite3.Connection) -> dict[str, Any]:
             reason=reason,
         )
     )
+    if getattr(conn, "postgres", False) and conn.raw.execute(
+            "SELECT to_regclass('wallet_journal')").fetchone()[0]:
+        from . import wallet_journal
+        journal = wallet_journal.check(conn)
+        journal_status = ("fail" if journal["broken_links"] or journal["balance_mismatches"]
+                          else "warn" if journal["unattributed"] else "ok")
+        subchecks.append(_sub("wallet_journal", journal_status,
+                              "All balances match changes since opening, with attributed sources", journal))
     return _section(
         "wallet_conservation",
         "Wallet balance conservation",
@@ -1716,6 +1724,7 @@ def collect_report(db_path: str | Path, *, now: Any = None) -> dict[str, Any]:
         conn.row_factory = sqlite3.Row
         if not postgres:
             conn.execute("PRAGMA query_only = ON")
+            conn.execute("BEGIN")
         checks = [
             _audit_holds(conn, now_dt),
             _audit_usage_logs(conn),

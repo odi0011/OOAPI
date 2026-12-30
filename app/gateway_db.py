@@ -2029,6 +2029,8 @@ def record_usage(
                 (cost_val, now, key_id),
             )
         if user_id is not None and cost_val > 0:
+            from . import wallet_journal
+            wallet_journal.tag(conn, "usage", usage_id)
             conn.execute(
                 "UPDATE users SET balance_od = MAX(0, ROUND(balance_od - ?, 8)) WHERE id = ?",
                 (cost_val, user_id),

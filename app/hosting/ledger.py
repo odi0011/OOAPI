@@ -522,6 +522,8 @@ def refund_earn(
 
     balance_after = balance_before
     if orig_state == "available":
+        from .. import wallet_journal
+        wallet_journal.tag(conn, "hosting_refund", refund_id)
         deducted = conn.execute(
             "UPDATE users SET balance_od=round(balance_od+?,8) WHERE id=?",
             (-income, orig_owner),
@@ -1066,12 +1068,16 @@ def mature_pending(conn: sqlite3.Connection, now=None, *, ledger_id=None) -> int
         if cursor.rowcount != 1:
             continue
         try:
+            from .. import wallet_journal
+            wallet_journal.tag(conn, "hosting_income", ledger_id)
             credited = conn.execute(
                 "UPDATE users SET balance_od=round(balance_od+?,8) WHERE id=?",
                 (income, owner),
             )
             if credited.rowcount != 1:
                 raise HostingLedgerError(f"收益账户不存在：{owner}")
+        except sqlite3.Error:
+            raise
         except Exception as exc:
             # Do not leave a row available without crediting its owner.
             conn.execute(

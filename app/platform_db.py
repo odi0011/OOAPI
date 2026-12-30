@@ -207,12 +207,15 @@ def log_audit(
     summary: str = "",
     details: dict[str, Any] | None = None,
     ip: str = "",
+    transaction=None,
 ) -> int:
     cat = category if category in VALID_AUDIT_CATEGORIES else "access"
     now = db.now_str()
     try:
-        with db.db() as conn:
-            init_platform_tables(conn)
+        from contextlib import nullcontext
+        with (nullcontext(transaction) if transaction is not None else db.db()) as conn:
+            if transaction is None:
+                init_platform_tables(conn)
             frozen = history.audit(conn,user_id,target_type,target_id)
             if target_name:
                 frozen["target_name"] = target_name
@@ -238,6 +241,8 @@ def log_audit(
             )
             return int(cur.lastrowid)
     except Exception:
+        if transaction is not None:
+            raise
         return 0
 
 
@@ -334,36 +339,44 @@ def adjust_user_balance(
     reason: str = "",
     ip: str = "",
 ) -> dict[str, Any]:
+    if not db.pg.configured():
+        ensure_tables()
     delta = _d(delta_od)
     if not Decimal('0.00000001') <= abs(delta) <= Decimal('1000000000'):
         raise ValueError("变动金额绝对值应在 0.00000001–1000000000 之间")
     now = db.now_str()
     with db.db() as conn:
         db.pg.lock_scope(conn, ("user", int(user_id)))
-        row = conn.execute("SELECT id, username, balance_od FROM users WHERE id = ?", (user_id,)).fetchone()
+        row = conn.execute(
+            "SELECT id, username, balance_od FROM users WHERE id = ?"
+            + (" FOR UPDATE" if getattr(conn, "postgres", False) else ""), (user_id,)
+        ).fetchone()
         if not row:
             raise ValueError("用户不存在")
         before = _d(row["balance_od"])
         after = before + delta
         if after < Decimal("0"):
             after = Decimal("0")
+        from . import wallet_journal
+        uname = row["username"]
+        ref = log_audit(
+            transaction=conn,
+            user_id=operator_id or user_id,
+            username=operator_name or uname,
+            category="mutate",
+            action="balance_adjust",
+            target_type="user",
+            target_id=user_id,
+            summary=f"调整用户 {uname} OD币余额 {_r8(after - before):+}（{_r8(before)} → {_r8(after)}）"
+            + (f"：{reason}" if reason else ""),
+            details={"target_user": uname, "delta_od": _r8(after - before), "before_od": _r8(before), "after_od": _r8(after), "reason": reason},
+            ip=ip,
+        )
+        wallet_journal.tag(conn, "adjustment", ref)
         conn.execute(
             "UPDATE users SET balance_od = ?, updated_at = ? WHERE id = ?",
             (_r8(after), now, user_id),
         )
-        uname = row["username"]
-    log_audit(
-        user_id=operator_id or user_id,
-        username=operator_name or uname,
-        category="mutate",
-        action="balance_adjust",
-        target_type="user",
-        target_id=user_id,
-        summary=f"调整用户 {uname} OD币余额 {_r8(delta):+}（{_r8(before)} → {_r8(after)}）"
-        + (f"：{reason}" if reason else ""),
-        details={"target_user": uname, "delta_od": _r8(delta), "before_od": _r8(before), "after_od": _r8(after), "reason": reason},
-        ip=ip,
-    )
     from . import wallet_hub
     wallet_hub.notify(user_id)
     return {"user_id": user_id, "username": uname, "balance_before": _r8(before), "balance_after": _r8(after)}
@@ -788,18 +801,17 @@ def redeem_code_for_user(
         if cur.rowcount != 1:
             raise ValueError("该兑换码已被领完或状态已变更")
 
-        user_row = conn.execute("SELECT username, balance_od FROM users WHERE id = ?", (user_id,)).fetchone()
+        user_row = conn.execute(
+            "SELECT username, balance_od FROM users WHERE id = ?"
+            + (" FOR UPDATE" if getattr(conn, "postgres", False) else ""), (user_id,)
+        ).fetchone()
         if not user_row:
             raise ValueError("用户不存在")
         uname = username or user_row["username"]
         amount = _d(row["amount_od"])
         before = _d(user_row["balance_od"])
         after = before + amount
-        conn.execute(
-            "UPDATE users SET balance_od = ?, updated_at = ? WHERE id = ?",
-            (_r8(after), now, user_id),
-        )
-        conn.execute(
+        redeemed = conn.execute(
             """
             INSERT INTO redeem_logs(
                 code_id, code, user_id, username, amount_od,
@@ -807,6 +819,12 @@ def redeem_code_for_user(
             ) VALUES(?,?,?,?,?,?,?,?,?,?)
             """,
             (int(row["id"]), db.encrypt_text(code_clean), user_id, uname, _r6(amount), _r8(before), _r8(after), ip[:64], now,history.encode(history.redeem(conn,user_id,row["id"]))),
+        )
+        from . import wallet_journal
+        wallet_journal.tag(conn, "redeem", redeemed.lastrowid)
+        conn.execute(
+            "UPDATE users SET balance_od = ?, updated_at = ? WHERE id = ?",
+            (_r8(after), now, user_id),
         )
 
     log_audit(

@@ -154,6 +154,35 @@ class LengthTruncation(Base):
         self.assertEqual(ids, [a1, a2])
 
 
+class WalletJournal(Base):
+    def test_pg_balance_history_survives_retention_and_obeys_rollback(self):
+        if not db.pg.configured():
+            self.skipTest("requires isolated PostgreSQL fixture")
+        from app import wallet_journal
+        uid = self.uid
+        code = "JOURNAL-REDEEM-TEST"
+        platform_db.create_redeem_codes({"code":code,"amount_od":0.123456}, created_by=1)
+        platform_db.redeem_code_for_user(code, user_id=uid)
+        platform_db.adjust_user_balance(uid, -0.00000001)
+        with self.assertRaises(RuntimeError):
+            with db.db() as c:
+                c.execute("UPDATE users SET balance_od=123 WHERE id=?", (uid,))
+                raise RuntimeError("abort")
+        with db.db() as c:
+            c.execute("DELETE FROM audit_logs WHERE action='balance_adjust'")
+            wallet_journal.ensure(c)
+            movements = c.execute("SELECT source,delta_units FROM wallet_journal WHERE user_id=? ORDER BY id", (uid,))
+            self.assertEqual([tuple(r) for r in movements], [
+                ("opening", 0), ("adjustment", 500000000),
+                ("redeem", 12345600), ("adjustment", -1),
+            ])
+            self.assertEqual(wallet_journal.check(c), {
+                "events":5, "broken_links":0, "unattributed":0, "balance_mismatches":0,
+            })
+            c.execute("UPDATE users SET balance_od=0 WHERE id=?", (uid,))
+            self.assertEqual(wallet_journal.check(c)["unattributed"], 1)
+
+
 class ImageAndBilling(Base):
     def test_buffered_tools_timeout_never_charges_undelivered_output(self):
         aid = self.make_account()
