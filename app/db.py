@@ -3609,13 +3609,21 @@ def cool_on_error(aid, model, exc):
     result = getattr(exc, "result", "")
     code = getattr(exc, "code", "")
     status = getattr(exc, "status_code", None)
+    # A relay may use 403 for exhausted funds. Only an adapter's structured
+    # classification may override that exclusion, never an arbitrary 403 body.
+    details = getattr(exc, "details", None) or {}
+    billing_denial = (code == "upstream_balance" and status == 403) or (
+        result == "NO_ENTITLEMENT" and isinstance(details, dict)
+        and details.get("code") == "upstream_balance" and details.get("status_code") == 403)
     if (not model or result in ("BUSY","QUEUED","COOLDOWN","UPSTREAM_REJECTED","AUTH_EXPIRED","FORBIDDEN")
-            or code in ("policy_denied", "local_busy", "invalid_tools") or status in (401, 403)):
+            or code in ("policy_denied", "local_busy", "invalid_tools") or status == 401):
         return None
     text = str(exc).lower()
-    if "http 401" in text or "http 403" in text or "11128" in text:
+    if "http 401" in text or "11128" in text:
         return None
-    if status == 402 or result in ("NO_ENTITLEMENT","INSUFFICIENT_QUOTA","QUOTA_EXCEEDED") or any(
+    if not billing_denial and (status == 403 or "http 403" in text):
+        return None
+    if billing_denial or status == 402 or result in ("NO_ENTITLEMENT","INSUFFICIENT_QUOTA","QUOTA_EXCEEDED") or any(
         token in text for token in ("insufficient_quota","insufficient balance","quota exceeded",
                                     "quota exhausted","余额不足","额度不足","无可用额度","额度已用完","积分不足","http 402")):
         kind, reason = "NO_ENTITLEMENT", "上游额度或权益不足"

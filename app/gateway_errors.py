@@ -53,6 +53,8 @@ def redact_strings(value, *, scrub=redact_text):
 
 
 def public_error(status, code=""):
+    if code in ("upstream_balance", "upstream_quota"):
+        return 503, "service_unavailable", "当前分组暂无可用账户，请稍后重试"
     if status == 401 and code in ("invalid_api_key", "missing_api_key"):
         return 401, "invalid_api_key", "API Key 无效或未提供"
     if status == 403 and code in ("key_disabled", "key_expired", "ip_not_allowed",

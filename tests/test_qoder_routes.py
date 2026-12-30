@@ -85,6 +85,39 @@ class QoderRoutesTest(unittest.TestCase):
         self.assertIn("dfmodel", db.active_model_holds(self.aid))
         self.assertIsNone(db.get_cooldown(self.aid))
 
+    def test_relay_billing_403_only_cools_failed_variant(self):
+        import time
+        from app.gateway_errors import public_error
+
+        def reject(body):
+            transport = httpx.MockTransport(lambda req: httpx.Response(
+                403, json=body, headers={"Retry-After": "120"}))
+            with patch.object(chat, "_client", return_value=httpx.Client(transport=transport)):
+                with self.assertRaises(chat.ChatError) as err:
+                    list(chat._stream_openai_sse("https://example.invalid/chat", {}, {}, None, relay=True))
+                return err.exception
+
+        for i, body in enumerate((
+            {"error": {"type": "billing_error", "message": "insufficient balance"}},
+            {"code": "INSUFFICIENT_BALANCE", "message": "Insufficient account balance"},
+        )):
+            err = reject(body)
+            self.assertEqual(err.result, "NO_ENTITLEMENT")
+            self.assertFalse(db.note_chat_auth_error(self.aid, err))
+            until = db.cool_on_error(self.aid, f"model-{i}", err)
+            self.assertAlmostEqual(until - time.time(), 120, delta=3)
+        self.assertIsNone(db.model_backoff(self.aid, "other"))
+        mapped = gateway_router.GatewayError("上游余额不足（HTTP 403）",
+                                              status_code=403, code="upstream_balance")
+        self.assertTrue(db.cool_on_error(self.aid, "native", mapped))
+        self.assertEqual(public_error(403, "upstream_balance")[0], 503)
+        self.assertEqual(public_error(402, "upstream_quota")[0], 503)
+        self.assertEqual(public_error(402, "insufficient_balance")[0], 402)
+        for body in ({"error": {"type": "permission_denied", "message": "insufficient balance"}},
+                     {"message": "insufficient balance"},
+                     {"code": "11128", "message": "insufficient balance"}):
+            self.assertIsNone(db.cool_on_error(self.aid, "other", reject(body)))
+
     def test_upstream_error_frame(self):
         for code, status in (("rate_limit_error",429),("insufficient_quota",402)):
             with self.assertRaises(gateway_router.GatewayError) as err:

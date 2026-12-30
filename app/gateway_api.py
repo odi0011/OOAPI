@@ -65,7 +65,7 @@ def _app_wide_terminal(exc: Exception) -> bool:
 
 
 _ACCOUNT_SCOPED_4XX_CODES = frozenset({
-    "upstream_auth", "upstream_permission", "upstream_quota",
+    "upstream_auth", "upstream_permission", "upstream_quota", "upstream_balance",
     "incomplete_response", "unexpected_tool", "parallel_tools", "missing_tool",
 })
 _REQUEST_FATAL_CODES = frozenset({
@@ -208,7 +208,7 @@ def _check_frame(frame):
             codes = {str(error.get(k, "")).lower() for k in ("status", "status_code", "code", "type")}
             if codes & {"429","rate_limit_error","rate_limit_exceeded","too_many_requests"}:
                 raise router.GatewayError("上游限流", status_code=429, code="upstream_throttled")
-            if codes & {"402","insufficient_quota","quota_exceeded","insufficient_balance"}:
+            if codes & {"402","insufficient_quota","quota_exceeded","insufficient_balance"} or chat.relay_balance_exhausted(error):
                 raise router.GatewayError("上游额度不足", status_code=402, code="upstream_quota")
         raise router.GatewayError('上游在响应中返回错误', status_code=502)
     choices = frame.get('choices') or []
@@ -450,6 +450,10 @@ async def _call_relay_nonstream(
             raise router.GatewayError("中转站返回重定向，请核对站点地址", status_code=502)
         if resp.status_code >= 400:
             _reject_policy(resp.text)
+        if resp.status_code == 403 and chat.relay_balance_exhausted(resp.text):
+            last_err = _attach_retry_after(router.GatewayError(
+                "上游余额不足（HTTP 403）", status_code=403, code="upstream_balance"), resp)
+            continue
         if resp.status_code in (429, 500, 502, 503, 504):
             last_err = router.GatewayError(f"上游临时不可用（HTTP {resp.status_code}）", status_code=resp.status_code, code="upstream_retryable")
             if resp.status_code == 429:
@@ -532,6 +536,9 @@ async def _stream_relay(
                 if resp.status_code >= 400:
                     body = chat._redact_upstream((await resp.aread()).decode("utf-8", errors="ignore"), headers)
                     _reject_policy(body)
+                    if resp.status_code == 403 and chat.relay_balance_exhausted(body):
+                        raise _attach_retry_after(router.GatewayError(
+                            "上游余额不足（HTTP 403）", status_code=403, code="upstream_balance"), resp)
                     raise router.GatewayError(f"上游返回错误（HTTP {resp.status_code}）：{body[:200]}",
                                               status_code=resp.status_code, code="upstream_error")
                 secret["_receipt"] = reconciliation.ref(getattr(resp,"headers",{}))
@@ -664,7 +671,10 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
                 if isinstance(item, chat.ChatError) and item.result == 'INVALID_TOOLS':
                     raise router.GatewayError(item.message, status_code=400, code='invalid_tools')
                 if isinstance(item, chat.ChatError) and item.result in ("NO_ENTITLEMENT","INSUFFICIENT_QUOTA","QUOTA_EXCEEDED"):
-                    error = router.GatewayError(item.message, status_code=402, code="upstream_quota")
+                    if item.details.get("code") == "upstream_balance":
+                        error = router.GatewayError(item.message, status_code=403, code="upstream_balance")
+                    else:
+                        error = router.GatewayError(item.message, status_code=402, code="upstream_quota")
                     wait = item.details.get("retry_after_sec")
                     if wait:
                         error.retry_after = wait

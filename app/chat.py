@@ -698,6 +698,26 @@ def _wb_chat_stream(
                 raise
 
 
+def relay_balance_exhausted(body) -> bool:
+    """Recognize explicit provider billing errors only. Never scan assistant content."""
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            return False
+    if not isinstance(body, dict):
+        return False
+    err = body.get("error", body)
+    if not isinstance(err, dict):
+        return False
+    code = _clean(err.get("code")).lower()
+    kind = _clean(err.get("type")).lower()
+    if code == "insufficient_balance":
+        return True
+    return (not code and kind == "billing_error" and
+            _clean(err.get("message")).lower().rstrip(".") in ("insufficient balance", "insufficient account balance"))
+
+
 def _check_upstream_policy(body, status=400, request_id=None, advisory=None):
     if not isinstance(body, dict):
         return
@@ -802,6 +822,10 @@ def _stream_openai_sse(
                         )
                     if resp.status_code == 401:
                         raise ChatError("登录态已失效（HTTP 401），请重新登录")
+                    if relay and resp.status_code == 403 and relay_balance_exhausted(parsed):
+                        raise ChatError("上游余额不足（HTTP 403）", result="NO_ENTITLEMENT",
+                                        details={"code": "upstream_balance", "status_code": 403,
+                                                 "retry_after_sec": qoder_limits._seconds(resp.headers.get("Retry-After"))})
                     if resp.status_code == 429:
                         wait = qoder_limits._seconds(resp.headers.get('Retry-After'))
                         raise ChatError('请求被限流（HTTP 429）', result='RATE_LIMITED',
@@ -834,6 +858,8 @@ def _stream_openai_sse(
                         continue
                     _check_upstream_policy(chunk)
                     if chunk.get("error"):
+                        if relay and relay_balance_exhausted(chunk):
+                            raise ChatError("上游余额不足", result="NO_ENTITLEMENT")
                         err = chunk.get("error")
                         msg = err.get("message") if isinstance(err, dict) else str(err)
                         raise ChatError(f"上游错误：{_redact_upstream(str(msg), headers)}")
