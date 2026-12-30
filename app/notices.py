@@ -32,6 +32,8 @@ def _ensure_columns(conn):
 
 
 def init():
+    if db.pg.configured():
+        return
     with db.db() as conn:
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS notices(

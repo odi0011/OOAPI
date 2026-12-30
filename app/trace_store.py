@@ -47,10 +47,10 @@ def _save(uid, log_id, data):
         return
     sealed = gateway_db._vault(create=True).encrypt(zlib.compress(packed, 3))
     with db.db() as conn:
-        conn.execute("INSERT OR REPLACE INTO test_traces(log_id,owner,expires,payload) VALUES(?,?,?,?)",
+        conn.execute("INSERT INTO test_traces(log_id,owner,expires,payload) VALUES(?,?,?,?) ON CONFLICT(log_id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires,payload=excluded.payload",
                      (log_id,uid,int(time.time())+86400,sealed))
         conn.execute("DELETE FROM test_traces WHERE expires<=?",(time.time(),))
-        conn.execute("DELETE FROM test_traces WHERE log_id IN (SELECT log_id FROM test_traces ORDER BY log_id DESC LIMIT -1 OFFSET 200)")
+        conn.execute("DELETE FROM test_traces WHERE log_id IN (SELECT log_id FROM test_traces ORDER BY log_id DESC LIMIT 9223372036854775807 OFFSET 200)")
 
 
 def read_admin(log_id):

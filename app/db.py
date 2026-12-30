@@ -13,7 +13,7 @@ import os
 import re
 import secrets
 import sqlite3
-from . import history
+from . import history, pg
 from .sqlite_utils import connect as sqlite_connect
 import time
 from contextlib import contextmanager
@@ -910,8 +910,8 @@ def _init_auth_holds(conn):
 
 
 def _hold_auth(conn, aid):
-    conn.execute("INSERT OR REPLACE INTO chat_auth_holds(account_id,since) "
-                 "SELECT id,? FROM accounts WHERE id=?", (time.time(),aid))
+    conn.execute("INSERT INTO chat_auth_holds(account_id,since) "
+                 "SELECT id,? FROM accounts WHERE id=? ON CONFLICT(account_id) DO UPDATE SET since=excluded.since", (time.time(),aid))
 
 
 def auth_holds(conn):
@@ -1509,6 +1509,8 @@ SETTINGS_HISTORY_LIMIT = 50
 
 
 def ensure_settings_history(conn: sqlite3.Connection) -> None:
+    if getattr(conn, 'postgres', False):
+        return
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS settings_history (
@@ -1781,8 +1783,25 @@ def resolve_proxies(settings: dict[str, Any] | None, app: str, profile: dict[str
     return []
 
 
+def read_only(timeout=1):
+    if pg.configured():
+        return pg.Connection(readonly=True, timeout=timeout)
+    return sqlite_connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout, slow_query=False)
+
+
 @contextmanager
-def db() -> Iterator[sqlite3.Connection]:
+def db() -> Iterator[sqlite3.Connection | pg.Connection]:
+    if pg.configured():
+        conn = pg.Connection()
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(DATA_DIR, 0o700)
@@ -2461,6 +2480,13 @@ def _backfill_user_last_active(conn: sqlite3.Connection) -> None:
 
 
 def init_db() -> None:
+    if pg.configured():
+        probe = health_probe(10)
+        if not probe["ok"] or probe["missing_tables"] or probe["version"] != SCHEMA_VERSION:
+            raise RuntimeError("PostgreSQL schema unavailable or incompatible")
+        with db() as conn:
+            _init_auth_holds(conn)
+        return
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(DATA_DIR, 0o700)
@@ -2708,6 +2734,15 @@ def health_probe(timeout_sec: float = HEALTH_DB_TIMEOUT_SEC) -> dict[str, Any]:
     conn: sqlite3.Connection | None = None
     try:
         timeout = max(0.05, float(timeout_sec))
+        if pg.configured():
+            conn = read_only(timeout)
+            result["version"] = conn.execute("SELECT version FROM odai_schema").fetchone()[0]
+            names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            required = (*HEALTH_REQUIRED_TABLES, "odai_log_index", "hosting", "hosting_ledger", "kv",
+                        "settlement_audit", "room_heal_audit", "gateway_usage_logs", "gateway_keys")
+            missing = [t for t in required if t not in names]
+            result.update(ok=not missing, missing_tables=missing, detail="missing_tables" if missing else None)
+            return result
         uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
         conn = sqlite_connect(uri, uri=True, timeout=timeout)
         conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
@@ -3042,7 +3077,7 @@ def row_to_account(
 
 def list_accounts(*, reviewer=False, applicant=None) -> list[dict[str, Any]]:
     with db() as conn:
-        rows = conn.execute("SELECT * FROM accounts WHERE pending_by IS NULL OR (? AND id NOT IN (SELECT aid FROM hosting_drafts)) OR pending_by=? ORDER BY id ASC", (reviewer, applicant)).fetchall()
+        rows = conn.execute("SELECT * FROM accounts WHERE pending_by IS NULL OR (?=1 AND id NOT IN (SELECT aid FROM hosting_drafts)) OR pending_by=? ORDER BY id ASC", (reviewer, applicant)).fetchall()
         related = _load_account_related(conn, rows)
         return [row_to_account(conn, row, related=related.get(int(row["id"]))) for row in rows]
 
@@ -3394,14 +3429,14 @@ def account_ids_for_kind(kind: str) -> list[int]:
     column = "enabled_checkin" if kind == "checkin" else "enabled_test"
     with db() as conn:
         rows = conn.execute(
-            f"SELECT id FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped OR paused) AND {column} = 1 ORDER BY id ASC"
+            f"SELECT id FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped=1 OR paused=1) AND {column} = 1 ORDER BY id ASC"
         ).fetchall()
         return [int(row["id"]) for row in rows]
 
 
 def scheduling_accounts() -> list[dict[str, Any]]:
     with db() as conn:
-        rows = conn.execute("SELECT id, app, credential, profile, enabled_test, enabled_checkin, rules FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped OR paused) ORDER BY id")
+        rows = conn.execute("SELECT id, app, credential, profile, enabled_test, enabled_checkin, rules FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped=1 OR paused=1) ORDER BY id")
         out = []
         for row in rows:
             item = dict(row)
@@ -3427,7 +3462,7 @@ def recent_runs(account_ids: list[int], limit: int = 60) -> dict[int, list[dict[
 
 def all_account_ids() -> list[int]:
     with db() as conn:
-        rows = conn.execute("SELECT id FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped OR paused) ORDER BY id ASC").fetchall()
+        rows = conn.execute("SELECT id FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped=1 OR paused=1) ORDER BY id ASC").fetchall()
         return [int(row["id"]) for row in rows]
 
 
@@ -3513,7 +3548,7 @@ def cool_on_error(aid, model, exc):
         row = conn.execute("""INSERT INTO model_variant_backoff(account_id,model,result,reason,until_ts,failures)
             SELECT id,?,?,?,?,1 FROM accounts WHERE id=?
             ON CONFLICT(account_id,model) DO UPDATE SET result=excluded.result, reason=excluded.reason,
-            until_ts=max(until_ts,excluded.until_ts), failures=failures+1 RETURNING until_ts""",
+            until_ts=max(model_variant_backoff.until_ts,excluded.until_ts), failures=model_variant_backoff.failures+1 RETURNING until_ts""",
             (model, kind, reason, until, aid)).fetchone()
         return row[0] if row else None
 

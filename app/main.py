@@ -1358,7 +1358,7 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
             for gid, name, description, visibility, aid in conn.execute("""
                 SELECT g.id, g.name, g.description, g.visibility, m.account_id
                 FROM account_groups g JOIN account_group_members m ON m.group_id=g.id
-                WHERE ? OR (g.enabled=1 AND m.enabled=1)
+                WHERE ?=1 OR (g.enabled=1 AND m.enabled=1)
                 ORDER BY g.id, m.priority DESC, m.weight DESC, m.account_id
             """, (user.get("role") == "superadmin",)):
                 group = card_groups.setdefault(gid, {"id":gid, "name":name, "description":description, "visibility":visibility, "ids":[]})

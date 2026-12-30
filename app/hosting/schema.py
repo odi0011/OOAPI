@@ -143,6 +143,8 @@ _HOLD_EXTRA_COLUMNS: Final = (
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
+    if getattr(conn, "postgres", False):
+        return
     """Create the new hosting schema. Safe to call repeatedly."""
     for statement in _STATEMENTS:
         conn.execute(statement)

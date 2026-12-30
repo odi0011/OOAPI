@@ -35,6 +35,8 @@ def attach(bill, secret):
 
 
 def init():
+    if db.pg.configured():
+        return
     with db.db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS usage_receipts(
             log_id INTEGER PRIMARY KEY REFERENCES gateway_usage_logs(id) ON DELETE CASCADE,

@@ -82,8 +82,9 @@ def audit(c,uid,kind,target):
         "user":"SELECT username FROM users WHERE id=?",
         "redeem_code":"SELECT name FROM redeem_codes WHERE id=?",
     }.get(kind)
-    if query:
-        row = c.execute(query,(str(target).split(":",1)[0],)).fetchone()
+    prefix = str(target).split(":",1)[0]
+    if query and prefix.isascii() and prefix.isdigit() and len(prefix) <= 19 and int(prefix) < 2**63:
+        row = c.execute(query,(int(prefix),)).fetchone()
         if row:
             info["target_name"] = row[0]
     return info

@@ -43,6 +43,8 @@ def _r8(val: Decimal) -> float:
 
 
 def init_platform_tables(conn: sqlite3.Connection) -> None:
+    if getattr(conn, "postgres", False):
+        return
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS audit_logs (
@@ -158,6 +160,8 @@ def _ensure_read_tables(conn: sqlite3.Connection) -> None:
 
 
 def ensure_tables() -> None:
+    if db.pg.configured():
+        return
     with db.db() as conn:
         init_platform_tables(conn)
         # Retain old records, even if a previous version already recorded duplicates.
@@ -952,10 +956,10 @@ def save_account_billing(account_id, raw):
         if not c.execute("SELECT 1 FROM accounts WHERE id=?", (account_id,)).fetchone():
             raise ValueError("账户不存在")
         if cfg["mode"] == "subscription":
-            if c.execute("SELECT 1 FROM cost_periods WHERE account_id=? AND start<>? AND start<=? AND end>=?",
+            if c.execute("SELECT 1 FROM cost_periods WHERE account_id=? AND start<>? AND start<=? AND \"end\">=?",
                          (account_id,cfg["start"],cfg["end"],cfg["start"])).fetchone():
                 raise ValueError("订阅周期不能重叠")
-            c.execute("INSERT INTO cost_periods VALUES(?,?,?,?) ON CONFLICT(account_id,start) DO UPDATE SET end=excluded.end,amount=excluded.amount",
+            c.execute("INSERT INTO cost_periods VALUES(?,?,?,?) ON CONFLICT(account_id,start) DO UPDATE SET \"end\"=excluded.\"end\",amount=excluded.amount",
                       (account_id,cfg["start"],cfg["end"],cfg["amount"]))
         c.execute("""INSERT INTO account_billing_configs VALUES(?,?,?,?)
                      ON CONFLICT(account_id) DO UPDATE SET mode=excluded.mode,
@@ -967,20 +971,25 @@ def save_account_billing(account_id, raw):
 def cost_report(aid):
     cfg = get_account_billing(aid)
     with db.db() as c:
-        periods = [dict(row) for row in c.execute("SELECT start,end,amount FROM cost_periods WHERE account_id=? ORDER BY start DESC",(aid,))]
+        periods = [dict(row) for row in c.execute("SELECT start,\"end\",amount FROM cost_periods WHERE account_id=? ORDER BY start DESC",(aid,))]
         def summary(period=None):
             args = [aid]
             where = "account_id=?"
             if period:
                 where += " AND created_at>=? AND created_at<?"
                 args += [period["start"],period["end"]+" 24:00:00"]
-            row = dict(c.execute("""SELECT count(*) calls, coalesce(sum(prompt_tokens+completion_tokens),0) tokens,
-               coalesce(sum(protocol='openai_images' AND status_code=200),0) images,
+            usage_source = "gateway_usage_logs"
+            known = "json_extract(price_snapshot,'$.meter.known')"
+            if getattr(c, "postgres", False):
+                usage_source += " JOIN odai_log_index ON log_id=gateway_usage_logs.id"
+                known = "odai_log_index.known"
+            row = dict(c.execute(f"""SELECT count(*) calls, coalesce(sum(prompt_tokens+completion_tokens),0) tokens,
+               coalesce(sum(CASE WHEN protocol='openai_images' AND status_code=200 THEN 1 ELSE 0 END),0) images,
                coalesce(sum(cost_od),0) income,
-               coalesce(sum(CASE WHEN json_extract(price_snapshot,'$.meter.known')=1 THEN upstream_cost_od ELSE 0 END),0) verified,
-               coalesce(sum(CASE WHEN json_extract(price_snapshot,'$.meter.known')=1 THEN cost_od ELSE 0 END),0) verified_income,
-               coalesce(sum(CASE WHEN coalesce(json_extract(price_snapshot,'$.meter.known'),0)=0 AND cost_od>0 THEN 1 ELSE 0 END),0) missing
-               FROM gateway_usage_logs WHERE """+where,args).fetchone())
+               coalesce(sum(CASE WHEN {known}=1 THEN upstream_cost_od ELSE 0 END),0) verified,
+               coalesce(sum(CASE WHEN {known}=1 THEN cost_od ELSE 0 END),0) verified_income,
+               coalesce(sum(CASE WHEN coalesce({known},0)=0 AND cost_od>0 THEN 1 ELSE 0 END),0) missing
+               FROM {usage_source} WHERE """+where,args).fetchone())
             row["income"]=round(row["income"],8)
             row["verified_profit"]=round(row["verified_income"]-row["verified"],8)
             cost = period["amount"] if period else (round(row["verified"],8) if cfg["mode"]=="balance" and not row["missing"] else None)

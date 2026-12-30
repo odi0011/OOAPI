@@ -42,7 +42,7 @@ def _parse_args(argv=None):
     parser.add_argument(
         "--db",
         default=str(_default_db()),
-        help="path to panel.db (local file or production copy; opened mode=ro)",
+        help="panel.db path (uses configured PostgreSQL for the active data directory)",
     )
     parser.add_argument(
         "--now",

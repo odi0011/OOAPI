@@ -576,7 +576,7 @@ def eligible(c, h, uid, image=False):
         return False
     if h["calls"] or h["tokens"] or h["images"]:
         calls,tokens,images=c.execute("""SELECT count(*),coalesce(sum(prompt_tokens+completion_tokens),0),
-           coalesce(sum(protocol='openai_images'),0) FROM gateway_usage_logs
+           coalesce(sum(CASE WHEN protocol='openai_images' THEN 1 ELSE 0 END),0) FROM gateway_usage_logs
            WHERE account_id=? AND created_at>=? AND status_code BETWEEN 200 AND 299""",(h["aid"],db.today_str())).fetchone()
         if (h["calls"] and calls>=h["calls"]) or (h["tokens"] and tokens>=h["tokens"]) or (image and h["images"] and images>=h["images"]):
             return False
@@ -1205,7 +1205,7 @@ def save(body:dict,user=Depends(read)):
     except ValueError as exc:
         raise HTTPException(422,str(exc)) from None
     with db.db() as c:
-        c.execute("INSERT OR REPLACE INTO hosting_policy VALUES(1,?)",(json.dumps(cfg,ensure_ascii=False),))
+        c.execute("INSERT INTO hosting_policy VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",(json.dumps(cfg,ensure_ascii=False),))
     return cfg
 
 
@@ -1246,10 +1246,10 @@ def _has_hosting_accounts(c):
 def _legacy_status_sql():
     return """CASE WHEN d.aid IS NOT NULL THEN '待设置额度'
      WHEN a.pending_by IS NOT NULL THEN '待审核'
-     WHEN h.stopped THEN '管理停用'
-     WHEN h.paused THEN '已暂停'
-     WHEN (SELECT sum(status='failed') FROM (SELECT status FROM runs WHERE account_id=a.id AND kind='chat' AND status IN ('success','already','failed') ORDER BY id DESC LIMIT 4))=4 THEN '探测恢复中'
-     WHEN EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND m.enabled AND t.enabled) THEN '已启用'
+     WHEN h.stopped=1 THEN '管理停用'
+     WHEN h.paused=1 THEN '已暂停'
+     WHEN (SELECT sum(CASE WHEN status='failed' THEN 1 ELSE 0 END) FROM (SELECT status FROM runs WHERE account_id=a.id AND kind='chat' AND status IN ('success','already','failed') ORDER BY id DESC LIMIT 4))=4 THEN '探测恢复中'
+     WHEN EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND m.enabled=1 AND t.enabled=1) THEN '已启用'
      ELSE '未分配' END"""
 
 
@@ -1260,7 +1260,7 @@ def _status_sql(with_new_state=True):
     state_label = """CASE ha.state
      WHEN 'draft' THEN '待设置额度'
      WHEN 'pending' THEN '待审核'
-     WHEN 'active' THEN CASE WHEN EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND m.enabled AND t.enabled) THEN '已启用' ELSE '未分配' END
+     WHEN 'active' THEN CASE WHEN EXISTS(SELECT 1 FROM account_group_members m JOIN account_groups t ON t.id=m.group_id WHERE m.account_id=a.id AND m.enabled=1 AND t.enabled=1) THEN '已启用' ELSE '未分配' END
      WHEN 'paused' THEN '已暂停'
      WHEN 'suspended' THEN '管理停用'
      WHEN 'degraded' THEN '探测恢复中'
@@ -1707,7 +1707,7 @@ def overview(
            LEFT JOIN hosting_drafts d ON d.aid=h.aid """
         if manage and status and use_new_state:
             source += " LEFT JOIN hosting_accounts ha ON ha.aid=h.aid "
-        conditions=["d.aid IS NULL"] if manage else ["h.owner=? AND (h.shared=1 OR ?)"]
+        conditions=["d.aid IS NULL"] if manage else ["h.owner=? AND (h.shared=1 OR ?=1)"]
         args=[] if manage else [uid,user["role"]=="superadmin"]
         if manage:
             if app:
@@ -1743,7 +1743,7 @@ def overview(
                     if _proxy_filter_key(settings, db.parse_profile(r["profile"])) == proxy
                 ]
                 if not matched_ids:
-                    conditions.append("0")
+                    conditions.append("1=0")
                 else:
                     conditions.append("a.id IN (" + ",".join("?" for _ in matched_ids) + ")")
                     args.extend(matched_ids)
@@ -1801,8 +1801,8 @@ def overview(
         c.execute("CREATE TEMP TABLE IF NOT EXISTS host_page(id INTEGER PRIMARY KEY)")
         c.execute("DELETE FROM host_page")
         c.executemany("INSERT INTO host_page VALUES(?)",[(i,) for i in visible])
-        for aid,name,enabled in c.execute("""SELECT m.account_id,g.name,g.enabled AND m.enabled
-                FROM account_group_members m JOIN account_groups g ON g.id=m.group_id WHERE m.account_id IN host_page ORDER BY g.name"""):
+        for aid,name,enabled in c.execute("""SELECT m.account_id,g.name,g.enabled=1 AND m.enabled=1
+                FROM account_group_members m JOIN account_groups g ON g.id=m.group_id WHERE m.account_id IN (SELECT id FROM host_page) ORDER BY g.name"""):
             if aid in visible:
                 visible[aid]["groups"].append(name if enabled else name+"（停用）")
         _apply_account_states(c, accounts)
@@ -1810,7 +1810,7 @@ def overview(
         summary = queues = None
         summary_cache = {}
         try:
-            summary_conditions = ["d.aid IS NULL"] if manage else ["h.owner=? AND (h.shared=1 OR ?)"]
+            summary_conditions = ["d.aid IS NULL"] if manage else ["h.owner=? AND (h.shared=1 OR ?=1)"]
             summary_args = [] if manage else [uid, user["role"] == "superadmin"]
             summary, queues = _overview_summary(
                 c, summary_conditions, summary_args, use_new_state,
@@ -1861,7 +1861,7 @@ def overview(
         badges={}
         for gid,name,visibility,factor,app_id in c.execute("""SELECT g.id,g.name,g.visibility,g.price_factor,a.app
                 FROM account_groups g JOIN account_group_members m ON m.group_id=g.id
-                JOIN accounts a ON a.id=m.account_id WHERE m.enabled=1 AND g.id IN (SELECT group_id FROM account_group_members WHERE account_id IN host_page) ORDER BY m.priority DESC,m.weight DESC,a.id"""):
+                JOIN accounts a ON a.id=m.account_id WHERE m.enabled=1 AND g.id IN (SELECT group_id FROM account_group_members WHERE account_id IN (SELECT id FROM host_page)) ORDER BY m.priority DESC,m.weight DESC,a.id"""):
             badge=badges.setdefault(name,dict(visibility=visibility,factor=factor,apps={}))
             badge["apps"][app_id]=history.app_info(app_id)
         for a in accounts:
@@ -1870,18 +1870,23 @@ def overview(
                 b=badges.get(label.removesuffix("（停用）"))
                 if b:
                     a["badges"][label]=dict(b,apps=list(b["apps"].values()))
-        for r in c.execute("""SELECT account_id,count(*) calls,
+        usage_source = "gateway_usage_logs"
+        known = "json_extract(price_snapshot,'$.meter.known')"
+        if getattr(c, "postgres", False):
+            usage_source += " JOIN odai_log_index ON log_id=gateway_usage_logs.id"
+            known = "odai_log_index.known"
+        for r in c.execute(f"""SELECT account_id,count(*) calls,
                 coalesce(sum(prompt_tokens+completion_tokens),0) tokens,
                 coalesce(sum(prompt_tokens),0) inputs,
                 coalesce(sum(cache_write_tokens),0) writes,
                 coalesce(sum(cache_read_tokens),0) cached,
                 coalesce(round(sum(cost_od),8),0) revenue,
-                round(sum(CASE WHEN json_extract(price_snapshot,'$.meter.known')=1 THEN profit_od END),8) profit
-                FROM gateway_usage_logs WHERE created_at>=? AND account_id IN host_page GROUP BY account_id""",(today_prefix,)):
+                round(sum(CASE WHEN {known}=1 THEN profit_od END),8) profit
+                FROM {usage_source} WHERE created_at>=? AND account_id IN (SELECT id FROM host_page) GROUP BY account_id""",(today_prefix,)):
             if r[0] in visible:
                 visible[r[0]].update(dict(r))
         for r in c.execute("""SELECT aid, coalesce(round(sum(commission),8),0) commission
-                FROM hosting_requests WHERE log_id IS NOT NULL AND created_at>=? AND aid IN host_page GROUP BY aid""",(today_prefix,)):
+                FROM hosting_requests WHERE log_id IS NOT NULL AND created_at>=? AND aid IN (SELECT id FROM host_page) GROUP BY aid""",(today_prefix,)):
             if r[0] in visible:
                 visible[r[0]]["commission"]=r[1]
         if user["role"]!="superadmin":
@@ -1953,7 +1958,7 @@ def overview(
                     coalesce(json_extract(l.archive_json,'$.group_name'),lg.name,'')||' '||
                     coalesce(json_extract(l.archive_json,'$.account_name'),la.name,'')||' '||
                     coalesce(json_extract(l.archive_json,'$.username'),lu.username,'')||' #'||
-                    coalesce(l.account_id,'')||' '||coalesce(l.status_code,'')
+                    coalesce(cast(l.account_id as text),'')||' '||coalesce(cast(l.status_code as text),'')
                 ),lower(?))>0""")
                 log_args.append(log_q.strip())
             log_where = base_from + " WHERE " + " AND ".join(log_conds)
@@ -2010,7 +2015,7 @@ def overview(
             user_buckets = {}
             for r in c.execute("""SELECT l.user_id, count(*) cnt, max(l.id) last_id, lu.username, lu.avatar
                 FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id LEFT JOIN users lu ON lu.id=l.user_id
-                WHERE p.owner=? GROUP BY l.user_id ORDER BY cnt DESC""", (uid,)):
+                WHERE p.owner=? GROUP BY l.user_id, lu.username, lu.avatar ORDER BY cnt DESC""", (uid,)):
                 uname = r["username"]
                 uavatar = r["avatar"] or ""
                 if not uname and r["last_id"]:
@@ -2037,7 +2042,7 @@ def overview(
             group_buckets = {}
             for r in c.execute("""SELECT l.group_id, count(*) cnt, max(l.id) last_id, lg.name live_name
                 FROM gateway_usage_logs l JOIN platform_ownership p ON p.aid=l.account_id LEFT JOIN account_groups lg ON lg.id=l.group_id
-                WHERE p.owner=? GROUP BY l.group_id ORDER BY cnt DESC""", (uid,)):
+                WHERE p.owner=? GROUP BY l.group_id, lg.name ORDER BY cnt DESC""", (uid,)):
                 gname = r["live_name"]
                 gapps = live_group_apps.get(gname, []) if gname else []
                 if not gname and r["last_id"]:
@@ -2118,7 +2123,7 @@ def overview(
                 coalesce(json_extract(x.detail,'$.group_name'),'')||' '||
                 coalesce(json_extract(x.detail,'$.account_name'),'')||' '||
                 coalesce(json_extract(x.detail,'$.username'),'')||' #'||
-                coalesce(x.aid,'')||' '||coalesce(l.status_code,'')
+                coalesce(cast(x.aid as text),'')||' '||coalesce(cast(l.status_code as text),'')
             ),lower(?))>0""")
             h_args.append(log_q.strip())
         h_where = host_from + " WHERE " + " AND ".join(h_conds)
@@ -2331,7 +2336,7 @@ def change(body:dict,user=Depends(read)):
         c.execute("BEGIN IMMEDIATE")
         if action=="own":
             allowed=body.get("allowed") is True
-            c.execute("INSERT OR REPLACE INTO hosting_self VALUES(?,?)",(user["id"],int(allowed)))
+            c.execute("INSERT INTO hosting_self VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET allowed=excluded.allowed",(user["id"],int(allowed)))
             _sync_allow_self_use(c,user["id"],allowed)
             return {"ok":True}
         removed=[]
@@ -2442,7 +2447,7 @@ def batch(body:dict,user=Depends(read)):
             groups=body.get("groups")
             if mode not in ("add","remove","replace") or not groups or not isinstance(groups,list) or any(type(g)!=int for g in groups):
                 raise HTTPException(422,"请选择分组和操作")
-            valid={r[0] for r in c.execute("SELECT id FROM account_groups WHERE enabled=1 OR ?",(mode=="remove",))}
+            valid={r[0] for r in c.execute("SELECT id FROM account_groups WHERE enabled=1 OR ?=1",(mode=="remove",))}
             if set(groups)-valid:
                 raise HTTPException(409,"分组不存在或已停用")
         elif kind not in ("test","image","checkin") or mode not in ("inherit","custom","enable","disable"):

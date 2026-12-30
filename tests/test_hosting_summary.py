@@ -115,9 +115,11 @@ class HostingSummaryTests(unittest.TestCase):
             )
             if used_od or used_tokens:
                 c.execute(
-                    """INSERT OR REPLACE INTO hosting_daily_usage(
+                    """INSERT INTO hosting_daily_usage(
                            aid, day, used_od, calls, tokens, images
-                       ) VALUES (?, ?, ?, 1, ?, 0)""",
+                       ) VALUES (?, ?, ?, 1, ?, 0)
+                       ON CONFLICT(aid, day) DO UPDATE SET used_od=excluded.used_od,
+                       calls=excluded.calls,tokens=excluded.tokens,images=excluded.images""",
                     (aid, db.today_str(), used_od, used_tokens),
                 )
             if snapshot_amount is not None:
@@ -254,10 +256,10 @@ class HostingSummaryTests(unittest.TestCase):
 
         # The summary must not leak credentials or profile emails.
         with db.db() as c:
-            c.execute(
-                "UPDATE accounts SET profile=json_set(profile, '$.email', ?) WHERE id IN (?, ?)",
-                ("hidden-manage@example.com", a90, flagged),
-            )
+            for aid in (a90, flagged):
+                profile = json.loads(c.execute("SELECT profile FROM accounts WHERE id=?", (aid,)).fetchone()[0])
+                profile["email"] = "hidden-manage@example.com"
+                c.execute("UPDATE accounts SET profile=? WHERE id=?", (json.dumps(profile), aid))
         serialized = json.dumps(
             sharing.overview(manage=True, user=self.admin), ensure_ascii=False
         )

@@ -183,7 +183,7 @@ def _probe_streak(conn: sqlite3.Connection, aid: int, limit: int) -> int:
                 """SELECT status FROM runs
                     WHERE account_id = ? AND kind = 'chat'
                       AND status IN ('success', 'already', 'failed')
-                    ORDER BY rowid DESC LIMIT ?""",
+                    ORDER BY id DESC LIMIT ?""",
                 (aid, max(1, int(limit))),
             ).fetchall()
         except sqlite3.Error:

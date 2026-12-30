@@ -20,7 +20,7 @@ def _samples(database, group_id, minute):
     start = (db.now_cn() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
     with db.db() as conn:
         rows = conn.execute("""SELECT account_id, model, native_model, COUNT(*) n,
-            SUM(status_code BETWEEN 200 AND 299) ok,
+            SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END) ok,
             AVG(CASE WHEN status_code BETWEEN 200 AND 299
                 THEN COALESCE(NULLIF(ttft_ms,0), NULLIF(latency_ms,0)) END) ms,
             SUM(cache_read_tokens) hits, SUM(prompt_tokens) tokens

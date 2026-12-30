@@ -32,7 +32,7 @@ def visible_groups(user):
     with db.db() as conn:
         return {f"g:{r[0]}" for r in conn.execute("""
             SELECT id FROM account_groups g WHERE enabled=1 AND
-            (? OR visibility='public' OR EXISTS (SELECT 1 FROM group_user_access a
+            (?=1 OR visibility='public' OR EXISTS (SELECT 1 FROM group_user_access a
              WHERE a.group_id=g.id AND a.user_id=?))""", (user["role"]=="superadmin",user["id"]))}
 
 

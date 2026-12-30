@@ -122,6 +122,8 @@ def _delete_batched(
 ) -> int:
     if not _table_exists(table):
         return 0
+    if key_column == "rowid" and db.pg.configured():
+        key_column = "ctid"
     sql = (
         f'DELETE FROM "{table}" WHERE {key_column} IN ('
         f'SELECT {key_column} FROM "{table}" WHERE {condition} LIMIT ?)'
@@ -214,6 +216,11 @@ def run_retention(now: datetime | None = None) -> dict[str, int]:
 
 
 def _db_stats() -> dict[str, int]:
+    if db.pg.configured():
+        with db.db() as conn:
+            size, block = conn.execute("SELECT pg_database_size(current_database()),current_setting('block_size')::int").fetchone()
+        return {"size_bytes": size, "page_count": size // block, "page_size": block,
+                "freelist_count": 0, "freelist_bytes": 0, "backend": "postgresql"}
     size_bytes = 0
     try:
         size_bytes = int(Path(db.DB_PATH).stat().st_size)
@@ -238,6 +245,14 @@ def _table_stats() -> dict[str, dict[str, Any]]:
             str(row["name"])
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
+        if db.pg.configured():
+            result = {}
+            for table in MANAGED_TABLES:
+                rows, size = (None, None)
+                if table in existing:
+                    rows, size = conn.execute(f'SELECT COUNT(*), pg_total_relation_size(?::regclass) FROM "{table}"', (table,)).fetchone()
+                result[table] = {"exists": table in existing, "rows": rows, "bytes": size}
+            return result
         dbstat = True
         try:
             conn.execute(

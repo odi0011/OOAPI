@@ -104,6 +104,8 @@ def _snapshot_safe(value: Any) -> Any:
 
 
 def init_gateway_tables(conn: sqlite3.Connection) -> None:
+    if getattr(conn, "postgres", False):
+        return
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS account_groups (
@@ -310,6 +312,8 @@ def _ensure_gateway_tables(conn: sqlite3.Connection) -> None:
 
 
 def ensure_tables() -> None:
+    if db.pg.configured():
+        return
     with db.db() as conn:
         init_gateway_tables(conn)
         db.migrate_encrypt_secrets(conn)
@@ -903,7 +907,7 @@ def get_group(
             member["_paused"] = bool(paused_map.get(aid, False))
         for hold in conn.execute("""SELECT b.account_id,b.model,b.until_ts,b.result
             FROM model_variant_backoff b JOIN account_group_members m ON b.account_id=m.account_id
-            WHERE m.group_id=? AND b.until_ts>strftime('%s','now')""", (group_id,)):
+            WHERE m.group_id=? AND b.until_ts>?""", (group_id, int(time.time()))):
             member = by_id[hold["account_id"]]
             member.setdefault("_holds", {})[hold["model"]] = dict(
                 until=hold["until_ts"], reason="模型冷却 " + hold["result"])
@@ -1000,7 +1004,7 @@ def _replace_group_relations(
                     raise ValueError('分组模型映射无效')
                 routes = json.dumps({k.strip().lower(): v.strip() for k, v in mapping.items()})
             conn.execute(
-                "INSERT OR REPLACE INTO account_group_members(group_id, account_id, weight, priority, enabled, model_routes) VALUES(?,?,?,?,?,?)",
+                "INSERT INTO account_group_members(group_id, account_id, weight, priority, enabled, model_routes) VALUES(?,?,?,?,?,?) ON CONFLICT(group_id,account_id) DO UPDATE SET weight=excluded.weight,priority=excluded.priority,enabled=excluded.enabled,model_routes=excluded.model_routes",
                 (group_id, aid, weight, priority, enabled, routes),
             )
     if allowed_user_ids is not None:
@@ -2078,7 +2082,12 @@ def usage_facets(uid):
     with db.db() as conn:
         scope = "WHERE l.user_id=?" if uid is not None else ""
         params = (uid,) if uid is not None else ()
-        for row in conn.execute(f"SELECT DISTINCT {columns} FROM gateway_usage_logs l {scope}", params):
+        source = f"gateway_usage_logs l {scope}"
+        if getattr(conn, "postgres", False):
+            source = ("(SELECT id,model,native_model,native_app,endpoint,reasoning_effort,"
+                      "status_code,fields AS archive_json FROM gateway_usage_logs l "
+                      f"JOIN odai_log_index ON log_id=l.id {scope}) l")
+        for row in conn.execute(f"SELECT DISTINCT {columns} FROM {source}", params):
             for k, value in zip(fields, row):
                 if value:
                     out[k].add(str(value))
@@ -2093,8 +2102,7 @@ def usage_facets(uid):
                    json_extract(l.archive_json, '$.client'),
                    json_extract(l.archive_json, '$.username'),
                    json_extract(l.archive_json, '$.avatar')
-            FROM gateway_usage_logs l
-            {scope}
+            FROM {source}
             ORDER BY l.id DESC
             LIMIT 2000
             """,

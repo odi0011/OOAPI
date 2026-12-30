@@ -269,7 +269,7 @@ def _profile_enabled(profile: Any) -> bool:
 def is_enabled(account_id: int) -> bool:
     if not isinstance(account_id, int) and not (isinstance(account_id, str) and account_id.isdigit()):
         return False
-    if not db.DB_PATH.exists():
+    if not db.pg.configured() and not db.DB_PATH.exists():
         return False
     try:
         with db.db() as conn:

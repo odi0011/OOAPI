@@ -110,6 +110,8 @@ def _checkpoint_one(path: Path) -> dict[str, Any]:
 def checkpoint_wal(path: Any = None) -> dict[str, Any]:
     """Run one bounded ``wal_checkpoint(TRUNCATE)``; never raises."""
     try:
+        if Path(path or db.DB_PATH) == db.DB_PATH and db.pg.configured():
+            return {"ok": True, "managed_by": "postgresql", "wal_size_bytes": 0}
         return _checkpoint_one(Path(path or db.DB_PATH))
     except Exception as exc:
         log.warning("WAL checkpoint 失败: %s", type(exc).__name__)
@@ -209,12 +211,12 @@ def _store_cache(result: dict[str, Any], path: Any = None) -> None:
 
 def _read_cache_from_db(path: Any = None) -> dict[str, Any] | None:
     path = Path(path or db.DB_PATH)
-    if not path.is_file():
+    if not path.is_file() and not db.pg.configured():
         return None
     conn: sqlite3.Connection | None = None
     try:
         uri = path.resolve().as_uri() + "?mode=ro"
-        conn = sqlite_connect(uri, uri=True, timeout=0.5, slow_query=False)
+        conn = db.read_only(0.5) if db.pg.configured() and path == db.DB_PATH else sqlite_connect(uri, uri=True, timeout=0.5, slow_query=False)
         row = conn.execute(
             f"SELECT value FROM {INTEGRITY_CACHE_TABLE} WHERE key=?",
             (INTEGRITY_CACHE_KEY,),
@@ -262,13 +264,26 @@ def run_integrity_check(now: Any = None, path: Any = None) -> dict[str, Any]:
     target = Path(path or db.DB_PATH)
     failures: list[str] = []
     databases: dict[str, str] = {}
-    main_failures = _check_file_integrity(target, "main") if target.is_file() else [
-        _sanitize_failure("check_failed database file missing", label="main")
-    ]
+    if target == db.DB_PATH and db.pg.configured():
+        main_failures = []
+        try:
+            with db.db() as conn:
+                if not db.health_probe()["ok"] or conn.execute(
+                    "SELECT 1 FROM pg_index WHERE NOT indisvalid LIMIT 1"
+                ).fetchone():
+                    main_failures.append("PostgreSQL schema or index unavailable")
+        except Exception:
+            main_failures.append("PostgreSQL health check failed")
+    else:
+        main_failures = _check_file_integrity(target, "main") if target.is_file() else [
+            _sanitize_failure("check_failed database file missing", label="main")
+        ]
     failures.extend(main_failures)
     databases["main"] = "ok" if not main_failures else "failed"
     community = Path(db.DATA_DIR) / "community.sqlite"
-    if community.is_file():
+    if target == db.DB_PATH and db.pg.configured():
+        databases["community"] = databases["main"]
+    elif community.is_file():
         community_failures = _check_file_integrity(community, "community")
         failures.extend(community_failures)
         databases["community"] = "ok" if not community_failures else "failed"

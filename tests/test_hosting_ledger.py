@@ -299,7 +299,7 @@ class SharingFinishLedgerTests(unittest.TestCase):
         if hours is not None:
             cfg["settlement_hours"] = hours
         self.conn.execute(
-            "INSERT OR REPLACE INTO hosting_policy(id,value) VALUES(1,?)",
+            "INSERT INTO hosting_policy(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
             (json.dumps(cfg),),
         )
 
@@ -652,7 +652,7 @@ class SharedUsageAccountingTests(unittest.TestCase):
                 )
             c.execute("UPDATE users SET balance_od=100 WHERE id=3")
             c.execute(
-                "INSERT OR REPLACE INTO hosting_policy(id,value) VALUES(1,?)",
+                "INSERT INTO hosting_policy(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
                 (json.dumps({"fee": 10, "limit": 0, "apps": []}),),
             )
             c.execute(
@@ -793,7 +793,7 @@ class HostingPolicyTests(unittest.TestCase):
     def test_legacy_config_without_settlement_hours_defaults_to_24(self):
         with db.db() as c:
             c.execute(
-                "INSERT OR REPLACE INTO hosting_policy(id,value) VALUES(1,?)",
+                "INSERT INTO hosting_policy(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
                 (json.dumps({"fee": 10, "limit": 0, "apps": []}),),
             )
         cfg = self._policy()

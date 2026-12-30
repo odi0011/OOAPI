@@ -51,6 +51,9 @@ def _db_paths(data_dir: str):
         raise ValueError("data directory does not exist or is not a real directory")
     root = root.resolve()
     db_path = root / "panel.db"
+    if (root / "postgres.required").exists() or (root / "postgres.dsn").exists():
+        db.DATA_DIR, db.DB_PATH = root, db_path
+        return db
     try:
         info = db_path.lstat()
     except OSError:

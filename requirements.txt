@@ -4,3 +4,6 @@ httpx[socks]>=0.28
 httpx2>=2.18.2
 cryptography>=42
 qrcode>=8.3
+psycopg>=3.3
+psycopg-binary>=3.3
+psycopg-pool>=3.3

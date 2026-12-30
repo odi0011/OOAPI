@@ -122,6 +122,16 @@ def _connect(path,deadline):
 @contextmanager
 def session():
     global _initialized
+    if db.pg.configured():
+        # The game uses its own transaction lock, independent of wallet writes.
+        with db.db() as c:
+            try:
+                c.execute("SET LOCAL lock_timeout = '8s'")
+                c.execute("SELECT pg_advisory_xact_lock(752036211)")
+            except sqlite3.OperationalError:
+                raise HTTPException(503,"牌桌忙，请稍后重试") from None
+            yield c
+        return
     path=db.DATA_DIR/"community.sqlite"
     deadline=_monotonic()+_LOCK_RETRY_BUDGET
     delay=_LOCK_RETRY_BASE
@@ -482,13 +492,13 @@ def own_tokens(uid,day,*,through=None):
         hit=_own_read(key)
         if hit is not None:return hit
         end=(datetime.fromisoformat(day)+timedelta(days=1)).date().isoformat()
-        with closing(sqlite_connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1,slow_query=False)) as c:
+        with closing(db.read_only()) as c:
             query="""SELECT coalesce(sum(prompt_tokens+completion_tokens),0)
              FROM gateway_usage_logs WHERE user_id=? AND created_at>=? AND created_at<?
              AND status_code BETWEEN 200 AND 299 AND error=''"""
             args=(uid,day,end)
             if through is not None:
-                query+=" AND rowid<=?";args+=(through,)
+                query+=" AND id<=?";args+=(through,)
             total=c.execute(query,args).fetchone()[0]
         with _own_lock:
             _own_cache[key]=(time.monotonic(),total)
@@ -500,7 +510,7 @@ def public_profiles(seats):
     """Return only safe on-site identity for people actually seated, never wallet or email."""
     ids=[uid for uid in seats if uid>0]
     if not ids:return {}
-    with closing(sqlite_connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1,slow_query=False)) as conn:
+    with closing(db.read_only()) as conn:
         rows=conn.execute("SELECT id,username,avatar FROM users WHERE enabled=1 AND id IN ("
                           +",".join("?" for _ in ids)+")",ids).fetchall()
     out={}
@@ -538,14 +548,15 @@ def day_leaders(day):
         key,dt,stamp,as_of,(cached,through)=_rank_cache
         if key==db.DB_PATH and dt==day and time.monotonic()-stamp<15:return cached,as_of,through
         end=(datetime.fromisoformat(day)+timedelta(days=1)).date().isoformat()
-        with closing(sqlite_connect(db.DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=1,slow_query=False)) as c:
+        with closing(db.read_only()) as c:
             # Log IDs only advance; successful token counts are set at insert.
             # Pin the row watermark and grouped board to one read transaction.
-            c.execute("BEGIN")
-            through=c.execute("SELECT coalesce(max(rowid),0) FROM gateway_usage_logs").fetchone()[0]
+            if not getattr(c, "postgres", False):
+                c.execute("BEGIN")
+            through=c.execute("SELECT coalesce(max(id),0) FROM gateway_usage_logs").fetchone()[0]
             rows=c.execute("""SELECT user_id,sum(prompt_tokens+completion_tokens) AS n FROM gateway_usage_logs
             WHERE created_at>=? AND created_at<? AND user_id IS NOT NULL AND user_id>0
-            AND status_code BETWEEN 200 AND 299 AND error='' GROUP BY user_id HAVING n>0
+            AND status_code BETWEEN 200 AND 299 AND error='' GROUP BY user_id HAVING sum(prompt_tokens+completion_tokens)>0
             ORDER BY n DESC,user_id ASC LIMIT ?""",(day,end,_RANK_LIMIT)).fetchall()
         as_of=time.time()
         _rank_cache=db.DB_PATH,day,time.monotonic(),as_of,(rows,through)

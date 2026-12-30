@@ -809,10 +809,10 @@ def _audit_usage_logs(conn: sqlite3.Connection) -> dict[str, Any]:
     ) = conn.execute(
         f"""SELECT
               COALESCE(SUM(CASE WHEN status_code BETWEEN 200 AND 299
-                                 AND (? IS NULL OR created_at IS NULL OR created_at < ?)
+                                 AND (CAST(? AS TEXT) IS NULL OR created_at IS NULL OR created_at < ?)
                                 THEN 1 ELSE 0 END),0),
               COALESCE(SUM(CASE WHEN status_code BETWEEN 200 AND 299
-                                 AND ? IS NOT NULL AND created_at IS NOT NULL AND created_at >= ?
+                                 AND CAST(? AS TEXT) IS NOT NULL AND created_at IS NOT NULL AND created_at >= ?
                                 THEN 1 ELSE 0 END),0),
               COALESCE(SUM(CASE WHEN status_code IS NULL OR NOT (status_code BETWEEN 200 AND 299)
                                 THEN 1 ELSE 0 END),0)
@@ -1703,16 +1703,19 @@ def _audit_wallet(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def collect_report(db_path: str | Path, *, now: Any = None) -> dict[str, Any]:
-    """Audit a SQLite panel DB read-only and return an aggregate-only report."""
+    """Audit the panel DB read-only and return an aggregate-only report."""
+    from . import db
     path = Path(db_path)
-    if not path.is_file():
+    postgres = path.resolve() == db.DB_PATH.resolve() and db.pg.configured()
+    if not postgres and not path.is_file():
         raise FileNotFoundError("database file not found")
     now_dt = _now_datetime(now)
     uri = "file:" + quote(str(path.resolve()), safe="/") + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=15)
+    conn = db.read_only(15) if postgres else sqlite3.connect(uri, uri=True, timeout=15)
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
+        if not postgres:
+            conn.execute("PRAGMA query_only = ON")
         checks = [
             _audit_holds(conn, now_dt),
             _audit_usage_logs(conn),

@@ -90,6 +90,7 @@ def limit_attempts(request: Request, action: str, subject: str = "") -> None:
         buckets.append((f"{action}:subject:{subject.strip().casefold()}", subject_limit))
     now = int(time.time())
     with db.db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM request_limits WHERE until_ts <= ?", (now,))
         for name, limit in buckets:
             key = _token_hash(name)
@@ -99,7 +100,7 @@ def limit_attempts(request: Request, action: str, subject: str = "") -> None:
                 raise HTTPException(status_code=429, detail=f"操作过于频繁，请在 {wait} 秒后重试",
                                     headers={"Retry-After": str(wait)})
             conn.execute("""INSERT INTO request_limits(bucket, attempts, until_ts) VALUES(?,1,?)
-                            ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1""", (key, now + 60))
+                            ON CONFLICT(bucket) DO UPDATE SET attempts=request_limits.attempts+1""", (key, now + 60))
 
 
 def _normalize_permissions(role: str, raw: Any) -> list[str]:
@@ -692,7 +693,7 @@ def list_sessions(user_id: int, current_token: str | None) -> list[dict[str, Any
             SELECT token_hash, created_at, expires_at{''.join(extra)}
             FROM sessions
             WHERE user_id = ? AND expires_at >= ?
-            ORDER BY created_at DESC, rowid DESC
+            ORDER BY created_at DESC, token_hash DESC
             """,
             (user_id, now_ts),
         ).fetchall()

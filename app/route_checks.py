@@ -13,6 +13,8 @@ _busy = set()
 
 
 def init():
+    if db.pg.configured():
+        return
     with db.db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS route_checks(
           aid INTEGER, native TEXT, scenario TEXT, result TEXT, checked TEXT, elapsed INTEGER,
@@ -174,6 +176,6 @@ async def run(aid, app, native, model, name):
         _busy.discard(aid)
     elapsed = int((time.monotonic()-start)*1000)
     with db.db() as c:
-        c.execute('INSERT OR REPLACE INTO route_checks VALUES(?,?,?,?,?,?)',
+        c.execute('INSERT INTO route_checks VALUES(?,?,?,?,?,?) ON CONFLICT(aid,native,scenario) DO UPDATE SET result=excluded.result,checked=excluded.checked,elapsed=excluded.elapsed',
                   (aid,native,name,result,db.now_str(),elapsed))
     return dict(result=result,ms=elapsed)
