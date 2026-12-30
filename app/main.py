@@ -1291,7 +1291,7 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
     subset=request.query_params.get("subset") if request and user and user["role"]=="superadmin" else None
     if subset is not None:
         ids=[int(i) for i in subset.split(",") if i.isdecimal() and len(i)<18][:25]
-        accounts=[a for i in ids if (a:=db.get_account(i))]
+        accounts = db.account_subset(ids)
     else:
         accounts=db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"),applicant=user and user["id"])
     with db.db() as c:
@@ -1299,9 +1299,6 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
         marks = ",".join("?" for _ in params) or "NULL"
         where = f" WHERE aid IN ({marks})" if subset is not None else ""
         hosts = {h["aid"]: h for h in c.execute("SELECT * FROM hosting" + where, params)}
-        if subset is not None:
-            drafts = {r[0] for r in c.execute("SELECT aid FROM hosting_drafts" + where, params)}
-            accounts = [a for a in accounts if a["id"] not in drafts]
     for a in accounts:
         h=hosts.get(a["id"])
         a["shared"]=bool(h and h["shared"])
@@ -1310,8 +1307,8 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
         accounts=[a for a in accounts if not a["host_stopped"] and not a["pending"]]
     settings = db.load_settings()
     today = db.today_str()
-    usage_today = gateway_db.account_usage_today(today)
-    usage_totals = gateway_db.account_usage_totals()
+    usage_today = gateway_db.account_usage_today(today, ids if subset is not None else None)
+    usage_totals = gateway_db.account_usage_totals(ids if subset is not None else None)
     failed_today = 0
     can_edit_accounts = bool(user and auth.has_permission(user, "accounts:update"))
     can_manage_settings = bool(user and auth.has_permission(user, "settings:manage"))
@@ -3006,6 +3003,7 @@ async def api_test_feed(_user: dict = Depends(auth.require_permission("accounts:
 def api_status(
     days: int | None = Query(default=None, ge=1, le=120),
     _user: dict[str, Any] = Depends(auth.require_permission("accounts:read")),
+    revision: str | None = None,
 ) -> Response:
     visible = _status_visible_account_ids(_user)
     if days is not None:
@@ -3017,20 +3015,25 @@ def api_status(
             _history_view(data, _user)
         raw = json_lib.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return Response(content=raw, media_type="application/json")
-    account_ids = db.all_account_ids()
-    if visible is not None:
-        account_ids = [aid for aid in account_ids if aid in visible]
-    recent = db.recent_runs(account_ids)
+    account_ids = db.all_account_ids() if visible is None else sorted(visible)
     with db.db() as conn:
-        paused = db.dispatch_paused_many(conn, recent)
         held = db.auth_holds(conn)
+        paused = db.dispatch_paused_many(conn, account_ids, held=held)
+        version = (db.status_revision(conn, account_ids, paused, held, _user["role"] == "superadmin")
+                   if revision is not None else None)
+        if version and revision == version:
+            return Response(content='{"unchanged":true}', media_type="application/json",
+                            headers={"Cache-Control": "private, no-store"})
+    recent = db.recent_runs(account_ids, status_only=True)
     data = {"scope": "chat", "limit": 60, "accounts": [
         {"id": aid, "dispatch_paused": paused[aid], "auth_paused": aid in held, "runs": [_status_entry(run) for run in runs]} for aid, runs in recent.items()
     ]}
+    if version:
+        data["revision"] = version
     if _user["role"] != "superadmin":
         _redact_chat_content(data)
     raw = json_lib.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return Response(content=raw, media_type="application/json")
+    return Response(content=raw, media_type="application/json", headers={"Cache-Control": "private, no-store"})
 
 
 @app.get("/favicon.ico")

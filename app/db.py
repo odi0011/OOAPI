@@ -938,7 +938,7 @@ def dispatch_paused(conn, aid):
     return [r[0] for r in rows] == ["failed"] * 4
 
 
-def dispatch_paused_many(conn, aids):
+def dispatch_paused_many(conn, aids, *, held=None):
     """Batch form of dispatch_paused; returns {aid: bool} for every requested aid."""
     try:
         aid_list = list(dict.fromkeys(int(aid) for aid in (aids or [])))
@@ -951,28 +951,37 @@ def dispatch_paused_many(conn, aids):
         for start in range(0, len(aid_list), 400):
             chunk = aid_list[start:start + 400]
             placeholders = ",".join("?" for _ in chunk)
-            rows = conn.execute(
-                f"""SELECT account_id, status FROM (
-                        SELECT account_id, status,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY account_id ORDER BY id DESC
-                               ) AS rn
-                          FROM runs
-                         WHERE account_id IN ({placeholders})
-                           AND kind = 'chat'
-                           AND status IN ('success','already','failed')
-                    )
-                    WHERE rn <= 4
-                    ORDER BY account_id, rn""",
-                chunk,
-            ).fetchall()
+            if getattr(conn, "postgres", False):
+                rows = conn.execute("""
+                    SELECT a.aid, r.status FROM unnest(?::bigint[]) AS a(aid)
+                    CROSS JOIN LATERAL (
+                        SELECT status FROM runs WHERE account_id=a.aid AND kind='chat'
+                        AND status IN ('success','already','failed') ORDER BY id DESC LIMIT 4
+                    ) r""", (chunk,)).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""SELECT account_id, status FROM (
+                            SELECT account_id, status,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY account_id ORDER BY id DESC
+                                   ) AS rn
+                              FROM runs
+                             WHERE account_id IN ({placeholders})
+                               AND kind = 'chat'
+                               AND status IN ('success','already','failed')
+                        )
+                        WHERE rn <= 4
+                        ORDER BY account_id, rn""",
+                    chunk,
+                ).fetchall()
             for account_id, status in rows:
                 bucket = statuses.get(account_id)
                 if bucket is not None:
                     bucket.append(status)
     except sqlite3.Error:
         return {aid: False for aid in aid_list}
-    held = auth_holds(conn)
+    if held is None:
+        held = auth_holds(conn)
     return {
         aid: aid in held or states == ["failed"] * 4
         for aid, states in statuses.items()
@@ -2894,17 +2903,27 @@ def _load_account_related(conn: sqlite3.Connection, rows) -> dict[int, dict[str,
     for start in range(0, len(ids), 400):
         chunk = ids[start:start + 400]
         placeholders = ",".join("?" for _ in chunk)
-        for row in conn.execute(
-            f"""SELECT * FROM (
-                    SELECT r.*, ROW_NUMBER() OVER (
-                        PARTITION BY r.account_id, r.kind ORDER BY r.id DESC
-                    ) AS _rn
-                      FROM runs r
-                     WHERE r.account_id IN ({placeholders})
-                       AND r.kind IN ('test', 'checkin')
-                ) WHERE _rn = 1""",
-            chunk,
-        ):
+        if getattr(conn, "postgres", False):
+            latest = conn.execute("""
+                SELECT r.* FROM unnest(?::bigint[]) AS a(aid)
+                CROSS JOIN (VALUES ('test'), ('checkin')) AS k(kind)
+                CROSS JOIN LATERAL (
+                    SELECT * FROM runs WHERE account_id=a.aid AND kind=k.kind
+                    ORDER BY id DESC LIMIT 1
+                ) r""", (chunk,))
+        else:
+            latest = conn.execute(
+                f"""SELECT * FROM (
+                        SELECT r.*, ROW_NUMBER() OVER (
+                            PARTITION BY r.account_id, r.kind ORDER BY r.id DESC
+                        ) AS _rn
+                          FROM runs r
+                         WHERE r.account_id IN ({placeholders})
+                           AND r.kind IN ('test', 'checkin')
+                    ) WHERE _rn = 1""",
+                chunk,
+            )
+        for row in latest:
             aid = int(row["account_id"])
             key = "latest_test" if row["kind"] == "test" else "latest_checkin"
             if aid in related:
@@ -2920,16 +2939,24 @@ def _load_account_related(conn: sqlite3.Connection, rows) -> dict[int, dict[str,
         except sqlite3.Error:
             pass
         try:
-            for row in conn.execute(
-                f"""SELECT * FROM (
-                        SELECT c.*, ROW_NUMBER() OVER (
-                            PARTITION BY account_id ORDER BY id DESC
-                        ) AS _rn
-                          FROM chats c
-                         WHERE account_id IN ({placeholders})
-                    ) WHERE _rn = 1""",
-                chunk,
-            ):
+            if getattr(conn, "postgres", False):
+                chats = conn.execute("""
+                    SELECT c.* FROM unnest(?::bigint[]) AS a(aid)
+                    CROSS JOIN LATERAL (
+                        SELECT * FROM chats WHERE account_id=a.aid ORDER BY id DESC LIMIT 1
+                    ) c""", (chunk,))
+            else:
+                chats = conn.execute(
+                    f"""SELECT * FROM (
+                            SELECT c.*, ROW_NUMBER() OVER (
+                                PARTITION BY account_id ORDER BY id DESC
+                            ) AS _rn
+                              FROM chats c
+                             WHERE account_id IN ({placeholders})
+                        ) WHERE _rn = 1""",
+                    chunk,
+                )
+            for row in chats:
                 aid = int(row["account_id"])
                 if aid in related:
                     related[aid]["latest_chat_row"] = row
@@ -3087,6 +3114,20 @@ def list_accounts(*, reviewer=False, applicant=None) -> list[dict[str, Any]]:
         rows = conn.execute("SELECT * FROM accounts WHERE pending_by IS NULL OR (?=1 AND id NOT IN (SELECT aid FROM hosting_drafts)) OR pending_by=? ORDER BY id ASC", (reviewer, applicant)).fetchall()
         related = _load_account_related(conn, rows)
         return [row_to_account(conn, row, related=related.get(int(row["id"]))) for row in rows]
+
+
+def account_subset(ids: list[int]) -> list[dict[str, Any]]:
+    """Admin overview only. Preserve requested order and exclude unfinished drafts."""
+    if not ids:
+        return []
+    marks = ",".join("?" for _ in ids)
+    with db() as conn:
+        rows = conn.execute(f"""SELECT * FROM accounts WHERE id IN ({marks})
+                                AND NOT EXISTS (SELECT 1 FROM hosting_drafts WHERE aid=accounts.id)""",
+                            ids).fetchall()
+        related = _load_account_related(conn, rows)
+        by_id = {r["id"]: r for r in rows}
+        return [row_to_account(conn, by_id[aid], related=related[aid]) for aid in ids if aid in by_id]
 
 
 def get_account(account_id: int) -> dict[str, Any] | None:
@@ -3443,11 +3484,19 @@ def account_ids_for_kind(kind: str) -> list[int]:
 
 def scheduling_accounts() -> list[dict[str, Any]]:
     with db() as conn:
-        rows = conn.execute("SELECT id, app, credential, profile, enabled_test, enabled_checkin, rules FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped=1 OR paused=1) ORDER BY id")
+        # relay_has_session only needs the credential for these login modes.
+        relays = (*NEWAPI_FAMILY_APPS, "voapi", "sub2api")
+        marks = ",".join("?" for _ in relays)
+        rows = conn.execute(f"""SELECT id, app, profile, enabled_test, enabled_checkin, rules,
+                                     CASE WHEN app IN ({marks}) THEN credential END AS credential
+                              FROM accounts WHERE pending_by IS NULL
+                              AND id NOT IN (SELECT aid FROM hosting WHERE stopped=1 OR paused=1)
+                              ORDER BY id""", relays)
         out = []
         for row in rows:
             item = dict(row)
-            credential = parse_credential(item.pop("credential"))
+            raw = item.pop("credential")
+            credential = parse_credential(raw) if raw is not None else {}
             out.append({
                 **item,
                 "profile": {k:v for k,v in parse_profile(item["profile"]).items()
@@ -3458,9 +3507,41 @@ def scheduling_accounts() -> list[dict[str, Any]]:
         return out
 
 
-def recent_runs(account_ids: list[int], limit: int = 60) -> dict[int, list[dict[str, Any]]]:
+def status_revision(conn, ids, paused, held, admin):
+    """Hash only the current visible rows, including corrections and suspension state."""
+    import hashlib
+    if not getattr(conn, "postgres", False):
+        return None
+    rows = conn.execute("""
+        SELECT a.aid, string_agg(r.version, ',' ORDER BY r.id DESC)
+        FROM unnest(?::bigint[]) AS a(aid)
+        LEFT JOIN LATERAL (
+            SELECT id, id::text || '/' || xmin::text AS version
+            FROM runs WHERE account_id=a.aid AND kind IN ('chat','image')
+            ORDER BY id DESC LIMIT 60
+        ) r ON true GROUP BY a.aid ORDER BY a.aid""", (ids,))
+    state = [(aid, versions, paused[aid], aid in held) for aid, versions in rows]
+    return hashlib.sha256(repr((admin, state)).encode()).hexdigest()[:32]
+
+
+def recent_runs(account_ids: list[int], limit: int = 60, *, status_only=False) -> dict[int, list[dict[str, Any]]]:
     """Recent dialogue and image tests; check-in and status checks are excluded."""
     with db() as conn:
+        if getattr(conn, "postgres", False):
+            cols = ("id,account_id,kind,trigger,status,created_at,message,duration_ms,details"
+                    if status_only else "*")
+            rows = conn.execute(f"""
+                SELECT r.* FROM unnest(?::bigint[]) AS a(aid)
+                CROSS JOIN LATERAL (
+                    SELECT {cols} FROM runs WHERE account_id=a.aid AND kind IN ('chat','image')
+                    ORDER BY id DESC LIMIT ?
+                ) r ORDER BY r.account_id, r.id""", (list(dict.fromkeys(account_ids)), limit))
+            result = {aid: [] for aid in account_ids}
+            for row in rows:
+                item = ({**dict(row), "details": _json_loads(row["details"], {})}
+                        if status_only else row_to_run(row))
+                result[row["account_id"]].append(item)
+            return result
         return {aid: [row_to_run(row) for row in conn.execute(
             "SELECT * FROM runs WHERE account_id = ? AND kind IN ('chat','image') ORDER BY id DESC LIMIT ?",
             (aid, limit),

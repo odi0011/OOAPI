@@ -159,6 +159,18 @@ class RunsAccessControlTests(unittest.TestCase):
         self.assertEqual(viewer_runs.status_code, 200)
         self.assertEqual(viewer_runs.json(), {"runs": []})
 
+    def test_revision_skips_history_only_when_current_and_keeps_redaction(self):
+        client = self.client_for(self.viewer)
+        with patch.object(db, "status_revision", return_value="active") as version:
+            data = client.get("/api/status?revision=old").json()
+            self.assertEqual(data["revision"], "active")
+            self.assertFalse(version.call_args.args[-1])
+            self.assertNotIn("OTHER_RESPONSE", str(data))
+            with patch.object(db, "recent_runs", side_effect=AssertionError("history reloaded")):
+                response = client.get("/api/status?revision=active")
+                self.assertEqual(response.json(), {"unchanged": True})
+                self.assertIn("no-store", response.headers["cache-control"])
+
     def test_viewer_status_matches_active_pool_and_redacts_chat_content(self):
         # A normal user who owns zero accounts still views active pool cards on /accounts,
         # so /api/status must return those active pool accounts (excluding stopped/paused/pending)

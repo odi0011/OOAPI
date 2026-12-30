@@ -2066,22 +2066,30 @@ def record_usage(
     return usage_id
 
 
-def account_usage_totals():
+def _usage_scope(ids):
+    if ids is None:
+        return "", ()
+    return " AND account_id IN (" + (",".join("?" for _ in ids) or "NULL") + ")", tuple(ids)
+
+
+def account_usage_totals(ids=None):
+    clause, params = _usage_scope(ids)
     with db.db() as conn:
-        rows = conn.execute("""SELECT account_id, COUNT(*) calls,
+        rows = conn.execute(f"""SELECT account_id, COUNT(*) calls,
             COALESCE(SUM(prompt_tokens + completion_tokens), 0) tokens
-            FROM gateway_usage_logs WHERE account_id IS NOT NULL
-            GROUP BY account_id""")
+            FROM gateway_usage_logs WHERE account_id IS NOT NULL{clause}
+            GROUP BY account_id""", params)
         return {int(r["account_id"]): {"calls": int(r["calls"] or 0), "tokens": int(r["tokens"] or 0)}
                 for r in rows}
 
 
-def account_usage_today(day):
+def account_usage_today(day, ids=None):
+    clause, params = _usage_scope(ids)
     with db.db() as conn:
-        rows = conn.execute("""SELECT account_id, COUNT(*) calls, SUM(prompt_tokens) input,
+        rows = conn.execute(f"""SELECT account_id, COUNT(*) calls, SUM(prompt_tokens) input,
             SUM(completion_tokens) output, SUM(cache_read_tokens) read, SUM(cache_write_tokens) write
-            FROM gateway_usage_logs WHERE created_at>=? AND created_at<? AND account_id IS NOT NULL
-            GROUP BY account_id""", (day, day+" 24:00:00"))
+            FROM gateway_usage_logs WHERE created_at>=? AND created_at<? AND account_id IS NOT NULL{clause}
+            GROUP BY account_id""", (day, day+" 24:00:00", *params))
         return {r["account_id"]:dict(r) for r in rows}
 
 
