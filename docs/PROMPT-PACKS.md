@@ -20,10 +20,22 @@
 | `thirdparty-author-fujiang` | `third_party` | 富江原文（25KB，未截断） | 1 | — |
 | `thirdparty-author-infinite` | `third_party` | 无限N代原文（123KB，未截断） | 1 | — |
 | `dsh-fuck-rev-skills` | `reverse` | dsh-fuck 九件套：`rev-workflow` `rev-pe-recon` `rev-ida` `rev-x64dbg` `rev-ghidra` `rev-unpack` `rev-dotnet-unity` `rev-patch` `rev-malware` | — | 9 |
+| `workbuddy-prefix` | `third_party` | 前置提示词包（`"prefix": true`）：`WorkBuddy.md` 原文，启用 fuck-deepseek 后**最先**注入 | 1（不进入可选模板目录） | — |
 
 - 模板正文上限 512KB（对齐 dsh-fuck `MAX_PROMPT_BYTES`），单个分组最多 32 个自定义模板 / 48 个技能。
 - 第三方作者原文保留出处（`source` 字段为原作者 GitHub 链接）。
 - 逆向技能中的 `{{ghidra}}` 等工具占位符在渲染时替换为「未配置，按默认安装位置探测」；模板中的 `{{user}}` 由分组的 `user_label` 替换，留空时渲染为「用户」。
+
+### 1.1 前置提示词（prefix 包）
+
+`app/prompt_packs/workbuddy-prefix.json` 是带 `"prefix": true` 的包，其首个模板正文作为**始终最先注入的前置块**：
+
+- 启用 `fuck-deepseek` 后，系统段渲染顺序固定为：**前置提示词 → 当前模板正文 → 补充指令 → 称呼约束 → 已挂载技能目录 → 激活技能 → 语言行**。
+- 前置文本来自 `WorkBuddy.md` 原文（UTF-8、LF，13,620 字符；`text` 字段与源文件逐字符一致，仅去掉末尾换行），`source` 记录源文件 SHA-256：`4753340911268511cead8b9613f6d55ca534f7da29f21999d41459938c084708`。
+- 前置块只进系统段；`channel=user` 时进入 user 载荷开头，`channel=both` 时 user 段仍只做 12000 字符以内的重锚（完整前置在系统段）。
+- 分组 `flash_config.prefix_enabled`（布尔，缺省 `true`）可关闭前置注入；分组编辑器「前置提示词」一行有开关与「预览全文」。
+- 前置模板不进入可选模板目录（避免被选为默认模板后重复注入）；`defaults_payload()` 额外返回 `prefix` 元数据供 UI 展示。
+- 校验：`app/prompt_packs/workbuddy-prefix.json` 的 `templates[0].text` 与源文件 `strip()` 后相等。
 
 ## 2 分组编辑器用法
 

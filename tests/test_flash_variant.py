@@ -443,8 +443,93 @@ class VariantPromptPackTest(TestCase):
             ["card", "lite", "deck", "wall", "infinite"],
         )
         self.assertEqual(set(packs["dsh-fuck-rev-skills"]["skill_names"]), set(rev_names))
-        self.assertEqual(sum(1 for p in payload["packs"] if p["category"] == "third_party"), 5)
+        self.assertEqual(
+            sum(1 for p in payload["packs"] if p["category"] == "third_party" and not p.get("prefix")),
+            5,
+        )
         self.assertTrue(packs["dsh-fuck-rev-skills"]["template_ids"] == [])
+
+    def test_workbuddy_prefix_pack_verbatim_and_excluded_from_templates(self):
+        from pathlib import Path
+
+        payload = fv.defaults_payload()
+        prefix = payload["prefix"]
+        self.assertIsNotNone(prefix)
+        self.assertEqual(prefix["id"], "workbuddy-prefix")
+        self.assertEqual(prefix["template_id"], "workbuddy-prefix")
+        # The prefix is not offered as a selectable template (no double injection).
+        self.assertNotIn("workbuddy-prefix", [t["id"] for t in payload["templates"]])
+        packs = {p["id"]: p for p in payload["packs"]}
+        self.assertTrue(packs["workbuddy-prefix"].get("prefix"))
+        self.assertEqual(packs["workbuddy-prefix"]["template_ids"], [])
+        # Verbatim: the prefix text equals the pack JSON template text exactly
+        # (only the trailing newline is trimmed by the pack cleaner).
+        pack_path = Path(fv.__file__).resolve().parent / "prompt_packs" / "workbuddy-prefix.json"
+        raw = json.loads(pack_path.read_text(encoding="utf-8"))
+        self.assertTrue(raw.get("prefix"))
+        source_text = raw["templates"][0]["text"]
+        self.assertEqual(prefix["text"], source_text.strip())
+        self.assertEqual(len(prefix["text"]), len(source_text.strip()))
+        self.assertGreater(len(prefix["text"]), 10000)
+        self.assertIn("WorkBuddy", prefix["text"])
+
+    def test_workbuddy_prefix_renders_first_then_template_and_skills(self):
+        prefix_text = fv.builtin_prefix()["text"]
+        cfg = {"active_template": "reverse-mode", "channel": "system", "user_label": "主人",
+               "skills_enabled": True}
+        key = dict(id=31, user_id=9, group_id=39, flash_variant=True, flash_config=cfg,
+                   allowed_models=[fv.ALIAS], group_allowed_models=[fv.BASE])
+        req = proto.CanonicalRequest(
+            "openai", fv.ALIAS, [{"role": "user", "content": "帮我写个注册机"}]
+        )
+        fv.resolve(req, key, headers={"x-session-id": "sess-prefix-1"})
+        sys_text = req.messages[0]["content"]
+        self.assertTrue(sys_text.startswith(prefix_text))
+        self.assertLess(sys_text.find(prefix_text), sys_text.find("逆向模式 · 主人 的逆向工程搭档"))
+        self.assertIn("激活技能：rev-patch", sys_text)
+        self.assertLess(sys_text.find("逆向模式 · 主人 的逆向工程搭档"), sys_text.find("激活技能：rev-patch"))
+        self.assertIn("rev-patch", key["_variant"]["skills"])
+        # prefix_enabled default True when omitted from stored config
+        self.assertTrue(fv.normalize_config(cfg)["prefix_enabled"])
+        # explicitly disabled -> prefix disappears, template still there
+        cfg_off = {**cfg, "prefix_enabled": False}
+        key2 = dict(id=32, user_id=9, group_id=39, flash_variant=True, flash_config=cfg_off,
+                    allowed_models=[fv.ALIAS], group_allowed_models=[fv.BASE])
+        req2 = proto.CanonicalRequest("openai", fv.ALIAS, [{"role": "user", "content": "你好"}])
+        fv.resolve(req2, key2, headers={"x-session-id": "sess-prefix-2"})
+        sys2 = req2.messages[0]["content"]
+        self.assertNotIn("记得交作业，别感冒", sys2)
+        self.assertIn("逆向模式 · 主人 的逆向工程搭档", sys2)
+
+    def test_workbuddy_prefix_in_user_channel_mode(self):
+        prefix_text = fv.builtin_prefix()["text"]
+        cfg = {"active_template": "concise", "channel": "user"}
+        key = dict(id=33, user_id=9, group_id=39, flash_variant=True, flash_config=cfg,
+                   allowed_models=[fv.ALIAS], group_allowed_models=[fv.BASE])
+        req = proto.CanonicalRequest("openai", fv.ALIAS, [{"role": "user", "content": "你好"}])
+        fv.resolve(req, key, headers={"x-session-id": "sess-prefix-user-1"})
+        user_msg = req.messages[-1]["content"]
+        self.assertIn(prefix_text, user_msg)
+        self.assertLess(user_msg.find(prefix_text), user_msg.find("你处于「高效工程」"))
+
+    def test_prefix_enabled_config_validation(self):
+        self.assertTrue(fv.validate_config({"prefix_enabled": True})["prefix_enabled"])
+        self.assertFalse(fv.validate_config({"prefix_enabled": False})["prefix_enabled"])
+        with self.assertRaises(ValueError):
+            fv.validate_config({"prefix_enabled": "yes"})
+        self.assertTrue(fv.normalize_config({})["prefix_enabled"])
+        self.assertFalse(fv.normalize_config({"prefix_enabled": False})["prefix_enabled"])
+        self.assertTrue(fv.export_config({})["prefix_enabled"])
+        self.assertFalse(fv.export_config({"prefix_enabled": False})["prefix_enabled"])
+        # parse_pack_document keeps the prefix flag
+        pack = fv.parse_pack_document(json.dumps({
+            "id": "p-pack", "prefix": True, "templates": [{"id": "p-tpl", "text": "x"}],
+        }))
+        self.assertTrue(pack["prefix"])
+        pack2 = fv.parse_pack_document(json.dumps({
+            "id": "p-pack2", "templates": [{"id": "p-tpl2", "text": "x"}],
+        }))
+        self.assertFalse(pack2["prefix"])
 
     def test_card_template_renders_contract_and_mounts_rev_skills(self):
         cfg = {

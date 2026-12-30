@@ -672,6 +672,7 @@ def parse_pack_document(raw: Any) -> dict[str, Any]:
         "version": str(data.get("version") or "1.0.0").strip()[:40] or "1.0.0",
         "category": category,
         "order": order,
+        "prefix": bool(data.get("prefix")),
         "templates": templates,
         "skills": skills,
     }
@@ -684,6 +685,7 @@ _pack_cache: dict[str, Any] = {
     "templates": (),
     "skills": (),
     "packs": (),
+    "prefix": None,
 }
 
 
@@ -722,6 +724,7 @@ def _load_builtin_catalog(
         templates: list[dict[str, Any]] = [dict(t) for t in _CORE_TEMPLATES]
         skills: list[dict[str, Any]] = [dict(s) for s in _CORE_SKILLS]
         packs_meta: list[dict[str, Any]] = []
+        prefix: dict[str, Any] | None = None
         seen_templates = {t["id"] for t in templates}
         seen_skills = {s["name"] for s in skills}
         for path in sorted(PACKS_DIR.glob("*.json")):
@@ -730,6 +733,37 @@ def _load_builtin_catalog(
             except Exception:
                 # A broken third-party pack file must never break prompt
                 # resolution for every group on the gateway.
+                continue
+            if pack.get("prefix"):
+                # A prefix pack contributes its first template as the always-on
+                # leading block (rendered before the active template, custom
+                # instructions and skill packs). It is kept out of the
+                # selectable template catalog so it cannot be double-injected.
+                if prefix is None and pack["templates"]:
+                    first = pack["templates"][0]
+                    prefix = {
+                        "id": pack["id"],
+                        "name": pack["name"],
+                        "template_id": first["id"],
+                        "description": pack["description"],
+                        "source": pack["source"],
+                        "version": pack["version"],
+                        "length": len(first["text"]),
+                        "text": first["text"],
+                    }
+                packs_meta.append({
+                    "id": pack["id"],
+                    "name": pack["name"],
+                    "description": pack["description"],
+                    "author": pack["author"],
+                    "source": pack["source"],
+                    "version": pack["version"],
+                    "category": pack["category"],
+                    "order": pack["order"],
+                    "prefix": True,
+                    "template_ids": [],
+                    "skill_names": [],
+                })
                 continue
             pack_templates: list[str] = []
             for tpl in pack["templates"]:
@@ -766,6 +800,7 @@ def _load_builtin_catalog(
             "templates": tuple(templates),
             "skills": tuple(skills),
             "packs": tuple(packs_meta),
+            "prefix": prefix,
         })
         return _pack_cache["templates"], _pack_cache["skills"], _pack_cache["packs"]
 
@@ -780,6 +815,12 @@ def builtin_skills() -> tuple[dict[str, Any], ...]:
 
 def builtin_packs() -> tuple[dict[str, Any], ...]:
     return _load_builtin_catalog()[2]
+
+
+def builtin_prefix() -> dict[str, Any] | None:
+    """Always-on leading prompt block (from the ``"prefix": true`` pack)."""
+    _load_builtin_catalog()
+    return _pack_cache.get("prefix")
 
 
 # Compatibility snapshot for callers/tests that read the catalog at import time.
@@ -861,6 +902,10 @@ def validate_config(raw: Any) -> dict[str, Any]:
         if type(raw["skills_enabled"]) is not bool:
             raise ValueError("skills_enabled 必须为布尔值")
         out["skills_enabled"] = raw["skills_enabled"]
+    if "prefix_enabled" in raw:
+        if type(raw["prefix_enabled"]) is not bool:
+            raise ValueError("prefix_enabled 必须为布尔值")
+        out["prefix_enabled"] = raw["prefix_enabled"]
     if "skills" in raw and raw["skills"] is not None:
         if not isinstance(raw["skills"], list):
             raise ValueError("skills 必须为数组")
@@ -942,6 +987,7 @@ def normalize_config(raw: Any, *, legacy_style: str = "") -> dict[str, Any]:
         "templates": templates,
         "skills_enabled": bool(src.get("skills_enabled")),
         "skills": skills,
+        "prefix_enabled": src.get("prefix_enabled") is not False,
     }
 
 
@@ -950,6 +996,7 @@ def defaults_payload() -> dict[str, Any]:
     templates = builtin_templates()
     skills = builtin_skills()
     packs = builtin_packs()
+    prefix = builtin_prefix()
     return {
         "alias": ALIAS,
         "base": BASE,
@@ -960,6 +1007,7 @@ def defaults_payload() -> dict[str, Any]:
         "templates": [dict(t) for t in templates],
         "skills": [dict(s) for s in skills],
         "packs": [dict(p) for p in packs],
+        "prefix": dict(prefix) if prefix else None,
     }
 
 
@@ -977,6 +1025,7 @@ def export_config(raw: Any, *, legacy_style: str = "") -> dict[str, Any]:
             "templates": [],
             "skills_enabled": False,
             "skills": [],
+            "prefix_enabled": True,
         }
     return {
         "active_template": str(src.get("active_template") or DEFAULT_TEMPLATE_ID),
@@ -988,6 +1037,7 @@ def export_config(raw: Any, *, legacy_style: str = "") -> dict[str, Any]:
         "templates": [t for t in (src.get("templates") or []) if isinstance(t, dict)],
         "skills_enabled": bool(src.get("skills_enabled")),
         "skills": [s for s in (src.get("skills") or []) if isinstance(s, dict)],
+        "prefix_enabled": src.get("prefix_enabled") is not False,
     }
 
 
@@ -1138,7 +1188,20 @@ def _render_template_payload(
         "ghidra": "未配置，按默认安装位置探测",
     }
     body = _fill_placeholders(template["text"], placeholders)
-    sections: list[str] = [body]
+    sections: list[str] = []
+    # Always-on leading block (WorkBuddy prefix pack): goes in front of the
+    # active template and every skill pack. Rendered in the system payload;
+    # in user-channel-only mode it leads the user payload instead (in "both"
+    # mode the user payload is only a capped re-anchor; the system segment
+    # already carries the full prefix).
+    prefix = builtin_prefix()
+    if (
+        prefix
+        and cfg.get("prefix_enabled", True) is not False
+        and (not for_user_channel or cfg.get("channel") == "user")
+    ):
+        sections.append(_fill_placeholders(prefix["text"], placeholders))
+    sections.append(body)
     if cfg.get("custom_instructions"):
         sections.append("## 补充指令\n" + _fill_placeholders(cfg["custom_instructions"], placeholders))
     if cfg.get("address_user") and user_label:

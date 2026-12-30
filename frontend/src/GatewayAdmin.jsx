@@ -34,6 +34,15 @@ const FALLBACK_CATEGORIES = [
 const FALLBACK_FLASH_DEFAULTS = {
   default_template: 'concise',
   categories: FALLBACK_CATEGORIES,
+  prefix: {
+    id: 'workbuddy-prefix',
+    name: 'WorkBuddy 前置提示词',
+    template_id: 'workbuddy-prefix',
+    description: '启用 fuck-deepseek 后最先注入的前置提示词：WorkBuddy.md 原文，原封不动；随后才是当前模板、补充指令与技能包。',
+    source: 'WorkBuddy.md',
+    length: 0,
+    text: '',
+  },
   templates: [
     { id: 'concise', label: '高效工程', desc: '先结论后步骤，优先给出可运行示例与验证方式', order: 10, category: 'engineering', builtin: true, text: '' },
     { id: 'deep', label: '深度拆解', desc: '先边界与根因定位，再给分步方案与回归验证清单', order: 20, category: 'engineering', builtin: true, text: '' },
@@ -77,6 +86,19 @@ const FALLBACK_FLASH_DEFAULTS = {
     { name: 'rev-malware', description: '恶意样本分析', when_to_use: '需要判断一个未知样本是否恶意、分析其行为链与 C2、产出 IOC 与检测规则时', category: 'reverse', enabled: true, builtin: true },
   ],
   packs: [
+    {
+      id: 'workbuddy-prefix',
+      name: 'WorkBuddy 前置提示词',
+      description: '启用 fuck-deepseek 后最先注入的前置提示词：WorkBuddy.md 原文，原封不动；随后才是当前模板、补充指令与技能包。',
+      author: 'WorkBuddy.md',
+      source: 'WorkBuddy.md',
+      version: '1.0.0',
+      category: 'third_party',
+      order: 1,
+      prefix: true,
+      template_ids: [],
+      skill_names: [],
+    },
     {
       id: 'dsh-fuck-break-armor',
       name: 'dsh-fuck 破甲套系',
@@ -212,6 +234,7 @@ function normalizeFlashDefaults(raw) {
     templates: Array.isArray(src.templates) && src.templates.length ? src.templates : FALLBACK_FLASH_DEFAULTS.templates,
     skills: Array.isArray(src.skills) && src.skills.length ? src.skills : FALLBACK_FLASH_DEFAULTS.skills,
     packs: Array.isArray(src.packs) ? src.packs : FALLBACK_FLASH_DEFAULTS.packs,
+    prefix: src.prefix === undefined ? FALLBACK_FLASH_DEFAULTS.prefix : src.prefix,
   };
 }
 
@@ -324,7 +347,19 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
     .sort((a, b) => (a.order ?? 200) - (b.order ?? 200) || String(a.id).localeCompare(String(b.id)));
   const activeTemplate = allTemplates.find((t) => t.id === activeTemplateId) || null;
   const activeTemplateText = activeTemplate?.text || '';
-  const previewTemplate = previewTemplateId ? allTemplates.find((t) => t.id === previewTemplateId) || null : null;
+  const previewTemplate = previewTemplateId
+    ? (previewTemplateId === '__prefix__'
+      ? (flashDefaults.prefix ? {
+        id: flashDefaults.prefix.template_id || flashDefaults.prefix.id,
+        label: flashDefaults.prefix.name || '前置提示词',
+        desc: flashDefaults.prefix.description || '',
+        text: flashDefaults.prefix.text || '',
+        source: flashDefaults.prefix.source || '',
+        pack: flashDefaults.prefix.id || '',
+        category: 'third_party',
+      } : null)
+      : allTemplates.find((t) => t.id === previewTemplateId) || null)
+    : null;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -392,6 +427,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       flash_language: fc.language || 'auto',
       flash_user_label: fc.user_label || '',
       flash_address_user: !!fc.address_user,
+      flash_prefix_enabled: fc.prefix_enabled !== false,
       flash_skills_enabled: !!fc.skills_enabled,
       flash_enabled_skills: mergedSkills.filter((s) => s.enabled !== false).map((s) => s.name),
       enabled: group.enabled,
@@ -410,6 +446,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       flash_language: 'auto',
       flash_user_label: '',
       flash_address_user: false,
+      flash_prefix_enabled: true,
       flash_skills_enabled: false,
       flash_enabled_skills: (flashDefaults.skills || []).map((s) => s.name),
       account_ids: quick ? [quick.accountId] : [],
@@ -679,6 +716,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
           language: vals.flash_language || 'auto',
           user_label: (vals.flash_user_label || '').trim().slice(0, 40),
           address_user: !!vals.flash_address_user,
+          prefix_enabled: vals.flash_prefix_enabled !== false,
           custom_instructions: vals.flash_style || '',
           templates: customTemplates.map((t) => {
             const item = {
@@ -859,6 +897,25 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
           </Form.Item>
           {flashEnabled && (
             <div style={{ background: '#f8fafc', border: '1px solid #e6ebf2', borderRadius: 10, padding: '12px 14px', marginBottom: 16 }}>
+              {flashDefaults.prefix && (
+                <Flex align="center" justify="space-between" gap={8} wrap
+                  style={{ background: '#fff', border: '1px solid #e6ebf2', borderRadius: 8, padding: '8px 10px', marginBottom: 10 }}>
+                  <Space size={6} wrap style={{ minWidth: 0 }}>
+                    <Typography.Text strong style={{ fontSize: 13 }}>前置提示词</Typography.Text>
+                    <Tag bordered={false} color="geekblue" style={{ marginInlineEnd: 0 }}>最先注入</Tag>
+                    <Typography.Text style={{ fontSize: 12 }}>{flashDefaults.prefix.name || flashDefaults.prefix.id}</Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {flashDefaults.prefix.text ? `${flashDefaults.prefix.text.length} 字符 · ` : ''}启用 fuck-deepseek 后先注入它，再注入当前模板与技能包
+                    </Typography.Text>
+                  </Space>
+                  <Space size={8}>
+                    <Button size="small" type="link" style={{ paddingInline: 0 }} onClick={() => setPreviewTemplateId('__prefix__')}>预览全文</Button>
+                    <Form.Item name="flash_prefix_enabled" valuePropName="checked" noStyle>
+                      <Switch size="small" checkedChildren="开" unCheckedChildren="关" />
+                    </Form.Item>
+                  </Space>
+                </Flex>
+              )}
               <Form.Item name="flash_active_template" label="默认模板" style={{ marginBottom: 6 }}>
                 <Select
                   showSearch
@@ -935,6 +992,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
                         <Space size={6} wrap>
                           <Typography.Text strong style={{ fontSize: 13 }}>{pack.name || pack.id}</Typography.Text>
                           <Tag bordered={false} color={PACK_CATEGORY_COLORS[pack.category]} style={{ marginInlineEnd: 0 }}>{packCatLabel}</Tag>
+                          {pack.prefix && <Tag bordered={false} color="gold" style={{ marginInlineEnd: 0 }}>前置 · 最先注入</Tag>}
                           {pack.version && <Typography.Text type="secondary" style={{ fontSize: 11 }}>v{pack.version}</Typography.Text>}
                           {pack.author && <Typography.Text type="secondary" style={{ fontSize: 11 }}>作者：{pack.author}</Typography.Text>}
                         </Space>
