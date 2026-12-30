@@ -65,6 +65,8 @@ async def lifespan(_app: FastAPI):
         )
     except Exception:
         pass
+    from . import activity as _activity
+    _activity.bind_loop(loop)
     test_feed.bind(loop)
     wallet_hub.bind_loop(loop)
     from . import trace_store
@@ -3320,8 +3322,7 @@ async def wallet_socket(websocket: WebSocket) -> None:
         from . import activity
         tasks = [asyncio.create_task(reader()), asyncio.create_task(writer())]
         accounts = auth.has_permission(user, "accounts:read")
-        if accounts or can_keys:
-            tasks.append(asyncio.create_task(activity.publish(websocket, user, accounts, watch, changed)))
+        tasks.append(asyncio.create_task(activity.publish(websocket, user, accounts, watch, changed)))
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:

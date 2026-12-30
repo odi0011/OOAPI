@@ -1,5 +1,5 @@
 import { applyResults, reconcileStatus } from './liveStatus.mjs';
-import { useTestFeed, finishManual } from './TestLine';
+import { useTestFeed, finishManual, HeaderTelemetry } from './TestLine';
 import { appGroup } from './GroupIcon';
 import { accountBalance } from './AccountFacts';
 import { HoverDropdown, HoverTooltip as Tooltip } from './hoverIntent.jsx';
@@ -1058,6 +1058,7 @@ export default function ODAIApp({ initialAuth } = {}) {
                 <div className="brand-slot">{brand}</div>
               </>
             )}
+            <HeaderTelemetry />
             <Flex align="center" gap={8} className="header-account">
               {activePage === 'accounts' && <>
                 <ErrorBoundary fallback={null}>

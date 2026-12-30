@@ -77,14 +77,14 @@ export function useWalletLive(userId, onBalance, onExpired) {
       socket.onmessage = (event) => {
         let message;
         try { message = JSON.parse(event.data); } catch { return; }
-        if (message.type === 'activity') return updateActivity(message.rows);
+        if (message.type === 'activity') return updateActivity(message.rows, message.summary);
         if (message.type !== 'wallet') return;
         setState({ connected: true, totals: message });
         balanceRef.current?.(message.balance_od);
       };
       socket.onerror = () => { try { socket.close(); } catch { /* ignore */ } };
       socket.onclose = (event) => {
-        updateActivity({});
+        updateActivity({}, null);
         setState((prev) => ({ ...prev, connected: false }));
         if (event.code === 4401) {
           if (!disposed) expiredRef.current?.();
@@ -116,7 +116,7 @@ export function useWalletLive(userId, onBalance, onExpired) {
     return () => {
       disposed = true;
       window.removeEventListener('odai-group-watch',syncGroups);
-      updateActivity({});
+      updateActivity({}, null);
       clearTimeout(retry);
       document.removeEventListener('visibilitychange', visibility);
       if (socket) {

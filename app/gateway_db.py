@@ -2023,6 +2023,12 @@ def record_usage(
         sharing.finish(conn,rid,usage_id,now,split,cost_val,archive)
         if not split:
             reconciliation.enqueue(conn,usage_id,price_snapshot)
+    from . import activity as _activity
+    _activity.record_completion(
+        tokens=prompt_tokens + completion_tokens,
+        cost_od=cost_val,
+        latency_ms=max(0, int(latency_ms)),
+    )
     if cost_val > 0 and user_id:
         from . import wallet_hub
         wallet_hub.notify(user_id)
