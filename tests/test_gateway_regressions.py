@@ -155,6 +155,48 @@ class LengthTruncation(Base):
 
 
 class ImageAndBilling(Base):
+    def test_buffered_tools_timeout_never_charges_undelivered_output(self):
+        aid = self.make_account()
+        for protocol in ("openai_responses", "claude", "gemini"):
+            with self.subTest(protocol=protocol):
+                _, key, _, info = self.make_group_key(aid)
+                req = proto.parse_openai_chat({
+                    "model": "deepseek-flash", "stream": True,
+                    "messages": [{"role": "user", "content": "test"}],
+                    "tools": [{"type":"function","function":{"name":"x","parameters":{"type":"object"}}}],
+                })
+                req.protocol = protocol
+
+                async def source(account_id, request):
+                    yield {"type": "reasoning", "text": "thinking"}
+                    yield {"type": "tool_calls", "calls": [
+                        {"index": 0, "id": "never-sent", "type": "function",
+                         "function": {"name": "x", "arguments": "{}"}}]}
+                    yield {"type":"usage","usage":{"prompt_tokens":628541,"completion_tokens":7397}}
+                    raise router.GatewayError("timeout", status_code=504, code="upstream_timeout")
+
+                async def invoke():
+                    with patch.object(gateway_api, "_stream_ide_bridge", source):
+                        res = await gateway_api._execute_stream(req, info, "127.0.0.1")
+                        return "".join([part async for part in res.body_iterator])
+
+                self.assertNotIn("never-sent", asyncio.run(invoke()))
+                rows = gateway_db.list_usage_logs(key_id=key["id"], is_superadmin=True)
+                self.assertEqual([(r["status_code"], r["cost_od"]) for r in rows], [(504, 0)])
+                self.assertEqual(platform_db.get_user_balance(self.uid), 5)
+                with db.db() as c:
+                    self.assertEqual(c.execute("SELECT count(*) FROM gateway_charge_holds").fetchone()[0], 0)
+
+    def test_receipt_returns_persisted_amount_on_shortfall_and_retry(self):
+        key, _ = gateway_db.create_gateway_key(self.uid, {"name": "receipt", "group_id": self._any_group()})
+        for output in (50, 60):
+            receipt = {}
+            gateway_db.record_usage(request_id="receipt-retry", key_id=key["id"], user_id=self.uid,
+                                    group_id=key["group_id"], account_id=None, protocol="plain",
+                                    model="test", prompt_tokens=20, completion_tokens=output,
+                                    cost_od=6, allow_partial=True, receipt=receipt)
+            self.assertEqual((receipt["cost_od"], receipt["completion_tokens"]), (5, 50))
+
     def test_image_base64_does_not_inflate_estimates(self):
         payload = "data:image/png;base64," + ("A" * 240_000)
         req = proto.parse_openai_chat({

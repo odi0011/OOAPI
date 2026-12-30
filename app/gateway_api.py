@@ -869,10 +869,19 @@ def _normalize_settlement_usage(usage, req=None, native=None):
     return usage
 
 
-def _stream_has_output(chunks, calls, reasoning=None):
-    # Reasoning-only streams are rejected as upstream_empty and must not be billed.
-    del reasoning
-    return bool(calls or any(chunks))
+def _delivered_calls(req, calls):
+    # Only Chat Completions sends usable function deltas before the terminal frame.
+    if req.protocol != "openai" or not calls:
+        return {}
+    try:
+        _validate_result(req, list(calls.values()), "tool_calls")
+    except router.GatewayError:
+        return {}
+    return calls
+
+
+def _stream_has_output(req, chunks, calls):
+    return any(t.strip() for t in chunks) or bool(_delivered_calls(req, calls))
 
 
 def _note_usage_source(bill, usage):
@@ -1597,8 +1606,9 @@ def _settle_stream(
         snapshot = dict(bill.get("price_snapshot") or {})
         snapshot["stream_failure"] = {"status_code": status_code, "error": str(error)[:200]}
         bill["price_snapshot"] = snapshot
+    receipt = {}
     key_info["_log_id"] = gateway_db.record_usage(
-        endpoint=req.endpoint, is_stream=True, reasoning_effort=req.reasoning_effort,
+        receipt=receipt, endpoint=req.endpoint, is_stream=True, reasoning_effort=req.reasoning_effort,
         native_model=native.model, native_app=secret["app"], native_multiplier=native_mult,
         request_id=request_id, captured=key_info.get("_history"), key_id=key_info["id"],
         user_id=key_info["user_id"], group_id=key_info["group_id"], account_id=aid,
@@ -1609,6 +1619,9 @@ def _settle_stream(
         status_code=status_code, error=error, client_ip=key_info.get("_ip", ""),
         allow_partial=allow_partial, **usage,
     )
+    if receipt:
+        bill["sale_cost_od"] = receipt.pop("cost_od")
+        bill["settled_usage"] = receipt
     return bill
 
 
@@ -1660,6 +1673,16 @@ async def _execute_stream(
             started_at: float, ttft: int, status_code: int, error: str, dot_route_in: bool,
         ) -> bool:
             output = "".join(chunks_in)
+            delivered = _delivered_calls(req_in, calls_in)
+            if not output.strip() and not delivered:
+                return False
+            if calls_in and not delivered:
+                # Do not bill hidden tool deltas as output even if usage arrived.
+                usage_in = dict(usage_in)
+                cap = proto.estimate_tokens(output)
+                usage_in["completion_tokens"] = min(usage_in.get("completion_tokens") or cap, cap)
+                reasoning_in = []
+            calls_in = delivered
             estimate = (
                 "".join(reasoning_in) + output
                 + (json.dumps(list(calls_in.values()), ensure_ascii=False) if calls_in else "")
@@ -1819,7 +1842,7 @@ async def _execute_stream(
                                     new_chars // 3 + 256, upstream_model=native.model,
                                 )
                             except gateway_db.SettlementError as exc:
-                                if not started or not _stream_has_output(chunks, calls, reasoning_parts):
+                                if not started or not _stream_has_output(req, chunks, calls):
                                     raise
                                 if await _partial_stream_settle(
                                     aid=aid, req_in=req, native_in=native, secret_in=secret,
@@ -1861,7 +1884,7 @@ async def _execute_stream(
                                     new_chars // 3 + 256, upstream_model=native.model,
                                 )
                             except gateway_db.SettlementError as exc:
-                                if not started or not _stream_has_output(chunks, calls, reasoning_parts):
+                                if not started or not _stream_has_output(req, chunks, calls):
                                     raise
                                 if await _partial_stream_settle(
                                     aid=aid, req_in=req, native_in=native, secret_in=secret,
@@ -1947,6 +1970,7 @@ async def _execute_stream(
                         estimate_output=estimate_output, allow_partial=True,
                     )
                 cost_od = bill["sale_cost_od"]
+                usage = bill.get("settled_usage") or usage
                 await asyncio.to_thread(
                     router.health_tracker.outcome, aid, _scope(req),
                     ok=True, latency=latency_ms, first=ttft_ms or latency_ms, native=native.model,
@@ -1977,7 +2001,7 @@ async def _execute_stream(
                             endpoint=req.endpoint, protocol=req.protocol, model=fv.public(req), is_stream=True,
                             latency_ms=int((time.monotonic()-t0)*1000), ttft_ms=ttft_ms, client_ip=client_ip,
                             price_snapshot=_failure_price_snapshot(key_info), status_code=499, error="客户端取消")
-                    elif _stream_has_output(chunks, calls, reasoning_parts):
+                    elif _stream_has_output(req, chunks, calls):
                         if await _partial_stream_settle(
                             aid=aid, req_in=req, native_in=native, secret_in=secret,
                             native_mult_in=native_mult, req_id=req_id, usage_in=usage,
@@ -2009,6 +2033,14 @@ async def _execute_stream(
                     last_route.update(prompt_tokens=0, completion_tokens=0)
                     key_info["_route"]["steps"].append(_rejection_step(aid, last_err, model=native.model))
                     break
+                if pending and not key_info.get("_log_id"):
+                    key_info["_log_id"] = await asyncio.to_thread(
+                        gateway_db.record_usage, captured=key_info.get("_history"), key_id=key_info["id"],
+                        user_id=key_info["user_id"], group_id=key_info["group_id"], **last_route,
+                        **_failed_usage(req,key_info,aid,native,usage,credits),
+                        protocol=req.protocol, endpoint=req.endpoint, model=fv.public(req), is_stream=True,
+                        latency_ms=int((time.monotonic()-t0)*1000), ttft_ms=ttft_ms, client_ip=client_ip,
+                        status_code=exc.status_code, error=str(exc), price_snapshot=_failure_price_snapshot(key_info))
                 yield _sse_err(str(exc), exc.status_code)
                 return
             except (router.GatewayError, httpx.HTTPError) as exc:
@@ -2050,7 +2082,7 @@ async def _execute_stream(
                 if started:
                     status = exc.status_code if isinstance(exc, router.GatewayError) else 502
                     err_msg = exc.message if isinstance(exc, router.GatewayError) else str(exc)
-                    if not official and _stream_has_output(chunks, calls, reasoning_parts):
+                    if not official and _stream_has_output(req, chunks, calls):
                         if await _partial_stream_settle(
                             aid=aid, req_in=req, native_in=native, secret_in=secret,
                             native_mult_in=native_mult, req_id=req_id, usage_in=usage,

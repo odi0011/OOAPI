@@ -1870,7 +1870,16 @@ def record_usage(
     captured: tuple | None = None,
     client: dict[str, Any] | None = None,
     allow_partial: bool = False,
+    receipt: dict | None = None,
 ) -> int:
+    def existing_receipt(conn, usage_id):
+        if receipt is not None:
+            row = conn.execute("SELECT cost_od,prompt_tokens,completion_tokens,cache_read_tokens,cache_write_tokens "
+                               "FROM gateway_usage_logs WHERE id=?", (usage_id,)).fetchone()
+            if row:
+                receipt.update(dict(row))
+        return int(usage_id)
+
     cost_val = _safe_amount(cost_od)
     up_cost_val = _safe_amount(upstream_cost_od)
     profit_val = (_safe_amount(profit_od, allow_negative=True)
@@ -1898,11 +1907,11 @@ def record_usage(
             done = conn.execute("SELECT id FROM gateway_usage_logs WHERE request_id=?", (rid,)).fetchone()
             if done:
                 _clear_request_holds(conn, rid)
-                return int(done[0])
+                return existing_receipt(conn, done[0])
             done = conn.execute("SELECT log_id FROM hosting_requests WHERE rid=? AND log_id IS NOT NULL", (rid,)).fetchone()
             if done:
                 _clear_request_holds(conn, rid)
-                return int(done[0])
+                return existing_receipt(conn, done[0])
             conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (rid,))
         if cost_val > 0:
             try:
@@ -2003,7 +2012,7 @@ def record_usage(
                 existing = conn.execute("SELECT id FROM gateway_usage_logs WHERE request_id=?", (rid,)).fetchone()
                 if existing:
                     _clear_request_holds(conn, rid)
-                    return int(existing[0])
+                    return existing_receipt(conn, existing[0])
             raise
         usage_id = int(cur.lastrowid)
         if key_id is not None:
@@ -2036,6 +2045,9 @@ def record_usage(
             wallet_hub.notify(split[0])
     if rejected:
         raise rejected
+    if receipt is not None:
+        receipt.update(cost_od=cost_val, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                       cache_read_tokens=cache_read_tokens, cache_write_tokens=cache_write_tokens)
     return usage_id
 
 
