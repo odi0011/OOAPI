@@ -14,6 +14,7 @@ Compatible with:
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime
 from typing import Any
 
@@ -46,14 +47,27 @@ _PREFIX_ROUTES: dict[str, str] = {
 
 def match_billing_route(full_path: str, prefix: str) -> str | None:
     """Return billing handler kind for a request path, or None if unrelated."""
-    clean = "/" + str(full_path or "").strip("/")
+    clean = re.sub(r"/{2,}", "/", "/" + str(full_path or "").strip("/"))
     if clean in _ROOT_ROUTES:
         return _ROOT_ROUTES[clean]
-    norm_prefix = "/" + str(prefix or "/v1").strip("/")
+    norm_prefix = re.sub(r"/{2,}", "/", "/" + str(prefix or "/v1").strip("/"))
     if clean.startswith(norm_prefix + "/"):
         sub = clean[len(norm_prefix):]
         if sub in _PREFIX_ROUTES:
             return _PREFIX_ROUTES[sub]
+        redundant = tuple(dict.fromkeys(p for p in (norm_prefix, "/v1") if p and p != "/"))
+        cand = sub
+        for _ in range(2):
+            stripped = False
+            for seg in redundant:
+                if cand.startswith(seg + "/"):
+                    cand = cand[len(seg):]
+                    stripped = True
+                    break
+            if not stripped:
+                break
+            if cand in _PREFIX_ROUTES:
+                return _PREFIX_ROUTES[cand]
     return None
 
 

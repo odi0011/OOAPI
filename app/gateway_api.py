@@ -2163,18 +2163,54 @@ def _effort(body):
     return level if level in {"none","minimal","low","medium","high","xhigh","max","ultra","adaptive","auto"} else ""
 
 
+def _is_known_gateway_subpath(subpath: str, *, beta_alias: bool = False) -> bool:
+    if subpath in ("/chat/completions", "/responses", "/responses/compact", "/messages", "/chat", "/models"):
+        return True
+    if subpath == "/images/generations" and not beta_alias:
+        return True
+    if gateway_files.match_files_path(subpath)[0]:
+        return True
+    return bool(_GEMINI_PATH_RE.match(subpath))
+
+
+def _normalize_gateway_subpath(subpath: str, prefix: str, *, beta_alias: bool = False) -> tuple[str, bool, bool]:
+    """Auto-correct duplicated version/prefix segments (e.g. /v1/v1/messages, /v1/v1beta/models/...)."""
+    if _is_known_gateway_subpath(subpath, beta_alias=beta_alias):
+        return subpath, beta_alias, False
+    candidate = subpath
+    eff_beta = beta_alias
+    redundant = tuple(dict.fromkeys(p for p in (prefix, "/v1", "/v1beta") if p and p != "/"))
+    for _ in range(2):
+        stripped = False
+        for seg in redundant:
+            if candidate.startswith(seg + "/"):
+                candidate = candidate[len(seg):]
+                if seg == "/v1beta":
+                    eff_beta = True
+                stripped = True
+                break
+        if not stripped:
+            break
+        if _is_known_gateway_subpath(candidate, beta_alias=eff_beta):
+            return candidate, eff_beta, True
+    return subpath, beta_alias, False
+
+
 async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResponse | Response | StreamingResponse | None:
     """动态匹配超管配置的统一 API 后缀，分发至四端协议处理器；不匹配时返回 None。"""
     settings = await asyncio.to_thread(db.load_settings)
-    prefix = str((settings.get("gateway") or {}).get("api_prefix") or "/v1").rstrip("/")
+    prefix = re.sub(r"/{2,}", "/", str((settings.get("gateway") or {}).get("api_prefix") or "/v1")).rstrip("/") or "/v1"
     billing_kind = gateway_billing.match_billing_route(full_path, prefix)
     if billing_kind is not None:
         return await gateway_billing.handle_billing_request(request, billing_kind, settings=settings)
-    norm_path = "/" + full_path.lstrip("/")
+    norm_path = re.sub(r"/{2,}", "/", "/" + full_path.lstrip("/"))
     beta_alias = prefix == "/v1" and (norm_path == "/v1beta" or norm_path.startswith("/v1beta/"))
     if not (norm_path == prefix or norm_path.startswith(prefix + "/") or beta_alias):
         return None
-    subpath = (norm_path[len("/v1beta"):] if beta_alias else norm_path[len(prefix):]).rstrip("/") or "/"
+    raw_subpath = (norm_path[len("/v1beta"):] if beta_alias else norm_path[len(prefix):]).rstrip("/") or "/"
+    subpath, beta_alias, corrected = _normalize_gateway_subpath(raw_subpath, prefix, beta_alias=beta_alias)
+    if corrected:
+        norm_path = ("/v1beta" if beta_alias else prefix) + subpath
     method = request.method.upper()
 
     # Identify protocol & endpoint
