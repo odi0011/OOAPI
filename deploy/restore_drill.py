@@ -396,7 +396,11 @@ def _readonly_connect(path):
 def _restore_postgres(path):
     """Restore into a disposable, networkless server with no host mounts."""
     tables = ("users", "accounts", "sessions", "settings", "gateway_usage_logs",
-              "gateway_keys", "hosting_ledger", "kv", "odai_schema")
+              "gateway_keys", "hosting_ledger", "kv", "odai_schema", "runs", "hosting",
+              "hosting_accounts", "hosting_requests", "hosting_daily_usage", "hosting_budget_holds",
+              "gateway_charge_holds", "odai_log_index", "settlement_audit", "room_heal_audit",
+              "oauth_states", "user_oauth_identities", "dot_connectors", "dot_subscriptions",
+              "dot_tasks", "dot_outbox")
     container = None
     try:
         container = subprocess.check_output([
@@ -421,10 +425,34 @@ def _restore_postgres(path):
             subprocess.run(cmd + ["pg_restore", "--clean", "--if-exists", "--exit-on-error", "--no-owner", "--no-acl",
                                   "-U", "postgres", "-d", "postgres"],
                            stdin=src, check=True, timeout=900, stderr=subprocess.DEVNULL)
+        def scalar(sql):
+            return subprocess.check_output(cmd + ["psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+                "-U", "postgres", "-c", sql], timeout=60, text=True, stdin=subprocess.DEVNULL).strip()
+
+        if scalar("SELECT version FROM odai_schema") != "1":
+            raise DrillError("Unsupported PostgreSQL schema version")
+        triggers = {"platform_claim", "host_user_disabled", "host_user_deleted", "host_first_admin",
+                    "notice_audit_change", "odai_log_changed"}
+        # Backups taken before the additive wallet migration are still valid.
+        if scalar("SELECT to_regclass('wallet_journal') IS NOT NULL") == "t":
+            tables += ("wallet_journal",)
+            triggers.add("odai_wallet_change")
+            if scalar("""SELECT count(*) FROM users u LEFT JOIN LATERAL
+                         (SELECT after_units FROM wallet_journal WHERE user_id=u.id
+                          ORDER BY id DESC LIMIT 1) j ON true
+                         WHERE j.after_units IS DISTINCT FROM round(u.balance_od::text::numeric*100000000)""") != "0":
+                raise DrillError("Restored wallet balances do not match their journal")
+        found = scalar("""SELECT tgname FROM pg_trigger t JOIN pg_class p ON p.oid=t.tgrelid
+                        WHERE p.relnamespace=current_schema()::regnamespace
+                        AND NOT t.tgisinternal AND t.tgenabled IN ('O','A')""").splitlines()
+        if not triggers.issubset(found):
+            raise DrillError("Missing PostgreSQL triggers")
         query = "SELECT " + ",".join("(SELECT count(*) FROM " + t + ")" for t in tables)
         row = subprocess.check_output(cmd + ["psql", "-XAt", "-U", "postgres", "-c", query],
                                       timeout=60, text=True, stdin=subprocess.DEVNULL)
         counts = dict(zip(tables, map(int, row.strip().split("|")), strict=True))
+        if counts["gateway_usage_logs"] != counts["odai_log_index"]:
+            raise DrillError("Log index coverage mismatch")
         if counts["odai_schema"] != 1:
             raise DrillError("Invalid schema version table")
         return counts

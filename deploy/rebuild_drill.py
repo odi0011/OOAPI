@@ -255,6 +255,8 @@ def _restore_data(backup_dir, target_dir):
     except OSError:
         pass
     entries, encryption_name = restore_drill._load_manifest_payload(backup_dir)
+    if any(item["name"] == "panel.dump" for item in entries):
+        raise restore_drill.DrillError("PostgreSQL requires deploy/restore_drill.py, not the SQLite service rebuild")
     restore_drill._verify_manifest_files(backup_dir, entries)
     cipher = None
     if encryption_name is not None:

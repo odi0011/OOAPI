@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 import tempfile
 from pathlib import Path
 
@@ -40,7 +41,7 @@ def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Back up ODAI databases")
     parser.add_argument(
         "--data-dir",
-        default=DEFAULT_DATA_DIR,
+        default=os.environ.get("SIGNIN_PANEL_DATA_DIR") or DEFAULT_DATA_DIR,
         help="ODAI data directory "
         "(default: %(default)s)",
     )
@@ -80,12 +81,47 @@ def _integrity_check(path):
         )
 
 
-def _backup_postgres(target):
-    # No credentials in argv, process environment on the host or the backup.
+def _postgres_source(data_dir):
+    # The system timer can run under distro Python. Parse libpq syntax in
+    # the project interpreter. Never interpolate a DSN into argv or output.
+    interpreter = Path("/opt/signin-panel/.venv/bin/python")
+    parser = """
+from psycopg.conninfo import conninfo_to_dict
+import json, sys
+cfg = conninfo_to_dict(sys.stdin.read().strip())
+if any(cfg.get(k) for k in ('service', 'options', 'hostaddr')) or cfg.get('port','5432')!='5432':
+    raise ValueError()
+print(json.dumps([cfg['host'],cfg['dbname']]))
+"""
     container = os.getenv("ODAI_PG_CONTAINER", "odai-pg")
-    database = os.getenv("ODAI_PG_DATABASE", "odai_live")
-    if not re.fullmatch(r"[A-Za-z_]\w*", database):
-        raise ValueError("Invalid backup database")
+    try:
+        with (data_dir / "postgres.dsn").open("rb") as src:
+            host, database = json.loads(subprocess.check_output(
+                [str(interpreter) if interpreter.is_file() else sys.executable, "-I", "-B", "-c", parser],
+                stdin=src, stderr=subprocess.DEVNULL, timeout=12))
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", database) or (
+                os.getenv("ODAI_PG_DATABASE", database) != database):
+            raise ValueError()
+        mounted = subprocess.check_output([
+            "docker","inspect","-f",
+            '{{range .Mounts}}{{if eq .Destination "/run/pg-odai"}}{{.Source}}{{end}}{{end}}',
+            container], timeout=12, text=True).strip()
+        if not host.startswith("/") or not mounted or not Path(host).samefile(mounted):
+            raise ValueError()
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+        raise ValueError("PostgreSQL backup source does not match the configured database") from None
+    return container, database
+
+
+def _backup_postgres(target, data_dir):
+    container, database = _postgres_source(data_dir)
+    for _ in range(15):
+        if subprocess.run(["docker", "exec", container, "pg_isready", "-q", "-h", "/run/pg-odai",
+                           "-U", "postgres", "-d", database], timeout=8, stdin=subprocess.DEVNULL).returncode == 0:
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("PostgreSQL not ready for backup")
     cmd = ['docker', 'exec', container, 'sh', '-ec',
            'export PGPASSWORD="$(cat /run/odai-password)"\n'
            'exec pg_dump -h /run/pg-odai -U postgres -Fc --schema=public --no-owner --no-acl -d "$1"',
@@ -524,7 +560,7 @@ def main(argv=None):
             source = data_dir / name
             target = backup_dir / name
             if postgres:
-                _backup_postgres(target)
+                _backup_postgres(target, data_dir)
             else:
                 _backup_database(source, target)
             if cipher is not None:

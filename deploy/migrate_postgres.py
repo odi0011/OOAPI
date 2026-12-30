@@ -166,7 +166,17 @@ if __name__ == '__main__':
     args = parser.parse_args()
     started = time.monotonic()
     src = sqlite3.connect(args.source.resolve(strict=True).as_uri() + '?mode=ro', uri=True)
-    community = sqlite3.connect((args.community or args.source.with_name('community.sqlite')).resolve(strict=True).as_uri() + '?mode=ro', uri=True)
+    path = args.community or args.source.with_name('community.sqlite')
+    if args.community is not None or path.exists():
+        community = sqlite3.connect(path.resolve(strict=True).as_uri() + '?mode=ro', uri=True)
+    else:
+        # An installation with no community activity has no sidecar yet.
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from app import community_api
+        community = sqlite3.connect(":memory:")
+        community_api.schema(community)
+        community.commit()
     try:
         with psycopg.connect(args.dsn_file.read_text().strip()) as dst:
             migrate(src, dst, community)
