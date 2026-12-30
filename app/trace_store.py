@@ -2,6 +2,8 @@
 import json
 import logging
 import queue
+import os
+import secrets
 import re
 import threading
 import time
@@ -26,6 +28,70 @@ def clean(value):
     return value
 
 
+_marker = b"trace-v1:"
+_cache_bytes = 256 * 1024 * 1024
+
+
+def _trace_dir():
+    path = db.DATA_DIR / "diagnostic-traces"
+    path.mkdir(mode=0o700, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise OSError("Invalid diagnostics cache")
+    return path
+
+
+def _write_cache(sealed):
+    # Only ciphertext touches disk. The pointer becomes visible at DB commit.
+    name = secrets.token_hex(24)
+    path = _trace_dir() / name
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(sealed)
+    return _marker + name.encode("ascii")
+
+
+def _read_cache(marker):
+    name = marker[len(_marker):]
+    if not re.fullmatch(rb"[a-f0-9]{48}", name):
+        return None
+    try:
+        fd = os.open(_trace_dir() / name.decode("ascii"), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            return f.read(3 * _limit)
+    except OSError:
+        # A backup or a new host can have a pointer but no ephemeral cache.
+        return None
+
+
+def _sweep(now):
+    if not db.pg.configured():
+        return
+    path = _trace_dir()
+    files = []
+    for item in path.iterdir():
+        if not re.fullmatch("[a-f0-9]{48}", item.name) or item.is_symlink():
+            continue
+        try:
+            stat = item.stat()
+        except FileNotFoundError:
+            continue
+        files.append((stat.st_mtime_ns, item, stat.st_size))
+    if not files:
+        return
+    # Scan before querying to protect writers in other rolling workers. A
+    # short grace period also covers files awaiting their metadata commit.
+    with db.db() as conn:
+        live = {bytes(r[0]) for r in conn.execute(
+            "SELECT payload FROM test_traces WHERE expires>? AND length(payload)=?",
+            (int(now), len(_marker)+48))}
+    used = 0
+    for stamp, item, size in sorted(files, reverse=True):
+        marker = _marker + item.name.encode("ascii")
+        if marker in live and used + size <= _cache_bytes:
+            used += size
+        elif marker in live or stamp < (now-120)*1_000_000_000:
+            item.unlink(missing_ok=True)
+
+
 def _save(uid, log_id, data):
     raw = data['response']
     if isinstance(raw, bytes):
@@ -46,6 +112,8 @@ def _save(uid, log_id, data):
     if len(packed) > 2*_limit:
         return
     sealed = gateway_db._vault(create=True).encrypt(zlib.compress(packed, 3))
+    if db.pg.configured():
+        sealed = _write_cache(sealed)
     with db.db() as conn:
         conn.execute("INSERT INTO test_traces(log_id,owner,expires,payload) VALUES(?,?,?,?) ON CONFLICT(log_id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires,payload=excluded.payload",
                      (log_id,uid,int(time.time())+86400,sealed))
@@ -57,14 +125,29 @@ def read_admin(log_id):
     with db.db() as conn:
         row = conn.execute("SELECT payload FROM test_traces WHERE log_id=? AND expires>?",
                            (log_id,time.time())).fetchone()
-    return json.loads(zlib.decompress(gateway_db._vault_decrypt(row[0]))) if row else None
+    if not row or not row[0]:
+        return None
+    sealed = bytes(row[0])
+    if sealed.startswith(_marker):
+        sealed = _read_cache(sealed)
+    if not sealed:
+        return None
+    try:
+        return json.loads(zlib.decompress(gateway_db._vault_decrypt(sealed)))
+    except Exception:
+        logging.warning("Cannot read encrypted diagnostics for log %s", log_id)
+        return None
 
 
 def _worker():
+    next_sweep = 0.0
     while True:
         try:
+            if time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + 30
+                _sweep(time.time())
             try:
-                job = _jobs.get(timeout=300)
+                job = _jobs.get(timeout=60)
             except queue.Empty:
                 with db.db() as conn:
                     conn.execute("DELETE FROM test_traces WHERE expires<=?",(time.time(),))

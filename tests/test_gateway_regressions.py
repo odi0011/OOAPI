@@ -154,6 +154,35 @@ class LengthTruncation(Base):
         self.assertEqual(ids, [a1, a2])
 
 
+class TraceCache(Base):
+    def test_sealed_cache_read_legacy_and_prune(self):
+        from app import trace_store
+        aid = self.make_account()
+        gid, key, _, _ = self.make_group_key(aid)
+        gateway_db.record_usage(request_id="cache-test", key_id=key["id"],
+                user_id=self.uid, group_id=gid, account_id=aid, protocol="openai",
+                model="deepseek-flash", prompt_tokens=0, completion_tokens=0,
+                cost_od=0, status_code=200)
+        with db.db() as c:
+            lid = c.execute("SELECT id FROM gateway_usage_logs").fetchone()[0]
+        trace_store._save(self.uid, lid, {"response":b'{"confirm":"not plaintext"}'})
+        self.assertEqual(trace_store.read_admin(lid)["response"]["confirm"],"not plaintext")
+        if not db.pg.configured():
+            return
+        with db.db() as c:
+            pointer = bytes(c.execute("SELECT payload FROM test_traces").fetchone()[0])
+        self.assertTrue(pointer.startswith(trace_store._marker))
+        sealed = trace_store._read_cache(pointer)
+        self.assertNotIn(b"not plaintext", sealed)
+        self.assertIsNone(trace_store._read_cache(trace_store._marker+b"../not-a-trace"))
+        with patch.object(trace_store, "_cache_bytes", 0):
+            trace_store._sweep(time.time())
+        self.assertIsNone(trace_store.read_admin(lid))
+        with db.db() as c:
+            c.execute("UPDATE test_traces SET payload=? WHERE log_id=?", (sealed,lid))
+        self.assertEqual(trace_store.read_admin(lid)["response"]["confirm"],"not plaintext")
+
+
 class WalletJournal(Base):
     def test_pg_balance_history_survives_retention_and_obeys_rollback(self):
         if not db.pg.configured():
