@@ -176,7 +176,7 @@ def _precheck_gateway_request(
         raise GatewayError("统一 API 网关已被管理员暂停", status_code=503, code="gateway_disabled")
     if not raw_key:
         raise GatewayError("缺少 API Key", status_code=401, code="missing_api_key")
-    key_info = gateway_db.lookup_gateway_key(raw_key)
+    key_info = gateway_db.lookup_gateway_key(raw_key, limits_only=True)
     try:
         return _precheck_key_info(key_info, client_ip=client_ip, settings=settings)
     except GatewayError as exc:
@@ -187,7 +187,7 @@ def _precheck_gateway_request(
 
 def precheck_gateway_key_id(key_id: int, *, user_id: int, client_ip: str) -> dict[str, Any]:
     """Validate a user-owned API Key by ID for authenticated console key testing."""
-    key_info = gateway_db.lookup_gateway_key_by_id(key_id, user_id=user_id)
+    key_info = gateway_db.lookup_gateway_key_by_id(key_id, user_id=user_id, limits_only=True)
     if not key_info:
         raise GatewayError("API Key 不存在或无权访问", status_code=404, code="key_not_found")
     return _precheck_key_info(key_info, client_ip=client_ip)
@@ -322,7 +322,20 @@ class HealthTracker:
     def refresh(self) -> None:
         if not self.persistent:
             return
-        rows = gateway_db.load_health_states()
+        self._replace_states(gateway_db.load_health_states())
+
+    def for_candidates(self, ids, scope, follow):
+        if not self.persistent:
+            return self
+        keys = [self._scope_key(scope) if scope else ""]
+        if follow:
+            keys.append(self._scope_key(follow))
+        # Avoid replacing process-wide state with one request's partial view.
+        view = HealthTracker()
+        view._replace_states(gateway_db.candidate_health_states(ids, keys))
+        return view
+
+    def _replace_states(self, rows) -> None:
         states: dict[int, AccountHealth] = {}
         routes = {}
         for row in rows:
@@ -629,8 +642,6 @@ def select_candidates(
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
 
-    if health_tracker.persistent:
-        health_tracker.refresh()
     group = prefetched_group if prefetched_group is not None else gateway_db.get_group(
         group_id, include_spend=False
     )
@@ -863,6 +874,10 @@ def select_candidates(
         raise GatewayError(f'分组中匹配模型的适配器均无法传递{feature}，请检查分组绑定和接口能力',
                            status_code=400, code='unsupported_options')
 
+    fscope = None
+    if scope and len(scope) >= 6 and scope[3] and not scope[5]:
+        fscope = scope[:5] + (True,) + scope[6:]
+    health = health_tracker.for_candidates((m["account_id"] for m in members), scope, fscope)
     now = time.monotonic()
     pool = []
     denied = []
@@ -877,14 +892,13 @@ def select_candidates(
                 note(m, f"{hold['reason']} · 剩余 {max(1,int(hold['until']-time.time()))} 秒" + suffix)
                 continue
             if scope:
-                base_h = health_tracker.route(aid, scope)
-                var_h = health_tracker.route(aid, scope, native) if native else None
+                base_h = health.route(aid, scope)
+                var_h = health.route(aid, scope, native) if native else None
                 # Do not begin a tool exchange whose result cannot be submitted.
                 base_follow = var_follow = None
-                if len(scope) >= 6 and scope[3] and not scope[5]:
-                    fscope = scope[:5] + (True,) + scope[6:]
-                    base_follow = health_tracker.route(aid, fscope)
-                    var_follow = health_tracker.route(aid, fscope, native) if native else None
+                if fscope:
+                    base_follow = health.route(aid, fscope)
+                    var_follow = health.route(aid, fscope, native) if native else None
                 self_denied = max(base_h.denied_until, var_h.denied_until if var_h else 0)
                 follow_denied = max(base_follow.denied_until if base_follow else 0,
                                     var_follow.denied_until if var_follow else 0)
@@ -901,7 +915,7 @@ def select_candidates(
                     continue
                 h = var_h if (var_h is not None and (var_h.success_count + var_h.error_count) > 0) else base_h
             else:
-                h = health_tracker.get(aid)
+                h = health.get(aid)
                 if h.open_until > now:
                     note(m, "账户冷却" + suffix)
                     continue

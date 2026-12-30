@@ -438,6 +438,29 @@ def deny_health_channel(account_id: int, scope_key: str, native_model: str) -> d
         )
 
 
+def candidate_health_states(account_ids, scope_keys):
+    """Read fresh circuit state for just this route, including possible tool follow-ups."""
+    ids = sorted(set(account_ids))
+    if not ids:
+        return []
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        marks = ",".join("?" for _ in scope_keys)
+        result = []
+        for start in range(0, len(ids), 400):
+            chunk = ids[start:start + 400]
+            accounts = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""SELECT account_id, scope_key, native_model, success_count, error_count,
+                           consecutive_errors, ewma_ms, ewma_ttft_ms, open_until, denied_until
+                    FROM gateway_health_state
+                    WHERE account_id IN ({accounts}) AND scope_key IN ({marks})""",
+                [*chunk, *scope_keys],
+            )
+            result.extend(dict(row) for row in rows)
+        return result
+
+
 def load_health_states(limit: int = 20000) -> list[dict[str, Any]]:
     with db.db() as conn:
         _ensure_gateway_tables(conn)
@@ -1395,10 +1418,12 @@ _KEY_LOOKUP_SQL = """
 """
 
 
-def _serialize_key_lookup(conn, row) -> dict[str, Any]:
+def _serialize_key_lookup(conn, row, *, limits_only=False) -> dict[str, Any]:
     from . import flash_variant as fv
-    key_spend = get_key_spend(conn, row["id"])
-    group_spend = get_group_spend(conn, row["group_id"], include_total=False)
+    has_key_limit = row["daily_limit_od"] is not None or row["weekly_limit_od"] is not None
+    has_group_limit = row["group_daily_limit_od"] is not None or row["group_weekly_limit_od"] is not None
+    key_spend = get_key_spend(conn, row["id"]) if not limits_only or has_key_limit else None
+    group_spend = get_group_spend(conn, row["group_id"], include_total=False) if not limits_only or has_group_limit else None
     keys = row.keys()
     return {
         "id": row["id"],
@@ -1433,17 +1458,17 @@ def _serialize_key_lookup(conn, row) -> dict[str, Any]:
         "daily_limit_od": row["daily_limit_od"],
         "weekly_limit_od": row["weekly_limit_od"],
         "used_od": round(float(row["used_od"] or 0), 8),
-        "daily_used_od": key_spend["daily_od"],
-        "weekly_used_od": key_spend["weekly_od"],
-        "group_daily_used_od": group_spend["daily_od"],
-        "group_weekly_used_od": group_spend["weekly_od"],
+        "daily_used_od": key_spend["daily_od"] if key_spend else None,
+        "weekly_used_od": key_spend["weekly_od"] if key_spend else None,
+        "group_daily_used_od": group_spend["daily_od"] if group_spend else None,
+        "group_weekly_used_od": group_spend["weekly_od"] if group_spend else None,
         "rpm_limit": row["rpm_limit"],
         "expires_at": row["expires_at"],
         "enabled": bool(row["enabled"]),
     }
 
 
-def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
+def lookup_gateway_key(raw_key: str, *, limits_only=False) -> dict[str, Any] | None:
     if not raw_key or not raw_key.startswith("sk-od-"):
         return None
     digest = hash_api_key(raw_key)
@@ -1458,10 +1483,10 @@ def lookup_gateway_key(raw_key: str) -> dict[str, Any] | None:
         ).fetchone()
         if not row:
             return None
-        return _serialize_key_lookup(conn, row)
+        return _serialize_key_lookup(conn, row, limits_only=limits_only)
 
 
-def lookup_gateway_key_by_id(key_id: int, *, user_id: int) -> dict[str, Any] | None:
+def lookup_gateway_key_by_id(key_id: int, *, user_id: int, limits_only=False) -> dict[str, Any] | None:
     with db.db() as conn:
         _ensure_gateway_tables(conn)
         row = conn.execute(
@@ -1473,7 +1498,7 @@ def lookup_gateway_key_by_id(key_id: int, *, user_id: int) -> dict[str, Any] | N
         ).fetchone()
         if not row:
             return None
-        return _serialize_key_lookup(conn, row)
+        return _serialize_key_lookup(conn, row, limits_only=limits_only)
 
 
 def get_usage_log_summary(log_id: int, *, user_id: int) -> dict[str, Any] | None:

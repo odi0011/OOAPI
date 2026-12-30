@@ -1140,8 +1140,23 @@ def _prepare_official_budget(req, native, key, attempt, credential):
     return native, budget
 
 
+def _stream_reserver(req, key, aid, request_id, upstream_model):
+    """Reuse only this attempt's input size. Recheck every reservation and available budget."""
+    prompt = None
+
+    def reserve(*args):
+        nonlocal prompt
+        if prompt is None:
+            prompt = _estimate_prompt_tokens(req)
+        return _reserve(req, key, aid, request_id, *args, upstream_model=upstream_model,
+                        prompt_estimate=prompt)
+
+    return reserve
+
+
 def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request_id: str, output: int = 0,
-             *, upstream_model: str | None = None, official_budget: dict | None = None) -> int:
+             *, upstream_model: str | None = None, official_budget: dict | None = None,
+             prompt_estimate: int | None = None) -> int:
     if official_budget is not None:
         # Reserve the whole upstream completion budget, including invisible reasoning, before POST.
         output = official_budget["effective_output_tokens"]
@@ -1155,7 +1170,7 @@ def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request
             output = min(limit or 512, 512)
         elif req.max_tokens:
             output = min(output, req.max_tokens)
-        prompt = _estimate_prompt_tokens(req)
+        prompt = _estimate_prompt_tokens(req) if prompt_estimate is None else prompt_estimate
     key.setdefault('_price_time', time.time())
     official_market = key.get("_official_market")
     market_key = None
@@ -1767,7 +1782,7 @@ async def _execute_stream(
             key_info["_official_usage_snapshot"] = None
             key_info["_official_market"] = member.get("_official_market")
             budget_req = replace(req, max_tokens=native.max_tokens)
-            if secret["app"] in db.RELAY_APPS and native_stream.verified(aid,native):
+            if secret["app"] in db.RELAY_APPS and await asyncio.to_thread(native_stream.verified, aid, native):
                 native = replace(native,use_native=True)
                 key_info["_route"]["steps"].append(dict(account=aid,reason="原生 "+native_stream.PATHS[req.protocol]))
             attempt = _attempt_step(aid,native,secret["app"],member)
@@ -1803,9 +1818,8 @@ async def _execute_stream(
                         upstream_model=native.model, official_budget=official_budget,
                     )
                 else:
-                    reserved_tokens = await asyncio.to_thread(
-                        _reserve, budget_req, key_info, aid, req_id, upstream_model=native.model
-                    )
+                    reserve_block = _stream_reserver(budget_req, key_info, aid, req_id, native.model)
+                    reserved_tokens = await asyncio.to_thread(reserve_block)
                 pending = True
                 activity.change(aid, key_info, 1)
                 tracking = True
@@ -1853,10 +1867,7 @@ async def _execute_stream(
                         if (not official and new_chars > reserved_tokens * 3
                                 and (not native.max_tokens or reserved_tokens < native.max_tokens)):
                             try:
-                                new_reserved = await asyncio.to_thread(
-                                    _reserve, budget_req, key_info, aid, req_id,
-                                    new_chars // 3 + 256, upstream_model=native.model,
-                                )
+                                new_reserved = await asyncio.to_thread(reserve_block, new_chars // 3 + 256)
                             except gateway_db.SettlementError as exc:
                                 if not started or not _stream_has_output(req, chunks, calls):
                                     raise
@@ -1895,10 +1906,7 @@ async def _execute_stream(
                         if (not official and new_chars > reserved_tokens * 3
                                 and (not native.max_tokens or reserved_tokens < native.max_tokens)):
                             try:
-                                new_reserved = await asyncio.to_thread(
-                                    _reserve, budget_req, key_info, aid, req_id,
-                                    new_chars // 3 + 256, upstream_model=native.model,
-                                )
+                                new_reserved = await asyncio.to_thread(reserve_block, new_chars // 3 + 256)
                             except gateway_db.SettlementError as exc:
                                 if not started or not _stream_has_output(req, chunks, calls):
                                     raise
@@ -2166,8 +2174,8 @@ async def _execute_stream(
     )
 
 
-async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
-    group = await asyncio.to_thread(gateway_db.get_group, key_info["group_id"])
+def _model_sources(group_id):
+    group = gateway_db.get_group(group_id, include_spend=False)
     members = [m for m in (group or {}).get("members") or [] if m["enabled"]]
     missing = []
     for member in members:
@@ -2177,6 +2185,11 @@ async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
                 missing.append(aid)
         elif not member.get("model_routes") and chat.cached_model_ids(aid) is None:
             missing.append(aid)
+    return group, members, missing
+
+
+async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
+    group, members, missing = await asyncio.to_thread(_model_sources, key_info["group_id"])
     await _prefetch_models(missing)
     seen: set[str] = set()
     items: list[dict[str, Any]] = []
@@ -2372,10 +2385,12 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             from . import image_gateway
             model = image_gateway.validate(body)
             await asyncio.to_thread(router.finalize_gateway_request, key_info, model=model)
-            group = await asyncio.to_thread(gateway_db.get_group, key_info["group_id"])
             if db.official_keys_enabled():
-                await _prefetch_models([m["account_id"] for m in (group or {}).get("members", [])
-                                        if image_gateway.needs_warmup(m)])
+                def missing_images():
+                    group = gateway_db.get_group(key_info["group_id"], include_spend=False)
+                    return [m["account_id"] for m in (group or {}).get("members", [])
+                            if image_gateway.needs_warmup(m)]
+                await _prefetch_models(await asyncio.to_thread(missing_images))
             payload = await asyncio.to_thread(image_gateway.execute, body, key_info, norm_path, client_ip)
             return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 

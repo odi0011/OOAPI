@@ -48,7 +48,7 @@ def execute(body, key, path, ip):
     error = None
     encoded = None
     try:
-        group = gateway_db.get_group(key["group_id"])
+        group = gateway_db.get_group(key["group_id"], include_spend=False)
         if not group or not group["enabled"] or not db.official_keys_enabled():
             raise GatewayError("生图渠道未启用",status_code=503)
         snapshot.update(pricing.tariff(model,group.get("price_factor",1),image=True))

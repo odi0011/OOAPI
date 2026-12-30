@@ -165,6 +165,36 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.first(scope,strategy="smart"),2)
         self.assertEqual(self.first(scope[:4]+("high",)+scope[5:],strategy="smart"),1)
 
+    def test_persistent_health_scoped_followup_isolation(self):
+        import time
+        self.h.persistent = True
+        start = ("openai", True, "model", True, "", False, False)
+        follow = start[:5] + (True,) + start[6:]
+        existing = self.h.route(9, start)
+        rows = [{"account_id": 1, "scope_key": self.h._scope_key(follow), "native_model": "original",
+                 "denied_until": time.time() + 60}]
+        with (patch.object(gateway_db, "load_health_states", side_effect=AssertionError("full scan")),
+              patch.object(gateway_db, "candidate_health_states", return_value=rows) as query):
+            self.assertEqual(self.first(start), 2)
+            self.assertEqual(query.call_args.args[1], [self.h._scope_key(start), self.h._scope_key(follow)])
+            self.assertIs(self.h.route(9, start), existing)
+            query.return_value = []
+            self.assertEqual(self.first(start), 1)
+            self.assertEqual(query.call_count, 2)
+
+    def test_stream_rechecks_budget_but_estimates_once_per_attempt(self):
+        from app import gateway_api as api
+        with (patch.object(api, "_estimate_prompt_tokens", side_effect=[567, 891]) as estimate,
+              patch.object(api, "_reserve", return_value=512) as reserve):
+            for aid in (1, 2):
+                renew = api._stream_reserver(object(), {}, aid, "r", "m")
+                renew()
+                renew(768)
+                renew(1024)
+        self.assertEqual(estimate.call_count, 2)
+        self.assertEqual([call.kwargs["prompt_estimate"] for call in reserve.call_args_list],
+                         [567] * 3 + [891] * 3)
+
     def test_denied_followup_prevents_start(self):
         start=('openai',True,'model',True,'',False,False,None,None)
         result=start[:5]+(True,)+start[6:]
