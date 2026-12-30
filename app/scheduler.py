@@ -263,7 +263,7 @@ def tick(now: datetime | None = None) -> None:
 
     if time.time() - _last_cleanup > 6 * 3600:
         try:
-            db.cleanup_marks(7)
+            db.cleanup_marks(7, now=now)
         except Exception as exc:
             log.warning("清理调度标记失败: %s", exc)
         try:

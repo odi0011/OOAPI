@@ -3441,12 +3441,11 @@ def claim_schedule_mark(account_id: int, kind: str, day: str, slot: str) -> bool
         return cur.rowcount > 0
 
 
-def cleanup_marks(keep_days: int = 7) -> None:
+def cleanup_marks(keep_days: int = 7, now: datetime | None = None) -> None:
+    ref = now.astimezone(TZ) if (now is not None and now.tzinfo is not None) else (now or now_cn())
+    cutoff = (ref - timedelta(days=int(keep_days))).strftime("%Y-%m-%d")
     with db() as conn:
-        conn.execute(
-            "DELETE FROM schedule_marks WHERE day < date('now', ?)",
-            (f"-{int(keep_days)} days",),
-        )
+        conn.execute("DELETE FROM schedule_marks WHERE day < ?", (cutoff,))
 
 
 def active_model_holds(aid, conn=None):
