@@ -212,6 +212,42 @@ def _finalize_gateway_request(key_info: dict[str, Any], *, model: str | None = N
         raise error
 
 
+def authenticate_gateway_key(
+    raw_key: str,
+    *,
+    client_ip: str,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Authenticate an API key for read-only balance/billing queries without failing on 0 balance or quota limits."""
+    settings = settings if settings is not None else db.load_settings()
+    gw = settings.get("gateway") or {}
+    if not gw.get("enabled", True):
+        raise GatewayError("统一 API 网关已被管理员暂停", status_code=503, code="gateway_disabled")
+    if not raw_key:
+        raise GatewayError("缺少 API Key", status_code=401, code="missing_api_key")
+    key_info = gateway_db.lookup_gateway_key(raw_key)
+    if not key_info:
+        raise GatewayError("API Key 无效", status_code=401, code="invalid_api_key")
+    if not key_info["enabled"]:
+        raise GatewayError("该 API Key 已停用", status_code=403, code="key_disabled")
+    if key_info["user_disabled"]:
+        raise GatewayError("所属用户已被停用", status_code=403, code="user_disabled")
+    if not key_info["group_enabled"]:
+        raise GatewayError("所属账户分组已停用", status_code=403, code="group_disabled")
+    if key_info["expires_at"] and db.now_str() > str(key_info["expires_at"]):
+        raise GatewayError("该 API Key 已过期", status_code=403, code="key_expired")
+    if not ip_matches_rules(client_ip, key_info["allowed_ips"]):
+        raise GatewayError(f"当前 IP（{client_ip or 'unknown'}）不在该 Key 的白名单内", status_code=403, code="ip_not_allowed")
+    key_rpm_limit = key_info["rpm_limit"]
+    if key_rpm_limit is None:
+        key_rpm_limit = _default_key_rpm()
+    if not gateway_db.consume_rpm(f"key:{key_info['id']}", key_rpm_limit):
+        error = GatewayError("已触发该 API Key 的 RPM 频率限制，请稍后重试", status_code=429, code="key_rpm_limited")
+        error.retry_after = 60
+        raise error
+    return key_info
+
+
 precheck_gateway_request = _precheck_gateway_request
 finalize_gateway_request = _finalize_gateway_request
 

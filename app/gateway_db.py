@@ -746,6 +746,51 @@ def get_key_spend(conn: sqlite3.Connection, key_id: int) -> dict[str, float]:
     }
 
 
+def get_key_usage_metrics(key_id: int) -> dict[str, dict[str, Any]]:
+    """Aggregate completed request/token/cost counters for a gateway key (today & total)."""
+    day_start, _ = _period_starts()
+    with db.db() as conn:
+        _ensure_gateway_tables(conn)
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_requests,
+                COALESCE(SUM(CASE WHEN prompt_tokens > cache_read_tokens + cache_write_tokens
+                    THEN prompt_tokens - cache_read_tokens - cache_write_tokens ELSE 0 END), 0) AS total_input,
+                COALESCE(SUM(completion_tokens), 0) AS total_output,
+                COALESCE(SUM(cache_read_tokens), 0) AS total_cache_read,
+                COALESCE(SUM(cache_write_tokens), 0) AS total_cache_creation,
+                COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens,
+                COALESCE(SUM(cost_od), 0) AS total_cost,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS today_requests,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN (
+                    CASE WHEN prompt_tokens > cache_read_tokens + cache_write_tokens
+                        THEN prompt_tokens - cache_read_tokens - cache_write_tokens ELSE 0 END
+                ) ELSE 0 END), 0) AS today_input,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN completion_tokens ELSE 0 END), 0) AS today_output,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN cache_read_tokens ELSE 0 END), 0) AS today_cache_read,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN cache_write_tokens ELSE 0 END), 0) AS today_cache_creation,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN prompt_tokens + completion_tokens ELSE 0 END), 0) AS today_tokens,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_od ELSE 0 END), 0) AS today_cost
+            FROM gateway_usage_logs
+            WHERE key_id = ? AND status_code >= 200 AND status_code < 300
+            """,
+            (day_start, day_start, day_start, day_start, day_start, day_start, day_start, int(key_id)),
+        ).fetchone()
+    def _bucket(prefix: str) -> dict[str, Any]:
+        actual = round(float(row[f"{prefix}_cost"] or 0), 8)
+        return {
+            "requests": int(row[f"{prefix}_requests"] or 0),
+            "input_tokens": int(row[f"{prefix}_input"] or 0),
+            "output_tokens": int(row[f"{prefix}_output"] or 0),
+            "cache_read_tokens": int(row[f"{prefix}_cache_read"] or 0),
+            "cache_creation_tokens": int(row[f"{prefix}_cache_creation"] or 0),
+            "total_tokens": int(row[f"{prefix}_tokens"] or 0),
+            "actual_cost": actual,
+        }
+    return {"today": _bucket("today"), "total": _bucket("total")}
+
+
 # ---------------------------------------------------------------------------
 # 账户分组 CRUD
 # ---------------------------------------------------------------------------
@@ -1328,6 +1373,7 @@ def delete_gateway_key(key_id: int, *, user_id: int | None = None) -> bool:
 
 _KEY_LOOKUP_SQL = """
     SELECT k.*, g.name AS group_name, g.enabled AS group_enabled,
+           g.price_factor AS group_price_factor,
            g.daily_limit_od AS group_daily_limit_od,
            g.weekly_limit_od AS group_weekly_limit_od,
            g.rpm_limit AS group_rpm_limit,
@@ -1358,6 +1404,10 @@ def _serialize_key_lookup(conn, row) -> dict[str, Any]:
         "group_id": row["group_id"],
         "group_name": row["group_name"],
         "group_enabled": bool(row["group_enabled"]),
+        "group_price_factor": (
+            1.0 if ("group_price_factor" not in keys or row["group_price_factor"] is None)
+            else round(float(row["group_price_factor"]), 6)
+        ),
         "group_daily_limit_od": row["group_daily_limit_od"],
         "group_weekly_limit_od": row["group_weekly_limit_od"],
         "group_rpm_limit": row["group_rpm_limit"],

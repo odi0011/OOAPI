@@ -27,7 +27,7 @@ from . import client_detect, native_stream, trace_store, chat, db, gateway_db, g
 _GEMINI_PATH_RE = re.compile(r"^/models/([^/:]+):(generateContent|streamGenerateContent)$")
 
 
-from . import gateway_files, gateway_rejections, response_history
+from . import gateway_billing, gateway_files, gateway_rejections, response_history
 from . import activity, reconciliation, qoder_limits
 
 def _extract_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
@@ -2156,6 +2156,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
     """动态匹配超管配置的统一 API 后缀，分发至四端协议处理器；不匹配时返回 None。"""
     settings = await asyncio.to_thread(db.load_settings)
     prefix = str((settings.get("gateway") or {}).get("api_prefix") or "/v1").rstrip("/")
+    billing_kind = gateway_billing.match_billing_route(full_path, prefix)
+    if billing_kind is not None:
+        return await gateway_billing.handle_billing_request(request, billing_kind, settings=settings)
     norm_path = "/" + full_path.lstrip("/")
     beta_alias = prefix == "/v1" and (norm_path == "/v1beta" or norm_path.startswith("/v1beta/"))
     if not (norm_path == prefix or norm_path.startswith(prefix + "/") or beta_alias):
