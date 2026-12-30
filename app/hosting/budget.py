@@ -528,6 +528,8 @@ def settle(
         (request_id,),
     ).fetchone()
     if hold is not None:
+        if aid is not None and int(hold[0]) != int(aid):
+            raise HostingBudgetError("预留账户与结算账户不一致")
         target_aid = hold[0]
     elif aid is not None:
         target_aid = aid

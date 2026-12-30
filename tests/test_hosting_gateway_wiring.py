@@ -48,7 +48,7 @@ class HostingGatewayWiringTests(unittest.TestCase):
     def _policy(self, fee=5):
         with db.db() as c:
             c.execute(
-                "INSERT OR REPLACE INTO hosting_policy(id,value) VALUES(1,?)",
+                "INSERT INTO hosting_policy(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
                 (json.dumps({"fee": fee, "limit": 0, "apps": []}),),
             )
 
@@ -451,6 +451,45 @@ class HostingGatewayWiringTests(unittest.TestCase):
 
     # Gateway integration: reserve_charge passes amount as est_od and
     # record_usage forwards token/image usage to budget settle.
+    def test_resize_holds_rollback_transfer_and_stop(self):
+        self._policy(fee=5)
+        with db.db() as c:
+            c.execute("UPDATE users SET balance_od=100 WHERE id=3")
+        group = gateway_db.create_group({"name":"resize-group","price_factor":1.0})
+        key, _ = gateway_db.create_gateway_key(3, {"group_id":group["id"],"name":"resize"})
+        self._add_new_account(191, value=1, concurrency=2)
+        self._add_new_account(192, kind="tokens", value=100, concurrency=1)
+        def reserve(rid, aid, od, tokens):
+            gateway_db.reserve_charge(rid,key,od,aid,est_tokens=tokens)
+        def check(aid, amount, tokens):
+            with db.db() as c:
+                row=c.execute("""SELECT h.aid,h.amount_od,h.est_tokens,g.amount_od,
+                                h.expires_at,r.expires FROM hosting_budget_holds h
+                                JOIN gateway_charge_holds g ON h.request_id=g.request_id
+                                JOIN hosting_requests r ON h.request_id=r.rid WHERE r.rid='a'""").fetchone()
+                self.assertEqual(tuple(row[:4]), (aid,amount,tokens,amount))
+                self.assertEqual(row[4],row[5])
+        reserve("a",191,0.2,10)
+        reserve("a",191,0.8,40)
+        with self.assertRaises(gateway_db.SettlementError):
+            reserve("b",191,0.5,30)
+        with self.assertRaises(gateway_db.SettlementError):
+            reserve("a",191,1.1,60)
+        check(191,0.8,40)
+        reserve("a",192,0.4,50)
+        reserve("a",192,0.6,100)
+        with self.assertRaises(gateway_db.SettlementError):
+            reserve("a",192,0.7,101)
+        check(192,0.6,100)
+        with db.db() as c:
+            c.execute("UPDATE hosting_accounts SET state='withdrawn' WHERE aid=192")
+        with self.assertRaises(gateway_db.SettlementError):
+            reserve("a",192,0.6,100)
+        check(192,0.6,100)
+        gateway_db.release_charge("a")
+        with db.db() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM hosting_budget_holds").fetchone()[0],0)
+
     def test_gateway_reserve_and_record_usage_forward_budget_inputs(self):
         self._policy(fee=5)
         with db.db() as c:

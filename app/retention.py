@@ -45,6 +45,7 @@ EXPIRY_TABLES: tuple[str, ...] = (
     "request_limits",
     "gateway_rpm_events",
     "test_traces",
+    "hosting_requests",
     *HOLD_EXPIRY_TABLES,
 )
 
@@ -99,6 +100,8 @@ def _expiry_query(table: str, now: datetime) -> tuple[str, tuple[Any, ...]]:
         return "ts < ?", (now_ts - 3600.0,)
     if table == "test_traces":
         return "expires <= ?", (int(now_ts),)
+    if table == "hosting_requests":
+        return "log_id IS NULL AND expires <= ?", (int(now_ts),)
     if table in HOLD_EXPIRY_TABLES:
         return "expires_at <= ?", (int(now_ts),)
     raise ValueError(f"unknown expiry table: {table}")

@@ -460,7 +460,7 @@ def consume_rpm(bucket: str, limit: int | None, now: float | None = None) -> boo
         _ensure_gateway_tables(conn)
         db.pg.lock_scope(conn, ("rpm", bucket))
         conn.execute("DELETE FROM gateway_rpm_events WHERE bucket=? AND ts<=?", (bucket, cutoff))
-        if random.random() < 0.02:
+        if not getattr(conn, "postgres", False) and random.random() < 0.02:
             conn.execute("DELETE FROM gateway_rpm_events WHERE ts<=?", (cutoff,))
         count = conn.execute(
             "SELECT COUNT(*) FROM gateway_rpm_events WHERE bucket=?", (bucket,)
@@ -1769,6 +1769,7 @@ def _billing_lock_scopes(
     user_id: int | None,
     group_id: int | None,
     account_id: int | None,
+    request_id: str | None = None,
 ) -> list[tuple[str, int]]:
     if not getattr(conn, "postgres", False):
         return []
@@ -1782,21 +1783,23 @@ def _billing_lock_scopes(
         ).fetchone()
         if grow and (grow[0] is not None or grow[1] is not None):
             scopes.append(("group", int(group_id)))
-    if account_id is not None:
-        hrow = conn.execute(
-            "SELECT shared, owner FROM hosting WHERE aid=?",
-            (account_id,),
-        ).fetchone()
-        if hrow and hrow[0]:
-            scopes.append(("host", int(account_id)))
-            if hrow[1] is not None:
-                scopes.append(("user", int(hrow[1])))
+    # A withdrawn account may no longer have a hosting row. The in-flight
+    # request still owns its original reservation and its original payee.
+    if account_id is not None or request_id:
+        for aid, owner in conn.execute("""
+            SELECT aid, owner FROM hosting WHERE aid=? AND shared=1
+            UNION ALL SELECT aid, owner FROM hosting_accounts WHERE aid=?
+            UNION ALL SELECT aid, owner FROM hosting_requests WHERE rid=? AND shared=1
+            """, (account_id, account_id, request_id)):
+            scopes.append(("host", int(aid)))
+            if owner is not None:
+                scopes.append(("user", int(owner)))
     if not scopes:
         scopes.append(("user", 0))
     return scopes
 
 
-def reserve_charge(request_id: str, key: dict[str, Any], amount: float, aid=None, image=False) -> None:
+def reserve_charge(request_id: str, key: dict[str, Any], amount: float, aid=None, image=False, *, est_tokens=0) -> None:
     """Reserve estimated usage across workers. Expire abandoned holds after a crash."""
     if isinstance(amount, bool):
         raise SettlementError(503, "计费金额无效")
@@ -1813,12 +1816,13 @@ def reserve_charge(request_id: str, key: dict[str, Any], amount: float, aid=None
         db.pg.lock_scope(
             conn,
             *_billing_lock_scopes(
-                conn, user_id=key.get("user_id"), group_id=key.get("group_id"), account_id=aid
+                conn, user_id=key.get("user_id"), group_id=key.get("group_id"), account_id=aid, request_id=request_id
             ),
         )
         if aid:
-            sharing.hold(conn,request_id,aid,key["user_id"],now,checked,image,est_od=amount)
-        conn.execute("DELETE FROM gateway_charge_holds WHERE expires_at <= ?", (now,))
+            sharing.hold(conn,request_id,aid,key["user_id"],now,checked,image,est_od=amount,est_tokens=est_tokens)
+        if not getattr(conn, "postgres", False):
+            conn.execute("DELETE FROM gateway_charge_holds WHERE expires_at <= ?", (now,))
         conn.execute("DELETE FROM gateway_charge_holds WHERE request_id=?", (request_id,))
         _check_charge(conn, key["id"], key["user_id"], key["group_id"], amount)
         conn.execute("""INSERT INTO gateway_charge_holds(request_id,key_id,user_id,group_id,amount_od,expires_at)
@@ -1836,6 +1840,10 @@ def _clear_request_holds(conn: sqlite3.Connection, request_id: str) -> None:
 
 def release_charge(request_id: str) -> None:
     with db.db() as conn:
+        if getattr(conn, "postgres", False):
+            scopes = _billing_lock_scopes(conn, user_id=None, group_id=None, account_id=None, request_id=request_id)
+            if scopes != [("user", 0)]:
+                db.pg.lock_scope(conn, *scopes)
         _clear_request_holds(conn, request_id)
 
 
@@ -1899,7 +1907,7 @@ def record_usage(
         db.pg.lock_scope(
             conn,
             *_billing_lock_scopes(
-                conn, user_id=user_id, group_id=group_id, account_id=account_id
+                conn, user_id=user_id, group_id=group_id, account_id=account_id, request_id=rid
             ),
         )
         now = db.now_str()

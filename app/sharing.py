@@ -773,7 +773,7 @@ def candidates(members,uid,image=False):
             for row in rows:
                 new_rows[int(row["aid"])] = row
         legacy = {}
-        legacy_aids = [aid for aid in aids if aid not in new_rows]
+        legacy_aids = aids
         for start in range(0, len(legacy_aids), 400):
             chunk = legacy_aids[start:start + 400]
             placeholders = ",".join("?" for _ in chunk)
@@ -791,6 +791,10 @@ def candidates(members,uid,image=False):
                     ok = _new_eligible(c, account, uid, image)
                 else:
                     ok = bool(eligible_new.get(aid, False))
+                if ok:
+                    h = legacy.get(aid)
+                    if h is not None:
+                        ok = _within_extra_limits(c, h, image, 1)
                 if ok:
                     new_keep.add(aid)
             else:
@@ -875,52 +879,75 @@ def probe(aid,rid):
     raise SettlementError(503,"共享额度已达保护线或额度不可核实")
 
 
-def hold(c,rid,aid,uid,now,checked,image,est_od=0):
+def _within_extra_limits(c, h, image, tokens, now=None):
+    """Owner/admin switches and per-day limits also apply to monetary budgets."""
+    if h["pending_by"] or h["stopped"] or h["paused"] or (h["shared"] and not h["percent"]):
+        return False
+    if not (h["calls"] or h["tokens"] or (image and h["images"])):
+        return True
+    from .hosting import budget
+    used = budget.daily_usage(c, h["aid"], now=now)
+    return not (
+        (h["calls"] and used["calls"] + used["in_flight"] + 1 > h["calls"])
+        or (h["tokens"] and used["tokens"] + used["reserved_tokens"] + tokens > h["tokens"])
+        or (image and h["images"] and used["images"] + used["reserved_images"] + 1 > h["images"])
+    )
+
+
+def hold(c,rid,aid,uid,now,checked,image,est_od=0,est_tokens=0):
     from .gateway_db import SettlementError
+    from .hosting import budget
+    prev=c.execute("SELECT * FROM hosting_requests WHERE rid=?",(rid,)).fetchone()
+    if prev and (prev["log_id"] or prev["uid"] != uid):
+        raise SettlementError(409,"请求已结算或调用用户不一致")
     account = _new_account(c, aid)
+    h=c.execute(BASE+" WHERE h.aid=?",(aid,)).fetchone()
+    renew = prev is not None and prev["aid"] == aid
     if account is None:
-        prev=c.execute("SELECT * FROM hosting_requests WHERE rid=?",(rid,)).fetchone()
-        if prev and prev["log_id"]:
-            raise SettlementError(409,"请求已结算")
-        if prev and prev["aid"]==aid:
-            c.execute("UPDATE hosting_requests SET expires=? WHERE rid=?",(now+1200,rid))
-            return
-        h=c.execute(BASE+" WHERE h.aid=?",(aid,)).fetchone()
         if not h or not eligible(c,h,uid,image):
             raise SettlementError(503,"账户已暂停共享")
         if h["shared"] and (h["percent"]<100 or h["calls"] or h["images"] or h["tokens"]):
-            if h["percent"]<100 and checked!=(h["percent"],h["total"]):
+            if not renew and h["percent"]<100 and checked!=(h["percent"],h["total"]):
                 raise SettlementError(503,"共享额度未确认")
-            if c.execute("SELECT 1 FROM hosting_requests WHERE aid=? AND expires>? AND log_id IS NULL",(aid,now)).fetchone():
+            if c.execute("SELECT 1 FROM hosting_requests WHERE aid=? AND expires>? AND log_id IS NULL AND rid<>?",(aid,now,rid)).fetchone():
                 raise SettlementError(503,"共享额度核算中")
-        c.execute("DELETE FROM hosting_requests WHERE rid=? AND log_id IS NULL",(rid,))
-        c.execute("DELETE FROM hosting_requests WHERE log_id IS NULL AND expires<=?",(now,))
-        c.execute("""INSERT INTO hosting_requests(rid,aid,uid,owner,shared,fee,identity,expires)
-             VALUES(?,?,?,?,?,?,?,?)""",(rid,aid,uid,h["owner"],h["shared"],_effective_fee(c,aid),json.dumps(history.actor(c,h["owner"])),now+1200))
-        return
-
-    from .hosting import budget as hosting_budget
-    prev=c.execute("SELECT * FROM hosting_requests WHERE rid=?",(rid,)).fetchone()
-    if prev and prev["log_id"]:
-        raise SettlementError(409,"请求已结算")
-    if prev and prev["aid"]==aid:
+            if h["tokens"]:
+                spent=c.execute("SELECT coalesce(sum(prompt_tokens+completion_tokens),0) FROM gateway_usage_logs "
+                                "WHERE account_id=? AND created_at>=? AND status_code BETWEEN 200 AND 299",
+                                (aid,db.today_str())).fetchone()[0]
+                if spent + est_tokens > h["tokens"]:
+                    raise SettlementError(503,"超出日 token 预算")
+    if renew and account is None and not prev["shared"]:
         c.execute("UPDATE hosting_requests SET expires=? WHERE rid=?",(now+1200,rid))
         return
-    c.execute("DELETE FROM hosting_requests WHERE rid=? AND log_id IS NULL",(rid,))
-    c.execute("DELETE FROM hosting_requests WHERE log_id IS NULL AND expires<=?",(now,))
-    owner = account["owner"]
-    c.execute("""INSERT INTO hosting_requests(rid,aid,uid,owner,shared,fee,identity,expires)
-         VALUES(?,?,?,?,?,?,?,?)""",(rid,aid,uid,owner,1,_effective_fee(c,aid),json.dumps(history.actor(c,owner)),now+1200))
+    # Replace a hold, never add it to its own concurrency / daily budget.
+    # The savepoint also protects callers catching a rejected top-up inside
+    # their transaction. Keep the fee and owner from the first reservation.
+    c.execute("SAVEPOINT hosting_resize")
     try:
-        hosting_budget.reserve(c,rid,aid,est_od,est_images=1 if image else 0,
-                               requester_id=uid,now=now)
-    except hosting_budget.HostingBudgetError as exc:
-        # The credential row and budget hold share the caller's transaction.
-        # gateway_db.reserve_charge raises inside BEGIN IMMEDIATE, rolling the
-        # whole transaction back; deleting explicitly also protects direct
-        # callers/tests that catch the error inside an open transaction.
-        c.execute("DELETE FROM hosting_requests WHERE rid=? AND log_id IS NULL",(rid,))
-        raise SettlementError(503,str(exc)) from None
+        if prev or account is not None:
+            c.execute("DELETE FROM hosting_budget_holds WHERE request_id=?", (rid,))
+        if account is not None:
+            if h is not None and not _within_extra_limits(c,h,image,est_tokens,now):
+                raise SettlementError(503,"账户已暂停共享或超出共享上限")
+            budget.reserve(c,rid,aid,est_od,est_tokens=est_tokens,est_images=int(bool(image)),
+                           requester_id=uid,now=now)
+        if renew:
+            c.execute("UPDATE hosting_requests SET expires=? WHERE rid=?",(now+1200,rid))
+        else:
+            if prev:
+                c.execute("DELETE FROM hosting_requests WHERE rid=? AND log_id IS NULL",(rid,))
+            owner = (account if account is not None else h)["owner"]
+            shared = 1 if account is not None else h["shared"]
+            c.execute("""INSERT INTO hosting_requests(rid,aid,uid,owner,shared,fee,identity,expires)
+                 VALUES(?,?,?,?,?,?,?,?)""",(rid,aid,uid,owner,shared,_effective_fee(c,aid),json.dumps(history.actor(c,owner)),now+1200))
+    except Exception as exc:
+        c.execute("ROLLBACK TO SAVEPOINT hosting_resize")
+        if isinstance(exc, budget.HostingBudgetError):
+            raise SettlementError(503,str(exc)) from None
+        raise
+    finally:
+        c.execute("RELEASE SAVEPOINT hosting_resize")
 
 
 def settle(c,rid,aid,uid,charge,snap,archive,now,tokens=0,images=0):
@@ -1012,9 +1039,9 @@ def finish(c,rid,log_id,now,split,charge,archive):
             )
             if hours == 0 and ledger_id is not None:
                 hosting_ledger.mature_pending(c, now=now, ledger_id=ledger_id)
-        except sqlite3.OperationalError:
-            # Legacy databases that have not run init lack hosting_ledger.
-            pass
+        except sqlite3.OperationalError as exc:
+            if getattr(c, "postgres", False) or "no such table: hosting_ledger" not in str(exc):
+                raise
 
 def decision(c,row,approve,reason=None):
     aid=row["id"]
@@ -2334,6 +2361,8 @@ def change(body:dict,user=Depends(read)):
         reason=raw.strip()
     with db.db() as c:
         c.execute("BEGIN IMMEDIATE")
+        if getattr(c, "postgres", False):
+            db.pg.lock_scope(c, ("user", int(user["id"])), *(("host", a) for a in ids))
         if action=="own":
             allowed=body.get("allowed") is True
             c.execute("INSERT INTO hosting_self VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET allowed=excluded.allowed",(user["id"],int(allowed)))

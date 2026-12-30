@@ -1175,7 +1175,7 @@ def _reserve(req: proto.CanonicalRequest, key: dict[str, Any], aid: int, request
             if rates.get(cache_rate, 0) > rates.get("input_per_m", 0):
                 amount = max(amount, float(pricing._calc_tokens_od(
                     rates, prompt_tokens=prompt, completion_tokens=output, **{field: prompt})))
-    gateway_db.reserve_charge(request_id, key, amount, aid)
+    gateway_db.reserve_charge(request_id, key, amount, aid, est_tokens=prompt + output)
     if official_budget is not None:
         official_budget["reserved_od"] = amount
     return output
