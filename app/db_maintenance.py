@@ -267,8 +267,9 @@ def run_integrity_check(now: Any = None, path: Any = None) -> dict[str, Any]:
     if target == db.DB_PATH and db.pg.configured():
         main_failures = []
         try:
+            probe = db.health_probe()
             with db.db() as conn:
-                if not db.health_probe()["ok"] or conn.execute(
+                if not probe["ok"] or conn.execute(
                     "SELECT 1 FROM pg_index WHERE NOT indisvalid LIMIT 1"
                 ).fetchone():
                     main_failures.append("PostgreSQL schema or index unavailable")

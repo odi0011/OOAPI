@@ -965,16 +965,20 @@ def get_group(
 def user_can_access_group(group_id: int, user_id: int, is_superadmin: bool) -> bool:
     with db.db() as conn:
         _ensure_gateway_tables(conn)
-        row = conn.execute("SELECT visibility, enabled FROM account_groups WHERE id = ?", (group_id,)).fetchone()
-        if not row or not row["enabled"]:
-            return False
-        if is_superadmin or row["visibility"] == "public":
-            return True
-        access = conn.execute(
-            "SELECT 1 FROM group_user_access WHERE group_id = ? AND user_id = ?",
-            (group_id, user_id),
-        ).fetchone()
-        return access is not None
+        return _can_access_group(conn, group_id, user_id, is_superadmin)
+
+
+def _can_access_group(conn, group_id, user_id, is_superadmin):
+    row = conn.execute("SELECT visibility, enabled FROM account_groups WHERE id = ?", (group_id,)).fetchone()
+    if not row or not row["enabled"]:
+        return False
+    if is_superadmin or row["visibility"] == "public":
+        return True
+    access = conn.execute(
+        "SELECT 1 FROM group_user_access WHERE group_id = ? AND user_id = ?",
+        (group_id, user_id),
+    ).fetchone()
+    return access is not None
 
 
 def _replace_group_relations(
@@ -1312,7 +1316,7 @@ def update_gateway_key(key_id: int, payload: dict[str, Any], *, user_id: int | N
         changed_group = group_id != row["group_id"]
         if changed_group:
             owner = conn.execute("SELECT role FROM users WHERE id=?", (row["user_id"],)).fetchone()
-            if not owner or not user_can_access_group(group_id, row["user_id"], owner["role"] == "superadmin"):
+            if not owner or not _can_access_group(conn, group_id, row["user_id"], owner["role"] == "superadmin"):
                 raise ValueError("无权使用该分组，或分组已停用")
         name = str(payload.get("name", row["name"]) or "").strip()[:64]
         if not name:

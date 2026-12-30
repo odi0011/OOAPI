@@ -156,6 +156,33 @@ class BalanceSingleflightAndSchedulerTests(unittest.TestCase):
 
 
 class StreamPoolIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_interrupts_blocked_read_and_releases_real_worker(self):
+        import socket
+        from types import SimpleNamespace
+        first, second = socket.socketpair()
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        first.settimeout(3)
+        done = threading.Event()
+        slots = threading.BoundedSemaphore(1)
+        def stream(*args, **kwargs):
+            ext = SimpleNamespace(get_extra_info=lambda key: first)
+            response = SimpleNamespace(extensions={"network_stream": ext})
+            with chat.stream_cancellation.get().bind(response):
+                yield {"type":"delta","text":"ok"}
+                if first.recv(1) == b"":
+                    done.set()
+
+        req = proto.CanonicalRequest(protocol="openai", model="deepseek-flash",
+                                     messages=[{"role":"user","content":"hi"}], stream=True)
+        with patch.object(chat,"chat_stream_for_account_messages",stream), patch.object(gateway_api,"_ide_slots",slots):
+            source = gateway_api._stream_ide_bridge(1, req)
+            await anext(source)
+            self.assertFalse(slots.acquire(False))
+            await source.aclose()
+            self.assertTrue(await asyncio.to_thread(done.wait, 1))
+            self.assertTrue(await asyncio.to_thread(slots.acquire, True, 1))
+
     async def test_twelve_concurrent_ide_streams_do_not_starve_default_executor(self):
         # Even with a tiny 2-thread default executor, 12 concurrent IDE streams
         # run in gateway_api._ide_stream_pool and leave asyncio.to_thread instant.

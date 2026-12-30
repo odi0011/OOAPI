@@ -1295,11 +1295,12 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
     else:
         accounts=db.list_accounts(reviewer=bool(user and user["role"]=="superadmin"),applicant=user and user["id"])
     with db.db() as c:
-        hosts={h["aid"]:h for h in c.execute("SELECT * FROM hosting"+(" WHERE aid IN ("+",".join("?" for _ in ids)+")" if subset is not None else ""),ids if subset is not None else [])}
+        params = ids if subset is not None else []
+        marks = ",".join("?" for _ in params) or "NULL"
+        where = f" WHERE aid IN ({marks})" if subset is not None else ""
+        hosts = {h["aid"]: h for h in c.execute("SELECT * FROM hosting" + where, params)}
         if subset is not None:
-            drafts = {r[0] for r in c.execute(
-                "SELECT aid FROM hosting_drafts WHERE aid IN ("+",".join("?" for _ in ids)+")",ids
-            )}
+            drafts = {r[0] for r in c.execute("SELECT aid FROM hosting_drafts" + where, params)}
             accounts = [a for a in accounts if a["id"] not in drafts]
     for a in accounts:
         h=hosts.get(a["id"])
@@ -1478,12 +1479,12 @@ def api_balance(
                 _balance_inflight[account_id] = (flight_event, flight_slot)
                 leader = True
     if not refresh and not leader and flight_event is not None and flight_slot is not None:
-        flight_event.wait(timeout=30.0)
-        if flight_slot:
-            outcome = flight_slot[0]
-            if isinstance(outcome, BaseException):
-                raise outcome
-            return outcome
+        if not flight_event.wait(timeout=30.0) or not flight_slot:
+            raise HTTPException(504, "账户余额查询超时，请稍后重试")
+        outcome = flight_slot[0]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
     try:
         proxies = db.resolve_proxies(db.load_settings(), account["app"], account["profile"])
         if not proxies and db.proxy_required(account["app"], account["profile"]):

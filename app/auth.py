@@ -468,7 +468,7 @@ def update_profile(
         params: list[Any] = []
 
         if avatar is not None and avatar != "":
-            library = list((db.load_settings().get("auth") or {}).get("avatar_library") or db.DEFAULT_AVATARS)
+            library = list((db.load_settings(conn).get("auth") or {}).get("avatar_library") or db.DEFAULT_AVATARS)
             chosen = avatar.strip()
             if chosen not in library:
                 raise ValueError("请选择头像库中的有效头像")

@@ -15,6 +15,7 @@ import hashlib
 import json
 import re
 import secrets
+import socket
 import threading
 import time
 import uuid
@@ -720,6 +721,52 @@ def _check_upstream_policy(body, status=400, request_id=None, advisory=None):
         raise ChatError(reason,result='UPSTREAM_REJECTED',details=details)
 
 
+class StreamCancellation:
+    """Only interrupt the socket of the current private synchronous HTTP stream."""
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.lock = threading.Lock()
+        self.socket = None
+
+    def cancel(self):
+        self.cancelled.set()
+        with self.lock:
+            if self.socket is not None:
+                try:
+                    self.socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    @contextmanager
+    def bind(self, response):
+        stream = getattr(response, "extensions", {}).get("network_stream")
+        with self.lock:
+            if self.cancelled.is_set():
+                raise ChatError("客户端已断开")
+            self.socket = stream.get_extra_info("socket") if stream else None
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.socket = None
+
+
+stream_cancellation = contextvars.ContextVar("stream_cancellation", default=None)
+
+
+@contextmanager
+def _http_stream(client, *args, **kwargs):
+    stop = stream_cancellation.get()
+    if stop and stop.cancelled.is_set():
+        raise ChatError("客户端已断开")
+    with client.stream(*args, **kwargs) as response:
+        if stop is None:
+            yield response
+        else:
+            with stop.bind(response):
+                yield response
+
+
 def _stream_openai_sse(
     url: str,
     headers: dict[str, str],
@@ -735,7 +782,7 @@ def _stream_openai_sse(
     with _client(120, proxy, relay=relay, target=url) as client:
         try:
             yield {"type": "request"}
-            with client.stream("POST", url, headers=headers, json=payload) as resp:
+            with _http_stream(client, "POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
                     body_text = resp.read().decode("utf-8", "replace")
                     raw = _redact_upstream(body_text, headers)
@@ -1169,7 +1216,7 @@ def _qoder_chat_stream(
         try:
             with _client(180, proxy) as client:
                 yield {"type": "request"}
-                with client.stream("POST", url, headers=headers, content=encoded) as resp:
+                with _http_stream(client, "POST", url, headers=headers, content=encoded) as resp:
                     retry_after = resp.headers.get('Retry-After')
                     if not resp.is_success:
                         _qoder_check(resp.read().decode('utf-8', 'replace'), resp.status_code, retry_after)
@@ -1478,7 +1525,7 @@ def _trae_chat_stream(
         try:
             with _client(180, proxy) as client:
                 yield {"type": "request"}
-                with client.stream("POST", url, headers=headers, json=payload) as resp:
+                with _http_stream(client, "POST", url, headers=headers, json=payload) as resp:
                     if resp.status_code >= 400:
                         raw = resp.read().decode("utf-8", "replace")
                         if resp.status_code == 401:
@@ -1802,7 +1849,7 @@ def compact_probe(account_id: int, model: str, prompt: str, protocol: str | None
         try:
             yield {"type": "request"}
             with _client(90, proxy, relay=True) as client:
-                with client.stream("POST", base + path, headers=headers, json=payload) as resp:
+                with _http_stream(client, "POST", base + path, headers=headers, json=payload) as resp:
                     if resp.status_code in (404, 405, 501):
                         raise ChatError(f"当前站点或分组未提供 {path}（HTTP {resp.status_code}）")
                     if not resp.is_success:

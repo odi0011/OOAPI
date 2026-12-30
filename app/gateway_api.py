@@ -268,6 +268,7 @@ _relay_lookup_pool = ThreadPoolExecutor(max_workers=_RELAY_LOOKUP_WORKERS, threa
 # routing, settings loads, or billing settlement.
 _IDE_STREAM_WORKERS = max(16, int(os.getenv("ODAI_IDE_STREAM_WORKERS", "64")))
 _ide_stream_pool = ThreadPoolExecutor(max_workers=_IDE_STREAM_WORKERS, thread_name_prefix="ide-stream")
+_ide_slots = threading.BoundedSemaphore(_IDE_STREAM_WORKERS)
 _relay_lookup_states_lock = threading.Lock()
 _relay_lookup_states = {}
 
@@ -601,10 +602,14 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[dict[str, Any] | Exception | None] = asyncio.Queue()
 
-    cancelled = threading.Event()
+    stop = chat.StreamCancellation()
+    cancelled = stop.cancelled
 
     def _worker() -> None:
+        token = chat.stream_cancellation.set(stop)
         try:
+            if cancelled.is_set():
+                return
             options = req.to_openai_body(force_stream=True)
             for field in ('messages', 'stream', 'model', 'stream_options'):
                 options.pop(field, None)
@@ -623,11 +628,22 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
                     loop.call_soon_threadsafe(queue.put_nowait, {"type": "usage", "usage": _extract_usage(ev),
                                                                "receipt": ev.get("receipt"), "credits": ev.get('credits')})
         except Exception as exc:
-            loop.call_soon_threadsafe(queue.put_nowait, exc)
+            if not cancelled.is_set():
+                loop.call_soon_threadsafe(queue.put_nowait, exc)
         finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
+            chat.stream_cancellation.reset(token)
+            if not cancelled.is_set():
+                loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    fut = loop.run_in_executor(_ide_stream_pool, _worker)
+    # A cancelled asyncio wrapper is not proof that a blocking read ended.
+    if not _ide_slots.acquire(blocking=False):
+        raise router.GatewayError("上游请求繁忙，请稍后重试", status_code=503)
+    try:
+        fut = _ide_stream_pool.submit(_worker)
+    except BaseException:
+        _ide_slots.release()
+        raise
+    fut.add_done_callback(lambda _: _ide_slots.release())
     try:
         while True:
             try:
@@ -673,7 +689,7 @@ async def _stream_ide_bridge(account_id: int, req: proto.CanonicalRequest) -> As
                 raise router.GatewayError(str(item), status_code=502, code="upstream_retryable")
             yield item
     finally:
-        cancelled.set()
+        stop.cancel()
         fut.cancel()
 
 
