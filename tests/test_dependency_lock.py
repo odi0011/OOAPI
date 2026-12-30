@@ -28,6 +28,9 @@ PRODUCTION_VERSIONS = {
     "httpx2": "2.18.2",
     "idna": "3.22",
     "opentelemetry-api": "1.46.2",
+    "psycopg": "3.3.11",
+    "psycopg-binary": "3.3.11",
+    "psycopg-pool": "3.3.4",
     "pycparser": "3.12",
     "pydantic": "2.14.4",
     "pydantic-core": "2.50.5",
@@ -233,7 +236,8 @@ class DependencyLockTests(unittest.TestCase):
         direct = self.check_lock.parse_requirements(REQUIREMENTS_PATH)
         self.assertEqual(
             set(direct),
-            {"fastapi", "uvicorn", "httpx", "httpx2", "cryptography", "qrcode"},
+            {"fastapi", "uvicorn", "httpx", "httpx2", "cryptography", "qrcode",
+             "psycopg", "psycopg-binary", "psycopg-pool"},
         )
         for name in direct:
             self.assertIn(name, locked)
