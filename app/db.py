@@ -29,6 +29,8 @@ TZ = ZoneInfo("Asia/Shanghai")
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("SIGNIN_PANEL_DATA_DIR", BASE_DIR / "data"))
 DB_PATH = DATA_DIR / "panel.db"
+_DEFAULT_DATA_DIR = DATA_DIR
+_DEFAULT_DB_PATH = DB_PATH
 
 # Bump whenever init_db() adds a migration that health checks must require.
 # Stored in the SQLite header via PRAGMA user_version.

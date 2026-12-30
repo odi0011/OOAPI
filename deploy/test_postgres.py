@@ -13,19 +13,27 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from app import community_api, db, gateway_db, notices, pg, platform_db, reconciliation, route_checks
+from app import community_api, db, gateway_db, notices, oauth, pg, platform_db, reconciliation, route_checks
 from deploy.migrate_postgres import migrate
 
 
 def run(dsn, names):
     original_init = db.init_db
     original_path = db.DB_PATH
+    original_data_dir = db.DATA_DIR
     with psycopg.connect(dsn, autocommit=True) as admin:
         if not admin.info.dbname.endswith(('_test', '_trial')):
             raise ValueError('Use a dedicated _test or _trial database')
 
         def prepare():
-            if db.DB_PATH == original_path or not Path(db.DB_PATH).resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()):
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            cfg_dir = pg.config_dir().resolve()
+            if (
+                db.DB_PATH == original_path
+                or cfg_dir == Path(original_data_dir).resolve()
+                or not Path(db.DB_PATH).resolve().is_relative_to(temp_root)
+                or not cfg_dir.is_relative_to(temp_root)
+            ):
                 raise RuntimeError("Refusing to touch a non-fixture database")
             if pg.configured():
                 return original_init()
@@ -35,6 +43,9 @@ def run(dsn, names):
             notices.init()
             route_checks.init()
             reconciliation.init()
+            with contextlib.closing(sqlite3.connect(db.DB_PATH)) as src:
+                oauth._ensure_oauth_tables(src)
+                src.commit()
             schema = "test_" + secrets.token_hex(10)
             admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
             def cleanup():
@@ -46,7 +57,7 @@ def run(dsn, names):
                 with contextlib.closing(sqlite3.connect(":memory:")) as community:
                     community_api.schema(community)
                     migrate(src, dst, community)
-            config = db.DATA_DIR / 'postgres.dsn'
+            config = cfg_dir / 'postgres.dsn'
             config.touch(mode=0o600, exist_ok=False)
             config.write_text(trial)
             original_init()

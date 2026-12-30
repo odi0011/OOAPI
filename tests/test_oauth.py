@@ -39,7 +39,9 @@ def _req(path: str = "/api/auth/oauth/github/start", cookies: dict[str, str] | N
 class OAuthAndEmailLoginTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self._orig_data_dir = db.DATA_DIR
         self._orig_db = db.DB_PATH
+        db.DATA_DIR = Path(self.tmp.name)
         db.DB_PATH = Path(self.tmp.name) / "panel.db"
         db.init_db()
         db.save_settings({
@@ -65,6 +67,7 @@ class OAuthAndEmailLoginTest(unittest.TestCase):
         })
 
     def tearDown(self):
+        db.DATA_DIR = self._orig_data_dir
         db.DB_PATH = self._orig_db
         self.tmp.cleanup()
 

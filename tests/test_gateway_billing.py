@@ -12,8 +12,8 @@ class GatewayBillingEndpointsTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        db_path = pathlib.Path(self._tmp.name) / "panel.db"
-        self.enterContext(patch.object(db, "DB_PATH", db_path))
+        root = pathlib.Path(self._tmp.name)
+        self.enterContext(patch.multiple(db, DATA_DIR=root, DB_PATH=root / "panel.db"))
         db.init_db()
         self.admin = auth.register_user("bill_admin", "AdminPass123!")
         self.user = auth.register_user("bill_user", "UserPass123!")

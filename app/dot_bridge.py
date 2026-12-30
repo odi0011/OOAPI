@@ -186,6 +186,8 @@ CREATE INDEX IF NOT EXISTS idx_dot_outbox_due ON dot_outbox(status, due);
 
 
 def ensure_schema(conn) -> None:
+    if getattr(conn, "postgres", False):
+        return
     conn.executescript(SCHEMA)
 
 

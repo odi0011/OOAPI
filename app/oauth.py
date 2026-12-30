@@ -35,6 +35,8 @@ _CLEAN_USER_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 def _ensure_oauth_tables(conn) -> None:
+    if getattr(conn, "postgres", False):
+        return
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS user_oauth_identities (

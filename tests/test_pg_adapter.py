@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from app import db, pg
+from app import db, dot_bridge, oauth, pg
 
 
 class PostgresAdapter(unittest.TestCase):
@@ -36,3 +36,34 @@ class PostgresAdapter(unittest.TestCase):
             "(SELECT fields AS archive_json FROM odai_log_index) l"
         )
         self.assertIn("#>> '{client,id}'", sql)
+
+    def test_db_path_redirect_does_not_leak_to_default_postgres_dir(self):
+        with tempfile.TemporaryDirectory() as prod_root, tempfile.TemporaryDirectory() as test_root:
+            prod_dir = Path(prod_root)
+            test_dir = Path(test_root)
+            (prod_dir / "postgres.required").touch()
+            (prod_dir / "postgres.dsn").write_text("dbname=prod_live")
+            with (
+                patch.object(db, "_DEFAULT_DATA_DIR", prod_dir),
+                patch.object(db, "_DEFAULT_DB_PATH", prod_dir / "panel.db"),
+                patch.object(db, "DATA_DIR", prod_dir),
+                patch.object(db, "DB_PATH", test_dir / "panel.db"),
+            ):
+                self.assertEqual(pg.config_dir(), test_dir)
+                self.assertFalse(pg.configured())
+                (test_dir / "postgres.required").touch()
+                self.assertTrue(pg.configured())
+
+    def test_oauth_and_dot_bridge_schema_guards_skip_ddl_on_postgres(self):
+        class FakePgConn:
+            postgres = True
+
+            def execute(self, *_args, **_kwargs):
+                raise AssertionError("SQLite DDL must not run on PostgreSQL")
+
+            def executescript(self, *_args, **_kwargs):
+                raise AssertionError("SQLite executescript must not run on PostgreSQL")
+
+        conn = FakePgConn()
+        oauth._ensure_oauth_tables(conn)
+        dot_bridge.ensure_schema(conn)

@@ -23,14 +23,24 @@ WRITE_LOCK = 752036210
 _IDS = frozenset("users settings_history accounts runs chats account_groups gateway_keys gateway_usage_logs hosting_ledger audit_logs redeem_codes email_codes notices redeem_logs user_oauth_identities hosting_transitions".split())
 
 
-def configured():
+def config_dir() -> Path:
     from . import db
-    return Path(db.DATA_DIR, "postgres.dsn").exists() or Path(db.DATA_DIR, "postgres.required").exists()
+    data_dir = Path(db.DATA_DIR)
+    db_path = Path(db.DB_PATH)
+    if data_dir != getattr(db, "_DEFAULT_DATA_DIR", data_dir):
+        return data_dir
+    if db_path != getattr(db, "_DEFAULT_DB_PATH", db_path):
+        return db_path.parent
+    return data_dir
+
+
+def configured():
+    root = config_dir()
+    return (root / "postgres.dsn").exists() or (root / "postgres.required").exists()
 
 
 def _pool():
-    from . import db
-    path = Path(db.DATA_DIR, "postgres.dsn")
+    path = config_dir() / "postgres.dsn"
     key = (os.getpid(), path)
     with _lock:
         if key not in _pools:

@@ -1,6 +1,7 @@
 [Unit]
-Description=Odai SQLite database backup
-After=local-fs.target
+Description=Odai database backup
+Wants=docker.service
+After=local-fs.target docker.service
 
 [Service]
 Type=oneshot

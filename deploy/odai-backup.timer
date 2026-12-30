@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily Odai SQLite database backup
+Description=Daily Odai database backup
 
 [Timer]
 OnCalendar=*-*-* 03:30:00 Asia/Shanghai

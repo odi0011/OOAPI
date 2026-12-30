@@ -27,8 +27,11 @@ class RequestLimitTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self._orig_data_dir = db.DATA_DIR
         self._orig_db = db.DB_PATH
+        self.addCleanup(setattr, db, "DATA_DIR", self._orig_data_dir)
         self.addCleanup(setattr, db, "DB_PATH", self._orig_db)
+        db.DATA_DIR = Path(self.tmp.name)
         db.DB_PATH = Path(self.tmp.name) / "panel.db"
         db.init_db()
 
@@ -88,8 +91,11 @@ class GatewayKeyRpmTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self._orig_data_dir = db.DATA_DIR
         self._orig_db = db.DB_PATH
+        self.addCleanup(setattr, db, "DATA_DIR", self._orig_data_dir)
         self.addCleanup(setattr, db, "DB_PATH", self._orig_db)
+        db.DATA_DIR = Path(self.tmp.name)
         db.DB_PATH = Path(self.tmp.name) / "panel.db"
         db.init_db()
 
