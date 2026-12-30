@@ -1,28 +1,35 @@
-"""Event-loop owned, bounded public projection of active requests and live global telemetry."""
+"""Event-loop owned, bounded public projection of active requests and global telemetry."""
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from datetime import datetime, timedelta
 from itertools import islice
+import logging
+import os
+from pathlib import Path
 import time
 from typing import Any
 
 _active: dict[int | str, dict[int, tuple[int, Any, str]]] = {}
 _listeners: set[asyncio.Event] = set()
 _loop: asyncio.AbstractEventLoop | None = None
+_changed: asyncio.Event | None = None
+_publisher: asyncio.Task | None = None
+_projection = None
 
-# In-memory today totals & sliding 5-minute / 1-minute completion windows.
-# Seeded once from the DB on startup/day rollover; never polled per connection.
-_RECENT_WINDOW_SEC = 300.0
-_RPM_WINDOW_SEC = 60.0
-_seeded_day: str = ""
-_today_tokens: int = 0
-_today_cost_od: float = 0.0
-_today_latency_sum: int = 0
-_today_latency_count: int = 0
-_recent: deque[tuple[float, int]] = deque()
-_seed_lock: asyncio.Lock | None = None
+# All log timestamps are in Asia/Shanghai, with one-second precision.
+_RECENT_WINDOW_SEC = 300
+_RPM_WINDOW_SEC = 60
+_seeded_day = ""
+_today_tokens = 0
+_today_cost_units = 0
+_OD = 100_000_000
+# second -> [completed requests, sum of positive latencies, number of positive latencies]
+_recent: dict[int, list[int]] = {}
+_pending: list | None = None
+_seed_id = 0
+_retry_at = 0.0
+_recheck_drain = False
 
 
 def bind_loop(loop: asyncio.AbstractEventLoop) -> None:
@@ -31,8 +38,8 @@ def bind_loop(loop: asyncio.AbstractEventLoop) -> None:
 
 
 def _wake_listeners() -> None:
-    for event in tuple(_listeners):
-        event.set()
+    if _changed is not None:
+        _changed.set()
 
 
 def change(aid, key, amount):
@@ -55,126 +62,123 @@ def _change(aid, key, amount):
         _wake_listeners()
 
 
-def _prune_recent(now_mono: float) -> None:
-    cutoff = now_mono - _RECENT_WINDOW_SEC
-    while _recent and _recent[0][0] < cutoff:
-        _recent.popleft()
+def _add_bucket(second: int, requests: int, elapsed: int, samples: int) -> None:
+    bucket = _recent.setdefault(second, [0, 0, 0])
+    bucket[0] += requests
+    bucket[1] += elapsed
+    bucket[2] += samples
+    if len(_recent) > _RECENT_WINDOW_SEC:
+        del _recent[min(_recent)]
 
 
-def _apply_completion(tokens: int, cost_od: float, latency_ms: int, day_str: str) -> None:
-    global _seeded_day, _today_tokens, _today_cost_od, _today_latency_sum, _today_latency_count
-    if _seeded_day and _seeded_day != day_str:
-        _seeded_day = day_str
-        _today_tokens = 0
-        _today_cost_od = 0.0
-        _today_latency_sum = 0
-        _today_latency_count = 0
-    _today_tokens += max(0, int(tokens or 0))
-    _today_cost_od = round(_today_cost_od + max(0.0, float(cost_od or 0.0)), 8)
-    lat = max(0, int(latency_ms or 0))
-    if lat > 0:
-        _today_latency_sum += lat
-        _today_latency_count += 1
-    now_mono = time.monotonic()
-    _prune_recent(now_mono)
-    _recent.append((now_mono, lat))
+def _apply_completion(usage_id, created_at, tokens, cost_units, latency_ms) -> None:
+    global _today_tokens, _today_cost_units, _retry_at
+    from . import db
+    if _pending is not None:
+        _pending.append((usage_id, created_at, tokens, cost_units, latency_ms))
+        return
+    # A seed can already include a commit whose event-loop callback was queued.
+    if usage_id and usage_id <= _seed_id:
+        # PostgreSQL sequences allocate before commit. A smaller ID may have
+        # committed after our snapshot. Coalesce ambiguous callbacks into one
+        # delayed reconciliation rather than guessing or double counting.
+        if usage_id < _seed_id and not _retry_at:
+            _retry_at = time.monotonic() + 5
+            _wake_listeners()
+        return
+    if created_at[:10] == _seeded_day:
+        _today_tokens += tokens
+        _today_cost_units += cost_units
+    second = int(datetime.fromisoformat(created_at).replace(tzinfo=db.TZ).timestamp())
+    _add_bucket(second, 1, latency_ms, int(latency_ms > 0))
     _wake_listeners()
 
 
-def record_completion(*, tokens: int = 0, cost_od: float = 0.0, latency_ms: int = 0) -> None:
-    """Thread-safe hook invoked after gateway_usage_logs commit."""
+def record_completion(*, tokens=0, cost_od=0.0, latency_ms=0, usage_id=0, created_at=None) -> None:
+    """After commit, use exactly the timestamp and charge persisted by the gateway."""
     from . import db
-    day_str = db.today_str()
+    args = (usage_id, created_at or db.now_str(), max(0, int(tokens)),
+            round(float(cost_od) * _OD), max(0, int(latency_ms)))
     loop = _loop
     if loop is not None and not loop.is_closed():
         try:
-            loop.call_soon_threadsafe(_apply_completion, int(tokens or 0), float(cost_od or 0.0), int(latency_ms or 0), day_str)
+            loop.call_soon_threadsafe(_apply_completion, *args)
             return
         except RuntimeError:
             pass
-    _apply_completion(int(tokens or 0), float(cost_od or 0.0), int(latency_ms or 0), day_str)
+    _apply_completion(*args)
 
 
-def _load_seed_snapshot() -> tuple[str, int, float, int, int, list[tuple[float, int]]]:
+def _load_seed_snapshot():
+    """One indexed statement, at most 300 recent seconds and one older daily total."""
     from . import db
-    now_dt = db.now_cn()
-    day_str = now_dt.strftime("%Y-%m-%d")
-    day_start = f"{day_str} 00:00:00"
-    recent_start = (now_dt - timedelta(seconds=int(_RECENT_WINDOW_SEC))).strftime("%Y-%m-%d %H:%M:%S")
-    now_epoch = now_dt.timestamp()
-    now_mono = time.monotonic()
+    now = db.now_cn()
+    day = now.strftime("%Y-%m-%d")
+    start = day + " 00:00:00"
+    recent = (now - timedelta(seconds=_RECENT_WINDOW_SEC - 1)).strftime("%Y-%m-%d %H:%M:%S")
     with db.db() as conn:
-        row = conn.execute(
-            """
-            SELECT
-                COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS tokens,
-                COALESCE(SUM(cost_od), 0) AS cost_od,
-                COALESCE(SUM(CASE WHEN latency_ms > 0 THEN latency_ms ELSE 0 END), 0) AS lat_sum,
-                COALESCE(SUM(CASE WHEN latency_ms > 0 THEN 1 ELSE 0 END), 0) AS lat_cnt
+        rows = conn.execute("""
+            SELECT CASE WHEN created_at >= ? THEN created_at ELSE '' END AS stamp,
+                   MAX(id), SUM(prompt_tokens + completion_tokens), SUM(cost_od),
+                   COUNT(*), SUM(CASE WHEN latency_ms > 0 THEN latency_ms ELSE 0 END),
+                   SUM(CASE WHEN latency_ms > 0 THEN 1 ELSE 0 END)
             FROM gateway_usage_logs
-            WHERE created_at >= ?
-            """,
-            (day_start,),
-        ).fetchone()
-        recent_rows = conn.execute(
-            """
-            SELECT created_at, latency_ms
-            FROM gateway_usage_logs
-            WHERE created_at >= ?
-            ORDER BY id ASC
-            """,
-            (recent_start,),
-        ).fetchall()
-    samples: list[tuple[float, int]] = []
-    for r in recent_rows:
-        try:
-            dt = datetime.strptime(str(r[0])[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=db.TZ)
-            age = max(0.0, now_epoch - dt.timestamp())
-            if age <= _RECENT_WINDOW_SEC:
-                samples.append((now_mono - age, max(0, int(r[1] or 0))))
-        except ValueError:
-            continue
-    return (
-        day_str,
-        int(row[0] or 0),
-        round(float(row[1] or 0.0), 8),
-        int(row[2] or 0),
-        int(row[3] or 0),
-        samples,
-    )
+            WHERE created_at >= ? AND created_at < ?
+            GROUP BY 1
+        """, (recent, min(start, recent), (now + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00"))).fetchall()
+    tokens = units = last_id = 0
+    buckets = {}
+    for stamp, uid, tok, cost, count, elapsed, samples in rows:
+        last_id = max(last_id, int(uid))
+        if not stamp or stamp >= start:
+            tokens += int(tok or 0)
+            units += round(float(cost or 0) * _OD)
+        if stamp:
+            epoch = int(datetime.fromisoformat(stamp).replace(tzinfo=db.TZ).timestamp())
+            buckets[epoch] = [int(count), int(elapsed), int(samples)]
+    return day, last_id, tokens, units, buckets
 
 
-async def _ensure_seeded() -> None:
-    global _seeded_day, _today_tokens, _today_cost_od, _today_latency_sum, _today_latency_count, _seed_lock
+def _draining() -> bool:
+    return bool(os.environ.get("ODAI_ROLLING")) and (Path(__file__).resolve().parents[2] / ".draining").exists()
+
+
+async def _ensure_seeded() -> bool:
+    """Called by the single shared publisher, never once per WebSocket."""
+    global _seeded_day, _today_tokens, _today_cost_units, _seed_id, _pending, _retry_at, _recheck_drain
     from . import db
     today = db.today_str()
-    if _seeded_day == today:
-        return
-    if _seed_lock is None:
-        _seed_lock = asyncio.Lock()
-    async with _seed_lock:
-        today = db.today_str()
-        if _seeded_day == today:
-            return
-        try:
-            day_str, tokens, cost_od, lat_sum, lat_cnt, samples = await asyncio.to_thread(_load_seed_snapshot)
-        except Exception:
-            _seeded_day = today
-            return
-        _seeded_day = day_str
-        _today_tokens = tokens
-        _today_cost_od = cost_od
-        _today_latency_sum = lat_sum
-        _today_latency_count = lat_cnt
+    if time.monotonic() < _retry_at:
+        return _seeded_day == today
+    if not _retry_at and _seeded_day == today and (not _recheck_drain or _draining()):
+        return True
+    _pending = []
+    try:
+        # An old rolling worker may finish billing after this worker first connects.
+        draining = _draining()
+        day, _seed_id, _today_tokens, _today_cost_units, buckets = await asyncio.to_thread(_load_seed_snapshot)
+        _seeded_day = day
         _recent.clear()
-        for sample in samples:
-            _recent.append(sample)
+        _recent.update(buckets)
+        _recheck_drain = draining
+        _retry_at = 0
+    except Exception:
+        logging.getLogger(__name__).exception("Could not seed header usage")
+        _retry_at = time.monotonic() + 5
+    finally:
+        pending, _pending = _pending, None
+        for completion in pending:
+            _apply_completion(*completion)
+    return _seeded_day == db.today_str()
 
 
-def global_summary(now_mono: float | None = None) -> dict[str, Any]:
-    """Build compact, public-safe global live telemetry for the top header."""
-    now = time.monotonic() if now_mono is None else float(now_mono)
-    _prune_recent(now)
+def global_summary(now_mono: float | None = None, *, at: datetime | None = None) -> dict[str, Any]:
+    """Build one public snapshot, with work bounded independently of RPM."""
+    from . import db
+    now = (at or db.now_cn()).timestamp()
+    if now_mono is not None:
+        now += now_mono - time.monotonic()
+    now = int(now)
 
     # Deduplicate active callers across all account ids (ignore group mirror keys "g:*").
     unique_users: dict[int, tuple[Any, str]] = {}
@@ -189,43 +193,32 @@ def global_summary(now_mono: float | None = None) -> dict[str, Any]:
     if count > 3:
         faces = faces[:2]
 
-    rpm_cutoff = now - _RPM_WINDOW_SEC
-    rpm = 0
-    recent_lat_sum = 0
-    recent_lat_cnt = 0
-    for ts, lat in _recent:
-        if ts >= rpm_cutoff:
-            rpm += 1
-        if lat > 0:
-            recent_lat_sum += lat
-            recent_lat_cnt += 1
-
-    if recent_lat_cnt > 0:
-        avg_ms = round(recent_lat_sum / recent_lat_cnt)
-    elif _today_latency_count > 0:
-        avg_ms = round(_today_latency_sum / _today_latency_count)
-    else:
-        avg_ms = 0
-
+    rpm = elapsed = samples = 0
+    for second, (calls, total, valid) in list(_recent.items()):
+        age = now - second
+        if age >= _RECENT_WINDOW_SEC:
+            del _recent[second]
+            continue
+        if age < _RPM_WINDOW_SEC:
+            rpm += calls
+        elapsed += total
+        samples += valid
     return {
         "count": count,
         "faces": faces,
-        "tokens": int(_today_tokens),
-        "cost_od": round(float(_today_cost_od), 4),
-        "avg_ms": int(avg_ms),
-        "rpm": int(rpm),
+        "tokens": _today_tokens,
+        "cost_od": _today_cost_units / _OD,
+        "avg_ms": round(elapsed / samples) if samples else 0,
+        "rpm": rpm,
     }
 
 
 def reset_telemetry() -> None:
     """Reset in-memory telemetry (for isolated unit tests)."""
-    global _seeded_day, _today_tokens, _today_cost_od, _today_latency_sum, _today_latency_count, _seed_lock
+    global _seeded_day, _today_tokens, _today_cost_units, _seed_id, _retry_at, _recheck_drain
     _seeded_day = ""
-    _today_tokens = 0
-    _today_cost_od = 0.0
-    _today_latency_sum = 0
-    _today_latency_count = 0
-    _seed_lock = None
+    _today_tokens = _today_cost_units = _seed_id = _retry_at = 0
+    _recheck_drain = False
     _recent.clear()
 
 
@@ -238,42 +231,81 @@ def visible_groups(user):
              WHERE a.group_id=g.id AND a.user_id=?))""", (user["role"]=="superadmin",user["id"]))}
 
 
+def _next_refresh(now: datetime) -> float:
+    midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    delay = (midnight - now).total_seconds()
+    epoch = now.timestamp()
+    for second in _recent:
+        age = epoch - second
+        expiry = _RPM_WINDOW_SEC if age < _RPM_WINDOW_SEC else _RECENT_WINDOW_SEC
+        delay = min(delay, expiry - age)
+    if _retry_at:
+        delay = min(delay, _retry_at - time.monotonic())
+    if _recheck_drain:
+        delay = min(delay, 5)
+    if any(isinstance(aid, str) for aid in _active):
+        delay = min(delay, 5)  # preserve the group permission refresh while callers are active
+    return max(.05, delay)
+
+
+async def _publish_changes():
+    """Coalesce activity and expiry timers once across all connected clients."""
+    global _projection
+    from . import db
+    while _listeners:
+        _changed.clear()
+        ready = await _ensure_seeded()
+        now = db.now_cn()
+        if ready and _seeded_day != now.strftime("%Y-%m-%d"):
+            continue
+        rows = {}
+        for aid, users in _active.items():
+            faces = [dict(src=a, initial=i) for _, a, i in islice(users.values(), 3)]
+            rows[aid] = dict(count=len(users), faces=faces[:2] if len(users) > 3 else faces)
+        _projection = (rows, global_summary(at=now) if ready else None)
+        for event in tuple(_listeners):
+            event.set()
+        try:
+            await asyncio.wait_for(_changed.wait(), timeout=_next_refresh(now))
+        except asyncio.TimeoutError:
+            continue
+        if _listeners:
+            await asyncio.sleep(.2)
+
+
 async def publish(ws, user, accounts, watch, event):
-    await _ensure_seeded()
-    event.set()
+    global _changed, _publisher, _projection
     _listeners.add(event)
+    if _publisher is None or _publisher.done():
+        _projection = None
+        _changed = asyncio.Event()
+        _publisher = asyncio.create_task(_publish_changes())
+    elif _projection is not None:
+        event.set()
     previous = None
     allowed = set()
     last_groups = None
     refresh_at = 0
     try:
         while True:
-            if _recent:
-                try:
-                    await asyncio.wait_for(event.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    pass
-            else:
-                await event.wait()
-            await asyncio.sleep(.1)
+            await event.wait()
             event.clear()
-            await _ensure_seeded()
-            groups = frozenset(i for i in _active if isinstance(i,str)) if watch.is_set() else frozenset()
+            if _projection is None:
+                continue
+            active, summary = _projection
+            groups = frozenset(i for i in active if isinstance(i, str)) if watch.is_set() else frozenset()
             now = asyncio.get_running_loop().time()
             if groups != last_groups or now >= refresh_at:
                 allowed = await asyncio.to_thread(visible_groups, user) if groups else set()
                 last_groups = groups
                 refresh_at = now + 5
-            rows = {}
-            for aid, users in _active.items():
-                if (aid not in groups or aid not in allowed) if isinstance(aid,str) else not accounts:
-                    continue
-                faces = [dict(src=a, initial=i) for _, a, i in islice(users.values(), 3)]
-                rows[aid] = dict(count=len(users), faces=faces[:2] if len(users)>3 else faces)
-            summary = global_summary()
+            rows = {aid: row for aid, row in active.items()
+                    if (aid in groups and aid in allowed if isinstance(aid, str) else accounts)}
             payload = (rows, summary)
             if payload != previous:
                 await ws.send_json(dict(type='activity', rows=rows, summary=summary))
                 previous = payload
     finally:
         _listeners.discard(event)
+        if not _listeners:
+            _wake_listeners()

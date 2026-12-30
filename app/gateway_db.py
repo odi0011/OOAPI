@@ -2048,6 +2048,7 @@ def record_usage(
             reconciliation.enqueue(conn,usage_id,price_snapshot)
     from . import activity as _activity
     _activity.record_completion(
+        usage_id=usage_id, created_at=now,
         tokens=prompt_tokens + completion_tokens,
         cost_od=cost_val,
         latency_ms=max(0, int(latency_ms)),

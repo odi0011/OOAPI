@@ -1,6 +1,8 @@
 """Tests for global real-time header telemetry in app/activity.py."""
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta
 import pathlib
 import tempfile
 import time
@@ -89,6 +91,110 @@ class GlobalActivityTelemetryTest(unittest.TestCase):
         self.assertEqual(s2["rpm"], 0)
         self.assertEqual(s2["tokens"], 5000)
         self.assertEqual(s2["avg_ms"], 2000)
+        self.assertEqual(activity.global_summary(time.monotonic() + 301)["avg_ms"], 0)
+
+    def test_midnight_keeps_rolling_windows_but_resets_totals(self):
+        with db.db() as conn:
+            conn.executemany("""
+                INSERT INTO gateway_usage_logs(created_at,prompt_tokens,completion_tokens,
+                    cache_read_tokens,cost_od,latency_ms) VALUES(?,?,?,?,?,?)
+            """, [
+                ("2026-12-29 20:00:00", 70, 30, 60, 1.0, 120000),
+                ("2026-12-29 23:58:30", 30, 20, 20, 0.25, 1200),
+                ("2026-12-29 23:59:40", 12, 8, 10, 0.05, 2800),
+            ])
+        before = datetime(2026, 12, 29, 23, 59, 59, tzinfo=db.TZ)
+        with patch.object(db, "now_cn", return_value=before) as clock:
+            self.assertTrue(asyncio.run(activity._ensure_seeded()))
+            s = activity.global_summary()
+            self.assertEqual((s["tokens"], s["cost_od"], s["rpm"], s["avg_ms"]), (170, 1.3, 1, 2000))
+            self.assertEqual(activity._next_refresh(before), 1)
+            clock.return_value = before + timedelta(seconds=1)
+            self.assertTrue(asyncio.run(activity._ensure_seeded()))
+            s = activity.global_summary()
+            self.assertEqual((s["tokens"], s["cost_od"], s["rpm"], s["avg_ms"]), (0, 0, 1, 2000))
+            activity.record_completion(usage_id=4, created_at="2026-12-29 23:59:59",
+                                       tokens=100, cost_od=10, latency_ms=0)
+            activity.record_completion(usage_id=5, tokens=14, cost_od=0.00000005, latency_ms=600)
+            s = activity.global_summary()
+            self.assertEqual((s["tokens"], s["cost_od"], s["rpm"], s["avg_ms"]), (14, .00000005, 3, 1533))
+            clock.return_value += timedelta(seconds=60)
+            self.assertEqual(activity.global_summary()["rpm"], 0)
+            clock.return_value += timedelta(seconds=240)
+            self.assertEqual(activity.global_summary()["avg_ms"], 0)
+
+    def test_seed_does_not_double_count_commits_and_recovers_after_read_error(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            def seed():
+                for uid in (17, 18):
+                    loop.call_soon_threadsafe(activity._apply_completion, uid, db.now_str(), 5, 2, 100)
+                return db.today_str(), 17, 5, 2, {int(db.now_cn().timestamp()): [1, 100, 1]}
+            with patch.object(activity, "_load_seed_snapshot", side_effect=RuntimeError("offline")), \
+                    self.assertLogs("app.activity", "ERROR"):
+                self.assertFalse(await activity._ensure_seeded())
+            self.assertEqual(activity._seeded_day, "")
+            activity._retry_at = 0
+            with patch.object(activity, "_load_seed_snapshot", side_effect=seed):
+                self.assertTrue(await activity._ensure_seeded())
+            s = activity.global_summary()
+            self.assertEqual((s["tokens"], s["cost_od"], s["rpm"]), (10, .00000004, 2))
+        asyncio.run(run())
+
+    def test_rolling_snapshot_refreshes_after_drain_and_out_of_order_commit(self):
+        async def run():
+            day = db.today_str()
+            with patch.object(activity, "_draining", side_effect=[True, True, False, False, False]), \
+                    patch.object(activity, "_load_seed_snapshot", side_effect=[
+                        (day, 19, 2, 0, {}), (day, 22, 12, 0, {}), (day, 22, 15, 0, {})
+                    ]) as query:
+                await activity._ensure_seeded()
+                await activity._ensure_seeded()
+                self.assertEqual(query.call_count, 1)
+                await activity._ensure_seeded()
+                self.assertEqual(activity.global_summary()["tokens"], 12)
+                activity.record_completion(usage_id=21, tokens=3)
+                await activity._ensure_seeded()
+                self.assertEqual(query.call_count, 2)
+                with patch.object(activity.time, "monotonic", return_value=activity._retry_at + 1):
+                    await activity._ensure_seeded()
+                self.assertEqual(activity.global_summary()["tokens"], 15)
+        asyncio.run(run())
+
+    def test_busy_window_is_bounded_and_shared_between_subscribers(self):
+        activity._seeded_day = db.today_str()
+        for _ in range(10000):
+            activity.record_completion(tokens=1, cost_od=.00000001, latency_ms=20)
+        self.assertLessEqual(len(activity._recent), 300)
+
+        class Sink:
+            def __init__(self):
+                self.messages = asyncio.Queue()
+            async def send_json(self, data):
+                self.messages.put_nowait(data)
+
+        async def run():
+            sinks = [Sink() for _ in range(10)]
+            tasks = [asyncio.create_task(activity.publish(s, {}, False, asyncio.Event(), asyncio.Event()))
+                     for s in sinks]
+            try:
+                with patch.object(activity, "global_summary", wraps=activity.global_summary) as summary:
+                    messages = await asyncio.wait_for(asyncio.gather(*(s.messages.get() for s in sinks)), 2)
+                    self.assertEqual(summary.call_count, 1)
+                    for m in messages:
+                        self.assertEqual(m["summary"]["rpm"], 10000)
+                        self.assertEqual(m["summary"]["cost_od"], .0001)
+                        self.assertEqual(m["rows"], {})
+                    activity.record_completion(tokens=10, latency_ms=100)
+                    messages = await asyncio.wait_for(asyncio.gather(*(s.messages.get() for s in sinks)), 2)
+                    self.assertEqual(summary.call_count, 2)
+                    self.assertEqual(messages[0]["summary"]["tokens"], 10010)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await asyncio.wait_for(activity._publisher, 2)
+        asyncio.run(run())
 
 
 if __name__ == "__main__":
