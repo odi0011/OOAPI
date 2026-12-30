@@ -31,6 +31,13 @@ case ${1:-stage} in
   stage) echo "$dest" ;;
   init) ln -sT "$dest" "$base/active" ;;
   publish)
+    data_dir="${SIGNIN_PANEL_DATA_DIR:-/opt/signin-panel/data}"
+    if [[ -e "$data_dir/postgres.required" || -e "$data_dir/postgres.dsn" ]]; then
+      if [[ ! -s "$dest/app/pg.py" || ! -s "$dest/deploy/postgres.sql" ]]; then
+        echo "Release lacks PostgreSQL support. A SQLite-only worker would fork live data." >&2
+        exit 1
+      fi
+    fi
     if [[ -n "${ODAI_VENV_DIR:-}" ]]; then
       venv_dir="$ODAI_VENV_DIR"
     elif [[ -n "${ODAI_VENV_PYTHON:-}" ]]; then

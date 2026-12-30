@@ -20,12 +20,13 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-DATABASES = ("panel.db", "community.sqlite")
+DATABASES = ("panel.db", "community.sqlite", "panel.dump")
 REQUIRED_TABLES = {
     "panel.db": ("users", "accounts", "sessions", "settings"),
     "community.sqlite": ("kv",),
@@ -44,7 +45,7 @@ class DrillError(Exception):
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Verify an odai SQLite backup in an isolated directory"
+        description="Verify an ODAI database backup in an isolated directory"
     )
     parser.add_argument(
         "--backup-dir",
@@ -392,6 +393,49 @@ def _readonly_connect(path):
     return conn
 
 
+def _restore_postgres(path):
+    """Restore into a disposable, networkless server with no host mounts."""
+    tables = ("users", "accounts", "sessions", "settings", "gateway_usage_logs",
+              "gateway_keys", "hosting_ledger", "kv", "odai_schema")
+    container = None
+    try:
+        container = subprocess.check_output([
+            "docker", "run", "--rm", "-d", "--network=none", "--pull=never",
+            "--tmpfs", "/var/lib/postgresql:rw,size=1g", "--memory=1536m",
+            "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "postgres:18-alpine",
+            "-c", "listen_addresses=127.0.0.1",
+        ], timeout=60, text=True).strip()
+        if not re.fullmatch("[0-9a-f]{64}", container):
+            container = None
+            raise DrillError("Invalid restore container")
+        cmd = ["docker", "exec", "-i", container]
+        for _ in range(60):
+            # TCP becomes ready only after the temporary init server stops.
+            if subprocess.run(cmd + ["pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"],
+                              stdin=subprocess.DEVNULL, timeout=8).returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            raise DrillError("Isolated PostgreSQL server failed to start")
+        with path.open("rb") as src:
+            subprocess.run(cmd + ["pg_restore", "--clean", "--if-exists", "--exit-on-error", "--no-owner", "--no-acl",
+                                  "-U", "postgres", "-d", "postgres"],
+                           stdin=src, check=True, timeout=900, stderr=subprocess.DEVNULL)
+        query = "SELECT " + ",".join("(SELECT count(*) FROM " + t + ")" for t in tables)
+        row = subprocess.check_output(cmd + ["psql", "-XAt", "-U", "postgres", "-c", query],
+                                      timeout=60, text=True, stdin=subprocess.DEVNULL)
+        counts = dict(zip(tables, map(int, row.strip().split("|")), strict=True))
+        if counts["odai_schema"] != 1:
+            raise DrillError("Invalid schema version table")
+        return counts
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise DrillError("Isolated PostgreSQL restore failed: " + type(exc).__name__) from None
+    finally:
+        if container:
+            subprocess.run(["docker", "rm", "-f", container], stdout=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL, timeout=60, check=True)
+
+
 def _check_integrity(path):
     name = Path(path).name
     try:
@@ -518,9 +562,13 @@ def main(argv=None):
             timings,
         )
 
+        pg_counts = {}
         def integrity_step():
             for name in copied:
-                _check_integrity(work_dir / name)
+                if name == "panel.dump":
+                    pg_counts[name] = _restore_postgres(work_dir / name)
+                else:
+                    _check_integrity(work_dir / name)
             return copied
 
         _run_step("integrity", integrity_step, timings)
@@ -529,7 +577,7 @@ def main(argv=None):
 
         def tables_step():
             for name in copied:
-                counts = _check_tables(work_dir / name, name)
+                counts = pg_counts.get(name) or _check_tables(work_dir / name, name)
                 all_counts[name] = counts
                 summary = " ".join(
                     "%s=%d" % (key, value)

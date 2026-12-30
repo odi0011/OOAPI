@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Back up odai SQLite databases and prune old backups.
+"""Back up ODAI databases and prune old backups.
 
 Optional Fernet encryption is enabled with ODAI_BACKUP_ENCRYPTION_KEY_FILE;
 optional offsite copy is enabled with ODAI_BACKUP_OFFSITE_DIR.  Key material is
@@ -17,6 +17,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -36,11 +37,11 @@ OFFSITE_ENV_NAMES = (
 
 
 def _parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Back up odai SQLite databases")
+    parser = argparse.ArgumentParser(description="Back up ODAI databases")
     parser.add_argument(
         "--data-dir",
         default=DEFAULT_DATA_DIR,
-        help="data directory containing panel.db and community.sqlite "
+        help="ODAI data directory "
         "(default: %(default)s)",
     )
     parser.add_argument(
@@ -77,6 +78,26 @@ def _integrity_check(path):
             "integrity_check failed for %s: %s"
             % (path.name, details or "no result")
         )
+
+
+def _backup_postgres(target):
+    # No credentials in argv, process environment on the host or the backup.
+    container = os.getenv("ODAI_PG_CONTAINER", "odai-pg")
+    database = os.getenv("ODAI_PG_DATABASE", "odai_live")
+    if not re.fullmatch(r"[A-Za-z_]\w*", database):
+        raise ValueError("Invalid backup database")
+    cmd = ['docker', 'exec', container, 'sh', '-ec',
+           'export PGPASSWORD="$(cat /run/odai-password)"\n'
+           'exec pg_dump -h /run/pg-odai -U postgres -Fc --schema=public --no-owner --no-acl -d "$1"',
+           'backup', database]
+    with target.open("xb") as dst:
+        os.fchmod(dst.fileno(), 0o600)
+        subprocess.run(cmd, check=True, timeout=900, stdin=subprocess.DEVNULL, stdout=dst)
+        dst.flush()
+        os.fsync(dst.fileno())
+    with target.open("rb") as src:
+        subprocess.run(['docker', 'exec', '-i', container, 'pg_restore', '--list'],
+                       check=True, timeout=180, stdin=src, stdout=subprocess.DEVNULL)
 
 
 def _backup_database(source, target):
@@ -437,8 +458,9 @@ def main(argv=None):
         )
         return 1
 
-    sources = []
-    for name in DATABASES:
+    postgres = any((data_dir / name).exists() for name in ("postgres.required", "postgres.dsn"))
+    sources = ["panel.dump"] if postgres else []
+    for name in (() if postgres else DATABASES):
         source = data_dir / name
         try:
             info = source.lstat()
@@ -501,7 +523,10 @@ def main(argv=None):
         for name in sources:
             source = data_dir / name
             target = backup_dir / name
-            _backup_database(source, target)
+            if postgres:
+                _backup_postgres(target)
+            else:
+                _backup_database(source, target)
             if cipher is not None:
                 _encrypt_file_in_place(target, cipher)
             digest, size = _sha256_and_size(target)
