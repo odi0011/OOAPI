@@ -227,6 +227,9 @@ class RelayInnerDeadline(unittest.IsolatedAsyncioTestCase):
 
     async def test_stream_deadline_after_failed_candidate_stops_inner_retry(self):
         calls = []
+        # Test expiry *after* the first 503, independently of the worker
+        # thread scheduling delay during catalog lookup.
+        start = time.monotonic()
 
         class SlowFailureClient:
             def stream(self, method, url, *, timeout=None, **kwargs):
@@ -234,7 +237,7 @@ class RelayInnerDeadline(unittest.IsolatedAsyncioTestCase):
 
                 class Context:
                     async def __aenter__(self):
-                        await asyncio.sleep(0.03)
+                        clock.monotonic.return_value = start + 0.03
                         return httpx.Response(
                             503, content=b"busy", request=httpx.Request(method, url)
                         )
@@ -245,13 +248,15 @@ class RelayInnerDeadline(unittest.IsolatedAsyncioTestCase):
                 return Context()
 
         with (
-            patch.object(api.chat, "relay_route_candidates", return_value=self.candidates),
+            patch.object(api, "_relay_route_candidates_async", return_value=self.candidates),
+            patch.object(api, "time", wraps=time) as clock,
             patch.object(api.router, "get_async_client", return_value=SlowFailureClient()),
             patch.object(api, "_account_proxy", return_value=None),
         ):
+            clock.monotonic.return_value = start
             with self.assertRaises(router.GatewayError) as caught:
                 async for _ in api._stream_relay(
-                    self.secret, self.req, {}, 1.0, deadline=time.monotonic() + 0.01
+                    self.secret, self.req, {}, 1.0, deadline=start + 0.01
                 ):
                     pass
         self.assertEqual((caught.exception.status_code, caught.exception.code),
