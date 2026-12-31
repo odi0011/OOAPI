@@ -1116,7 +1116,7 @@ async def _candidates(
                 official_ids.append(aid)
             continue
         if ((not m.get('model_routes') or m['app'] in db.NEWAPI_FAMILY_APPS) and chat.cached_model_ids(aid) is None) or (
-                m['app'] in chat.WB_APPS and (req.extra or tools or req.max_tokens or _scope(req)[6])
+                m['app'] in chat.WB_APPS and (req.extra or tools or req.max_tokens or ('image' in media))
                 and not chat.wb_catalog_fresh(aid)):
             missing.append(aid)
     if official_ids:
