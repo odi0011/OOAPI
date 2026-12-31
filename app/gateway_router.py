@@ -680,6 +680,7 @@ def select_candidates(
 
     # Explicit administrator mappings remain authoritative even on a cold cache.
     confirmed, unknown, oversized, incompatible = [], [], [], []
+    media_mismatch = []
     input_errors = []
     missing_directory = False
     unpriced_official = False
@@ -772,7 +773,7 @@ def select_candidates(
                 media_flags = {**variant, **(current or {})}
                 if not gateway_media.supports(media_flags, required_media):
                     reason = "目录明确不支持输入附件 " + ", ".join(sorted(required_media))
-                    incompatible.append(reason)
+                    media_mismatch.append(reason)
                     if trace is not None:
                         trace.append(dict(account=aid, model=native_id, reason=reason))
                     continue
@@ -856,6 +857,8 @@ def select_candidates(
             message = f"没有变体可满足请求长度（估算输入 {input_estimate}，请求输出 {output_limit}），请降低输出上限或在客户端缩短上下文"
         raise GatewayError(message, status_code=400, code="context_length_exceeded")
     if not confirmed and not unknown:
+        if media_mismatch and not (missing_directory or unpriced_official):
+            raise GatewayError("；".join(dict.fromkeys(media_mismatch)), status_code=400, code="unsupported_media")
         if unpriced_official:
             raise GatewayError("官方模型未配置有效的原生费率，本次未发起请求",
                                status_code=503, code="pricing_unavailable")
@@ -879,6 +882,9 @@ def select_candidates(
         unknown = [m for m in unknown if m['app'] in allowed_apps]
     members = confirmed + unknown
     if not members:
+        if required_media:
+            raise GatewayError("此模型的可用适配器不支持附件类型 " + ", ".join(sorted(required_media)),
+                               status_code=400, code="unsupported_media")
         required = []
         if scope and scope[3]:
             required.append('工具调用')

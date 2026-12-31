@@ -1151,9 +1151,11 @@ async def _candidates(
             )
         return await asyncio.to_thread(_select_with_estimate)
     except router.GatewayError as exc:
-        if media and exc.code == "unsupported_options":
-            exc.message = "当前分组内此模型没有可完整传递视频、音频或文件的路线"
-            exc.code = "unsupported_media"
+        # Only a pre-dispatch capability mismatch may reduce tool media. Each
+        # retry strictly decreases the set of types, before reservation or billing.
+        if (exc.code == "unsupported_media" and key.get("smart_adapt") is True
+                and proto.recover_tool_media(req)):
+            return await _candidates(req, key, settings=settings)
         key["_route"]["steps"].append(dict(account="—",reason=exc.code))
         key["_log_id"] = await asyncio.to_thread(
             gateway_db.record_usage,
@@ -1839,7 +1841,7 @@ async def _execute_stream(
             key_info["_official_usage_snapshot"] = None
             key_info["_official_market"] = member.get("_official_market")
             budget_req = replace(req, max_tokens=native.max_tokens)
-            if (secret["app"] in db.RELAY_APPS and not gateway_media.required(native.messages)
+            if (secret["app"] in db.RELAY_APPS and not req.tool_history and not gateway_media.required(native.messages)
                     and await asyncio.to_thread(native_stream.verified, aid, native)):
                 native = replace(native,use_native=True)
                 key_info["_route"]["steps"].append(dict(account=aid,reason="原生 "+native_stream.PATHS[req.protocol]))
@@ -2470,20 +2472,21 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                 local_body = response_history.prepare(key_info, local_body)
             local_body = gateway_files.hydrate_body(key_info, local_body, subpath)
             if subpath == "/chat/completions":
-                parsed = proto.parse_openai_chat(local_body)
+                parsed = proto.parse_openai_chat(local_body, adapt_media=adapt_steps is not None)
             elif subpath == "/responses":
-                parsed = proto.parse_openai_responses(local_body)
+                parsed = proto.parse_openai_responses(local_body, adapt_media=adapt_steps is not None)
             elif subpath == "/responses/compact":
                 parsed = proto.parse_openai_responses_compact(local_body)
             elif subpath == "/messages":
-                parsed = proto.parse_claude_messages(local_body)
+                parsed = proto.parse_claude_messages(local_body, adapt_media=adapt_steps is not None)
             elif subpath == "/chat":
-                parsed = proto.parse_plain_chat(local_body)
+                parsed = proto.parse_plain_chat(local_body, adapt_media=adapt_steps is not None)
             else:
                 gm = _GEMINI_PATH_RE.match(subpath)
                 if not gm:
                     raise router.GatewayError("端点不存在", status_code=404, code="not_found")
-                parsed = proto.parse_gemini_generate(gm.group(1), local_body, stream=(gm.group(2) == "streamGenerateContent"))
+                parsed = proto.parse_gemini_generate(gm.group(1), local_body,
+                    stream=(gm.group(2) == "streamGenerateContent"), adapt_media=adapt_steps is not None)
             parsed.native_input = native_stream.safe_fields(parsed.protocol, local_body)
             if parsed.protocol == "openai_responses" and local_body.get("include") == ["reasoning.encrypted_content"]:
                 parsed.native_input["include"] = ["reasoning.encrypted_content"]
@@ -2503,11 +2506,8 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                 )
             if parsed.max_tokens is not None and (type(parsed.max_tokens) is not int or parsed.max_tokens < 1):
                 raise ValueError('输出 Token 上限应为正整数')
-            if subpath == "/responses" and key_info.get("smart_adapt") is True:
-                parsed.messages = proto.repair_tool_messages(parsed.messages, preserve_unmatched=True)
-            else:
-                parsed.messages = proto.repair_tool_messages(parsed.messages)
-            proto.validate_tools(parsed.messages)
+            proto.prepare_tools(parsed,
+                preserve_unmatched=subpath == "/responses" and adapt_steps is not None)
             return local_body, parsed
 
         try:

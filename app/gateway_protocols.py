@@ -34,6 +34,7 @@ class CanonicalRequest:
     raw_tools: bool = False
     public_alias: str = ""
     adapt_steps: list[dict] | None = None
+    tool_history: list[dict] | None = field(default=None, repr=False)
     seed: int | None = None
     response_format: dict[str, Any] | None = None
 
@@ -465,7 +466,7 @@ def normalize_tool_choice(value: Any) -> Any:
     raise ValueError('tool_choice 仅支持 auto、none、required 或指定函数')
 
 
-def parse_openai_chat(body: dict[str, Any]) -> CanonicalRequest:
+def parse_openai_chat(body: dict[str, Any], *, adapt_media=False) -> CanonicalRequest:
     model = str(body.get("model") or "").strip()
     messages = body.get("messages")
     if not model:
@@ -476,7 +477,7 @@ def parse_openai_chat(body: dict[str, Any]) -> CanonicalRequest:
     return CanonicalRequest(
         protocol="openai",
         model=model,
-        messages=_normalize_chat(messages),
+        messages=_normalize_chat(messages, adapt_media),
         stream=bool(body.get("stream")),
         temperature=_optional_number("temperature", body.get("temperature")),
         top_p=_optional_number("top_p", body.get("top_p"), maximum=1.0),
@@ -517,6 +518,18 @@ def _file_part(data, *, mime="", filename=""):
     mime = str(mime or "").lower()
     if data[:5].lower() == "data:":
         mime = data[:100].split(";", 1)[0][5:].lower()
+    if mime in ("", "application/octet-stream") and not data.startswith(("http:", "https:")):
+        # Some clients place a raw Base64 screenshot in file_data. Inspect the
+        # first 12 bytes only and reuse the same signatures as the Files API.
+        prefix = "data:application/octet-stream;base64,"
+        offset = len(prefix) if data[:len(prefix)].lower() == prefix else 0
+        try:
+            detected = media.sniff_header(base64.b64decode(data[offset:offset+16], validate=True))
+        except ValueError:
+            detected = ""
+        if detected:
+            mime = detected
+            data = f"data:{mime};base64,{data[offset:]}"
     if mime.startswith("video/"):
         return {"type":"video_url", "video_url":{"url": data}}
     if mime.startswith("image/"):
@@ -529,6 +542,8 @@ def _file_part(data, *, mime="", filename=""):
 def _typed_media(part):
     """Return a Chat Completions part for an inline file or a supported media reference."""
     kind = part.get("type")
+    if kind in ("image", "document", "video", "audio") and isinstance(part.get("source"), dict):
+        return _source_attachment(part)
     if kind in ("image_url", "input_image"):
         original = part.get("image_url")
         image = original if isinstance(original, dict) else {"url": original}
@@ -568,13 +583,144 @@ def _typed_media(part):
     return _file_part(ref, mime=mime, filename=file.get("filename"))
 
 
-def _normalize_chat(messages):
+def _gemini_attachment(part):
+    inline = part.get("inlineData") or part.get("inline_data")
+    source = part.get("fileData") or part.get("file_data")
+    data = inline if isinstance(inline, dict) else source
+    if not isinstance(data, dict):
+        raise media.UnsupportedMedia("附件缺少数据")
+    mime = data.get("mimeType") or data.get("mime_type") or "image/png"
+    if isinstance(inline, dict):
+        if not inline.get("data"):
+            raise media.UnsupportedMedia("内联附件缺少数据")
+        return _file_part(f"data:{mime};base64,{inline['data']}", mime=mime)
+    uri = source.get("fileUri") or source.get("file_uri") or source.get("url")
+    if not isinstance(uri, str) or not uri.strip():
+        raise media.UnsupportedMedia("缺少附件地址")
+    return _file_part(uri.strip(), mime=mime)
+
+
+def _source_attachment(block):
+    source = block["source"]
+    kind = block.get("type")
+    mime = source.get("media_type") or {
+        "image":"image/png", "video":"video/mp4",
+    }.get(kind, "application/octet-stream")
+    if source.get("type") == "text" and isinstance(source.get("data"), str):
+        return {"type":"text", "text":source["data"]}
+    data = source.get("url")
+    if source.get("type") == "base64" and source.get("data"):
+        data = f"data:{mime};base64,{source['data']}"
+    if kind == "image":
+        return _typed_media({"type":"image_url", "image_url":data})
+    return _file_part(data, mime=mime, filename=block.get("title"))
+
+
+class _ToolParts(list):
+    """Internal only, until parallel results have been repaired and validated."""
+
+
+def _tool_content(value, adapt, *, chat=False):
+    if not media.has_nested(value):
+        return value if chat else _extract_text(value)
+    if not adapt:
+        raise media.UnsupportedMedia("工具输出中的附件无法直接转发，请启用智能适配")
+    parts = _ToolParts()
+    for block in value if isinstance(value, list) else [value]:
+        if isinstance(block, str):
+            parts.append({"type":"text", "text":block})
+        elif not isinstance(block, dict):
+            raise media.UnsupportedMedia("工具输出中的附件格式无效")
+        elif block.get("type") in ("text", "input_text", "output_text"):
+            parts.append({"type":"text", "text":str(block.get("text") or "")})
+        elif media.kind(block):
+            parts.append(_typed_media(block))
+        elif any(k in block for k in ("inlineData","inline_data","fileData","file_data")):
+            parts.append(_gemini_attachment(block))
+        else:
+            raise media.UnsupportedMedia("工具输出中存在无法识别的附件")
+    return parts
+
+
+def prepare_tools(req, *, preserve_unmatched=False):
+    rich = any(isinstance(m, dict) and isinstance(m.get("content"), _ToolParts) for m in req.messages)
+    messages = repair_tool_messages(req.messages, preserve_unmatched=preserve_unmatched or rich)
+    try:
+        validate_tools(messages)
+    except ValueError as exc:
+        if rich:
+            raise media.UnsupportedMedia("工具附件缺少完整配对的调用记录") from exc
+        raise
+    req.messages = messages
+    if rich:
+        req.tool_history = messages
+        # Never send a stale unadapted wire payload via the native stream fast path.
+        req.native_input = {}
+        _render_tool_history(req, frozenset())
+
+
+def _render_tool_history(req, unavailable):
+    # Chat-style adapters accept only text at role=tool. Keep tool text in its
+    # original role and send generated labels + media after the whole batch.
+    out, pending = [], []
+    counts = {}
+    for msg in req.tool_history:
+        if msg.get("role") != "tool" and pending:
+            out.append({"role":"user", "content":pending})
+            pending = []
+        if isinstance(msg.get("content"), _ToolParts):
+            chunks = []
+            for part in msg["content"]:
+                if part["type"] == "text":
+                    chunks.append(part["text"])
+                    continue
+                kind = media.kind(part)
+                counts[kind] = counts.get(kind, 0) + 1
+                label = f"[工具附件 {kind} {counts[kind]}]"
+                chunks.append(label)
+                if kind in unavailable:
+                    chunks.append("工具附件不可读，当前模型无法读取该类型，未获得附件内容。")
+                else:
+                    pending.extend([{"type":"text","text":label}, part])
+            msg = {**msg, "content":"".join(chunks)}
+        out.append(msg)
+    if pending:
+        out.append({"role":"user", "content":pending})
+    req.messages = out
+    if counts:
+        reason = ("工具附件不可读，已将不可用类型作为工具错误反馈给模型 · " + ", ".join(sorted(unavailable))
+                  if unavailable else f"解析工具附件 {sum(counts.values())} 个")
+        req.adapt_steps.append({"account":"—", "reason":"智能适配 · " + reason,
+                                "adapted_fields":["tool_output.media"], "attachment_types":counts})
+
+
+def recover_tool_media(req):
+    """Reduce only tool results. Never drop direct inputs or guess an upstream limit."""
+    if not req.tool_history or req.adapt_steps is None:
+        return False
+    # Original tool media lives in tool results, original user media never does.
+    direct = media.required(m for m in req.tool_history if m.get("role") != "tool")
+    current = media.required(req.messages)
+    optional = current - direct
+    if not optional:
+        return False
+    # Keep screenshots on image-capable routes even if a tool also returned video.
+    remove = optional - {"image"} or optional
+    previous = media.required(req.tool_history) - current
+    _render_tool_history(req, previous | remove)
+    return media.required(req.messages) < current
+
+
+def _normalize_chat(messages, adapt_media):
     result = []
     for msg in messages:
         if not isinstance(msg, dict):
             result.append(msg)
             continue
         value = msg.get("content")
+        if msg.get("role") == "tool" and media.has_nested(value):
+            result.append({**msg, "content":_tool_content(value, adapt_media, chat=True)})
+            continue
         if isinstance(value, dict) and media.kind(value):
             value = [value]
         if isinstance(value, list):
@@ -625,7 +771,7 @@ def _responses_content(value: Any) -> Any:
     return parts or ""
 
 
-def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
+def parse_openai_responses(body: dict[str, Any], *, adapt_media=False) -> CanonicalRequest:
     model = str(body.get("model") or "").strip()
     if not model:
         raise ValueError("缺少 model 字段")
@@ -655,8 +801,8 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
                         messages.append({'role': 'assistant', 'content': '', 'tool_calls': [call]})
                     continue
                 if item.get('type') == 'function_call_output':
-                    media.reject_nested(item.get("output"), "工具输出")
-                    messages.append({'role': 'tool', 'tool_call_id': item.get('call_id'), 'content': _extract_text(item.get('output'))})
+                    messages.append({'role': 'tool', 'tool_call_id': item.get('call_id'),
+                                     'content': _tool_content(item.get('output'), adapt_media)})
                     continue
                 if item.get("type") == "compaction":
                     restored = _decode_compaction_item(item)
@@ -722,7 +868,7 @@ def parse_openai_responses_compact(body: dict[str, Any]) -> CanonicalRequest:
     )
 
 
-def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
+def parse_claude_messages(body: dict[str, Any], *, adapt_media=False) -> CanonicalRequest:
     model = str(body.get("model") or "").strip()
     if not model:
         raise ValueError("缺少 model 字段")
@@ -757,24 +903,8 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
             btype = blk.get("type")
             if btype == "text":
                 text_parts.append({"type": "text", "text": str(blk.get("text") or "")})
-            elif btype == "image" and isinstance(blk.get("source"), dict):
-                src = blk["source"]
-                url = src.get("url")
-                if src.get("type") == "base64" and src.get("data"):
-                    url = f"data:{src.get('media_type', 'image/png')};base64,{src['data']}"
-                text_parts.append(_typed_media({"type": "image_url", "image_url": url}))
-            elif btype in ("document", "video", "audio"):
-                src = blk.get("source") or {}
-                if not isinstance(src, dict):
-                    raise ValueError("附件来源无效")
-                mime = src.get("media_type") or ("video/mp4" if btype == "video" else "application/octet-stream")
-                if src.get("type") == "text" and isinstance(src.get("data"), str):
-                    text_parts.append({"type":"text", "text":src["data"]})
-                else:
-                    data = src.get("url")
-                    if src.get("type") == "base64" and src.get("data"):
-                        data = f"data:{mime};base64,{src['data']}"
-                    text_parts.append(_file_part(data, mime=mime, filename=blk.get("title")))
+            elif btype in ("image","document","video","audio") and isinstance(blk.get("source"), dict):
+                text_parts.append(_source_attachment(blk))
             elif media.kind(blk):
                 text_parts.append(_typed_media(blk))
             elif btype == "tool_use":
@@ -789,12 +919,11 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
                     }
                 )
             elif btype == "tool_result":
-                media.reject_nested(blk.get("content"), "工具输出")
                 tool_results.append(
                     {
                         "role": "tool",
                         "tool_call_id": str(blk.get("tool_use_id") or ""),
-                        "content": _extract_text(blk.get("content")),
+                        "content": _tool_content(blk.get("content"), adapt_media),
                     }
                 )
         if tool_results:
@@ -867,7 +996,7 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
     )
 
 
-def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = False) -> CanonicalRequest:
+def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = False, adapt_media=False) -> CanonicalRequest:
     clean_model = (model or "").strip()
     if clean_model.startswith("models/"):
         clean_model = clean_model[7:]
@@ -911,29 +1040,22 @@ def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = Fa
                 calls.append({'id':cid,'type':'function','function':{'name':name,'arguments':json.dumps(call.get('args') or {})}})
             elif function_response is not None:
                 result = function_response
+                content = json.dumps(result.get("response") or {}, ensure_ascii=False)
                 if result.get("parts"):
-                    raise media.UnsupportedMedia("工具结果中的多媒体附件无法无损转发")
+                    parts = result["parts"]
+                    if not isinstance(parts, list) or not media.has_nested(parts):
+                        raise media.UnsupportedMedia("工具结果中的多媒体附件格式无效")
+                    content = _tool_content([content, *parts], adapt_media)
                 match = next(((cid,name) for cid,name in pending
                               if (cid==result['id'] if result.get('id') else name==result.get('name'))),None)
                 if match is None:
                     raise ValueError('Gemini 工具结果缺少对应调用')
                 pending.remove(match)
-                messages.append({'role':'tool','tool_call_id':match[0],'content':json.dumps(result.get('response') or {},ensure_ascii=False)})
+                messages.append({'role':'tool','tool_call_id':match[0],'content':content})
             elif "text" in p and p.get("text") is not None:
                 out_parts.append({"type": "text", "text": str(p["text"])})
-            elif inline is not None:
-                mime = inline.get('mimeType') or inline.get('mime_type') or 'image/png'
-                if not inline.get("data"):
-                    raise media.UnsupportedMedia("内联附件缺少数据")
-                url = f"data:{mime};base64,{inline.get('data', '')}"
-                out_parts.append(_file_part(url, mime=mime))
-            elif file_data is not None:
-                uri = file_data.get('fileUri') or file_data.get('file_uri') or file_data.get('url')
-                if isinstance(uri, str) and uri.strip():
-                    mime = file_data.get("mimeType") or file_data.get("mime_type") or "image/png"
-                    out_parts.append(_file_part(uri.strip(), mime=mime))
-                else:
-                    raise media.UnsupportedMedia("缺少附件地址")
+            elif inline is not None or file_data is not None:
+                out_parts.append(_gemini_attachment(p))
         if calls:
             messages.append({'role':role,'content':out_parts or '', 'tool_calls':calls})
         elif len(out_parts) == 1 and out_parts[0]["type"] == "text":
@@ -1030,7 +1152,7 @@ def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = Fa
     )
 
 
-def parse_plain_chat(body: dict[str, Any]) -> CanonicalRequest:
+def parse_plain_chat(body: dict[str, Any], *, adapt_media=False) -> CanonicalRequest:
     model = str(body.get("model") or "").strip()
     if not model:
         raise ValueError("缺少 model 字段")
@@ -1051,7 +1173,7 @@ def parse_plain_chat(body: dict[str, Any]) -> CanonicalRequest:
     return CanonicalRequest(
         protocol="plain",
         model=model,
-        messages=_normalize_chat(messages),
+        messages=_normalize_chat(messages, adapt_media),
         stream=bool(body.get("stream")),
         temperature=body.get("temperature"),
         top_p=body.get("top_p"),
