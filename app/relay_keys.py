@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from . import gateway_media
+
 
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -115,6 +117,7 @@ def merge_model_catalog(
         len(distinct_rates) > 1 or any(value is None for value in multiplier_by_id.values()))
     merged: dict[str, dict[str, Any]] = {}
     supported: dict[str, list[str]] = {}
+    flags: dict[str, list[dict]] = {}
     for candidate, rows in per_key:
         cid = str(candidate.get("id"))
         for row in rows:
@@ -122,6 +125,7 @@ def merge_model_catalog(
             if not mid:
                 continue
             merge_key = mid.lower()
+            flags.setdefault(merge_key, []).append(gateway_media.declarations(row))
             current = merged.get(merge_key)
             if current is None:
                 current = {
@@ -151,6 +155,14 @@ def merge_model_catalog(
     for mid, record in merged.items():
         ids = sorted(supported.get(mid, []), key=lambda cid: order.get(cid, 10**6))
         routes[mid] = ids
+        # Input can use any bound key with support. Only a unanimous negative
+        # excludes the model. Dispatch rechecks every key before an HTTP call.
+        for field in gateway_media.FIELDS.values():
+            states = [row.get(field) for row in flags[mid]]
+            if True in states:
+                record[field] = True
+            elif all(value is False for value in states):
+                record[field] = False
         item = dict(record)
         if show_multiplier:
             prices = [multiplier_by_id[cid] for cid in ids if multiplier_by_id.get(cid) is not None]

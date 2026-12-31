@@ -25,7 +25,7 @@ from typing import Any, Iterator
 from urllib.parse import quote, urlsplit
 
 import httpx
-from . import usage as usage_meter, openai_provider
+from . import usage as usage_meter, openai_provider, gateway_media
 from cryptography.hazmat.primitives import hashes, padding as sym_padding, serialization
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -49,7 +49,7 @@ _qoder_busy: set[int] = set()
 _models_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
 # Official rows always go through revision-checked reads; never expose them to legacy cache readers.
 _official_models_cache: dict[int, tuple[float, list[dict[str, Any]], str]] = {}
-_relay_routes_cache: dict[int, tuple[float, dict[str, list[str]], tuple[tuple[str, Any], ...]]] = {}
+_relay_routes_cache: dict[int, tuple[float, dict[str, list[str]], tuple[tuple[str, Any], ...], dict]] = {}
 _models_generation: dict[int, int] = {}
 MODELS_TTL = 600
 _job_transport = contextvars.ContextVar("odai_model_job_transport", default=None)
@@ -283,6 +283,7 @@ def _relay_model_rows(body: Any) -> list[dict[str, Any]]:
                     "id": mid,
                     "name": _clean(item.get("display_name")) or _clean(item.get("name")) or mid,
                     **_catalog_limits(item),
+                    **gateway_media.declarations(item),
                     "context_length": item.get("max_input_tokens") or item.get("context_length") or item.get("context_window"),
                 })
     return models
@@ -1746,7 +1747,11 @@ def _relay_models_for_account(
         with _models_lock:
             if generation == _models_generation.get(account_id, 0):
                 _models_cache[account_id] = (time.time(), models)
-                _relay_routes_cache[account_id] = (time.time(), routes, _relay_fingerprint(candidates))
+                capabilities = {
+                    (str(candidate["id"]), row["id"].lower()): gateway_media.declarations(row)
+                    for candidate, entries in per_key for row in entries if row.get("id")
+                }
+                _relay_routes_cache[account_id] = (time.time(), routes, _relay_fingerprint(candidates), capabilities)
     return models
 
 
@@ -1813,6 +1818,10 @@ def relay_route_candidates(account_id: int, model: str) -> list[dict[str, Any]]:
         if not base:
             return []
         common_headers = _relay_headers(credential)
+        with _models_lock:
+            entry = _relay_routes_cache.get(account_id)
+            caps = (entry[3] if entry and len(entry) > 3 and time.time()-entry[0] < MODELS_TTL
+                    and generation == _models_generation.get(account_id, 0) else {})
         return [
             {
                 "id": candidate["id"],
@@ -1821,6 +1830,7 @@ def relay_route_candidates(account_id: int, model: str) -> list[dict[str, Any]]:
                 "group": candidate.get("group") or "",
                 "base_url": base,
                 "headers": common_headers,
+                **caps.get((str(candidate["id"]), model.lower()), {}),
             }
             for candidate in candidates
         ]

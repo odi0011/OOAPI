@@ -12,7 +12,7 @@ from typing import Any, AsyncIterator
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import flash_variant as fv
+from . import flash_variant as fv, gateway_media
 from . import (
     auth,
     chat,
@@ -368,12 +368,13 @@ def _merge_model_spec(
     live_defaults: list[str] = []
     live_switches: list[bool] = []
     live_supports_reasoning: list[bool] = []
-    live_supports_images: list[bool] = []
+    live_media = set()
     live_supports_tools: list[bool] = []
 
     for app_id, meta in member_entries:
         if meta.get("kind") == "image":
             kind = "image"
+        live_media.update(gateway_media.available(app_id, meta))
         variants = meta.get("_variants") or [meta]
         for v in variants:
             ctx = v.get("context_length")
@@ -393,8 +394,6 @@ def _merge_model_spec(
                 live_switches.append(cap["switch"])
             if isinstance(v.get("supports_reasoning"), bool):
                 live_supports_reasoning.append(v["supports_reasoning"])
-            if isinstance(v.get("supports_images"), bool):
-                live_supports_images.append(v["supports_images"])
             if isinstance(v.get("supports_tools"), bool):
                 live_supports_tools.append(v["supports_tools"])
 
@@ -440,8 +439,8 @@ def _merge_model_spec(
                 reasoning = {"supported": False, "levels": [], "default": None, "can_disable": None, "aliases": {}, "param": ""}
             elif not reasoning.get("supported"):
                 reasoning["supported"] = True
-        if live_supports_images:
-            modalities["vision"] = any(live_supports_images)
+        for field in ("image", "video", "pdf", "audio"):
+            modalities["vision" if field == "image" else field] = field in live_media
         if live_supports_tools:
             modalities["tools"] = any(live_supports_tools)
         if registry.canonical(mid).lower() == dot_bridge.MODEL:

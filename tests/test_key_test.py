@@ -125,7 +125,7 @@ class KeyTestApiUnitTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ds["reasoning"]["levels"], ["low", "high", "max"])
         self.assertTrue(ds["reasoning"]["can_disable"])
         self.assertTrue(ds["modalities"]["vision"])
-        self.assertTrue(ds["modalities"]["pdf"])
+        self.assertFalse(ds["modalities"]["pdf"])  # no advertised PDF-capable relay in this group
         self.assertTrue(ds["modalities"]["tools"])
         self.assertTrue(ds["modalities"]["compact"])
 
