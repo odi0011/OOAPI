@@ -686,6 +686,9 @@ class ConsoleTest(unittest.TestCase):
             # A cancelled stream that already delivered text is billed for the
             # delivered portion instead of being free; the hold is released.
             rows = gateway_db.list_usage_logs(user_id=self.uid)
+            rejected = [row for row in rows if row['status_code'] == 429]
+            self.assertEqual(len(rejected), 1)
+            self.assertEqual(rejected[0]['cost_od'], 0)
             cancelled = [row for row in rows if row['status_code'] == 499]
             self.assertEqual(len(cancelled), 1)
             self.assertGreater(cancelled[0]['cost_od'], 0)

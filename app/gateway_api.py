@@ -2192,7 +2192,9 @@ async def _execute_stream(
             status_code=status, error=msg, client_ip=client_ip,
         )
         code = last_err.code if isinstance(last_err, router.GatewayError) else "upstream_error"
-        early_error = _public_response(req.protocol, status, code, headers=_retry_headers(last_err) if last_err else {})
+        # /chat consumers expect an SSE error even when reservation fails before the first delta.
+        if not (req.protocol == "plain" and code == "reservation_rejected"):
+            early_error = _public_response(req.protocol, status, code, headers=_retry_headers(last_err) if last_err else {})
         yield _sse_err(msg, status, code)
 
     events = _gen()
