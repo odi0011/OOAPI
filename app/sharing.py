@@ -349,6 +349,18 @@ def _safe_transition(c, aid, to_state, actor_id, actor_role, reason=None, *, exp
     return True
 
 
+def _require_transition(c, aid, target, actor, role, reason=None, *, expected_from=None):
+    # A legacy account may not have a state row. Once present, both representations
+    # must change in the same transaction, including review decisions and notices.
+    if not db._has_review_table(c):
+        return
+    row = c.execute("SELECT state FROM hosting_accounts WHERE aid=?", (aid,)).fetchone()
+    if row is None or (row["state"] == target and expected_from is None):
+        return
+    if not _safe_transition(c, aid, target, actor, role, reason, expected_from=expected_from):
+        raise HTTPException(409, "托管状态已变化或无法同步，请刷新后重试")
+
+
 def _sync_submission(c, aid, owner, percent, quota):
     """Best-effort submission sync into the redesigned hosting tables.
 
@@ -452,6 +464,8 @@ def _sync_allow_self_use(c, uid, allowed):
 
 def _auto_assign_group(c, aid, app):
     """Add an approved account to the enabled group with the most same-app members."""
+    if aid not in db.group_assignable_ids(c, [aid], lock=True):
+        return None
     if c.execute("""SELECT 1 FROM account_group_members m
             JOIN account_groups g ON g.id=m.group_id
             WHERE m.account_id=? AND m.enabled=1 AND g.enabled=1""", (aid,)).fetchone():
@@ -1072,12 +1086,12 @@ def apply_review_decision(c,row,actor,approve,reason=None):
     applicant=row["pending_by"]
     if approve:
         decision(c,row,True)
+        _require_transition(c,aid,"active",actor["id"],"admin",expected_from="pending")
         c.execute("UPDATE accounts SET pending_by=NULL WHERE id=?",(aid,))
         try:
             _auto_assign_group(c,aid,row["app"])
         except sqlite3.OperationalError:
             logging.getLogger(__name__).warning("托管自动分组失败：aid=%s",aid,exc_info=True)
-        _safe_transition(c,aid,"active",actor["id"],"admin",expected_from="pending")
         hosting=c.execute("SELECT owner FROM hosting WHERE aid=?",(aid,)).fetchone()
         owner=hosting["owner"] if hosting is not None else applicant
         if owner is not None:
@@ -1090,7 +1104,9 @@ def apply_review_decision(c,row,actor,approve,reason=None):
         text=text or "已驳回"
         decision(c,row,False,text)
         c.execute("UPDATE accounts SET pending_by=NULL WHERE id=?",(aid,))
-        c.execute("UPDATE hosting SET percent=0 WHERE aid=?",(aid,))
+        _require_transition(c,aid,"rejected",actor["id"],"admin",text,expected_from="pending")
+        c.execute("UPDATE hosting SET percent=0,paused=1 WHERE aid=?",(aid,))
+        c.execute("DELETE FROM account_group_members WHERE account_id=?", (aid,))
         hosting=c.execute("SELECT owner FROM hosting WHERE aid=?",(aid,)).fetchone()
         owner=hosting["owner"] if hosting is not None else applicant
         if owner is not None:
@@ -1098,7 +1114,6 @@ def apply_review_decision(c,row,actor,approve,reason=None):
                 c,owner,"hosting","托管申请已驳回",
                 f'{row["app"]} 账户 #{aid} 托管申请已被驳回，理由：{text}',
             )
-        _safe_transition(c,aid,"rejected",actor["id"],"admin",text,expected_from="pending")
     db.review_log(c,actor,"approve" if approve else "reject",aid,row["name"],row["app"],applicant)
 
 
@@ -1294,7 +1309,9 @@ def _status_sql(with_new_state=True):
      WHEN 'rejected' THEN '已驳回'
      WHEN 'withdrawn' THEN '已撤回'
      ELSE NULL END"""
-    return f"CASE WHEN ha.state IS NOT NULL THEN {state_label} ELSE {legacy} END"
+    return f"""CASE WHEN ha.state IN ('active','paused','degraded') AND h.stopped=1 THEN '管理停用'
+                   WHEN ha.state IN ('active','degraded') AND h.paused=1 THEN '已暂停'
+                   WHEN ha.state IS NOT NULL THEN {state_label} ELSE {legacy} END"""
 
 
 def _legacy_account_state(a):
@@ -1309,6 +1326,15 @@ def _legacy_account_state(a):
     if a.get("suspended"):
         return "degraded"
     return "active"
+
+
+def _display_state(a, state):
+    if state in ("active", "paused", "degraded"):
+        if a.get("stopped"):
+            return "suspended"
+        if a.get("paused"):
+            return "paused"
+    return state or _legacy_account_state(a)
 
 
 def _state_label(state, has_enabled_group):
@@ -1333,7 +1359,7 @@ def _apply_account_states(c, accounts):
         except sqlite3.OperationalError:
             states = {}
     for a in accounts:
-        state = states.get(a["aid"]) or _legacy_account_state(a)
+        state = _display_state(a, states.get(a["aid"]))
         has_enabled_group = any(
             not str(name).endswith("（停用）") for name in a.get("groups") or []
         )
@@ -1508,13 +1534,13 @@ def _attempt_auto_approve(c, row, aid, *, notify=True):
     try:
         decision(c, row, True)
         c.execute("UPDATE accounts SET pending_by=NULL WHERE id=?", (aid,))
-        _auto_assign_group(c, aid, row["app"])
         admin_id = platform(c)
         actor = admin_id if admin_id is not None else "system"
         if not _safe_transition(
             c, aid, "active", actor, "admin", expected_from="pending"
         ):
             raise RuntimeError("pending -> active failed")
+        _auto_assign_group(c, aid, row["app"])
         if notify and row["owner"] is not None:
             notice_events.emit(
                 c,row["owner"],"hosting","托管已启用",
@@ -1582,7 +1608,7 @@ def _summary_scope_rows(c, conditions, args, use_new_state):
             suspended = {}
     for row in rows:
         row["suspended"] = bool(suspended.get(row["aid"], False))
-        state = row.get("_new_state") or _legacy_account_state(row)
+        state = _display_state(row, row.get("_new_state"))
         row["state"] = state
         row["state_label"] = _state_label(state, bool(row.get("has_group")))
     return rows
@@ -2301,7 +2327,8 @@ def save_limits(c, row, body, user, submit):
     if submit:
         existing_account = _new_account(c, aid)
         already_pending = existing_account is not None and existing_account["state"] == "pending"
-        _sync_submission(c, aid, row["owner"], percent, quota)
+        if not _sync_submission(c, aid, row["owner"], percent, quota) and db._has_review_table(c):
+            raise HTTPException(409, "托管申请状态未能同步，请重新提交")
         precheck_result = None
         try:
             from .hosting import precheck as hosting_precheck
@@ -2370,11 +2397,18 @@ def change(body:dict,user=Depends(read)):
             return {"ok":True}
         removed=[]
         invalidated=[]
-        for aid in set(ids):
+        if action == "group" or (user["role"] == "superadmin" and action == "limits"):
+            blocked = set(ids) - db.group_assignable_ids(c, ids)
+            if blocked:
+                raise HTTPException(409, f"账户 #{min(blocked)} 未通过审核或已撤回")
+        for aid in sorted(set(ids)):
             source=" LEFT JOIN hosting h ON a.id=h.aid " if action in ("approve","reject") else " JOIN hosting h ON a.id=h.aid "
             r=c.execute("SELECT a.*,h.shared,h.owner FROM accounts a"+source+"WHERE a.id=?",(aid,)).fetchone()
             if not r or (user["role"]!="superadmin" and (r["owner"]!=user["id"] or not r["shared"])):
                 raise HTTPException(403,"无权管理此账户")
+            if (user["role"] != "superadmin" and action in ("pause","resume","limits")
+                    and aid not in db.group_assignable_ids(c, [aid])):
+                raise HTTPException(409,"账户未通过审核或已撤回")
             if action in ("approve","reject"):
                 if not r["pending_by"]:
                     raise HTTPException(409,"请只选择待审核账户")
@@ -2386,8 +2420,8 @@ def change(body:dict,user=Depends(read)):
                 changed = previous is None or int(previous[0] or 0) != target
                 c.execute(f"UPDATE hosting SET {field}=? WHERE aid=?",(target,aid))
                 if user["role"]!="superadmin":
-                    _safe_transition(c,aid,"paused" if action=="pause" else "active",
-                                     user["id"],"owner")
+                    if changed:
+                        _require_transition(c,aid,"paused" if action=="pause" else "active",user["id"],"owner")
                 elif changed and r["shared"] and r["owner"] is not None:
                     if action=="pause":
                         notice_events.emit(
@@ -2397,7 +2431,7 @@ def change(body:dict,user=Depends(read)):
                     else:
                         notice_events.emit(
                             c,r["owner"],"hosting",f"托管账号 #{aid} 已恢复",
-                            f'管理员已恢复您的托管账号 #{aid}，可以继续接收共享请求。',
+                            f'管理员已解除账号 #{aid} 的管理停用，托管申请与共享设置保持不变。',
                         )
             elif action=="reopen":
                 hosting=c.execute("SELECT * FROM hosting WHERE aid=?",(aid,)).fetchone()
@@ -2415,18 +2449,21 @@ def change(body:dict,user=Depends(read)):
                 if account is not None and account["state"] not in ("rejected","withdrawn"):
                     raise HTTPException(409,"当前账户状态不支持重新提交")
                 _check_reject_cooldown(c,aid)
+                validate(c, r["owner"], r["app"], existing=aid)
                 c.execute("INSERT INTO hosting_drafts(aid) VALUES(?)",(aid,))
                 c.execute("UPDATE accounts SET pending_by=? WHERE id=?",(r["owner"],aid))
                 c.execute("UPDATE hosting SET paused=0 WHERE aid=?",(aid,))
                 if account is not None:
-                    _safe_transition(c,aid,"draft",r["owner"],"owner")
+                    _require_transition(c,aid,"draft",r["owner"],"owner")
             elif action=="withdraw":
+                if not r["shared"]:
+                    raise HTTPException(409, "自营账户不能撤回托管")
+                actor_role="owner" if str(r["owner"])==str(user["id"]) else "admin"
+                _require_transition(c,aid,"withdrawn",user["id"],actor_role)
                 c.execute("UPDATE accounts SET pending_by=NULL WHERE id=?",(aid,))
                 c.execute("UPDATE hosting SET shared=1,percent=0,paused=1 WHERE aid=?",(aid,))
                 c.execute("DELETE FROM account_group_members WHERE account_id=?",(aid,))
                 c.execute("DELETE FROM hosting_drafts WHERE aid=?",(aid,))
-                actor_role="owner" if str(r["owner"])==str(user["id"]) else "admin"
-                _safe_transition(c,aid,"withdrawn",user["id"],actor_role)
                 invalidated.append(aid)
             elif action=="delete":
                 c.execute("DELETE FROM accounts WHERE id=?",(aid,))
@@ -2474,6 +2511,10 @@ def batch(body:dict,user=Depends(read)):
                 raise HTTPException(422,"请选择有效代理节点")
         elif kind=="groups":
             groups=body.get("groups")
+            if mode != "remove":
+                blocked = ids - db.group_assignable_ids(c, ids, lock=True)
+                if blocked:
+                    raise HTTPException(409, f"账户 #{min(blocked)} 尚未审核或已撤回，不能分配分组")
             if mode not in ("add","remove","replace") or not groups or not isinstance(groups,list) or any(type(g)!=int for g in groups):
                 raise HTTPException(422,"请选择分组和操作")
             valid={r[0] for r in c.execute("SELECT id FROM account_groups WHERE enabled=1 OR ?=1",(mode=="remove",))}
@@ -2492,8 +2533,6 @@ def batch(body:dict,user=Depends(read)):
                 profile["proxy_id"]=pid
                 c.execute("UPDATE accounts SET profile=?,updated_at=? WHERE id=?",(db.dump_profile(profile),db.now_str(),aid))
             elif kind=="groups":
-                if r["pending_by"] and mode!="remove":
-                    raise HTTPException(409,f"账户 #{aid} 尚未审核，不能分配分组")
                 current={x[0] for x in c.execute("SELECT group_id FROM account_group_members WHERE account_id=?",(aid,))}
                 target=set(groups)
                 remove=current-target if mode=="replace" else current&target if mode=="remove" else set()

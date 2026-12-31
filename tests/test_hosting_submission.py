@@ -342,6 +342,8 @@ class HostingSubmission(unittest.TestCase):
         blank=db.create_account("workbuddy","blank-reason",{},{"uid":"blank"},applicant=self.other)
         with db.db() as c:
             c.execute("DELETE FROM hosting_drafts WHERE aid=?",(blank,))
+            # The blank reason case must be a submitted application in both stores.
+            c.execute("UPDATE hosting_accounts SET state='pending' WHERE aid=?", (blank,))
         res=self.client.post(f"/api/accounts/{blank}/reject",json={"reason":"   "})
         self.assertEqual(res.status_code,200,res.text)
         with db.db() as c:

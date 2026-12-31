@@ -23,6 +23,7 @@ LEGAL_CASES = (
     ("pending", "active", "admin", None),
     ("pending", "rejected", "admin", "资料不完整"),
     ("pending", "draft", "owner", None),
+    ("pending", "withdrawn", "owner", None),
     ("active", "paused", "owner", None),
     ("active", "suspended", "admin", "违规使用"),
     ("active", "degraded", "system", None),
@@ -45,7 +46,6 @@ TYPICAL_ILLEGAL = (
     ("draft", "active"),
     ("draft", "rejected"),
     ("pending", "paused"),
-    ("pending", "withdrawn"),
     ("active", "pending"),
     ("active", "draft"),
     ("active", "rejected"),
@@ -114,7 +114,7 @@ class HostingStateTests(unittest.TestCase):
     def test_legal_transition_table_matches_spec(self):
         expected = {
             "draft": {"pending": "owner", "withdrawn": "owner"},
-            "pending": {"active": "admin", "rejected": "admin", "draft": "owner"},
+            "pending": {"active": "admin", "rejected": "admin", "draft": "owner", "withdrawn": "owner"},
             "active": {
                 "paused": "owner",
                 "suspended": "admin",
@@ -233,7 +233,7 @@ class HostingStateTests(unittest.TestCase):
             LEGAL_CASES, 1
         ):
             for wrong_role in ("owner", "admin", "system"):
-                if wrong_role == required_role:
+                if wrong_role == required_role or (to_state == "withdrawn" and wrong_role == "admin"):
                     continue
                 with self.subTest(
                     from_state=from_state,
@@ -288,6 +288,7 @@ class HostingStateTests(unittest.TestCase):
             ("draft", "pending"),
             ("draft", "withdrawn"),
             ("pending", "draft"),
+            ("pending", "withdrawn"),
             ("active", "paused"),
             ("active", "withdrawn"),
             ("paused", "active"),

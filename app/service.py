@@ -606,7 +606,7 @@ def run_accounts_async(
     def _worker(app_ids: list[int]) -> None:
         for aid in app_ids:
             try:
-                if trigger == "schedule" and db.reauth_backoff_active(aid):
+                if trigger == "schedule" and (not db.can_run_scheduled(aid) or db.reauth_backoff_active(aid)):
                     continue
                 if kind == "test":
                     _broadcast_test(aid, trigger)

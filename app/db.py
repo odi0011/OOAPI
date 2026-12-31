@@ -3109,6 +3109,35 @@ def row_to_account(
     return account
 
 
+def _has_review_table(conn):
+    return getattr(conn, "postgres", False) or conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosting_accounts'"
+    ).fetchone() is not None
+
+
+def group_assignable_ids(conn, ids, *, lock=False):
+    """Check lifecycle, independent of transient quota, health and owner pauses."""
+    ids = sorted(set(map(int, ids)))
+    if ids and lock and getattr(conn, "postgres", False):
+        pg.lock_scope(conn, *(("host", aid) for aid in ids))
+    has_state = _has_review_table(conn)
+    state_table = "hosting_accounts" if has_state else "(SELECT NULL AS aid, NULL AS state WHERE 0)"
+    allowed = set()
+    for start in range(0, len(ids), 400):
+        chunk = ids[start:start+400]
+        marks = ",".join("?" for _ in chunk)
+        allowed.update(r[0] for r in conn.execute(f"""
+            SELECT a.id FROM accounts a
+            LEFT JOIN hosting h ON h.aid=a.id
+            LEFT JOIN {state_table} ha ON ha.aid=a.id
+            WHERE a.id IN ({marks}) AND a.pending_by IS NULL
+              AND NOT EXISTS (SELECT 1 FROM hosting_drafts d WHERE d.aid=a.id)
+              AND (ha.state IN ('active','paused','suspended','degraded')
+                   OR (ha.aid IS NULL AND (coalesce(h.shared,0)=0 OR h.percent>0)))
+            """, chunk))
+    return allowed
+
+
 def list_accounts(*, reviewer=False, applicant=None) -> list[dict[str, Any]]:
     with db() as conn:
         rows = conn.execute("SELECT * FROM accounts WHERE pending_by IS NULL OR (?=1 AND id NOT IN (SELECT aid FROM hosting_drafts)) OR pending_by=? ORDER BY id ASC", (reviewer, applicant)).fetchall()
@@ -3188,6 +3217,8 @@ def review_account(aid, actor, approve, reason=None):
         raise PermissionError
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if getattr(conn, "postgres", False):
+            pg.lock_scope(conn, ("host", aid))
         row = conn.execute("SELECT * FROM accounts WHERE id=? AND pending_by IS NOT NULL",(aid,)).fetchone()
         if not row:
             return False
@@ -3473,11 +3504,25 @@ def list_runs(
         return [row_to_run(row) for row in rows]
 
 
+def _schedule_filter(conn):
+    clauses = """id NOT IN (SELECT aid FROM hosting WHERE stopped=1 OR paused=1)
+                 AND id NOT IN (SELECT aid FROM hosting_drafts)"""
+    if _has_review_table(conn):
+        clauses += " AND id NOT IN (SELECT aid FROM hosting_accounts WHERE state NOT IN ('active','degraded'))"
+    return clauses
+
+
+def can_run_scheduled(aid: int) -> bool:
+    with db() as conn:
+        return conn.execute(f"""SELECT 1 FROM accounts WHERE id=? AND pending_by IS NULL
+                                AND {_schedule_filter(conn)}""", (aid,)).fetchone() is not None
+
+
 def account_ids_for_kind(kind: str) -> list[int]:
     column = "enabled_checkin" if kind == "checkin" else "enabled_test"
     with db() as conn:
         rows = conn.execute(
-            f"SELECT id FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped=1 OR paused=1) AND {column} = 1 ORDER BY id ASC"
+            f"SELECT id FROM accounts WHERE pending_by IS NULL AND {_schedule_filter(conn)} AND {column} = 1 ORDER BY id ASC"
         ).fetchall()
         return [int(row["id"]) for row in rows]
 
@@ -3490,7 +3535,7 @@ def scheduling_accounts() -> list[dict[str, Any]]:
         rows = conn.execute(f"""SELECT id, app, profile, enabled_test, enabled_checkin, rules,
                                      CASE WHEN app IN ({marks}) THEN credential END AS credential
                               FROM accounts WHERE pending_by IS NULL
-                              AND id NOT IN (SELECT aid FROM hosting WHERE stopped=1 OR paused=1)
+                              AND {_schedule_filter(conn)}
                               ORDER BY id""", relays)
         out = []
         for row in rows:
@@ -3550,7 +3595,7 @@ def recent_runs(account_ids: list[int], limit: int = 60, *, status_only=False) -
 
 def all_account_ids() -> list[int]:
     with db() as conn:
-        rows = conn.execute("SELECT id FROM accounts WHERE pending_by IS NULL AND id NOT IN (SELECT aid FROM hosting WHERE stopped=1 OR paused=1) ORDER BY id ASC").fetchall()
+        rows = conn.execute(f"SELECT id FROM accounts WHERE pending_by IS NULL AND {_schedule_filter(conn)} ORDER BY id ASC").fetchall()
         return [int(row["id"]) for row in rows]
 
 

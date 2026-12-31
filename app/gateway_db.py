@@ -1012,13 +1012,15 @@ def _replace_group_relations(
     allowed_user_ids: list[int] | None,
 ) -> None:
     if members is not None:
+        ids = {int(m["account_id"]) for m in members}
+        unavailable = ids - db.group_assignable_ids(conn, ids, lock=True)
+        if unavailable:
+            raise ValueError(f"账户 #{min(unavailable)} 未通过审核、已撤回或已删除，不能绑定分组")
         current = {r['account_id']: r['model_routes'] for r in conn.execute(
             'SELECT account_id,model_routes FROM account_group_members WHERE group_id=?', (group_id,))}
         conn.execute("DELETE FROM account_group_members WHERE group_id = ?", (group_id,))
         for m in members:
             aid = int(m["account_id"])
-            if conn.execute("SELECT 1 FROM accounts WHERE id=? AND pending_by IS NOT NULL", (aid,)).fetchone():
-                raise ValueError("待审核账户不能绑定分组")
             weight = max(1, min(1000, int(m.get("weight", 100))))
             priority = max(-100, min(100, int(m.get("priority", 0))))
             enabled = 1 if m.get("enabled", True) else 0

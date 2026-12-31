@@ -1299,12 +1299,14 @@ def _overview(user: dict[str, Any] | None = None, request: Request | None = None
         marks = ",".join("?" for _ in params) or "NULL"
         where = f" WHERE aid IN ({marks})" if subset is not None else ""
         hosts = {h["aid"]: h for h in c.execute("SELECT * FROM hosting" + where, params)}
+        assignable = db.group_assignable_ids(c, (a["id"] for a in accounts))
     for a in accounts:
         h=hosts.get(a["id"])
+        a["group_assignable"] = a["id"] in assignable
         a["shared"]=bool(h and h["shared"])
         a["host_stopped"]=bool(h and (h["stopped"] or h["paused"]))
     if not user or user["role"]!="superadmin":
-        accounts=[a for a in accounts if not a["host_stopped"] and not a["pending"]]
+        accounts=[a for a in accounts if a["group_assignable"] and not a["host_stopped"] and not a["pending"]]
     settings = db.load_settings()
     today = db.today_str()
     usage_today = gateway_db.account_usage_today(today, ids if subset is not None else None)
@@ -1797,7 +1799,7 @@ def _run_image_probe(account_id, body, *, trigger):
     account = db.get_account_secret(account_id)
     if not account:
         raise HTTPException(404, "账户不存在")
-    if trigger == "schedule" and (account.get("pending_by") or not db.image_rule((account.get("rules") or {}).get("image") or db.load_settings().get("image_rule"))["enabled"]):
+    if trigger == "schedule" and (not db.can_run_scheduled(account_id) or not db.image_rule((account.get("rules") or {}).get("image") or db.load_settings().get("image_rule"))["enabled"]):
         return
     if (account["app"] != db.OPENAI_APP or account["credential"].get("auth_mode") != "chatgpt_oauth"
             or body.model not in provider.IMAGE_TEST_MODELS or not body.prompt.strip()):

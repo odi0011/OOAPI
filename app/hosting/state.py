@@ -25,6 +25,7 @@ LEGAL_TRANSITIONS: Final[dict[str, dict[str, str]]] = {
     "pending": {
         "active": "admin",
         "rejected": "admin",
+        "withdrawn": "owner",
         "draft": "owner",
     },
     "active": {
@@ -123,7 +124,9 @@ def transition(
 
     if actor_role not in ACTOR_ROLES:
         raise HostingStateError(f"无效的操作者角色：{actor_role}")
-    if actor_role != required_role:
+    # Superadmins can withdraw shared accounts on behalf of the owner. Audit
+    # the real actor, and never permit a system job to perform this action.
+    if actor_role != required_role and not (actor_role == "admin" and to_state == "withdrawn"):
         raise HostingStateError(
             f"权限不足：{from_state} -> {to_state} 需要 {required_role} 角色"
         )
@@ -131,7 +134,7 @@ def transition(
     actor = _actor_text(actor_id)
     if actor is None:
         raise HostingStateError("权限不足：操作者标识不能为空")
-    if required_role == "owner":
+    if actor_role == "owner":
         if owner is None or str(owner).strip() != actor:
             raise HostingStateError("权限不足：只有托管账号所有者本人可以执行该操作")
 

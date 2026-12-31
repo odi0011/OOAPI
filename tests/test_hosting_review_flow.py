@@ -325,7 +325,7 @@ class HostingReviewFlowTests(unittest.TestCase):
         self.assertEqual(self._hosting(aid)["stopped"], 0)
         self.assertEqual(self._state(aid), "active")
 
-    def test_admin_withdraw_skips_state_sync_but_keeps_legacy_changes(self):
+    def test_admin_withdraw_records_actual_actor(self):
         aid = self._pending("admin-withdraw")
         self.assertEqual(self._post(dict(action="approve", ids=[aid]), self.admin).status_code, 200)
         res = self._post(dict(action="withdraw", ids=[aid]), self.admin)
@@ -335,36 +335,91 @@ class HostingReviewFlowTests(unittest.TestCase):
         self.assertEqual(hosting["shared"], 1)
         self.assertEqual(hosting["percent"], 0)
         self.assertEqual(hosting["paused"], 1)
-        # The state machine requires actor_role=owner for ->withdrawn, so the
-        # admin-proxy action logs and skips the new-table sync.
-        self.assertEqual(self._state(aid), "active")
-        self.assertEqual(
-            self._transitions(aid),
-            [("pending", "active", str(self.admin["id"]), None)],
-        )
+        self.assertEqual(self._state(aid), "withdrawn")
+        self.assertEqual(self._transitions(aid)[-1], ("active", "withdrawn", str(self.admin["id"]), None))
+        platform = self._platform_account("platform")
+        self.assertEqual(self._post(dict(action="withdraw", ids=[platform]), self.admin).status_code, 409)
+        self.assertFalse(self._hosting(platform)["shared"])
 
-    def test_state_sync_failure_does_not_block_reject(self):
+    def test_state_sync_failure_rolls_back_review(self):
         aid = self._pending("sync-failure")
         with patch.object(
             hosting_state, "transition", side_effect=hosting_state.HostingStateError("boom")
         ):
             res = self._post(dict(action="reject", ids=[aid], reason="无法同步"), self.admin)
-        self.assertEqual(res.status_code, 200, res.text)
-        self.assertIsNotNone(self._account(aid))
-        self.assertIsNone(self._account(aid)["pending_by"])
-        self.assertEqual(self._hosting(aid)["percent"], 0)
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(self._account(aid)["pending_by"], self.owner["id"])
+        self.assertEqual(self._hosting(aid)["percent"], 40)
         self.assertEqual(self._state(aid), "pending")
         self.assertEqual(self._transitions(aid), [])
         with db.db() as c:
-            decision = c.execute(
-                "SELECT reason FROM hosting_decisions WHERE aid=?", (aid,)
-            ).fetchone()
-            self.assertEqual(decision["reason"], "无法同步")
-            self.assertEqual(
-                c.execute("SELECT count(*) FROM notices WHERE recipient=? AND kind='hosting'",
-                          (self.owner["id"],)).fetchone()[0],
-                1,
-            )
+            self.assertIsNone(c.execute("SELECT 1 FROM hosting_decisions WHERE aid=?", (aid,)).fetchone())
+            self.assertFalse(c.execute("SELECT 1 FROM notices WHERE recipient=? AND kind='hosting'",
+                                       (self.owner["id"],)).fetchone())
+
+    def test_pending_withdrawal_cannot_be_approved_or_rebound(self):
+        aid = self._pending("pending-withdraw")
+        gid = self._group("members")
+        other = self._platform_account("self-owned")
+        self._member(gid, other)
+        self._member(gid, aid)
+        for _ in range(2):
+            res = self._post(dict(action="withdraw", ids=[aid]), self.owner)
+            self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(self._state(aid), "withdrawn")
+        self.assertEqual(len(self._transitions(aid)), 1)
+        self.assertIsNone(self._account(aid)["pending_by"])
+        self.assertEqual(self._post(dict(action="approve", ids=[aid]), self.admin).status_code, 409)
+        self.assertFalse(db.review_account(aid, self.admin, True))
+        self.assert_unassignable(gid, aid)
+        self.assertEqual([m["account_id"] for m in gateway_db.get_group(gid)["members"]], [other])
+        self.assertEqual(self._post(dict(action="reopen", ids=[aid]), self.owner).status_code, 200)
+        self.assertEqual(self._state(aid), "draft")
+        self.assert_unassignable(gid, aid)
+
+    def assert_unassignable(self, gid, aid):
+        with self.assertRaises(ValueError):
+            gateway_db.update_group(gid, {"members": [{"account_id":aid}]})
+        with self.assertRaises(ValueError):
+            gateway_db.create_group({"name": "blocked", "members": [{"account_id":aid}]})
+        self.assertEqual(self._post(dict(action="group", ids=[aid], gid=gid), self.admin).status_code, 409)
+        for mode in ("add","replace","remove"):
+            res = self.client.post("/api/hosting/batch", json=dict(kind="groups", mode=mode, ids=[aid], groups=[gid]))
+            self.assertEqual(res.status_code, 200 if mode=="remove" else 409, res.text)
+
+    def test_review_gate_blocks_rejected_and_stale_pending(self):
+        aid = self._pending("pending-stale")
+        gid = self._group("admission")
+        self.assert_unassignable(gid, aid)
+        with db.db() as c:
+            c.execute("UPDATE accounts SET pending_by=NULL WHERE id=?", (aid,))
+        self.assert_unassignable(gid, aid)
+        rejected = self._pending("rejected")
+        self._member(gid, rejected)
+        self.assertEqual(self._post(dict(action="reject", ids=[rejected], reason="x"), self.admin).status_code, 200)
+        self.assertEqual(gateway_db.get_group(gid)["members"], [])
+        self.assertNotIn(rejected, [a["id"] for a in db.scheduling_accounts()])
+        self.assert_unassignable(gid, rejected)
+        for action in ("resume", "limits"):
+            self.assertEqual(self._post(dict(action=action, ids=[rejected], percent=100), self.owner).status_code, 409)
+
+    def test_admin_stop_survives_withdrawal_until_explicit_resume(self):
+        aid = self._pending("stop-withdraw")
+        self.assertEqual(self._post(dict(action="pause", ids=[aid]), self.admin).status_code, 200)
+        self.assertEqual(self._post(dict(action="withdraw", ids=[aid]), self.owner).status_code, 200)
+        self.assertEqual(self._post(dict(action="reopen", ids=[aid]), self.owner).status_code, 409)
+        self.assertEqual(self._post(dict(action="resume", ids=[aid]), self.admin).status_code, 200)
+        self.assertEqual(self._state(aid), "withdrawn")
+        self.assertFalse(db.can_run_scheduled(aid))
+        self.assertEqual(self._post(dict(action="reopen", ids=[aid]), self.owner).status_code, 200)
+
+    def test_stale_draft_cannot_be_approved(self):
+        aid = self._draft("broken-draft")
+        with db.db() as c:
+            c.execute("DELETE FROM hosting_drafts WHERE aid=?", (aid,))
+        self.assertEqual(self._post(dict(action="approve", ids=[aid]), self.admin).status_code, 409)
+        self.assertEqual(self._state(aid), "draft")
+        self.assertEqual(self._account(aid)["pending_by"], self.owner["id"])
 
     def test_non_owner_withdraw_is_forbidden(self):
         aid = self._draft("other-draft")

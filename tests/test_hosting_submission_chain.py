@@ -247,33 +247,34 @@ class HostingSubmissionChainTests(unittest.TestCase):
             [("draft", "pending", str(self.owner["id"]), None)],
         )
 
-    def test_submission_sync_failure_is_best_effort_and_logged(self):
+    def test_submission_sync_failure_rolls_back_and_is_logged(self):
         aid = self._draft("sync-failure")
         self._quota(aid, 100)
         with patch.object(
             hosting_state, "transition", side_effect=RuntimeError("boom")
-        ), self.assertLogs("app.sharing", level="WARNING") as logs:
+        ), self.assertLogs("app.sharing", level="WARNING") as logs, self.assertRaises(sharing.HTTPException) as raised:
             sharing.change(
                 dict(ids=[aid], action="submit", fee=5, percent=40), self.owner
             )
         self.assertTrue(any("hosting" in line for line in logs.output))
+        self.assertEqual(raised.exception.status_code, 409)
         row = self._row(aid)
         self.assertEqual(row["state"], "draft")
         self.assertIsNone(row["submitted_at"])
         with db.db() as c:
-            self.assertIsNone(
+            self.assertIsNotNone(
                 c.execute("SELECT 1 FROM hosting_drafts WHERE aid=?", (aid,)).fetchone()
             )
             self.assertEqual(
                 c.execute("SELECT percent FROM hosting WHERE aid=?", (aid,)).fetchone()[0],
-                40,
+                0,
             )
             self.assertEqual(
                 c.execute(
                     "SELECT count(*) FROM notices WHERE kind='hosting' AND recipient=?",
                     (self.admin["id"],),
                 ).fetchone()[0],
-                1,
+                0,
             )
 
     def test_old_database_without_new_table_admit_and_submit_succeed(self):
