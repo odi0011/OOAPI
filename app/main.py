@@ -3625,7 +3625,7 @@ async def dynamic_gateway_catchall(request: Request, full_path: str) -> Response
                 res.headers.setdefault("Access-Control-Allow-Origin", "*")
                 res.headers.setdefault(
                     "Access-Control-Expose-Headers",
-                    "X-ODAI-Cost-OD, X-ODAI-Protocol, X-ODAI-Variant-Template, X-ODAI-Variant-Action, X-ODAI-Variant-Version, X-ODAI-Variant-Skills",
+                    "X-Request-ID, X-ODAI-Cost-OD, X-ODAI-Protocol, X-ODAI-Variant-Template, X-ODAI-Variant-Action, X-ODAI-Variant-Version, X-ODAI-Variant-Skills",
                 )
             return res
     norm = "/" + full_path.strip("/")

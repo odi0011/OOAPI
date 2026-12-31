@@ -1529,9 +1529,9 @@ async def _execute_nonstream(
                 blocked_accounts.add(aid)
                 key_info["_route"]["steps"].append(_rejection_step(aid,last_err,model=native.model))
                 continue
-            if official_budget is not None and not pending:
+            if not pending:
                 last_err = router.GatewayError(str(exc), status_code=exc.status_code,
-                                               code="official_reservation_rejected")
+                                               code="official_reservation_rejected" if official_budget is not None else "reservation_rejected")
                 last_route.update(prompt_tokens=0, completion_tokens=0)
                 key_info["_route"]["steps"].append(_rejection_step(aid, last_err, model=native.model))
                 break
@@ -1580,7 +1580,7 @@ async def _execute_nonstream(
     msg = last_err.message if isinstance(last_err, router.GatewayError) else f"所有上游节点请求失败（{type(last_err).__name__ if last_err else 'Unknown'}）"
     status = last_err.status_code if isinstance(last_err, router.GatewayError) else 502
     key_info["_log_id"] = await asyncio.to_thread(
-        gateway_db.record_usage,
+        gateway_db.record_usage, request_id=req_id,
         endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
         captured=key_info.get("_history"), key_id=key_info["id"],
         user_id=key_info["user_id"],
@@ -2029,7 +2029,7 @@ async def _execute_stream(
                     if official:
                         _remember_official_failure(key_info, usage)
                         await asyncio.to_thread(
-                            gateway_db.record_usage,
+                            gateway_db.record_usage, request_id=req_id,
                             captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                             **last_route, **_failed_usage(req,key_info,aid,native,usage,credits),
                             endpoint=req.endpoint, protocol=req.protocol, model=fv.public(req), is_stream=True,
@@ -2047,7 +2047,7 @@ async def _execute_stream(
                             pending = False
                     else:
                         await asyncio.to_thread(
-                            gateway_db.record_usage,
+                            gateway_db.record_usage, request_id=req_id,
                             captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                             **last_route, **_failed_usage(req,key_info,aid,native,usage,credits),
                             endpoint=req.endpoint, protocol=req.protocol, model=fv.public(req), is_stream=True,
@@ -2061,15 +2061,15 @@ async def _execute_stream(
                     blocked_accounts.add(aid)
                     key_info["_route"]["steps"].append(_rejection_step(aid,last_err,model=native.model))
                     continue
-                if official_budget is not None and not pending:
+                if not pending:
                     last_err = router.GatewayError(str(exc), status_code=exc.status_code,
-                                                   code="official_reservation_rejected")
+                                                   code="official_reservation_rejected" if official_budget is not None else "reservation_rejected")
                     last_route.update(prompt_tokens=0, completion_tokens=0)
                     key_info["_route"]["steps"].append(_rejection_step(aid, last_err, model=native.model))
                     break
                 if pending and not key_info.get("_log_id"):
                     key_info["_log_id"] = await asyncio.to_thread(
-                        gateway_db.record_usage, captured=key_info.get("_history"), key_id=key_info["id"],
+                        gateway_db.record_usage, request_id=req_id, captured=key_info.get("_history"), key_id=key_info["id"],
                         user_id=key_info["user_id"], group_id=key_info["group_id"], **last_route,
                         **_failed_usage(req,key_info,aid,native,usage,credits),
                         protocol=req.protocol, endpoint=req.endpoint, model=fv.public(req), is_stream=True,
@@ -2128,7 +2128,7 @@ async def _execute_stream(
                             pending = False
                         else:
                             key_info["_log_id"] = await asyncio.to_thread(
-                                gateway_db.record_usage,
+                                gateway_db.record_usage, request_id=req_id,
                                 endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                                 captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                                 **last_route, protocol=req.protocol, model=fv.public(req), ttft_ms=ttft_ms,
@@ -2136,7 +2136,7 @@ async def _execute_stream(
                             )
                     else:
                         key_info["_log_id"] = await asyncio.to_thread(
-                            gateway_db.record_usage,
+                            gateway_db.record_usage, request_id=req_id,
                             endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
                             captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
                             **last_route, protocol=req.protocol, model=fv.public(req), ttft_ms=ttft_ms,
@@ -2153,7 +2153,7 @@ async def _execute_stream(
         msg = last_err.message if isinstance(last_err, router.GatewayError) else "所有上游节点流式请求失败"
         status = last_err.status_code if isinstance(last_err, router.GatewayError) else 502
         key_info["_log_id"] = await asyncio.to_thread(
-            gateway_db.record_usage,
+            gateway_db.record_usage, request_id=req_id,
             endpoint=req.endpoint, is_stream=req.stream, reasoning_effort=req.reasoning_effort,
             captured=key_info.get("_history"), key_id=key_info["id"], user_id=key_info["user_id"], group_id=key_info["group_id"],
             **last_route, price_snapshot=_failure_price_snapshot(key_info), protocol=req.protocol, model=fv.public(req),
@@ -2324,7 +2324,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             key_info = await asyncio.to_thread(
                 router.validate_gateway_request, raw_key, client_ip=client_ip
             )
-            return await _handle_models(key_info)
+            response = await _handle_models(key_info)
+            response.headers["X-Request-ID"] = rid
+            return response
 
         if is_files_req and method in ("GET", "POST", "DELETE"):
             if method == "POST":
@@ -2402,7 +2404,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                             if image_gateway.needs_warmup(m)]
                 await _prefetch_models(await asyncio.to_thread(missing_images))
             payload = await asyncio.to_thread(image_gateway.execute, body, key_info, norm_path, client_ip)
-            return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+            return JSONResponse(payload, headers={"Cache-Control": "no-store", "X-Request-ID": rid})
 
         def _parse_and_prepare():
             local_body = body
@@ -2483,6 +2485,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             response = await _execute_stream(canonical, key_info, client_ip)
         else:
             response = await _execute_nonstream(canonical, key_info, client_ip)
+        response.headers["X-Request-ID"] = rid
         for hk, hv in fv.response_headers(key_info).items():
             response.headers[hk] = hv
         return trace_store.attach(response, key_info, body, request)

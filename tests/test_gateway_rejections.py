@@ -26,6 +26,18 @@ class Rejections(Base):
             self.assertNotIn("price_snapshot", viewer)
             self.assertNotIn("max_output_tokens",viewer["error"])
 
+    def test_reservation_failure_has_one_trace_and_no_charge(self):
+        from app import gateway_api
+        for n, stream in enumerate((False, True), 1):
+            with patch.object(gateway_api, "_reserve", side_effect=gateway_db.SettlementError(402, "预算不足")):
+                r = self.client.post("/v1/responses", json={
+                    "model": "deepseek-flash", "input": "hello", "stream": stream})
+            self.assertEqual(r.status_code, 402, r.text)
+            logs = gateway_db.list_usage_logs(key_id=self.key["id"])
+            self.assertEqual(len(logs), n)
+            self.assertEqual(logs[0]["request_id"], r.headers["x-request-id"])
+            self.assertEqual((logs[0]["status_code"], logs[0]["cost_od"]), (402, 0))
+
     def test_no_double_log(self):
         r = self.client.post('/v1/responses',json={"model":"not-permitted","input":"x"})
         self.assertGreaterEqual(r.status_code,400)

@@ -260,7 +260,11 @@ def validate_gateway_request(
 ) -> dict[str, Any]:
     """完整校验 API Key：存在性、启停、过期、IP 白名单、模型白名单、OD币额度与 RPM。"""
     key_info = _precheck_gateway_request(raw_key, client_ip=client_ip)
-    _finalize_gateway_request(key_info, model=model)
+    try:
+        _finalize_gateway_request(key_info, model=model)
+    except GatewayError as exc:
+        exc.log_key = key_info
+        raise
     return key_info
 
 
