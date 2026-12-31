@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from . import db, dot_bridge, gateway_db, model_registry as registry, relay_http
+from . import db, dot_bridge, gateway_db, model_registry as registry, relay_http, gateway_media
 
 
 class GatewayError(Exception):
@@ -642,6 +642,7 @@ def select_candidates(
     scope: tuple | None = None, affinity=None, trace=None, input_estimate=0, output_limit=0,
     options=None, requested_effort="", smart_adapt=False, caller=None,
     prefetched_group=None, prefetched_members=None, settings=None, seed=None, require_catalog=False,
+    required_media=frozenset(),
 ) -> list[dict[str, Any]]:
     """按分组策略 + 模型亲和度 + 计价调控（Key首选价 / 统一计价成本优先 / 默认最优最低销售价）+ 健康分返回候选列表。"""
     from . import chat, platform_db, pricing
@@ -767,6 +768,15 @@ def select_candidates(
                 cand["_official_revision"] = revision
                 cand["_dot_model"] = is_dot_variant
             current = chat.wb_cached_meta(aid, native_id) if m["app"] in chat.WB_APPS else {}
+            if required_media:
+                media_flags = {**variant, **(current or {})}
+                if not gateway_media.supports(media_flags, required_media):
+                    reason = "目录明确不支持输入附件 " + ", ".join(sorted(required_media))
+                    incompatible.append(reason)
+                    if trace is not None:
+                        trace.append(dict(account=aid, model=native_id, reason=reason))
+                    continue
+                cand["_media_confirmed"] = gateway_media.confirmed(media_flags, required_media)
             cap = (
                 (current.get("wb_reasoning") if isinstance(current, dict) else None)
                 or variant.get("reasoning_cap")
@@ -1121,6 +1131,13 @@ def select_candidates(
         rest.sort(key=lambda item: 1 if item[0].get("_directory_unknown") else 0)
         selected_accounts = [anchor] + rest
 
+    if required_media:
+        # Preserve account tiers, then prefer proven variants within each account.
+        selected_accounts.sort(key=lambda item: (
+            _health_tier(item), not any(m.get("_media_confirmed") for m, _ in item[2]),
+        ))
+        for _, _, variants in selected_accounts:
+            variants.sort(key=lambda pair: not pair[0].get("_media_confirmed"))
     result = [m for _, _, variants in selected_accounts for m, _ in variants]
     for i, member in enumerate(result):
         member.pop('_variant_rank', None)

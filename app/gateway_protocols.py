@@ -11,6 +11,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import gateway_media as media
+
 
 @dataclass
 class CanonicalRequest:
@@ -474,7 +476,7 @@ def parse_openai_chat(body: dict[str, Any]) -> CanonicalRequest:
     return CanonicalRequest(
         protocol="openai",
         model=model,
-        messages=messages,
+        messages=_normalize_chat(messages),
         stream=bool(body.get("stream")),
         temperature=_optional_number("temperature", body.get("temperature")),
         top_p=_optional_number("top_p", body.get("top_p"), maximum=1.0),
@@ -511,7 +513,7 @@ def _decode_compaction_item(item: dict[str, Any]) -> str:
 def _file_part(data, *, mime="", filename=""):
     """Preserve inline bytes and references, never fetch a client URL here."""
     if not isinstance(data, str) or not data:
-        raise ValueError("附件缺少文件内容")
+        raise media.UnsupportedMedia("附件缺少文件内容")
     mime = str(mime or "").lower()
     if data[:5].lower() == "data:":
         mime = data[:100].split(";", 1)[0][5:].lower()
@@ -520,25 +522,86 @@ def _file_part(data, *, mime="", filename=""):
     if mime.startswith("image/"):
         return {"type":"image_url", "image_url":{"url": data}}
     if data.startswith(("http:", "https:")):
-        raise ValueError("非图像文件请使用内联内容或上传文件")
+        raise media.UnsupportedMedia("非图像文件请使用内联内容或上传文件")
     return {"type":"file", "file":{"file_data":data, "filename":filename or "attachment"}}
 
 
+def _typed_media(part):
+    """Return a Chat Completions part for an inline file or a supported media reference."""
+    kind = part.get("type")
+    if kind in ("image_url", "input_image"):
+        original = part.get("image_url")
+        image = original if isinstance(original, dict) else {"url": original}
+        url = image.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise media.UnsupportedMedia("缺少图片地址或文件内容")
+        if url[:5].lower() == "data:" and not url[:11].lower().startswith("data:image/"):
+            raise media.UnsupportedMedia("图片字段只能发送图片")
+        if kind == "image_url" and isinstance(original, dict):
+            return part
+        detail = part.get("detail")
+        return {"type": "image_url", "image_url": {**image, **({"detail": detail} if detail else {})}}
+    if kind == "input_audio" and isinstance(part.get("input_audio"), dict):
+        return part
+    if kind in ("audio_url", "audio"):
+        if kind == "audio_url" and part.get("audio_url"):
+            return part
+        raise media.UnsupportedMedia("音频块需要 input_audio 或 audio_url")
+    file = part.get("file") if isinstance(part.get("file"), dict) else part
+    video = media.kind(part) == "video"
+    ref = (file.get("file_data") or file.get("video_url") or file.get("file_url")
+           or file.get("url") or file.get("data"))
+    if isinstance(ref, dict):
+        ref = ref.get("url")
+    mime = file.get("media_type") or file.get("mime_type") or file.get("mimeType")
+    if video:
+        mime = mime or "video/mp4"
+    if isinstance(ref, str) and ref and not ref.startswith(("http://","https://","data:")):
+        if not mime and str(file.get("filename") or "").lower().endswith(".mp4"):
+            mime = "video/mp4"
+        if mime and isinstance(mime, str) and mime.startswith(("video/", "audio/", "image/", "application/")):
+            ref = f"data:{mime};base64,{ref}"
+    if video and isinstance(ref, str) and ref.startswith("data:") and not ref[:11].lower().startswith("data:video/"):
+        raise media.UnsupportedMedia("视频字段需要视频内容")
+    if kind == "video_url" and isinstance(part.get("video_url"), dict) and ref:
+        return part
+    return _file_part(ref, mime=mime, filename=file.get("filename"))
+
+
+def _normalize_chat(messages):
+    result = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            result.append(msg)
+            continue
+        value = msg.get("content")
+        if isinstance(value, dict) and media.kind(value):
+            value = [value]
+        if isinstance(value, list):
+            if msg.get("role") in ("tool", "function", "system", "developer"):
+                media.reject_nested(value, "工具输出或系统消息")
+            parts = []
+            for part in value:
+                if isinstance(part, dict) and part.get("type") in ("input_text", "output_text"):
+                    part = {"type": "text", "text": str(part.get("text") or "")}
+                elif media.kind(part):
+                    part = _typed_media(part)
+                parts.append(part)
+            msg = {**msg, "content": parts}
+        result.append(msg)
+    return result
+
+
 def needs_media_relay(messages):
-    return any(
-        isinstance(part, dict) and part.get("type") in (
-            "video_url", "input_video", "input_video_reference", "video", "file", "input_file",
-            "document", "input_audio", "audio", "audio_url",
-        )
-        for msg in messages if isinstance(msg, dict) and isinstance(msg.get("content"), list)
-        for part in msg["content"]
-    )
+    return bool(media.required(messages) - {"image"})
 
 
 def _responses_content(value: Any) -> Any:
     """Preserve text plus image parts for Responses input; flatten text-only content."""
     if isinstance(value, str):
         return value
+    if isinstance(value, dict) and media.kind(value):
+        value = [value]
     if not isinstance(value, list):
         return _extract_text(value)
     parts: list[dict[str, Any]] = []
@@ -552,23 +615,8 @@ def _responses_content(value: Any) -> Any:
         kind = part.get("type")
         if kind in ("input_text", "output_text", "text"):
             parts.append({"type": "text", "text": str(part.get("text") or "")})
-        elif kind in ("input_image", "image_url"):
-            url = part.get("image_url")
-            if isinstance(url, dict):
-                url = url.get("url")
-            if isinstance(url, str) and url.strip():
-                parts.append({"type": "image_url", "image_url": {"url": url.strip()}})
-                only_text = False
-        elif kind in ("input_file","input_video","video_url","input_video_reference","input_audio"):
-            video = kind in ("input_video","video_url","input_video_reference")
-            ref = part.get("file_data") or part.get("video_url") or part.get("file_url")
-            if isinstance(ref, dict):
-                ref = ref.get("url")
-            if kind == "input_audio" and isinstance(part.get("input_audio"), dict):
-                parts.append(part)
-            else:
-                parts.append(_file_part(ref, mime="video/mp4" if video else part.get("media_type"),
-                                        filename=part.get("filename")))
+        elif media.kind(part):
+            parts.append(_typed_media(part))
             only_text = False
         elif kind == "refusal":
             parts.append({"type": "text", "text": str(part.get("refusal") or "")})
@@ -583,8 +631,11 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
         raise ValueError("缺少 model 字段")
     messages: list[dict[str, Any]] = []
     if body.get("instructions"):
+        media.reject_nested(body["instructions"], "系统消息")
         messages.append({"role": "system", "content": str(body["instructions"])})
     inp = body.get("input")
+    if isinstance(inp, dict) and media.kind(inp):
+        inp = [inp]
     if isinstance(inp, str):
         messages.append({"role": "user", "content": inp})
     elif isinstance(inp, list):
@@ -604,6 +655,7 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
                         messages.append({'role': 'assistant', 'content': '', 'tool_calls': [call]})
                     continue
                 if item.get('type') == 'function_call_output':
+                    media.reject_nested(item.get("output"), "工具输出")
                     messages.append({'role': 'tool', 'tool_call_id': item.get('call_id'), 'content': _extract_text(item.get('output'))})
                     continue
                 if item.get("type") == "compaction":
@@ -611,13 +663,14 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
                     if restored:
                         messages.append({"role": "system", "content": restored})
                     continue
-                if item.get("type") in ("input_text", "output_text", "input_image", "image_url", "input_file",
-                                        "input_video", "video_url", "input_video_reference", "input_audio"):
+                if item.get("type") in ("input_text", "output_text") or media.kind(item):
                     content = _responses_content([item])
                     if content:
                         messages.append({"role": "user", "content": content})
                     continue
                 role = str(item.get("role") or "user")
+                if role in ("tool", "function", "system", "developer"):
+                    media.reject_nested(item.get("content"), "工具输出或系统消息")
                 messages.append({"role": role, "content": _responses_content(item.get("content"))})
     if not messages:
         raise ValueError("input 不能为空")
@@ -647,8 +700,8 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
 
 def parse_openai_responses_compact(body: dict[str, Any]) -> CanonicalRequest:
     base = parse_openai_responses(body)
-    if needs_media_relay(base.messages):
-        raise ValueError("压缩端点无法处理非文本附件")
+    if media.required(base.messages):
+        raise media.UnsupportedMedia("压缩端点无法处理非文本附件")
     transcript_parts: list[str] = []
     for msg in base.messages:
         role = str(msg.get("role") or "user").upper()
@@ -679,6 +732,7 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
     messages: list[dict[str, Any]] = []
     system = body.get("system")
     if system:
+        media.reject_nested(system, "系统消息")
         messages.append({"role": "system", "content": _extract_text(system)})
 
     for msg in raw_messages:
@@ -686,6 +740,8 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
             continue
         role = str(msg.get("role") or "user")
         content = msg.get("content")
+        if isinstance(content, dict) and media.kind(content):
+            content = [content]
         if isinstance(content, str):
             messages.append({"role": role, "content": content})
             continue
@@ -703,16 +759,15 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
                 text_parts.append({"type": "text", "text": str(blk.get("text") or "")})
             elif btype == "image" and isinstance(blk.get("source"), dict):
                 src = blk["source"]
-                if src.get("type") == "base64":
-                    url = f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"
-                    text_parts.append({"type": "image_url", "image_url": {"url": url}})
-                elif src.get("url"):
-                    text_parts.append({"type": "image_url", "image_url": {"url": src["url"]}})
+                url = src.get("url")
+                if src.get("type") == "base64" and src.get("data"):
+                    url = f"data:{src.get('media_type', 'image/png')};base64,{src['data']}"
+                text_parts.append(_typed_media({"type": "image_url", "image_url": url}))
             elif btype in ("document", "video", "audio"):
                 src = blk.get("source") or {}
                 if not isinstance(src, dict):
                     raise ValueError("附件来源无效")
-                mime = src.get("media_type") or "application/octet-stream"
+                mime = src.get("media_type") or ("video/mp4" if btype == "video" else "application/octet-stream")
                 if src.get("type") == "text" and isinstance(src.get("data"), str):
                     text_parts.append({"type":"text", "text":src["data"]})
                 else:
@@ -720,6 +775,8 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
                     if src.get("type") == "base64" and src.get("data"):
                         data = f"data:{mime};base64,{src['data']}"
                     text_parts.append(_file_part(data, mime=mime, filename=blk.get("title")))
+            elif media.kind(blk):
+                text_parts.append(_typed_media(blk))
             elif btype == "tool_use":
                 tool_calls.append(
                     {
@@ -732,6 +789,7 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
                     }
                 )
             elif btype == "tool_result":
+                media.reject_nested(blk.get("content"), "工具输出")
                 tool_results.append(
                     {
                         "role": "tool",
@@ -818,6 +876,7 @@ def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = Fa
     messages: list[dict[str, Any]] = []
     sys_inst = body.get("systemInstruction") or body.get("system_instruction")
     if isinstance(sys_inst, dict) and isinstance(sys_inst.get("parts"), list):
+        media.reject_nested(sys_inst["parts"], "系统消息")
         sys_txt = "".join(str(p.get("text") or "") for p in sys_inst["parts"] if isinstance(p, dict))
         if sys_txt:
             messages.append({"role": "system", "content": sys_txt})
@@ -852,6 +911,8 @@ def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = Fa
                 calls.append({'id':cid,'type':'function','function':{'name':name,'arguments':json.dumps(call.get('args') or {})}})
             elif function_response is not None:
                 result = function_response
+                if result.get("parts"):
+                    raise media.UnsupportedMedia("工具结果中的多媒体附件无法无损转发")
                 match = next(((cid,name) for cid,name in pending
                               if (cid==result['id'] if result.get('id') else name==result.get('name'))),None)
                 if match is None:
@@ -862,6 +923,8 @@ def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = Fa
                 out_parts.append({"type": "text", "text": str(p["text"])})
             elif inline is not None:
                 mime = inline.get('mimeType') or inline.get('mime_type') or 'image/png'
+                if not inline.get("data"):
+                    raise media.UnsupportedMedia("内联附件缺少数据")
                 url = f"data:{mime};base64,{inline.get('data', '')}"
                 out_parts.append(_file_part(url, mime=mime))
             elif file_data is not None:
@@ -869,6 +932,8 @@ def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = Fa
                 if isinstance(uri, str) and uri.strip():
                     mime = file_data.get("mimeType") or file_data.get("mime_type") or "image/png"
                     out_parts.append(_file_part(uri.strip(), mime=mime))
+                else:
+                    raise media.UnsupportedMedia("缺少附件地址")
         if calls:
             messages.append({'role':role,'content':out_parts or '', 'tool_calls':calls})
         elif len(out_parts) == 1 and out_parts[0]["type"] == "text":
@@ -971,17 +1036,22 @@ def parse_plain_chat(body: dict[str, Any]) -> CanonicalRequest:
         raise ValueError("缺少 model 字段")
     messages: list[dict[str, Any]] = []
     if body.get("system"):
+        media.reject_nested(body["system"], "系统消息")
         messages.append({"role": "system", "content": str(body["system"])})
     if isinstance(body.get("messages"), list) and body["messages"]:
         messages.extend(body["messages"])
     elif body.get("prompt") or body.get("message") or body.get("input"):
-        messages.append({"role": "user", "content": str(body.get("prompt") or body.get("message") or body.get("input"))})
+        value = body.get("prompt") or body.get("message") or body.get("input")
+        if isinstance(value, list) and value and all(isinstance(m, dict) and "role" in m for m in value):
+            messages.extend(value)
+        else:
+            messages.append({"role": "user", "content": value if isinstance(value, (list, dict)) else str(value)})
     if not messages:
         raise ValueError("请提供 prompt 或 messages")
     return CanonicalRequest(
         protocol="plain",
         model=model,
-        messages=messages,
+        messages=_normalize_chat(messages),
         stream=bool(body.get("stream")),
         temperature=body.get("temperature"),
         top_p=body.get("top_p"),

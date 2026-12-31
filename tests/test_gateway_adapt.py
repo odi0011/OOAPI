@@ -79,7 +79,7 @@ class Adaptation(Base):
                 sent.append(json.loads(request.content))
                 if len(sent) == 1:
                     return httpx.Response(status, json={"error":{"param":field,
-                        "code":"unsupported_parameter","message":"unsupported parameter"}})
+                        "message":"unsupported parameter"*30,"code":"unsupported_parameter"}})
                 if stream:
                     return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
                 return httpx.Response(200,json={"choices":[{"message":{"content":"ok"}}]})

@@ -23,7 +23,7 @@ from starlette.requests import ClientDisconnect
 from . import flash_variant as fv
 from . import usage as usage_meter, openai_provider, dot_bridge
 from collections import deque
-from . import gateway_adapt
+from . import gateway_adapt, gateway_media
 from .gateway_errors import public_error
 from . import client_detect, native_stream, trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
 
@@ -410,6 +410,18 @@ async def _relay_route_candidates_async(aid, model, deadline):
             handle.cancel()
 
 
+def _media_keys(candidates, req):
+    if not candidates:
+        return candidates
+    kinds = gateway_media.required(req.messages)
+    if not kinds:
+        return candidates
+    eligible = [key for key in candidates if gateway_media.supports(key, kinds)]
+    if not eligible:
+        raise router.GatewayError("上游目录不支持该附件", status_code=400, code="unsupported_media")
+    return sorted(eligible, key=lambda key: not gateway_media.confirmed(key, kinds))
+
+
 async def _call_relay_nonstream(
     secret: dict[str, Any],
     req: proto.CanonicalRequest,
@@ -421,6 +433,7 @@ async def _call_relay_nonstream(
     if deadline is None:
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
     candidates = await _relay_route_candidates_async(secret["id"], req.model, deadline)
+    candidates = _media_keys(candidates, req)
     if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
     client = router.get_async_client(_account_proxy(secret, settings), timeout_sec, candidates[0]["base_url"])
@@ -506,6 +519,7 @@ async def _stream_relay(
     if deadline is None:
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
     candidates = await _relay_route_candidates_async(secret["id"], req.model, deadline)
+    candidates = _media_keys(candidates, req)
     if not candidates:
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
     client = router.get_async_client(_account_proxy(secret, settings), timeout_sec, candidates[0]["base_url"])
@@ -545,9 +559,10 @@ async def _stream_relay(
                         _attach_retry_after(error, resp)
                     raise error
                 if resp.status_code >= 400:
-                    body = chat._redact_upstream((await resp.aread()).decode("utf-8", errors="ignore"), headers)
-                    _reject_policy(body)
-                    repaired = gateway_adapt.retry_payload(data, resp.status_code, body, req.adapt_steps)
+                    raw = (await resp.aread()).decode("utf-8", errors="ignore")
+                    body = chat._redact_upstream(raw, headers)
+                    _reject_policy(raw)
+                    repaired = gateway_adapt.retry_payload(data, resp.status_code, raw, req.adapt_steps)
                     if repaired is not None:
                         queue.appendleft((cand, repaired))
                         continue
@@ -802,10 +817,11 @@ def _scope(req):
     tools = bool((req.tools and req.tool_choice!='none') or any(m.get('role')=='tool' or m.get('tool_calls') for m in req.messages))
     effort = req.extra.get("reasoning_effort") or req.extra.get("thinking", {}).get("type") or ""
     has_results = any(turn.get('role') == 'tool' for turn in req.messages)
-    vision = any(isinstance(m.get('content'),list) and any(
-        isinstance(x,dict) and x.get('type')=='image_url' for x in m['content']) for m in req.messages)
-    return (req.protocol, bool(req.stream), req.model, tools, effort, has_results, vision,
-            req.extra.get('parallel_tool_calls'), req.extra.get('thinking',{}).get('type'))
+    kinds = gateway_media.required(req.messages)
+    scope = (req.protocol, bool(req.stream), req.model, tools, effort, has_results, "image" in kinds,
+             req.extra.get('parallel_tool_calls'), req.extra.get('thinking',{}).get('type'))
+    # Keep existing text and vision scopes. A video rejection must not disable text calls.
+    return scope + (",".join(sorted(kinds)),) if kinds - {"image"} else scope
 
 
 def _attempt(aid, native, app):
@@ -844,9 +860,7 @@ def _note_rejection(aid, req, exc):
     del aid, req, exc
 
 
-_IMAGE_PART_TYPES = frozenset({
-    "image_url", "input_image", "image", "input_file", "file", "input_audio", "audio", "video_url", "input_video", "video",
-})
+_IMAGE_PART_TYPES = frozenset(gateway_media.TYPES)
 
 
 def _messages_for_estimate(messages: Any) -> Any:
@@ -1082,11 +1096,11 @@ async def _candidates(
     if req.protocol in ('openai','openai_responses') or req.model.lower() == dot_bridge.MODEL:
         advanced.add('openai')
     allowed = advanced if tools or req.extra or req.tool_choice else None
-    if _scope(req)[6]:
-        allowed = advanced
-    media = proto.needs_media_relay(req.messages)
+    media = gateway_media.required(req.messages)
     if media:
         allowed = set(db.RELAY_APPS)
+        if media == {"image"}:
+            allowed.update(chat.WB_APPS)
     missing, official_ids = [], []
     from . import sharing
     enabled_members = await asyncio.to_thread(
@@ -1129,6 +1143,7 @@ async def _candidates(
                 input_estimate=_input_estimate(req),
                 output_limit=req.max_tokens or 0, smart_adapt=key.get("smart_adapt") is True,
                 allowed_apps=allowed, scope=_scope(req),
+                **({"required_media": media} if media else {}),
                 options=req.extra, requested_effort=req.reasoning_effort,
                 prefetched_group=group, prefetched_members=enabled_members,
                 **({"require_catalog": True} if key.get("_variant") else {}),
@@ -1824,7 +1839,8 @@ async def _execute_stream(
             key_info["_official_usage_snapshot"] = None
             key_info["_official_market"] = member.get("_official_market")
             budget_req = replace(req, max_tokens=native.max_tokens)
-            if secret["app"] in db.RELAY_APPS and await asyncio.to_thread(native_stream.verified, aid, native):
+            if (secret["app"] in db.RELAY_APPS and not gateway_media.required(native.messages)
+                    and await asyncio.to_thread(native_stream.verified, aid, native)):
                 native = replace(native,use_native=True)
                 key_info["_route"]["steps"].append(dict(account=aid,reason="原生 "+native_stream.PATHS[req.protocol]))
             attempt = _attempt_step(aid,native,secret["app"],member)
@@ -2236,13 +2252,16 @@ async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
     group, members, missing = await asyncio.to_thread(_model_sources, key_info["group_id"])
     await _prefetch_models(missing)
     seen: set[str] = set()
+    inputs = {}
     items: list[dict[str, Any]] = []
     for member in members:
         try:
             models = await asyncio.to_thread(pricing.member_catalog, member)
         except Exception:
             continue
-        for mid in models:
+        for mid, metadata in models.items():
+            if isinstance(metadata, dict) and metadata.get("kind") != "image":
+                inputs.setdefault(mid, set()).update(gateway_media.available(member["app"], metadata))
             if mid == fv.BASE and fv.available(group) and fv.visible(fv.ALIAS, key_info) and fv.ALIAS not in seen:
                 seen.add(fv.ALIAS)
                 items.append(dict(id=fv.ALIAS, object="model", created=int(time.time()), owned_by=registry.vendor(mid) or "odai"))
@@ -2254,6 +2273,10 @@ async def _handle_models(key_info: dict[str, Any]) -> JSONResponse:
                 continue
             seen.add(mid)
             items.append({"id": mid, "object": "model", "created": int(time.time()), "owned_by": registry.vendor(mid) or 'odai'})
+    for item in items:
+        model = fv.BASE if item["id"] == fv.ALIAS else item["id"]
+        if model in inputs:
+            item["input_modalities"] = ["text", *sorted(inputs[model])]
     return JSONResponse({"object": "list", "data": items})
 
 
@@ -2501,6 +2524,8 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
                 if type(body["parallel_tool_calls"]) is not bool:
                     raise ValueError("parallel_tool_calls 必须是布尔值")
                 canonical.extra["parallel_tool_calls"] = body["parallel_tool_calls"]
+        except gateway_media.UnsupportedMedia as exc:
+            raise router.GatewayError(str(exc), status_code=400, code="unsupported_media") from None
         except ValueError as exc:
             raise router.GatewayError(str(exc), status_code=400, code="invalid_request") from None
 

@@ -9,7 +9,7 @@ import threading
 import time
 import zlib
 from fastapi.responses import StreamingResponse
-from . import client_detect, db, gateway_db
+from . import client_detect, db, gateway_db, gateway_media
 from .gateway_errors import redact_text
 
 _jobs = queue.Queue(maxsize=12)
@@ -170,6 +170,7 @@ def attach(response, key, body, request):
         return response
     if len(getattr(request, '_body', b'')) > _limit:
         return response
+    body = gateway_media.trace_copy(body)
     client = dict(key.get("_client") or client_detect.extract_client(request))
     def submit(output):
         if not key.get('_log_id'):

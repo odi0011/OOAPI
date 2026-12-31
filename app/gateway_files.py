@@ -530,9 +530,11 @@ def _hydrate_claude_blocks(key_info: dict[str, Any], blocks: list[Any]) -> tuple
                 out.append(blk)
             continue
         src = blk.get("source")
-        if btype in ("image", "document") and isinstance(src, dict) and src.get("type") == "file":
+        if btype in ("image", "document", "video", "audio") and isinstance(src, dict) and src.get("type") == "file":
             entry = _require_file(key_info, src.get("file_id"))
             changed = True
+            if btype in ("video", "audio") and not entry.mime_type.startswith(btype + "/"):
+                raise GatewayError("文件与媒体类型不符", status_code=400, code="unsupported_media")
             if btype == "image" and entry.mime_type not in _IMAGE_MIMES:
                 raise GatewayError("图像字段需要图片", status_code=400, code="unsupported_media")
             if btype == "document" and _is_text_like(entry):
@@ -563,6 +565,13 @@ def _hydrate_responses_parts(key_info: dict[str, Any], items: list[Any]) -> tupl
             rewritten["image_url"] = _as_data_uri(entry)
             out.append(rewritten)
             continue
+        if kind in ("input_video", "input_video_reference") and item.get("file_id"):
+            entry = _require_file(key_info, item["file_id"])
+            if not entry.mime_type.startswith("video/"):
+                raise GatewayError("视频字段需要视频文件", status_code=400, code="unsupported_media")
+            out.append({"type": "input_video", "video_url": _as_data_uri(entry)})
+            changed = True
+            continue
         if kind == "input_file" and item.get("file_id") and not item.get("file_data"):
             entry = _require_file(key_info, item.get("file_id"))
             changed = True
@@ -576,11 +585,12 @@ def _hydrate_responses_parts(key_info: dict[str, Any], items: list[Any]) -> tupl
                 rewritten.setdefault("filename", entry.filename)
                 out.append(rewritten)
             continue
-        if isinstance(item.get("content"), list):
-            sub, sub_changed = _hydrate_responses_parts(key_info, item["content"])
+        field = "output" if kind == "function_call_output" else "content"
+        if isinstance(item.get(field), list):
+            sub, sub_changed = _hydrate_responses_parts(key_info, item[field])
             if sub_changed:
                 changed = True
-                out.append({**item, "content": sub})
+                out.append({**item, field: sub})
                 continue
         out.append(item)
     return (out if changed else items), changed
@@ -642,17 +652,28 @@ def hydrate_body(key_info: dict[str, Any], body: dict[str, Any], subpath: str) -
             new_messages.append(msg)
         return {**body, "messages": new_messages} if changed else body
 
-    if subpath == "/responses" and isinstance(body.get("input"), list):
+    if subpath in ("/responses", "/responses/compact") and isinstance(body.get("input"), list):
         new_input, changed = _hydrate_responses_parts(key_info, body["input"])
         return {**body, "input": new_input} if changed else body
 
-    if subpath == "/chat/completions" and isinstance(body.get("messages"), list):
+    if subpath == "/chat" and not body.get("messages"):
+        for field in ("prompt", "message", "input"):
+            if isinstance(body.get(field), list):
+                items = body[field]
+                if items and all(isinstance(m, dict) and "role" in m for m in items):
+                    hydrated = hydrate_body(key_info, {"messages": items}, "/chat/completions")
+                    return {**body, field: hydrated["messages"]}
+                parts, _ = _hydrate_openai_chat_parts(key_info, items)
+                parts, _ = _hydrate_responses_parts(key_info, parts)
+                return {**body, field: parts}
+    if subpath in ("/chat/completions", "/chat") and isinstance(body.get("messages"), list):
         changed = False
         new_messages = []
         for msg in body["messages"]:
             if isinstance(msg, dict) and isinstance(msg.get("content"), list):
                 new_content, c = _hydrate_openai_chat_parts(key_info, msg["content"])
-                if c:
+                new_content, resp_changed = _hydrate_responses_parts(key_info, new_content)
+                if c or resp_changed:
                     changed = True
                     new_messages.append({**msg, "content": new_content})
                     continue
