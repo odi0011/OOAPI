@@ -22,6 +22,8 @@ from starlette.requests import ClientDisconnect
 
 from . import flash_variant as fv
 from . import usage as usage_meter, openai_provider, dot_bridge
+from collections import deque
+from . import gateway_adapt
 from .gateway_errors import public_error
 from . import client_detect, native_stream, trace_store, chat, db, gateway_db, gateway_protocols as proto, gateway_router as router, model_registry as registry, pricing
 
@@ -423,7 +425,9 @@ async def _call_relay_nonstream(
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
     client = router.get_async_client(_account_proxy(secret, settings), timeout_sec, candidates[0]["base_url"])
     last_err: Exception | None = None
-    for cand in candidates:
+    queue = deque((candidate, None) for candidate in candidates)
+    while queue:
+        cand, fallback = queue.popleft()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise _relay_deadline_error()
@@ -434,10 +438,11 @@ async def _call_relay_nonstream(
             **(cand.get("headers") or {}),
             "Authorization": f"Bearer {cand['key']}",
         }
+        data = fallback or req.to_openai_body(force_stream=False)
         try:
             resp = await asyncio.wait_for(
                 client.post(cand["base_url"] + "/v1/chat/completions", headers=headers,
-                            json=req.to_openai_body(force_stream=False),
+                            json=data,
                             timeout=_relay_http_timeout(remaining)),
                 timeout=remaining,
             )
@@ -450,6 +455,10 @@ async def _call_relay_nonstream(
             raise router.GatewayError("中转站返回重定向，请核对站点地址", status_code=502)
         if resp.status_code >= 400:
             _reject_policy(resp.text)
+            repaired = gateway_adapt.retry_payload(data, resp.status_code, resp.text, req.adapt_steps)
+            if repaired is not None:
+                queue.appendleft((cand, repaired))
+                continue
         if resp.status_code == 403 and chat.relay_balance_exhausted(resp.text):
             last_err = _attach_retry_after(router.GatewayError(
                 "上游余额不足（HTTP 403）", status_code=403, code="upstream_balance"), resp)
@@ -501,7 +510,9 @@ async def _stream_relay(
         raise router.GatewayError("上游中转站未绑定有效 API Key", status_code=502, code="upstream_no_key")
     client = router.get_async_client(_account_proxy(secret, settings), timeout_sec, candidates[0]["base_url"])
     last_err: Exception | None = None
-    for cand in candidates:
+    queue = deque((candidate, None) for candidate in candidates)
+    while queue:
+        cand, fallback = queue.popleft()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise _relay_deadline_error()
@@ -518,7 +529,7 @@ async def _stream_relay(
         if decoder and req.protocol=='claude':
             headers['anthropic-version']='2023-06-01'
         path = native_stream.PATHS[req.protocol] if decoder else '/v1/chat/completions'
-        data = native_stream.payload(req) if decoder else req.to_openai_body(force_stream=True)
+        data = fallback or (native_stream.payload(req) if decoder else req.to_openai_body(force_stream=True))
         headers['Accept']='text/event-stream'
         try:
             async with client.stream("POST", cand["base_url"] + path, headers=headers, json=data,
@@ -536,6 +547,10 @@ async def _stream_relay(
                 if resp.status_code >= 400:
                     body = chat._redact_upstream((await resp.aread()).decode("utf-8", errors="ignore"), headers)
                     _reject_policy(body)
+                    repaired = gateway_adapt.retry_payload(data, resp.status_code, body, req.adapt_steps)
+                    if repaired is not None:
+                        queue.appendleft((cand, repaired))
+                        continue
                     if resp.status_code == 403 and chat.relay_balance_exhausted(body):
                         raise _attach_retry_after(router.GatewayError(
                             "上游余额不足（HTTP 403）", status_code=403, code="upstream_balance"), resp)
@@ -709,8 +724,9 @@ def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> pr
     plan = member.get("_output_plan")
     if plan and plan["effective"] < plan["requested"]:
         upstream = replace(upstream, max_tokens=plan["effective"])
-    if "_effort_options" in member:
-        opts = member["_effort_options"]
+    if "_effort_options" in member or (req.adapt_steps is not None and req.reasoning_effort
+                                       and "reasoning_effort" in req.extra):
+        opts = member.get("_effort_options", req.extra)
         level = opts.get("reasoning_effort")
         body = dict(upstream.native_input or {})
         if upstream.protocol == "openai_responses":
@@ -728,9 +744,12 @@ def _upstream_request(req: proto.CanonicalRequest, member: dict[str, Any]) -> pr
         elif upstream.protocol == "claude":
             if "thinking" not in opts:
                 body.pop("thinking", None)
+            oc = dict(body.get("output_config") or {})
+            oc.pop("effort", None)
             if level:
-                oc = dict(body.get("output_config") or {})
                 oc["effort"] = level
+            body.pop("output_config", None)
+            if oc:
                 body["output_config"] = oc
         upstream = replace(upstream, extra=opts, native_input=body, reasoning_effort=level or "")
     if "_wb_options" in member:
@@ -826,7 +845,7 @@ def _note_rejection(aid, req, exc):
 
 
 _IMAGE_PART_TYPES = frozenset({
-    "image_url", "input_image", "image", "input_file", "file", "input_audio", "audio",
+    "image_url", "input_image", "image", "input_file", "file", "input_audio", "audio", "video_url", "input_video", "video",
 })
 
 
@@ -1064,7 +1083,10 @@ async def _candidates(
         advanced.add('openai')
     allowed = advanced if tools or req.extra or req.tool_choice else None
     if _scope(req)[6]:
-        allowed = advanced if allowed else advanced | {'trae','trae_global'}
+        allowed = advanced
+    media = proto.needs_media_relay(req.messages)
+    if media:
+        allowed = set(db.RELAY_APPS)
     missing, official_ids = [], []
     from . import sharing
     enabled_members = await asyncio.to_thread(
@@ -1095,7 +1117,7 @@ async def _candidates(
             strategy = str((strategy_settings.get("gateway") or {}).get("default_strategy") or "smart").lower()
         if strategy == "weighted_rr":
             preferred = None
-    key["_route"] = {"scope": _scope(req), "steps": []}
+    key["_route"] = {"scope": _scope(req), "steps": req.adapt_steps if req.adapt_steps is not None else []}
     if key.get("_variant"):
         key["_route"]["variant"] = key["_variant"]
     try:
@@ -1114,6 +1136,9 @@ async def _candidates(
             )
         return await asyncio.to_thread(_select_with_estimate)
     except router.GatewayError as exc:
+        if media and exc.code == "unsupported_options":
+            exc.message = "当前分组内此模型没有可完整传递视频、音频或文件的路线"
+            exc.code = "unsupported_media"
         key["_route"]["steps"].append(dict(account="—",reason=exc.code))
         key["_log_id"] = await asyncio.to_thread(
             gateway_db.record_usage,
@@ -1136,6 +1161,13 @@ def _prepare_official_budget(req, native, key, attempt, credential):
     if unsupported:
         raise router.GatewayError("OpenAI 官方接入不支持此请求中的状态、工具或输出选项",
                                   status_code=400, code="unsupported_request")
+    omitted = key.get("_official_defaults", {}).get(mode, ())
+    if omitted:
+        fields = {k: None for k in ("temperature", "top_p", "seed") if k in omitted}
+        wire = {k:v for k, v in (native.native_input or {}).items() if k not in omitted}
+        native = replace(native, native_input=wire, **fields)
+        attempt["reason"] += " · 使用上游默认值 " + "、".join(omitted)
+        attempt["adapted_fields"] = omitted
     if not key.get("_official_market"):
         raise router.GatewayError("官方模型未配置有效的原生费率，本次未发起请求",
                                   status_code=503, code="pricing_unavailable")
@@ -2406,8 +2438,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             payload = await asyncio.to_thread(image_gateway.execute, body, key_info, norm_path, client_ip)
             return JSONResponse(payload, headers={"Cache-Control": "no-store", "X-Request-ID": rid})
 
+        adapt_steps = [] if key_info.get("smart_adapt") is True else None
         def _parse_and_prepare():
-            local_body = body
+            local_body = gateway_adapt.normalize(body, subpath, adapt_steps)
             if subpath == "/responses":
                 local_body = response_history.prepare(key_info, local_body)
             local_body = gateway_files.hydrate_body(key_info, local_body, subpath)
@@ -2430,7 +2463,8 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             if parsed.protocol == "openai_responses" and local_body.get("include") == ["reasoning.encrypted_content"]:
                 parsed.native_input["include"] = ["reasoning.encrypted_content"]
             parsed.endpoint = norm_path
-            parsed.reasoning_effort = _effort(local_body)
+            parsed.adapt_steps = adapt_steps
+            parsed.reasoning_effort = _effort(local_body) or (parsed.reasoning_effort if parsed.protocol == "gemini" else "")
             parsed.raw_tools = bool(
                 local_body.get("tools") or local_body.get("functions") or local_body.get("tool_choice") is not None
             )
@@ -2457,7 +2491,9 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             else:
                 body, canonical = _parse_and_prepare()
             canonical.extra = registry.reasoning_options(
-                canonical.model, body, smart_adapt=key_info.get("smart_adapt") is True,
+                canonical.model, ({**body, "reasoning_effort": canonical.reasoning_effort}
+                                  if canonical.protocol == "gemini" and canonical.reasoning_effort else body),
+                smart_adapt=adapt_steps is not None,
             )
             if "parallel_tool_calls" in body and canonical.tools:
                 if type(body["parallel_tool_calls"]) is not bool:
@@ -2472,10 +2508,12 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         if canonical.model in openai_provider.IMAGE_TEST_MODELS:
             raise router.GatewayError("生图模型请使用 " + prefix + "/images/generations", code="wrong_endpoint")
         key_info["_ip"] = client_ip
-        key_info["_official_unsupported"] = openai_provider.unsupported_options(canonical.protocol, body)
-        key_info["_official_unsupported_oauth"] = openai_provider.unsupported_options(
-            canonical.protocol, body, auth_mode="chatgpt_oauth"
-        )
+        for mode, flag in (("api_key", "_official_unsupported"), ("chatgpt_oauth", "_official_unsupported_oauth")):
+            effective = body
+            if adapt_steps is not None:
+                effective, defaults = gateway_adapt.official_options(body, oauth=mode == "chatgpt_oauth")
+                key_info.setdefault("_official_defaults", {})[mode] = defaults
+            key_info[flag] = openai_provider.unsupported_options(canonical.protocol, effective, auth_mode=mode)
         key_info["_official_invalid_limit"] = openai_provider.invalid_requested_limit(canonical.protocol, body)
         key_info["_session"] = _session_key(request.headers, key_info, canonical)
         if body.get("previous_response_id") and canonical.protocol == "openai_responses":

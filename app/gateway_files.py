@@ -34,7 +34,7 @@ _DEFAULT_TTL_SECONDS = 3600
 _MAX_TTL_SECONDS = 7200
 
 _IMAGE_MIMES = frozenset(("image/png", "image/jpeg", "image/webp", "image/gif"))
-_DOC_MIMES = frozenset(("application/pdf", "application/json"))
+_DOC_MIMES = frozenset(("application/pdf", "application/json", "video/mp4"))
 _TEXT_EXTENSIONS = {
     ".txt": "text/plain",
     ".md": "text/markdown",
@@ -61,6 +61,7 @@ _EXT_BY_MIME = {
     "image/webp": "webp",
     "image/gif": "gif",
     "application/pdf": "pdf",
+    "video/mp4": "mp4",
     "application/json": "json",
     "text/plain": "txt",
     "text/markdown": "md",
@@ -158,6 +159,8 @@ def _sniff_mime(data: bytes, filename: str, declared: str) -> str:
         sniffed = "image/gif"
     elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         sniffed = "image/webp"
+    elif len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (b"mp41", b"mp42", b"isom", b"iso2"):
+        return "video/mp4"
     elif data.startswith(b"%PDF-"):
         sniffed = "application/pdf"
     else:
@@ -530,6 +533,8 @@ def _hydrate_claude_blocks(key_info: dict[str, Any], blocks: list[Any]) -> tuple
         if btype in ("image", "document") and isinstance(src, dict) and src.get("type") == "file":
             entry = _require_file(key_info, src.get("file_id"))
             changed = True
+            if btype == "image" and entry.mime_type not in _IMAGE_MIMES:
+                raise GatewayError("图像字段需要图片", status_code=400, code="unsupported_media")
             if btype == "document" and _is_text_like(entry):
                 out.append({"type": "text", "text": _as_text_content(entry)})
             else:
@@ -551,6 +556,8 @@ def _hydrate_responses_parts(key_info: dict[str, Any], items: list[Any]) -> tupl
         kind = item.get("type")
         if kind == "input_image" and item.get("file_id") and not item.get("image_url"):
             entry = _require_file(key_info, item.get("file_id"))
+            if entry.mime_type not in _IMAGE_MIMES:
+                raise GatewayError("图像字段需要图片", status_code=400, code="unsupported_media")
             changed = True
             rewritten = {k: v for k, v in item.items() if k != "file_id"}
             rewritten["image_url"] = _as_data_uri(entry)
@@ -606,6 +613,8 @@ def _hydrate_openai_chat_parts(key_info: dict[str, Any], parts: list[Any]) -> tu
             img = part["image_url"]
             if img.get("file_id") and not img.get("url"):
                 entry = _require_file(key_info, img.get("file_id"))
+                if entry.mime_type not in _IMAGE_MIMES:
+                    raise GatewayError("图像字段需要图片", status_code=400, code="unsupported_media")
                 changed = True
                 new_img = {k: v for k, v in img.items() if k != "file_id"}
                 new_img["url"] = _as_data_uri(entry)

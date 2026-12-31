@@ -31,6 +31,7 @@ class CanonicalRequest:
     use_native: bool = False
     raw_tools: bool = False
     public_alias: str = ""
+    adapt_steps: list[dict] | None = None
     seed: int | None = None
     response_format: dict[str, Any] | None = None
 
@@ -507,6 +508,33 @@ def _decode_compaction_item(item: dict[str, Any]) -> str:
     return f"[Compacted Context]\n{gateway_db.unseal_compaction(raw)}"
 
 
+def _file_part(data, *, mime="", filename=""):
+    """Preserve inline bytes and references, never fetch a client URL here."""
+    if not isinstance(data, str) or not data:
+        raise ValueError("附件缺少文件内容")
+    mime = str(mime or "").lower()
+    if data[:5].lower() == "data:":
+        mime = data[:100].split(";", 1)[0][5:].lower()
+    if mime.startswith("video/"):
+        return {"type":"video_url", "video_url":{"url": data}}
+    if mime.startswith("image/"):
+        return {"type":"image_url", "image_url":{"url": data}}
+    if data.startswith(("http:", "https:")):
+        raise ValueError("非图像文件请使用内联内容或上传文件")
+    return {"type":"file", "file":{"file_data":data, "filename":filename or "attachment"}}
+
+
+def needs_media_relay(messages):
+    return any(
+        isinstance(part, dict) and part.get("type") in (
+            "video_url", "input_video", "input_video_reference", "video", "file", "input_file",
+            "document", "input_audio", "audio", "audio_url",
+        )
+        for msg in messages if isinstance(msg, dict) and isinstance(msg.get("content"), list)
+        for part in msg["content"]
+    )
+
+
 def _responses_content(value: Any) -> Any:
     """Preserve text plus image parts for Responses input; flatten text-only content."""
     if isinstance(value, str):
@@ -531,6 +559,17 @@ def _responses_content(value: Any) -> Any:
             if isinstance(url, str) and url.strip():
                 parts.append({"type": "image_url", "image_url": {"url": url.strip()}})
                 only_text = False
+        elif kind in ("input_file","input_video","video_url","input_video_reference","input_audio"):
+            video = kind in ("input_video","video_url","input_video_reference")
+            ref = part.get("file_data") or part.get("video_url") or part.get("file_url")
+            if isinstance(ref, dict):
+                ref = ref.get("url")
+            if kind == "input_audio" and isinstance(part.get("input_audio"), dict):
+                parts.append(part)
+            else:
+                parts.append(_file_part(ref, mime="video/mp4" if video else part.get("media_type"),
+                                        filename=part.get("filename")))
+            only_text = False
         elif kind == "refusal":
             parts.append({"type": "text", "text": str(part.get("refusal") or "")})
     if only_text:
@@ -572,7 +611,8 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
                     if restored:
                         messages.append({"role": "system", "content": restored})
                     continue
-                if item.get("type") in ("input_text", "output_text", "input_image", "image_url"):
+                if item.get("type") in ("input_text", "output_text", "input_image", "image_url", "input_file",
+                                        "input_video", "video_url", "input_video_reference", "input_audio"):
                     content = _responses_content([item])
                     if content:
                         messages.append({"role": "user", "content": content})
@@ -607,6 +647,8 @@ def parse_openai_responses(body: dict[str, Any]) -> CanonicalRequest:
 
 def parse_openai_responses_compact(body: dict[str, Any]) -> CanonicalRequest:
     base = parse_openai_responses(body)
+    if needs_media_relay(base.messages):
+        raise ValueError("压缩端点无法处理非文本附件")
     transcript_parts: list[str] = []
     for msg in base.messages:
         role = str(msg.get("role") or "user").upper()
@@ -666,6 +708,18 @@ def parse_claude_messages(body: dict[str, Any]) -> CanonicalRequest:
                     text_parts.append({"type": "image_url", "image_url": {"url": url}})
                 elif src.get("url"):
                     text_parts.append({"type": "image_url", "image_url": {"url": src["url"]}})
+            elif btype in ("document", "video", "audio"):
+                src = blk.get("source") or {}
+                if not isinstance(src, dict):
+                    raise ValueError("附件来源无效")
+                mime = src.get("media_type") or "application/octet-stream"
+                if src.get("type") == "text" and isinstance(src.get("data"), str):
+                    text_parts.append({"type":"text", "text":src["data"]})
+                else:
+                    data = src.get("url")
+                    if src.get("type") == "base64" and src.get("data"):
+                        data = f"data:{mime};base64,{src['data']}"
+                    text_parts.append(_file_part(data, mime=mime, filename=blk.get("title")))
             elif btype == "tool_use":
                 tool_calls.append(
                     {
@@ -809,11 +863,12 @@ def parse_gemini_generate(model: str, body: dict[str, Any], *, stream: bool = Fa
             elif inline is not None:
                 mime = inline.get('mimeType') or inline.get('mime_type') or 'image/png'
                 url = f"data:{mime};base64,{inline.get('data', '')}"
-                out_parts.append({"type": "image_url", "image_url": {"url": url}})
+                out_parts.append(_file_part(url, mime=mime))
             elif file_data is not None:
                 uri = file_data.get('fileUri') or file_data.get('file_uri') or file_data.get('url')
                 if isinstance(uri, str) and uri.strip():
-                    out_parts.append({"type": "image_url", "image_url": {"url": uri.strip()}})
+                    mime = file_data.get("mimeType") or file_data.get("mime_type") or "image/png"
+                    out_parts.append(_file_part(uri.strip(), mime=mime))
         if calls:
             messages.append({'role':role,'content':out_parts or '', 'tool_calls':calls})
         elif len(out_parts) == 1 and out_parts[0]["type"] == "text":

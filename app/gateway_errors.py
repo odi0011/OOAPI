@@ -70,6 +70,8 @@ def public_error(status, code=""):
         return 404, "not_found", "请求的资源不存在"
     if status == 413:
         return 413, "request_too_large", "请求内容过大"
+    if status == 400 and code == "unsupported_media":
+        return 400, code, "当前模型无法处理该附件，请使用支持此格式的模型或改发文字、关键帧"
     if status == 400 and code == "context_length_exceeded":
         return 400, code, "请求超出模型长度限制，请减少输入或最大输出"
     if status == 400 and code == "policy_denied":
