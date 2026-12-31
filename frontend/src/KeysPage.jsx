@@ -1,6 +1,7 @@
 import { Image as ImageGlyph } from 'lucide-react';
 import { GroupRail } from './GroupRail';
 import { KeyCopy } from './KeyCopy';
+import VideoFrames from './VideoFrames.jsx';
 import KeyTestModal from './KeyTestModal';
 import { GroupFactor, GroupIcon, GroupAccessBadge } from './GroupIcon';
 import { ModelIcon, ModelTag } from './Models';
@@ -367,6 +368,7 @@ export function KeysPage({ icons, isSuperadmin = false }) {
         title={<div className="key-heading"><span>我的 API Key</span><KeyCopy address={baseUrl} /></div>}
         extra={
           <Space wrap>
+            <VideoFrames />
             <PixelPromptButton
               label="创建 API Key"
               busyLabel="正在准备…"
