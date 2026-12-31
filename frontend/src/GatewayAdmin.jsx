@@ -273,6 +273,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
   const activeTemplateId = Form.useWatch('flash_active_template', form);
   const ids = Form.useWatch('account_ids', form) || [];
   const byApp = new Map(apps.map(app => [app.id, app]));
+  const selectableAccounts = accounts.filter(a => !a.pending && a.group_assignable !== false);
   const byAccount = new Map(accounts.map(a => [a.id, byApp.get(a.app)]));
   const visibility = Form.useWatch('visibility', form);
   const allTemplates = mergeCatalogByKey(flashDefaults.templates, customTemplates, 'id');
@@ -449,7 +450,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
       flash_prefix_enabled: true,
       flash_skills_enabled: false,
       flash_enabled_skills: (flashDefaults.skills || []).map((s) => s.name),
-      account_ids: quick ? [quick.accountId] : [],
+      account_ids: quick && selectableAccounts.some(a => a.id === quick.accountId) ? [quick.accountId] : [],
       allowed_user_ids: [],
       enabled: true,
     });
@@ -867,7 +868,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
               showSearch
               optionFilterProp="keywords"
               placeholder="选择上游账户"
-              options={accounts.map(a => {
+              options={selectableAccounts.map(a => {
                 const app = byApp.get(a.app) || { id:a.app, short:a.app };
                 return { value:a.id, keywords:[a.name,a.app,app.short,app.region].join(' '),
                   label:<Space size={5}><AppIcon app={app} size={19} />{a.name} ({app.short})</Space> };
