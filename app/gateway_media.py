@@ -15,6 +15,23 @@ class UnsupportedMedia(ValueError):
     pass
 
 
+def sniff_header(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    elif data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    elif len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (b"mp41", b"mp42", b"isom", b"iso2"):
+        return "video/mp4"
+    elif data.startswith(b"%PDF-"):
+        return "application/pdf"
+    else:
+        return ""
+
+
 def declarations(row):
     """Missing, malformed and explicitly false are three different cases."""
     architecture = row.get("architecture")
@@ -72,13 +89,16 @@ def required(messages):
     return frozenset(found)
 
 
-def reject_nested(value, where):
-    """Do not pretend to preserve a tool result by extracting only its text."""
+def has_nested(value):
     if isinstance(value, dict):
         value = [value]
-    if isinstance(value, list) and any(kind(p) or any(k in p for k in (
+    return isinstance(value, list) and any(kind(p) or any(k in p for k in (
             "inlineData", "inline_data", "fileData", "file_data", "image_url", "video_url"))
-            for p in value if isinstance(p, dict)):
+            for p in value if isinstance(p, dict))
+
+
+def reject_nested(value, where):
+    if has_nested(value):
         raise UnsupportedMedia(f"{where}中的附件无法无损转发，请单独作为用户输入发送")
 
 

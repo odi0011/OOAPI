@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 
 from .gateway_router import GatewayError
+from .gateway_media import sniff_header
 
 _MAX_TOTAL_BYTES = 128 * 1024 * 1024  # 128 MiB global in-memory cap
 _MAX_TOTAL_ENTRIES = 1024
@@ -151,20 +152,9 @@ def _sniff_mime(data: bytes, filename: str, declared: str) -> str:
     mime = (declared or "").split(";", 1)[0].strip().lower()
     if mime == "image/jpg":
         mime = "image/jpeg"
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        sniffed = "image/png"
-    elif data.startswith(b"\xff\xd8\xff"):
-        sniffed = "image/jpeg"
-    elif data.startswith((b"GIF87a", b"GIF89a")):
-        sniffed = "image/gif"
-    elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        sniffed = "image/webp"
-    elif len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (b"mp41", b"mp42", b"isom", b"iso2"):
-        return "video/mp4"
-    elif data.startswith(b"%PDF-"):
-        sniffed = "application/pdf"
-    else:
-        sniffed = ""
+    sniffed = sniff_header(data)
+    if sniffed == "video/mp4":
+        return sniffed
     if not mime or mime == "application/octet-stream":
         if sniffed:
             return sniffed
