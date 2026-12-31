@@ -659,39 +659,64 @@ def prepare_tools(req, *, preserve_unmatched=False):
         _render_tool_history(req, frozenset())
 
 
+# Limit the size of a single generated tool-media follow-up, never user input.
+_MAX_ACTIVE_TOOL_IMAGES = 4
+
+
 def _render_tool_history(req, unavailable):
-    # Chat-style adapters accept only text at role=tool. Keep tool text in its
-    # original role and send generated labels + media after the whole batch.
+    # A later assistant turn already consumed older tool outputs. Replaying
+    # those screenshots as new user turns changes the conversation each round.
+    history = req.tool_history
+    latest = next((i for i in range(len(history)-1, -1, -1)
+                   if history[i].get("role") == "assistant"), -1)
+    active_images = sum(1 for m in history[latest+1:] if isinstance(m.get("content"), _ToolParts)
+                        for p in m["content"] if media.kind(p) == "image")
+    excess = max(0, active_images - _MAX_ACTIVE_TOOL_IMAGES)
+    skip = excess
     out, pending = [], []
     counts = {}
-    for msg in req.tool_history:
+    historical = forwarded = 0
+    for index, msg in enumerate(history):
         if msg.get("role") != "tool" and pending:
             out.append({"role":"user", "content":pending})
             pending = []
         if isinstance(msg.get("content"), _ToolParts):
             chunks = []
+            omitted = 0
             for part in msg["content"]:
                 if part["type"] == "text":
                     chunks.append(part["text"])
                     continue
                 kind = media.kind(part)
                 counts[kind] = counts.get(kind, 0) + 1
+                if index < latest:
+                    historical += 1
+                    continue
+                if kind == "image" and skip:
+                    skip -= 1
+                    omitted += 1
+                    continue
                 label = f"[工具附件 {kind} {counts[kind]}]"
                 chunks.append(label)
                 if kind in unavailable:
                     chunks.append("工具附件不可读，当前模型无法读取该类型，未获得附件内容。")
                 else:
                     pending.extend([{"type":"text","text":label}, part])
-            msg = {**msg, "content":"".join(chunks)}
+                    forwarded += 1
+            if omitted:
+                chunks.append(f"[本批次较早的 {omitted} 张工具图片未附带]")
+            msg = {**msg, "content":"".join(chunks) or "[历史工具附件未重复发送]"}
         out.append(msg)
     if pending:
         out.append({"role":"user", "content":pending})
     req.messages = out
     if counts:
         reason = ("工具附件不可读，已将不可用类型作为工具错误反馈给模型 · " + ", ".join(sorted(unavailable))
-                  if unavailable else f"解析工具附件 {sum(counts.values())} 个")
+                  if unavailable else f"工具附件 · 转发 {forwarded} · 历史 {historical} · 超量 {excess}")
         req.adapt_steps.append({"account":"—", "reason":"智能适配 · " + reason,
-                                "adapted_fields":["tool_output.media"], "attachment_types":counts})
+                                "adapted_fields":["tool_output.media"], "attachment_types":counts,
+                                "history_attachments":historical, "forwarded_attachments":forwarded,
+                                "excess_attachments":excess})
 
 
 def recover_tool_media(req):

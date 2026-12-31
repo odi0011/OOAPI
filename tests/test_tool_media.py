@@ -176,5 +176,37 @@ class ToolMedia(Base):
             self.assertIn("无法读取",messages[1]["content"])
             self.assertNotIn("data:video",str(messages))
 
+    def test_long_zcode_history_forwards_only_current_tool_media(self):
+        from app import gateway_protocols as proto
+        items = [{"role":"user","content":[IMAGE]}]
+        for i in range(140):
+            items.extend([{**CALL, "call_id":str(i)}, {**OUTPUT,"call_id":str(i)},
+                          {"role":"assistant","content":"reviewed"}])
+        items.append(USER)
+        for active in (False,True):
+            record = items + ([CALL,OUTPUT] if active else [])
+            parsed = proto.parse_openai_responses({"model":MODEL,"input":record},adapt_media=True)
+            parsed.adapt_steps = []
+            proto.prepare_tools(parsed,preserve_unmatched=True)
+            self.assertEqual(str(parsed.messages).count(URI), 1 + int(active))
+            self.assertEqual([m["content"] for m in parsed.messages if m["role"]=="tool"][:140],
+                             ["tool-text"]*140)
+            self.assertEqual(parsed.adapt_steps[-1]["history_attachments"],140)
+            self.assertEqual(parsed.adapt_steps[-1]["forwarded_attachments"],int(active))
+            self.assertNotIn(PNG,str(parsed.adapt_steps))
+            proto.validate_tools(parsed.messages)
+
+    def test_oversized_tool_batch_is_bounded(self):
+        from app import gateway_protocols as proto
+        output = {**OUTPUT, "output":[OUTPUT["output"][0], *([IMAGE]*140)]}
+        req = proto.parse_openai_responses({"model":MODEL,"input":[CALL,output]}, adapt_media=True)
+        req.adapt_steps = []
+        proto.prepare_tools(req,preserve_unmatched=True)
+        self.assertEqual(str(req.messages).count(URI),4)
+        self.assertIn("tool-text",req.messages[1]["content"])
+        self.assertIn("136",req.messages[1]["content"])
+        self.assertEqual(req.adapt_steps[-1]["forwarded_attachments"],4)
+        self.assertEqual(req.adapt_steps[-1]["excess_attachments"],136)
+
     def test_zcode_responses(self):
         self.check_success("/v1/responses",{"input":[CALL,OUTPUT,USER]}, True)
