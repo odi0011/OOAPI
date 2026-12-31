@@ -1,3 +1,4 @@
+import { canBindGroup } from './hostingReview.mjs';
 import RouteChecks from './RouteChecks';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
@@ -273,7 +274,7 @@ export function GroupSettings({ quick, onDismiss, onSaved, accounts = [], apps =
   const activeTemplateId = Form.useWatch('flash_active_template', form);
   const ids = Form.useWatch('account_ids', form) || [];
   const byApp = new Map(apps.map(app => [app.id, app]));
-  const selectableAccounts = accounts.filter(a => !a.pending && a.group_assignable !== false);
+  const selectableAccounts = accounts.filter(canBindGroup);
   const byAccount = new Map(accounts.map(a => [a.id, byApp.get(a.app)]));
   const visibility = Form.useWatch('visibility', form);
   const allTemplates = mergeCatalogByKey(flashDefaults.templates, customTemplates, 'id');

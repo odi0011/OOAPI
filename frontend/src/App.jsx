@@ -1,5 +1,6 @@
 import { applyResults, reconcileStatus } from './liveStatus.mjs';
 import { useTestFeed, finishManual, HeaderTelemetry } from './TestLine';
+import { canBindGroup } from './hostingReview.mjs';
 import { appGroup } from './GroupIcon';
 import { accountBalance } from './AccountFacts';
 import { HoverDropdown, HoverTooltip as Tooltip } from './hoverIntent.jsx';
@@ -581,7 +582,7 @@ export default function ODAIApp({ initialAuth } = {}) {
   const [accountLimit, setAccountLimit] = useState(ACCOUNT_INCREMENT);
 
   const scoped = accounts.filter((account) => {
-    if(account.host_stopped || account.pending)return false;
+    if (account.host_stopped || !canBindGroup(account)) return false;
     if (activeGroup !== 'all' && appGroup(account.app) !== activeGroup) return false;
     if (selected !== 'all' && account.app !== selected) return false;
     const app = appById.get(account.app);
@@ -942,7 +943,7 @@ export default function ODAIApp({ initialAuth } = {}) {
                 message.success('已取消模型冷却');
               } catch (err) { message.error(err.message); }
               await refresh();
-            } : null} onReview={isSuperadmin && account.pending ? pass=>review(account.id,pass) : null} onGroup={isSuperadmin && !account.pending ? groupId => setQuickGroup({groupId, accountId:account.id}) : undefined}
+            } : null} onReview={isSuperadmin && account.pending ? pass=>review(account.id,pass) : null} onGroup={isSuperadmin && canBindGroup(account) ? groupId => setQuickGroup({groupId, accountId:account.id}) : undefined}
               groups={groupsByAccount.get(account.id)} key={account.id} account={account} app={appById.get(account.app)} today={data.today}
               row={runsById.get(account.id)} stream={streams[account.id]} catalog={catalogs[account.id]}
               icons={data.settings.model_icons} onReload={() => load(account.id, true)}

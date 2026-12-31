@@ -1,4 +1,5 @@
 import { useRef, useState, useEffect } from 'react';
+import { reviewActions } from './hostingReview.mjs';
 import { Button, Empty, Table, Tag } from 'antd';
 import { HoverDropdown, HoverTooltip as Tooltip } from './hoverIntent.jsx';
 import { MoreOutlined } from '@ant-design/icons';
@@ -236,9 +237,10 @@ export default function OwnerCards({
       const a = lookup.get(r.aid);
       const one = [r.aid];
       const paused = !!r.stopped;
+      const { pending, live } = reviewActions(r);
       const moreItems = [
         ...(onInspectHealth ? [{ key: 'health', label: '健康与质量分', onClick: () => onInspectHealth(r) }] : []),
-        ...(r.pending_by
+        ...(pending
           ? [{ key: 'reject', label: '驳回申请', danger: true, onClick: () => confirm('驳回', 'reject', one) }]
           : [
               { key: 'toggle', label: paused ? '恢复启用' : '管理停用', onClick: () => act(paused ? 'resume' : 'pause', one) },
@@ -248,8 +250,8 @@ export default function OwnerCards({
       return (
         <div className="oc-row-actions">
           {a && <Button size="small" type="link" onClick={() => openAccount(a, 'overview')}>管理</Button>}
-          {a && !r.pending_by && <Button size="small" type="link" onClick={() => openAccount(a, 'test')}>测试</Button>}
-          {r.pending_by && <Button size="small" type="link" onClick={() => act('approve', one)}>通过</Button>}
+          {a && live && <Button size="small" type="link" onClick={() => openAccount(a, 'test')}>测试</Button>}
+          {pending && <Button size="small" type="link" onClick={() => act('approve', one)}>通过</Button>}
           <HoverDropdown trigger={['click']} menu={{ items: moreItems }}>
             <Button size="small" type="text" className="oc-row-more" aria-label="更多操作" aria-haspopup="menu" icon={<MoreOutlined aria-hidden />} />
           </HoverDropdown>
@@ -358,7 +360,8 @@ export default function OwnerCards({
             key: 'groups',
             width: 154,
             render: (_, r) => {
-              if (r.pending_by) {
+              if (reviewActions(r).draft) return <Tag bordered={false}>待设置额度</Tag>;
+              if (reviewActions(r).pending) {
                 return <Tag bordered={false} color="warning">待审核</Tag>;
               }
               if (!r.groups?.length) return <span className="oc-muted">未分组</span>;

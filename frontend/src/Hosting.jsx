@@ -10,6 +10,7 @@ import {
 import {
   Activity, AlertTriangle, ArrowUpDown, ChevronLeft, ChevronRight, CloudUpload, Coins, Globe, Network, ShieldCheck,
 } from 'lucide-react';
+import { reviewActions } from './hostingReview.mjs';
 import { GroupIcon } from './GroupIcon';
 import { ModelIcon } from './Models';
 import { ProxyTag } from './proxyTags';
@@ -1470,10 +1471,8 @@ export default function Hosting({ load: loadModels, today, setSubset, listRevisi
   const ownerActions = (r) => {
     const one = [r.aid];
     const paused = admin ? r.stopped : r.paused;
-    const canReopen = !admin && (
-      r.state === 'rejected' || r.state === 'withdrawn'
-      || ['已驳回', '已撤回'].includes(accountState(r))
-    );
+    const actions = reviewActions(r);
+    const canReopen = !admin && actions.reopen;
     const closeAfter = (handler) => (event) => {
       handler(event);
       setFocus(null);
@@ -1483,14 +1482,16 @@ export default function Hosting({ load: loadModels, today, setSubset, listRevisi
         {canReopen && <Button size="small" type="primary" onClick={closeAfter(() => reopen(r))}>重新提交</Button>}
         {!admin && (
           <>
-            <Button size="small" type="link" onClick={closeAfter(() => setQueue([r]))}>限额</Button>
+            {(actions.draft || actions.live) && <Button size="small" type="link" onClick={closeAfter(() => setQueue([r]))}>{actions.draft ? '设置额度' : '限额'}</Button>}
             <Button size="small" type="link" onClick={closeAfter(() => api(`${url}/${r.aid}/runs`).then(setRuns).catch((e) => message.error(e.message)))}>自检</Button>
           </>
         )}
-        <Button size="small" type="link" onClick={closeAfter(() => act(paused ? 'resume' : 'pause', one))}>{paused ? '恢复' : '暂停'}</Button>
-        <Button danger type="link" size="small" onClick={closeAfter(() => confirm(admin ? '删除' : '撤回', admin ? 'delete' : 'withdraw', one))}>
-          {admin ? '删除' : '撤回'}
-        </Button>
+        {(admin || actions.live) && <Button size="small" type="link" onClick={closeAfter(() => act(paused ? 'resume' : 'pause', one))}>{paused ? '恢复' : '暂停'}</Button>}
+        {(admin || actions.withdraw) && (
+          <Button danger type="link" size="small" onClick={closeAfter(() => confirm(admin ? '删除' : '撤回', admin ? 'delete' : 'withdraw', one))}>
+            {admin ? '删除' : '撤回'}
+          </Button>
+        )}
       </Space>
     );
   };

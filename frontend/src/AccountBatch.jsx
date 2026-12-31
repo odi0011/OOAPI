@@ -1,3 +1,4 @@
+import { canBindGroup } from './hostingReview.mjs';
 import React, { useState } from 'react';
 import { App, Flex, Form, Input, InputNumber, Modal, Select, Switch, Typography } from 'antd';
 import { GroupIcon } from './GroupIcon';
@@ -20,6 +21,7 @@ export default function AccountBatch({ ids, accounts, settings, catalogs, config
     kind === 'image' ? a.app === 'openai' && a.profile?.official_auth_mode === 'chatgpt_oauth'
       : kind === 'checkin' ? a.checkin_supported !== false : true
   ));
+  const blocked = kind === 'groups' && mode !== 'remove' && selected.some(a => !canBindGroup(a));
   const task = ['checkin', 'test', 'image'].includes(kind);
   const groups = [...(config.choices || []), ...(mode === 'remove' ? config.disabled || [] : [])];
   const common = (key) => {
@@ -31,6 +33,7 @@ export default function AccountBatch({ ids, accounts, settings, catalogs, config
   const proxies = (settings.proxies || []).filter((p) => p.enabled !== false);
 
   const submit = async () => {
+    if (blocked) return;
     const values = await form.validateFields();
     const body = { ids, kind, mode, groups: values.groups, proxy: values.proxy };
     if (task && mode === 'custom') body.rule = form.getFieldsValue(true)[kind];
@@ -69,7 +72,7 @@ export default function AccountBatch({ ids, accounts, settings, catalogs, config
       okText="应用修改"
       cancelText="取消"
       confirmLoading={busy}
-      okButtonProps={{ disabled: !supported.length || selected.length !== ids.length }}
+      okButtonProps={{ disabled: blocked || !supported.length || selected.length !== ids.length }}
     >
       <Form layout="vertical" form={form} initialValues={{ test: systemRule(settings, 'test'), checkin: systemRule(settings, 'checkin'), image: settings.image_rule }}>
         <Flex gap={12} style={{ marginBlock: 14 }}>
@@ -93,8 +96,11 @@ export default function AccountBatch({ ids, accounts, settings, catalogs, config
           )}
         </Flex>
         {kind === 'groups' && (
-          <Form.Item label="目标分组" name="groups" rules={[{ required: true, message: '请选择分组' }]}>
+          <Form.Item label="目标分组" name="groups"
+            help={blocked ? '所选账户中有未审核通过或已撤回的账户，只能移除分组' : undefined}
+            validateStatus={blocked ? 'warning' : undefined} rules={[{ required: true, message: '请选择分组' }]}>
             <Select
+              disabled={blocked}
               mode="multiple"
               optionFilterProp="keywords"
               options={groups.map((g) => ({
