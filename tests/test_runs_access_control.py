@@ -31,7 +31,7 @@ class RunsAccessControlTests(unittest.TestCase):
         self.viewer = auth.register_user("access-viewer", password)
         sharing.save(dict(apps=["zcode"]), self.admin)
 
-        # Hosted by owner and submitted by owner; clear pending to simulate approval.
+        # Hosted by owner and submitted by owner.
         self.owner_aid = db.create_account(
             "zcode", "owner-hosted", {}, {"uid": "owner-hosted"}, applicant=self.owner
         )
@@ -55,10 +55,14 @@ class RunsAccessControlTests(unittest.TestCase):
             "zcode", "other-paused", {}, {"uid": "other-paused"}, applicant=self.other
         )
         with db.db() as conn:
-            conn.execute(
-                "UPDATE accounts SET pending_by=NULL WHERE id IN (?,?,?,?)",
-                (self.owner_aid, self.other_aid, self.stopped_aid, self.paused_aid),
-            )
+            # A cleared pending_by alone is not evidence of approval.
+            for aid in (self.owner_aid, self.other_aid, self.stopped_aid,
+                        self.paused_aid, self.ha_only_aid):
+                conn.execute("DELETE FROM hosting_drafts WHERE aid=?", (aid,))
+                conn.execute("UPDATE hosting SET percent=100,total=100 WHERE aid=?", (aid,))
+                conn.execute("UPDATE hosting_accounts SET state='pending' WHERE aid=?", (aid,))
+                row = conn.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
+                sharing.apply_review_decision(conn, row, self.admin, True)
             conn.execute("UPDATE hosting SET stopped=1 WHERE aid=?", (self.stopped_aid,))
             conn.execute("UPDATE hosting SET paused=1 WHERE aid=?", (self.paused_aid,))
             conn.execute(
@@ -68,10 +72,6 @@ class RunsAccessControlTests(unittest.TestCase):
             conn.execute(
                 "UPDATE hosting_accounts SET owner=? WHERE aid=?",
                 (self.admin["id"], self.pending_aid),
-            )
-            conn.execute(
-                "UPDATE accounts SET pending_by=NULL WHERE id=?",
-                (self.ha_only_aid,),
             )
             conn.execute(
                 "UPDATE hosting SET owner=? WHERE aid=?",
