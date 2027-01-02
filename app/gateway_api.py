@@ -2442,13 +2442,16 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
         except ClientDisconnect:
             # Client went away before the body was fully read; nothing was dispatched or billed.
             raise
+        large_body = len(raw_body) > 16384
         try:
-            if len(raw_body) > 16384:
-                body = await asyncio.to_thread(lambda b=bytes(raw_body): json.loads(b.decode("utf-8")))
+            if large_body:
+                body = await asyncio.to_thread(lambda b=raw_body: json.loads(b.decode("utf-8")))
             else:
                 body = json.loads(raw_body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             raise router.GatewayError("请求体必须是有效的 JSON", status_code=400, code="invalid_json") from None
+        finally:
+            del raw_body
         if not isinstance(body, dict):
             raise router.GatewayError("请求体必须是 JSON 对象", status_code=400, code="invalid_json")
 
@@ -2511,7 +2514,7 @@ async def dispatch_gateway_request(request: Request, full_path: str) -> JSONResp
             return local_body, parsed
 
         try:
-            if len(raw_body) > 16384 or subpath == "/responses":
+            if large_body or subpath == "/responses":
                 body, canonical = await asyncio.to_thread(_parse_and_prepare)
             else:
                 body, canonical = _parse_and_prepare()
